@@ -1,0 +1,27 @@
+[package]
+name = "mcp-pulse-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json", "preserve_order"] }
+libc.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+secrecy.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha2.workspace = true
+thiserror.workspace = true
+toml_edit = "0.25"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile.workspace = true

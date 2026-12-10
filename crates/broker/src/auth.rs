@@ -1,0 +1,351 @@
+use std::fs;
+use std::mem::size_of;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use mcp_pulse_core::macos::code_sign::{
+    verify_peer_audit_token, PeerAuditToken, PeerCodeSignStatus,
+};
+use mcp_pulse_core::macos::proc_collect::{
+    read_process_args_and_env, read_process_cwd, read_process_pidpath,
+};
+use mcp_pulse_core::paths::AppPaths;
+use mcp_pulse_ipc::broker_protocol::{
+    BrokerChallenge, BrokerHello, BrokerHelloAck, BROKER_CHALLENGE_TTL_MS,
+};
+use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
+use mcp_pulse_ipc::framing_v2::{
+    read_chunked_message, write_chunked_message, GlobalByteBudget, DEFAULT_MAX_MESSAGE_SIZE,
+    FLAG_CONTROL, STREAM_FIN_TIMEOUT_SECS,
+};
+use tokio::net::UnixStream;
+use uuid::Uuid;
+
+const SOL_LOCAL: libc::c_int = 0;
+const LOCAL_PEERPID: libc::c_int = 0x002;
+const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+
+#[derive(Debug, Clone)]
+pub struct AuthSession {
+    pub session_id: Uuid,
+    pub server_id: String,
+    pub client: String,
+    pub stub_pid: u32,
+    pub kernel_cwd: String,
+    pub manifest_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum AuthFailure {
+    Unauthorized(String),
+    ProtocolOrder(String),
+    ChallengeExpired,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for AuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(s) => write!(f, "unauthorized stub peer: {s}"),
+            Self::ProtocolOrder(s) => write!(f, "protocol order error: {s}"),
+            Self::ChallengeExpired => write!(f, "challenge expired"),
+            Self::Io(e) => write!(f, "auth I/O error: {e}"),
+        }
+    }
+}
+
+/// Executes Broker -> Stub handshake on `broker.sock`:
+/// 1. Verify `getpeereid()`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `proc_pidpath`.
+/// 2. Ensure client sent NO bytes before `BrokerChallenge` (`MSG_PEEK` -> `ERR_PROTOCOL_ORDER`).
+/// 3. Send `BrokerChallenge` FIRST (`FLAG_CONTROL | FLAG_FIN`).
+/// 4. Read `BrokerHello` (`FLAG_CONTROL`), validate single-use nonce within 30s + `KERN_PROCARGS2`
+///    argv (`proxy --server-id <id> --client <client>`).
+/// 5. Read kernel `cwd` directly via `PROC_PIDVNODEPATHINFO(stub_pid)`.
+/// 6. Reply `BrokerHelloAck` and transition to `ACTIVE_STREAM`.
+pub async fn authenticate_stub_connection(
+    stream: &mut UnixStream,
+    budget: &GlobalByteBudget,
+    allowed_stub_exes: &[PathBuf],
+    require_proxy_argv: bool,
+    broker_epoch: &str,
+    paths: &AppPaths,
+) -> Result<AuthSession, AuthFailure> {
+    let fd = stream.as_raw_fd();
+
+    // 1. Verify UID matches current effective UID.
+    let mut euid: libc::uid_t = u32::MAX;
+    let mut egid: libc::gid_t = u32::MAX;
+    if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+        return Err(AuthFailure::Io(std::io::Error::last_os_error()));
+    }
+    let self_euid = unsafe { libc::geteuid() };
+    if euid != self_euid {
+        return Err(AuthFailure::Unauthorized(format!(
+            "peer euid {euid} != broker euid {self_euid}"
+        )));
+    }
+
+    // 2. Verify LOCAL_PEERPID and LOCAL_PEERTOKEN.
+    let mut peer_pid: libc::pid_t = 0;
+    let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
+            &mut pid_len,
+        )
+    } != 0
+        || peer_pid <= 0
+    {
+        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERPID".into()));
+    }
+    let stub_pid = peer_pid as u32;
+
+    let mut token = PeerAuditToken([0u32; 8]);
+    let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token.0.as_mut_ptr() as *mut libc::c_void,
+            &mut tok_len,
+        )
+    } != 0
+        || tok_len as usize != size_of::<PeerAuditToken>()
+    {
+        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERTOKEN".into()));
+    }
+    if let PeerCodeSignStatus::InvalidSignature { os_status } =
+        verify_peer_audit_token(token, "dev.mcppulse.cli")
+    {
+        return Err(AuthFailure::Unauthorized(format!(
+            "invalid peer code signature (OSStatus {os_status})"
+        )));
+    }
+
+    // 3. Reject any frame arriving BEFORE Broker sends BrokerChallenge (RM3).
+    let mut peek_byte = [0u8; 1];
+    let peek_rc = unsafe {
+        libc::recv(
+            fd,
+            peek_byte.as_mut_ptr() as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if peek_rc > 0 {
+        let _ = send_control_error(
+            stream,
+            ErrorCode::ErrProtocolOrder,
+            "client sent frame before BrokerChallenge",
+        )
+        .await;
+        return Err(AuthFailure::ProtocolOrder(
+            "client wrote before BrokerChallenge".into(),
+        ));
+    }
+
+    // 4. Send BrokerChallenge FIRST.
+    let nonce = generate_128bit_nonce_hex().map_err(AuthFailure::Io)?;
+    let challenge = BrokerChallenge {
+        nonce: nonce.clone(),
+        ttl_ms: BROKER_CHALLENGE_TTL_MS,
+    };
+    let ch_bytes =
+        serde_json::to_vec(&challenge).map_err(|e| AuthFailure::Unauthorized(e.to_string()))?;
+    write_chunked_message(stream, 0, FLAG_CONTROL, &ch_bytes)
+        .await
+        .map_err(|e| AuthFailure::Io(std::io::Error::other(e.to_string())))?;
+    let challenge_issued_at = Instant::now();
+
+    // 5. Read BrokerHello (must be FLAG_CONTROL and match nonce within 30s).
+    let msg = match read_chunked_message(
+        stream,
+        budget,
+        DEFAULT_MAX_MESSAGE_SIZE,
+        Duration::from_secs(STREAM_FIN_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            let api = e.to_api_error();
+            let _ = send_control_error(stream, api.code, &api.message).await;
+            return Err(AuthFailure::ProtocolOrder(e.to_string()));
+        }
+    };
+
+    if (msg.flags & FLAG_CONTROL) == 0 {
+        let _ = send_control_error(
+            stream,
+            ErrorCode::ErrProtocolOrder,
+            "expected FLAG_CONTROL BrokerHello during AWAIT_HELLO",
+        )
+        .await;
+        return Err(AuthFailure::ProtocolOrder(
+            "non-control frame received before HelloAck".into(),
+        ));
+    }
+
+    let hello: BrokerHello = match serde_json::from_slice(&msg.payload) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrProtocolOrder,
+                &format!("expected BrokerHello: {e}"),
+            )
+            .await;
+            return Err(AuthFailure::ProtocolOrder(e.to_string()));
+        }
+    };
+
+    if challenge_issued_at.elapsed() > Duration::from_millis(BROKER_CHALLENGE_TTL_MS) {
+        let _ = send_control_error(
+            stream,
+            ErrorCode::ErrChallengeExpired,
+            "BrokerChallenge nonce expired",
+        )
+        .await;
+        return Err(AuthFailure::ChallengeExpired);
+    }
+
+    if !constant_time_eq(hello.challenge_echo.as_bytes(), nonce.as_bytes()) {
+        let _ = send_control_error(
+            stream,
+            ErrorCode::ErrProtocolOrder,
+            "challenge_echo mismatch",
+        )
+        .await;
+        return Err(AuthFailure::ProtocolOrder("challenge_echo mismatch".into()));
+    }
+
+    // 6. Verify proc_pidpath + KERN_PROCARGS2(stub_pid).
+    if require_proxy_argv {
+        let Some(peer_exe) = read_process_pidpath(stub_pid) else {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrProtocolOrder,
+                "could not resolve stub proc_pidpath",
+            )
+            .await;
+            return Err(AuthFailure::Unauthorized("missing proc_pidpath".into()));
+        };
+        if !is_allowed_stub_exe(&peer_exe, allowed_stub_exes) {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrProtocolOrder,
+                &format!("stub executable '{peer_exe}' is not allowlisted"),
+            )
+            .await;
+            return Err(AuthFailure::Unauthorized(format!(
+                "disallowed stub exe: {peer_exe}"
+            )));
+        }
+
+        let (argv, _) = read_process_args_and_env(stub_pid, false);
+        if !argv_matches_proxy_hello(&argv, &hello.server_id, &hello.client) {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrProtocolOrder,
+                "KERN_PROCARGS2 argv does not match BrokerHello",
+            )
+            .await;
+            return Err(AuthFailure::Unauthorized(
+                "KERN_PROCARGS2 argv mismatch".into(),
+            ));
+        }
+    }
+
+    // 7. Read kernel cwd directly via PROC_PIDVNODEPATHINFO(stub_pid).
+    let kernel_cwd = read_process_cwd(stub_pid)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| paths.data_dir.display().to_string());
+
+    let session_id = hello.session_id.unwrap_or_else(Uuid::new_v4);
+    let manifest_path = paths.manifest_cache_path(&hello.server_id);
+
+    let ack = BrokerHelloAck {
+        session_id,
+        manifest_path: manifest_path.display().to_string(),
+        broker_epoch: broker_epoch.to_string(),
+    };
+    let ack_bytes =
+        serde_json::to_vec(&ack).map_err(|e| AuthFailure::Unauthorized(e.to_string()))?;
+    write_chunked_message(stream, 0, FLAG_CONTROL, &ack_bytes)
+        .await
+        .map_err(|e| AuthFailure::Io(std::io::Error::other(e.to_string())))?;
+
+    Ok(AuthSession {
+        session_id,
+        server_id: hello.server_id,
+        client: hello.client,
+        stub_pid,
+        kernel_cwd,
+        manifest_path,
+    })
+}
+
+async fn send_control_error(stream: &mut UnixStream, code: ErrorCode, msg: &str) {
+    let err = ApiError::new(code, msg);
+    if let Ok(bytes) = serde_json::to_vec(&err) {
+        let _ = write_chunked_message(stream, 0, FLAG_CONTROL, &bytes).await;
+    }
+}
+
+fn generate_128bit_nonce_hex() -> std::io::Result<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut hex = String::with_capacity(32);
+    for b in raw {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_stub_exe(peer_exe: &str, allowed: &[PathBuf]) -> bool {
+    let peer_canon = fs::canonicalize(peer_exe).unwrap_or_else(|_| PathBuf::from(peer_exe));
+    allowed.iter().any(|cand| {
+        let cand_canon = fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+        cand_canon == peer_canon || cand == Path::new(peer_exe)
+    })
+}
+
+fn argv_matches_proxy_hello(argv: &[String], server_id: &str, client: &str) -> bool {
+    let has_proxy = argv.iter().skip(1).any(|a| a == "proxy");
+    if !has_proxy {
+        return false;
+    }
+    let found_server = extract_flag_value(argv, "--server-id");
+    let found_client = extract_flag_value(argv, "--client");
+    found_server.as_deref() == Some(server_id) && found_client.as_deref() == Some(client)
+}
+
+fn extract_flag_value(argv: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}

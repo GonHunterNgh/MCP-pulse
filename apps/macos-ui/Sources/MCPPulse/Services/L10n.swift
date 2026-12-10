@@ -1,0 +1,1116 @@
+import Foundation
+
+@MainActor
+public enum AppLanguage: String, CaseIterable, Sendable, Identifiable {
+    case en
+    case vi
+
+    public static let userDefaultsKey = "mcp_pulse.language"
+
+    public nonisolated var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .en: return "EN"
+        case .vi: return "VI"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .en: return "English"
+        case .vi: return "Tiếng Việt"
+        }
+    }
+
+    public static func resolveInitial(
+        defaults: UserDefaults = .standard,
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> AppLanguage {
+        if let stored = defaults.string(forKey: userDefaultsKey),
+           let parsed = AppLanguage(rawValue: stored) {
+            return parsed
+        }
+        if let first = preferredLanguages.first?.lowercased(), first.hasPrefix("vi") {
+            return .vi
+        }
+        return .en
+    }
+}
+
+@MainActor
+public struct L10n: Sendable {
+    public let language: AppLanguage
+
+    public init(_ language: AppLanguage) {
+        self.language = language
+    }
+
+    public func t(_ en: String, _ vi: String) -> String {
+        language == .en ? en : vi
+    }
+
+    private var locale: Locale {
+        Locale(identifier: language == .en ? "en_US" : "vi_VN")
+    }
+
+    // MARK: - Formatters & Plurals
+
+    public func formatInt(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = locale
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    public func formatDecimal(_ value: Double, fractionDigits: Int = 1) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = fractionDigits
+        formatter.maximumFractionDigits = fractionDigits
+        formatter.locale = locale
+        return formatter.string(from: NSNumber(value: value))
+            ?? String(format: "%.\(fractionDigits)f", value)
+    }
+
+    public func formatByteCount(_ bytes: UInt64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useGB]
+        formatter.countStyle = .memory
+        formatter.includesUnit = true
+        formatter.isAdaptive = true
+        let clamped = bytes > UInt64(Int64.max) ? Int64.max : Int64(bytes)
+        return formatter.string(fromByteCount: clamped)
+    }
+
+    public func formatMemoryMB(_ mb: UInt64) -> String {
+        if mb >= 1024 {
+            let gb = Double(mb) / 1024.0
+            return "\(formatDecimal(gb, fractionDigits: 1)) GB"
+        }
+        return "\(formatInt(Int(mb))) MB"
+    }
+
+    public func formatTime(unixMs: UInt64) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.dateFormat = "HH:mm:ss"
+        let date = Date(timeIntervalSince1970: Double(unixMs) / 1000.0)
+        return formatter.string(from: date)
+    }
+
+    public func serverCount(_ n: Int) -> String {
+        let formatted = formatInt(n)
+        if language == .en {
+            return n == 1 ? "\(formatted) server" : "\(formatted) servers"
+        }
+        return "\(formatted) server"
+    }
+
+    public func minuteCount(_ n: Int) -> String {
+        let formatted = formatInt(n)
+        if language == .en {
+            return n == 1 ? "\(formatted) minute" : "\(formatted) minutes"
+        }
+        return "\(formatted) phút"
+    }
+
+    public func shortMinuteCount(_ n: Int) -> String {
+        t("\(n)m", "\(n)p")
+    }
+
+    public func processCount(_ n: Int) -> String {
+        let formatted = formatInt(n)
+        if language == .en {
+            return n == 1 ? "\(formatted) process" : "\(formatted) processes"
+        }
+        return "\(formatted) tiến trình"
+    }
+
+    public func instanceCount(_ n: Int) -> String {
+        let formatted = formatInt(n)
+        if language == .en {
+            return n == 1 ? "\(formatted) instance" : "\(formatted) instances"
+        }
+        return "\(formatted) instance"
+    }
+
+    public func duplicateOrOrphanBadge(_ n: Int) -> String {
+        let formatted = formatInt(n)
+        if language == .en {
+            return n == 1 ? "\(formatted) duplicate/orphan" : "\(formatted) duplicates/orphans"
+        }
+        return "\(formatted) trùng/mồ côi"
+    }
+
+    public func duplicateSummary(
+        duplicateCount: Int,
+        orphanCount: Int,
+        cleanableMb: UInt64
+    ) -> String {
+        let total = duplicateCount + orphanCount
+        let mem = formatMemoryMB(cleanableMb)
+        if language == .en {
+            let dupLabel = duplicateCount == 1 ? "1 duplicate" : "\(formatInt(duplicateCount)) duplicates"
+            let orpLabel = orphanCount == 1 ? "1 orphan" : "\(formatInt(orphanCount)) orphans"
+            if total == 0 {
+                return "No duplicates or orphans"
+            }
+            return "\(dupLabel), \(orpLabel) (~\(mem) reclaimable)"
+        } else {
+            if total == 0 {
+                return "Không có server trùng hoặc sót lại"
+            }
+            return "\(formatInt(duplicateCount)) trùng lặp, \(formatInt(orphanCount)) sót lại (có thể dọn ~\(mem))"
+        }
+    }
+
+    public func sampleCount(_ count: Int, max: Int) -> String {
+        t("\(count)/\(max) samples", "\(count)/\(max) mẫu")
+    }
+
+    public func toolCount(_ count: UInt32, cached: Bool) -> String {
+        if cached {
+            return t("Tools: \(count) (cached)", "Tools: \(count) (đã lưu đệm)")
+        }
+        return "Tools: \(count)"
+    }
+
+    // MARK: - Client & DTO Display Helpers
+
+    public func clientDisplayName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "antigravity": return "Antigravity"
+        case "opencode": return "OpenCode"
+        case "hermes": return "Hermes"
+        case "claude", "claude-desktop": return "Claude"
+        case "claude-code": return "Claude Code"
+        case "vscode": return "VS Code"
+        case "codex": return "Codex"
+        case "cursor": return "Cursor"
+        case "windsurf": return "Windsurf"
+        default: return raw
+        }
+    }
+
+    public func mcpDescription(_ entry: McpEntryDto) -> String {
+        if language == .en {
+            if !entry.descriptionEn.isEmpty { return entry.descriptionEn }
+            if !entry.descriptionVi.isEmpty { return entry.descriptionVi }
+            return "MCP server"
+        } else {
+            if !entry.descriptionVi.isEmpty { return entry.descriptionVi }
+            if !entry.descriptionEn.isEmpty { return entry.descriptionEn }
+            return "MCP server"
+        }
+    }
+
+    public func profileDisplayName(_ profile: ProfileDto) -> String {
+        if language == .en {
+            return profile.displayNameEn.isEmpty
+                ? (profile.displayNameVi.isEmpty ? profile.name : profile.displayNameVi)
+                : profile.displayNameEn
+        }
+        return profile.displayNameVi.isEmpty
+            ? (profile.displayNameEn.isEmpty ? profile.name : profile.displayNameEn)
+            : profile.displayNameVi
+    }
+
+    public func profileDescription(_ profile: ProfileDto) -> String {
+        if language == .en {
+            return profile.descriptionEn.isEmpty ? profile.descriptionVi : profile.descriptionEn
+        }
+        return profile.descriptionVi.isEmpty ? profile.descriptionEn : profile.descriptionVi
+    }
+
+    public func pressureLabel(_ pressure: MemoryPressureDto) -> String {
+        switch pressure {
+        case .normal: return t("Normal", "Xanh")
+        case .warn: return t("Elevated", "Vàng")
+        case .critical: return t("Critical", "Đỏ")
+        case .unknown: return t("Unknown", "Không rõ")
+        }
+    }
+
+    public func mcpStatusLabel(_ status: McpStatusDto) -> String {
+        switch status {
+        case .active: return t("Running", "Đang chạy")
+        case .idle: return t("Idle", "Đang rảnh")
+        case .duplicate: return t("Duplicate", "Trùng lặp")
+        case .orphan: return t("Left-over", "Sót lại")
+        case .suspectedOrphan: return t("Suspected Left-over", "Nghi sót lại")
+        case .indexing: return t("Indexing", "Đang lập chỉ mục")
+        case .protected: return t("Protected", "Được bảo vệ")
+        case .hostManaged: return t("Host Managed", "Host đang giữ")
+        case .stopped: return t("Stopped", "Đã dừng")
+        }
+    }
+
+    public func proxyStateLabel(_ state: ProxyInstanceStateDto) -> String {
+        switch state {
+        case .sleeping: return t("Sleeping (0 MB)", "Đang ngủ (0 MB)")
+        case .warming: return t("Starting", "Đang khởi động")
+        case .active: return t("On Demand (Active)", "Đang chạy")
+        case .dirtyDraining: return t("Stopping", "Đang dừng")
+        case .unhealthy: return t("Needs Attention", "Cần kiểm tra")
+        case .direct: return t("Direct", "Trực tiếp")
+        }
+    }
+
+    // MARK: - Exhaustive Error Localization
+
+    public func errorMessage(for code: ErrorCode, fallback: String) -> String {
+        let suffix = fallback.isEmpty ? "" : ": \(fallback)"
+        switch code {
+        case .errUnsupportedVersion:
+            return t(
+                "IPC protocol version mismatch between app and background helper.",
+                "Phiên bản giao thức IPC không tương thích với trình nền."
+            )
+        case .errFrameTooLarge:
+            return t(
+                "IPC message exceeded the maximum allowed frame size.",
+                "Gói tin IPC vượt quá kích thước tối đa cho phép."
+            )
+        case .errInvalidJson:
+            return t(
+                "Invalid JSON payload sent to background helper\(suffix)",
+                "Dữ liệu JSON gửi tới trình nền không hợp lệ\(suffix)"
+            )
+        case .errBusy:
+            return t(
+                "Background helper is busy with another request. Please retry.",
+                "Trình nền đang bận xử lý yêu cầu khác. Vui lòng thử lại."
+            )
+        case .errMissingIdempotencyKey:
+            return t(
+                "Missing safety idempotency key for mutation request.",
+                "Thiếu khóa an toàn idempotency_key cho thao tác thay đổi."
+            )
+        case .errTxInProgress:
+            return t(
+                "Another configuration update is currently in progress. Please wait.",
+                "Đang có một cập nhật cấu hình khác chạy dở. Vui lòng đợi."
+            )
+        case .errCasMismatch:
+            return t(
+                "The AI client config file changed on disk while updating. Please refresh and retry.",
+                "File cấu hình AI đã thay đổi trên ổ đĩa trong lúc cập nhật. Hãy làm mới và thử lại."
+            )
+        case .errConfigConflict:
+            return t(
+                "Configuration conflict detected\(suffix)",
+                "Phát hiện xung đột cấu hình\(suffix)"
+            )
+        case .errConfigParse:
+            return t(
+                "Failed to parse client MCP config file\(suffix)",
+                "Không đọc được file cấu hình MCP\(suffix)"
+            )
+        case .errNeedsManualReview:
+            return t(
+                "A previous configuration transaction needs manual review\(suffix)",
+                "Giao dịch cấu hình trước cần kiểm tra thủ công\(suffix)"
+            )
+        case .errForbiddenProtectedTarget:
+            return t(
+                "Protected app or system process cannot be stopped automatically.",
+                "Ứng dụng hoặc tiến trình được bảo vệ không thể bị dừng tự động."
+            )
+        case .errNonceExpired:
+            return t(
+                "Confirmation code expired (60s). Request a new code to continue.",
+                "Mã xác nhận đã hết hạn (60 giây). Vui lòng cấp lại mã mới."
+            )
+        case .errKillInProgress:
+            return t(
+                "A stop operation for this process is already running.",
+                "Tiến trình này đang được xử lý dừng."
+            )
+        case .errPidReused:
+            return t(
+                "Process exited or its PID was reused before action completed. Refreshing view.",
+                "Tiến trình đã thoát hoặc PID bị tái sử dụng. Đang làm mới."
+            )
+        case .errNotFound:
+            return t(
+                "Requested server or target was not found\(suffix)",
+                "Không tìm thấy server hoặc mục tiêu yêu cầu\(suffix)"
+            )
+        case .errDaemonDown:
+            return t(
+                "Background helper is offline.",
+                "Trình nền Background Helper đang ngoại tuyến."
+            )
+        case .errNotInstalled:
+            return t(
+                "Background helper is not installed yet.",
+                "Trình nền Background Helper chưa được cài đặt."
+            )
+        case .errInternal:
+            return t(
+                "Background helper encountered an internal error\(suffix)",
+                "Trình nền gặp lỗi nội bộ\(suffix)"
+            )
+        case .errProtocolOrder:
+            return t(
+                "Background broker handshake protocol error.",
+                "Lỗi thứ tự giao thức kết nối broker."
+            )
+        case .errChallengeExpired:
+            return t(
+                "Background helper session challenge expired. Please retry.",
+                "Phiên xác thực broker đã hết hạn, vui lòng thử lại."
+            )
+        case .errBrokerUnavailable:
+            return t(
+                "Background helper proxy is temporarily unavailable\(suffix)",
+                "Trình nền proxy tạm thời chưa sẵn sàng\(suffix)"
+            )
+        case .errBrokerBudgetExceeded:
+            return t(
+                "Background helper memory budget (256 MB) exceeded. Please sleep unused servers.",
+                "Trình nền proxy vượt giới hạn bộ nhớ 256 MB, vui lòng thử lại sau."
+            )
+        case .errStreamTimeout:
+            return t(
+                "Timed out waiting for response from Start on Demand proxy.",
+                "Hết thời gian chờ phản hồi từ Khởi động khi cần."
+            )
+        case .errUnsupportedWrap:
+            return t(
+                "This server or client does not support Start on Demand wrapping (only toggle supported).",
+                "Hermes/server này không hỗ trợ bọc Khởi động khi cần (chỉ hỗ trợ bật/tắt)."
+            )
+        case .errAlreadyWrapped:
+            return t(
+                "This MCP server already has Start on Demand enabled.",
+                "MCP này đã được bật Khởi động khi cần rồi."
+            )
+        case .errNotWrapped:
+            return t(
+                "This MCP server is currently running directly (not wrapped).",
+                "MCP này đang chạy trực tiếp (chưa bọc)."
+            )
+        case .unknown(let raw):
+            if fallback.isEmpty {
+                return t("Unknown error (\(raw))", "Lỗi không xác định (\(raw))")
+            }
+            return "[\(raw)] \(fallback)"
+        }
+    }
+
+    public func friendlyError(_ error: Error) -> String {
+        if let apiError = error as? ApiError {
+            let combined: String
+            if let hint = apiError.hint, !hint.isEmpty {
+                combined = "\(apiError.message) (\(hint))"
+            } else {
+                combined = apiError.message
+            }
+            return errorMessage(for: apiError.code, fallback: combined)
+        }
+        if let sockErr = error as? SocketClientError {
+            switch sockErr {
+            case .connectionFailed(_, let msg):
+                return t(
+                    "Background helper offline (\(msg))",
+                    "Trình nền ngoại tuyến (\(msg))"
+                )
+            case .notConnected:
+                return t(
+                    "Not connected to background helper.",
+                    "Chưa kết nối tới trình nền."
+                )
+            case .socketPathTooLong(let path):
+                return t("Socket path too long: \(path)", "Đường dẫn socket quá dài: \(path)")
+            case .missingIdempotencyKey:
+                return t("Missing safety idempotency key.", "Thiếu idempotency_key.")
+            case .invalidResponse:
+                return t("Invalid IPC response.", "Phản hồi IPC không hợp lệ.")
+            }
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: - Tabs & Grouping
+
+    public func tabTitle(_ tab: DashboardTab) -> String {
+        switch tab {
+        case .mcp: return t("MCP Servers", "MCP & AI")
+        case .apps: return t("Apps", "Ứng dụng")
+        case .profiles: return t("Settings", "Cài đặt")
+        case .audit: return t("Audit Log", "Nhật ký")
+        }
+    }
+
+    public func groupingTitle(_ mode: McpGroupingMode) -> String {
+        switch mode {
+        case .byRealHost: return t("By Host App", "Theo Host thật")
+        case .byDuplicateGroup: return t("By Duplicate", "Theo nhóm trùng")
+        case .all: return t("All", "Tất cả")
+        }
+    }
+
+    // MARK: - Kill Confirmation
+
+    public var killConfirmPhrase: String {
+        t("CONFIRM", "XÁC NHẬN")
+    }
+
+    public var killSheetTitle: String { t("Confirm Stop Process", "Xác nhận dừng tiến trình") }
+    public var killDryRunTitle: String { t("Process Tree Preview (Dry-Run)", "Xem trước cây tiến trình (Mô phỏng)") }
+    public func killRootPid(_ pid: UInt32, start: UInt64) -> String {
+        t("Root PID: \(pid) · Start: \(start)", "PID gốc: \(pid) · Start: \(start)")
+    }
+    public func killTargetCount(_ count: Int, pids: String) -> String {
+        t("Processes to stop: \(count) (\(pids))", "Số tiến trình sẽ dừng: \(count) (\(pids))")
+    }
+    public func killEstimatedFree(_ mb: UInt64) -> String {
+        t("Estimated memory freed: ~\(formatMemoryMB(mb))", "Ước tính giải phóng: ~\(formatMemoryMB(mb))")
+    }
+    public var killForceToggle: String { t("Force stop immediately (SIGKILL if needed)", "Buộc dừng ngay (SIGKILL nếu cần)") }
+    public var killProtectedGroupTitle: String { t("Step 2: Confirm PROTECTED Target", "Bước 2: Xác nhận mục tiêu ĐƯỢC BẢO VỆ") }
+    public var killNonceExpiredMessage: String {
+        t(
+            "One-time confirmation code expired or missing.",
+            "Mã xác nhận 1 lần đã hết hạn hoặc chưa được cấp."
+        )
+    }
+    public var killReissueNonce: String { t("Re-issue Confirmation Code", "Cấp lại mã xác nhận") }
+    public func killTypePhrasePrompt(_ phrase: String) -> String {
+        t(
+            "This process is protected. Type \"\(phrase)\" exactly to unlock:",
+            "Tiến trình này nằm trong danh sách bảo vệ. Nhập chính xác \"\(phrase)\" để mở khóa:"
+        )
+    }
+    public func killMustTypeExact(_ phrase: String) -> String {
+        t(
+            "Please type \"\(phrase)\" exactly to continue.",
+            "Vui lòng nhập chính xác \"\(phrase)\" để tiếp tục."
+        )
+    }
+    public var killNonceExpiredRetry: String {
+        t(
+            "Confirmation code expired (60s). Click \"Re-issue Confirmation Code\" and confirm again.",
+            "Mã xác nhận đã hết hạn (60 giây). Bấm \"Cấp lại mã xác nhận\" rồi xác nhận lại."
+        )
+    }
+    public var cancel: String { t("Cancel", "Hủy") }
+    public var confirmStop: String { t("Confirm Stop", "Xác nhận Dừng") }
+
+    // MARK: - Dashboard Header & Disconnected / Helper Installer
+
+    public var initializingDashboard: String { t("Initializing Dashboard...", "Đang khởi tạo Dashboard...") }
+    public var refreshDataHelp: String { t("Refresh snapshot & audit log", "Làm mới dữ liệu") }
+    public var setupGuideButton: String { t("Setup Guide", "Hướng dẫn") }
+    public var autoIdlePausedBanner: String {
+        t(
+            "Unused-server sleep is paused while the active foreground app cannot be detected.",
+            "Tự dừng server khi rảnh đang tạm dừng vì chưa xác định được ứng dụng đang hoạt động."
+        )
+    }
+    public var disconnectedHeadline: String {
+        t("Background Helper Not Running", "Trình nền Background Helper chưa chạy")
+    }
+    public var disconnectedSubtitle: String {
+        t(
+            "MCP Pulse needs its local background helper (mcp-pulsed) running to monitor MCP memory usage, clean up duplicates, and enable Start on Demand.",
+            "MCP Pulse cần trình nền cục bộ (mcp-pulsed) chạy để theo dõi RAM MCP, dọn tiến trình trùng lặp và bật Khởi động khi cần."
+        )
+    }
+    public func reconnectAttemptCaption(_ attempt: Int) -> String {
+        t("Waiting for background helper (retry #\(attempt))...", "Đang chờ trình nền kết nối lại (lần #\(attempt))...")
+    }
+    public var installStartHelperCTA: String {
+        t("Install / Start Background Helper", "Cài đặt / Khởi động Background Helper")
+    }
+    public var helperInstallingText: String {
+        t("Installing and starting background helper...", "Đang cài đặt và khởi động trình nền...")
+    }
+    public var helperUninstallingText: String {
+        t("Restoring wrapped configs and removing background helper...", "Đang khôi phục cấu hình và gỡ trình nền...")
+    }
+    public var helperAlreadyInProgressText: String {
+        t(
+            "Another installation is already in progress — please wait.",
+            "Một tiến trình cài đặt khác đang chạy — vui lòng đợi."
+        )
+    }
+    public var translocatedTitle: String {
+        t("Move MCPPulse.app to Applications First", "Hãy chuyển MCPPulse.app vào thư mục Applications")
+    }
+    public func translocatedBody(_ path: String) -> String {
+        t(
+            "macOS App Translocation is running MCPPulse.app from a temporary folder (\(path)). Move MCPPulse.app to /Applications (or ~/Applications), then reopen it before installing the background helper.",
+            "macOS App Translocation đang chạy app từ thư mục tạm (\(path)). Hãy kéo MCPPulse.app vào /Applications (hoặc ~/Applications) rồi mở lại trước khi cài đặt."
+        )
+    }
+    public var openApplicationsFolder: String { t("Open /Applications", "Mở /Applications") }
+    public var downgradeTitle: String {
+        t("Newer Background Helper Detected", "Phát hiện phiên bản trình nền mới hơn")
+    }
+    public func downgradeBody(installed: String, bundled: String) -> String {
+        t(
+            "Installed helper version v\(installed) is newer than bundled v\(bundled). Overwrite with bundled v\(bundled)?",
+            "Phiên bản đang cài (v\(installed)) mới hơn bản đi kèm (v\(bundled)). Bạn có muốn ghi đè bằng v\(bundled) không?"
+        )
+    }
+    public func overwriteWithVersion(_ version: String) -> String {
+        t("Overwrite with v\(version)", "Ghi đè bằng v\(version)")
+    }
+    public var gatekeeperTitle: String {
+        t("Blocked by macOS Gatekeeper", "Bị chặn bởi macOS Gatekeeper")
+    }
+    public var gatekeeperBody: String {
+        t(
+            "macOS blocked the unsigned background helper binary. Run this command in Terminal to clear the quarantine flag and start the helper:",
+            "macOS đã chặn tệp trình nền chưa công chứng. Hãy chạy lệnh sau trong Terminal để gỡ cờ quarantine và khởi động trình nền:"
+        )
+    }
+    public var copyCommand: String { t("Copy Command", "Sao chép lệnh") }
+    public var copiedNotice: String { t("Command copied to clipboard.", "Đã sao chép lệnh vào clipboard.") }
+    public var checkAgain: String { t("Check Again", "Kiểm tra lại") }
+    public var retryInstall: String { t("Retry", "Thử lại") }
+    public func helperInstalledNotice(version: String) -> String {
+        t(
+            "Background helper v\(version) is installed and running.",
+            "Đã cài đặt và khởi động trình nền v\(version)."
+        )
+    }
+    public var helperUninstalledNotice: String {
+        t(
+            "All wrapped configs were restored and the background helper was removed.",
+            "Đã khôi phục toàn bộ cấu hình và gỡ bỏ trình nền."
+        )
+    }
+
+    // MARK: - Onboarding Sheet
+
+    public var onboardingHeaderTitle: String { t("Welcome to MCP Pulse", "Chào mừng đến với MCP Pulse") }
+    public var onboardingSkip: String { t("Skip", "Bỏ qua") }
+    public var onboardingBack: String { t("Back", "Quay lại") }
+    public var onboardingNext: String { t("Next", "Tiếp theo") }
+    public var onboardingDone: String { t("Get Started", "Bắt đầu sử dụng") }
+    public func onboardingStepIndicator(_ step: Int, total: Int) -> String {
+        t("Step \(step) of \(total)", "Bước \(step) / \(total)")
+    }
+    public var onboardingStep1Title: String {
+        t("1. Enable the Background Helper", "1. Bật Trình nền Background Helper")
+    }
+    public var onboardingStep1Body: String {
+        t(
+            "MCP Pulse monitors RAM used by AI tools and MCP servers locally on your Mac. The lightweight background helper (mcp-pulsed) reads process memory, cleans up leftovers, and runs Start on Demand — zero telemetry, 100% local.",
+            "MCP Pulse theo dõi RAM của các công cụ AI và MCP server ngay trên máy Mac của bạn. Trình nền nhẹ (mcp-pulsed) giúp đo RAM, dọn tiến trình sót lại và chạy Khởi động khi cần — 100% cục bộ."
+        )
+    }
+    public var onboardingHelperRunningBadge: String {
+        t("Background Helper is Running", "Trình nền đang hoạt động")
+    }
+    public var onboardingHelperOfflineBadge: String {
+        t("Background Helper is Not Running", "Trình nền chưa chạy")
+    }
+    public var onboardingStep2Title: String {
+        t("2. Choose Recommended Setup or Custom", "2. Chọn Cấu hình Khuyên dùng hoặc Tùy chỉnh")
+    }
+    public var onboardingStep2Body: String {
+        t(
+            "Recommended Setup starts MCP servers on demand (10 min sleep), cleans up verified left-over processes automatically, leaves direct servers running, and keeps OpenCode Auto-Sleep in safe Preview-only mode.",
+            "Cấu hình Khuyên dùng sẽ bật Khởi động khi cần (ngủ sau 10 phút), tự dọn tiến trình sót lại đã xác minh, không tự tắt server chạy trực tiếp, và đặt Tự ngủ OpenCode ở chế độ Chỉ mô phỏng an toàn."
+        )
+    }
+    public var onboardingApplyRecommendedCTA: String {
+        t("Apply Recommended Setup", "Áp dụng Cấu hình Khuyên dùng")
+    }
+    public var onboardingCustomizeSettingsCTA: String {
+        t("Customize in Settings", "Tự chỉnh trong Cài đặt")
+    }
+    public var onboardingRecommendedAppliedNote: String {
+        t("Recommended Setup applied.", "Đã áp dụng Cấu hình Khuyên dùng.")
+    }
+    public var onboardingStep3Title: String {
+        t("3. Start on Demand, App Restart & Kill-Switch", "3. Khởi động khi cần, Mở lại App & Nút Ngắt Khẩn cấp")
+    }
+    public var onboardingStep3Body: String {
+        t(
+            "• Start on Demand (Wrap) keeps idle stdio MCP servers at 0 MB RAM until your AI app calls a tool.\n• After wrapping a server, quit (Cmd+Q) and reopen that AI app once so it loads the updated config.\n• Instant Kill-Switch: create ~/.config/mcp-pulse/disable-v2 (or click Pause in Settings) to restore all original configs automatically.",
+            "• Khởi động khi cần (Bọc Proxy) giữ MCP stdio ở mức 0 MB RAM cho tới khi AI gọi tool.\n• Sau khi bọc server, hãy thoát hẳn (Cmd+Q) và mở lại ứng dụng AI 1 lần để nạp cấu hình mới.\n• Nút Ngắt Khẩn cấp: tạo file ~/.config/mcp-pulse/disable-v2 (hoặc bấm Tạm dừng trong Cài đặt) để tự khôi phục mọi cấu hình gốc."
+        )
+    }
+
+    // MARK: - Menu Bar Popover
+
+    public var menuHelperOnline: String { t("Background Helper Active", "Trình nền đang hoạt động") }
+    public func menuDaemonSelfMb(_ mb: UInt64) -> String { t("Helper \(mb) MB", "Trình nền \(mb) MB") }
+    public var menuConnecting: String { t("Connecting to background helper...", "Đang kết nối trình nền...") }
+    public func menuReconnecting(_ attempt: Int) -> String {
+        t("Background helper offline (retry #\(attempt))", "Trình nền ngoại tuyến (thử lại #\(attempt))")
+    }
+    public var menuReconnectingHint: String {
+        t("Open Dashboard to start Background Helper", "Mở Dashboard để khởi động Trình nền")
+    }
+    public var menuDisconnected: String { t("Background helper disconnected", "Chưa kết nối trình nền") }
+    public func menuPressure(_ pressure: MemoryPressureDto) -> String {
+        t("Pressure: \(pressureLabel(pressure))", "Áp lực: \(pressureLabel(pressure))")
+    }
+    public var menuAutoSleepPaused: String { t("Idle sleep paused", "Tạm dừng tự ngủ") }
+    public func menuRunningMcps(count: Int, mb: UInt64) -> String {
+        t(
+            "Running MCPs: \(count) (~\(formatMemoryMB(mb)))",
+            "MCP đang chạy: \(count) (~\(formatMemoryMB(mb)))"
+        )
+    }
+    public func menuSleepingSummary(count: Int, savedMb: UInt64) -> String {
+        t(
+            "Sleeping: \(count) · Saved ~\(formatMemoryMB(savedMb))",
+            "Đang ngủ: \(count) · Tiết kiệm ~\(formatMemoryMB(savedMb))"
+        )
+    }
+    public var menuKillSwitchPill: String { t("Kill-Switch On", "Kill-Switch Bật") }
+    public var menuHelperOnDemandActive: String { t("On Demand: Active", "Khởi động khi cần: Bật") }
+    public var menuHelperOnDemandStandby: String { t("On Demand: Standby", "Khởi động khi cần: Chờ") }
+    public func menuCleanNow(mb: UInt64) -> String {
+        if mb > 0 {
+            return t("Clean Duplicates Now (~\(formatMemoryMB(mb)))", "Dọn trùng/sót ngay (~\(formatMemoryMB(mb)))")
+        }
+        return t("Clean Duplicates Now", "Dọn trùng/sót ngay")
+    }
+    public var menuQuickProfiles: String { t("Quick Profiles", "Chế độ nhanh") }
+    public var menuTopApps: String { t("Top Apps", "Top Ứng dụng") }
+    public var menuNoAppsData: String { t("No app data yet", "Chưa có dữ liệu ứng dụng") }
+    public var menuWaitingHelper: String { t("Waiting for background helper...", "Chờ kết nối trình nền...") }
+    public func menuGracefulQuitHelp(_ name: String) -> String { t("Quit \(name)", "Đóng nhẹ \(name)") }
+    public var menuOpenDashboard: String { t("Open Dashboard ⌘D", "Mở Dashboard ⌘D") }
+    public var menuQuitApp: String { t("Quit", "Thoát") }
+
+    // MARK: - MCP Tab
+
+    public var mcpSearchPlaceholder: String {
+        t("Search MCP, host, client, or folder...", "Tìm MCP, host, client hoặc thư mục...")
+    }
+    public var mcpCleanDuplicatesButton: String {
+        t("Clean Duplicates & Left-overs", "Dọn trùng & sót lại")
+    }
+    public var mcpEmptyTitle: String { t("No MCP servers found", "Không có MCP server nào") }
+    public var mcpEmptyFiltered: String {
+        t("No MCP servers match the current search filter.", "Không tìm thấy MCP khớp bộ lọc hiện tại.")
+    }
+    public var mcpEmptyWaiting: String {
+        t("Waiting for background helper connection.", "Đang chờ kết nối tới trình nền.")
+    }
+    public var mcpSharedPoolTitle: String {
+        t("Shared On-Demand Pool", "Nhóm Dùng chung (Shared Pool)")
+    }
+    public func mcpSavedBadge(_ mb: UInt64) -> String {
+        t("Saved ~\(formatMemoryMB(mb))", "Tiết kiệm ~\(formatMemoryMB(mb))")
+    }
+    public func mcpStaleWorkspaceBadge(_ count: Int) -> String {
+        t("\(count) Stale Workspace", "\(count) Workspace cũ")
+    }
+    public var mcpStaleWorkspaceSingle: String { t("Stale Workspace", "Workspace cũ") }
+    public var mcpProjectScopedBadge: String { t("Project-Scoped", "Theo dự án") }
+    public var mcpRemoteBadge: String { t("Remote", "Từ xa (Remote)") }
+    public var mcpRemoteMemoryLabel: String { t("0 MB (Remote)", "0 MB (Từ xa)") }
+    public var mcpToggleOnlyBadge: String { t("Toggle only (No Wrap)", "Chỉ bật/tắt") }
+    public var mcpRestartNeededPill: String { t("Restart needed", "Cần mở lại app") }
+    public var mcpDismissButton: String { t("Dismiss", "Ẩn") }
+    public func mcpPendingRestartBanner(clientDisplay: String, serverCount count: Int, hostWasRunning: Bool) -> String {
+        if hostWasRunning {
+            return t(
+                "Quit & reopen \(clientDisplay) (Cmd+Q) to activate Start on Demand for \(serverCount(count)).",
+                "Thoát hẳn \(clientDisplay) (Cmd+Q) và mở lại để kích hoạt Khởi động khi cần cho \(serverCount(count))."
+            )
+        }
+        return t(
+            "Ready — starts on demand next time you open \(clientDisplay) (\(serverCount(count))).",
+            "Sẵn sàng — sẽ tự khởi động khi cần vào lần tới bạn mở \(clientDisplay) (\(serverCount(count)))."
+        )
+    }
+    public func mcpSelfMb(_ mb: UInt64) -> String { t("Self: \(formatMemoryMB(mb))", "Bản thân: \(formatMemoryMB(mb))") }
+    public func mcpTreeMb(_ mb: UInt64) -> String { t("Tree max: \(formatMemoryMB(mb))", "Tổng cây (ước tính): \(formatMemoryMB(mb))") }
+    public func mcpInFlightCalls(_ count: Int) -> String {
+        t("\(count) active call(s)", "\(count) call đang chạy")
+    }
+    public var mcpManifestCached: String { t("Tools cached", "Đã lưu danh sách tool") }
+    public var mcpWakeButton: String { t("Wake", "Đánh thức") }
+    public var mcpSleepButton: String { t("Sleep", "Cho ngủ") }
+    public var mcpRefreshToolsButton: String { t("Refresh Tools", "Làm mới Tool") }
+    public var mcpEnableStartOnDemand: String { t("Enable Start on Demand", "Bật Khởi động khi cần") }
+    public var mcpUseDirectMode: String { t("Switch to Direct", "Chuyển về trực tiếp") }
+    public var mcpStopProcessButton: String { t("Stop", "Dừng") }
+    public var mcpRemoteTooltip: String {
+        t(
+            "Remote MCP server (SSE/HTTP) runs externally and uses 0 MB local RAM. Wrapping and sleep do not apply.",
+            "MCP từ xa (SSE/HTTP) chạy ngoài máy và dùng 0 MB RAM cục bộ. Không áp dụng bọc hay ngủ."
+        )
+    }
+    public var mcpWrapTooltip: String {
+        t(
+            "Start on Demand keeps this server at 0 MB RAM until a tool is called.",
+            "Khởi động khi cần giữ server này ở 0 MB RAM cho tới khi có tool được gọi."
+        )
+    }
+    public var mcpProjectScopedHelp: String {
+        t("Project-scoped config (read-only)", "Cấu hình theo dự án (chỉ đọc)")
+    }
+    public func mcpToggleConfigHelp(_ client: String) -> String {
+        t("Enable or disable this server in \(client) config", "Bật / tắt server này trong cấu hình của \(client)")
+    }
+
+    // MARK: - Apps Tab
+
+    public var appsChartTitle: String { t("RAM Usage (Last 4 Minutes)", "Biểu đồ RAM 4 phút gần nhất") }
+    public var appsCollectingSamples: String { t("Collecting RAM samples...", "Đang thu thập mẫu RAM...") }
+    public var appsSearchPlaceholder: String { t("Search app or bundle ID...", "Tìm ứng dụng hoặc bundle ID...") }
+    public var appsShowSystem: String { t("Show system processes", "Hiện tiến trình hệ thống") }
+    public func appsGroupCount(_ n: Int) -> String {
+        t("\(formatInt(n)) app group(s)", "\(formatInt(n)) nhóm ứng dụng")
+    }
+    public var appsEmptyTitle: String { t("No app data available", "Chưa có dữ liệu ứng dụng") }
+    public var appsEmptyFiltered: String { t("No apps match your filter.", "Không có ứng dụng khớp bộ lọc.") }
+    public var appsNoChildProcesses: String { t("No separate child processes", "Không có tiến trình con tách biệt") }
+    public var appsTagAiHost: String { "AI Host" }
+    public var appsTagProtected: String { t("Protected", "Bảo vệ") }
+    public var appsTagSystem: String { t("System", "Hệ thống") }
+    public var appsProtectHelpAdd: String { t("Add to protected list", "Thêm vào danh sách bảo vệ") }
+    public var appsProtectHelpRemove: String { t("Remove protection", "Bỏ bảo vệ") }
+    public var appsQuitButton: String { t("Quit", "Đóng") }
+    public var appsForceStopButton: String { t("Force Stop", "Buộc dừng") }
+
+    // MARK: - Settings Tab (ProfilesAutoTabView)
+
+    public var settingsUseRecommendedButton: String {
+        t("Use Recommended Setup", "Dùng Cấu hình Khuyên dùng")
+    }
+    public var settingsRecommendedSubtitle: String {
+        t(
+            "Safe, zero-surprise defaults: Start on Demand (10m), clean left-over servers, keep direct servers untouched, OpenCode Preview-only (15m).",
+            "Thiết lập an toàn khuyên dùng: Khởi động khi cần (10p), tự dọn server sót lại, giữ nguyên server trực tiếp, OpenCode Chỉ mô phỏng (15p)."
+        )
+    }
+    public var settingsAlreadyRecommendedNote: String {
+        t("Already matching Recommended Setup.", "Đang đúng với Cấu hình Khuyên dùng.")
+    }
+    public var settingsDiffCardTitle: String {
+        t("Pending Changes Preview", "Xem trước các thay đổi sẽ lưu")
+    }
+    public var settingsSaveChanges: String { t("Save Changes", "Lưu thay đổi") }
+    public var settingsDiscardChanges: String { t("Discard", "Hủy thay đổi") }
+    public var settingsUnsavedIndicator: String {
+        t("Unsaved changes", "Có thay đổi chưa lưu")
+    }
+    public var settingsSavedIndicator: String {
+        t("All changes saved", "Mọi thay đổi đã được lưu")
+    }
+
+    public var settingsProfilesSectionTitle: String {
+        t("Quick Profiles (1-click)", "Profiles bật/tắt nhanh (1-click)")
+    }
+    public var settingsNoProfiles: String {
+        t("No profiles loaded from background helper.", "Chưa có profile từ trình nền.")
+    }
+    public var settingsProfileActiveBadge: String { t("Active", "Đang dùng") }
+    public var settingsProfileApply: String { t("Apply", "Áp dụng") }
+    public func settingsProfileCounts(enabled: Int, disabled: Int) -> String {
+        t("On \(enabled) · Off \(disabled)", "Bật \(enabled) · Tắt \(disabled)")
+    }
+
+    public var settingsStartOnDemandTitle: String {
+        t("Start on Demand", "Khởi động khi cần")
+    }
+    public var settingsKillSwitchActiveLabel: String {
+        t("Start on Demand is paused (Kill-Switch active — all servers run directly)", "Đang tạm dừng (Kill-Switch bật — toàn bộ chạy trực tiếp)")
+    }
+    public var settingsStartOnDemandReadyLabel: String {
+        t("Background Helper is active (sleeps unused wrapped servers)", "Trình nền đang hoạt động (tự cho server bọc ngủ khi rảnh)")
+    }
+    public var settingsStartOnDemandWaitingLabel: String {
+        t("Background Helper is ready to activate when you wrap a server", "Trình nền sẵn sàng kích hoạt khi bạn bọc server")
+    }
+    public var settingsResumeStartOnDemand: String {
+        t("Resume Start on Demand", "Bật lại Khởi động khi cần")
+    }
+    public var settingsPauseAllDirect: String {
+        t("Pause & Switch All to Direct", "Tạm dừng & Gỡ toàn bộ về trực tiếp")
+    }
+    public var settingsKillSwitchDialogTitle: String {
+        t("Switch all servers back to direct mode?", "Gỡ toàn bộ server về chế độ trực tiếp?")
+    }
+    public var settingsKillSwitchDialogConfirm: String {
+        t("Switch All to Direct & Activate Kill-Switch", "Xác nhận Gỡ toàn bộ & Bật Kill-Switch")
+    }
+    public var settingsKillSwitchDialogMessage: String {
+        t(
+            "All wrapped MCP servers will be restored to their original direct configs and Start on Demand will stay paused until you resume it.",
+            "Toàn bộ MCP đang bọc sẽ được khôi phục về cấu hình trực tiếp và tạm khóa cơ chế bọc cho đến khi bạn bật lại."
+        )
+    }
+    public var settingsLazyIdleLabel: String {
+        t("Sleep wrapped servers after being idle for:", "Cho server bọc ngủ sau thời gian rảnh:")
+    }
+    public var settingsLazyIdleFootnote: String {
+        t(
+            "Default 10 minutes · Frees RAM to 0 MB while tools are unused.",
+            "Mặc định 10 phút · Trả 0 MB RAM cho Node/Python khi không gọi tool."
+        )
+    }
+
+    public var settingsCleanupTitle: String {
+        t("Clean Up & Protection", "Tự động dọn RAM & Bảo vệ")
+    }
+    public var settingsSafeModeLabel: String {
+        t("Safe mode: Notify only, do not stop running servers automatically", "Chế độ An toàn: Chỉ nhắc, không tự động dừng")
+    }
+    public var settingsAutoModeLabel: String {
+        t("Automatic cleanup is enabled", "Chế độ Tự động đang bật")
+    }
+    public var settingsUseSafeModeButton: String { t("Use Safe Mode", "Chọn Chế độ An toàn") }
+    public var settingsCleanOrphansToggle: String {
+        t("Clean up left-over servers after app quit", "Tự dọn server sót lại sau khi đóng app")
+    }
+    public var settingsStopDirectIdleToggle: String {
+        t("Stop unused direct servers automatically", "Tự dừng server chưa bọc khi rảnh")
+    }
+    public func settingsAutoIdleStepper(_ minutes: Int) -> String {
+        t(
+            "Idle threshold before stopping: \(minuteCount(minutes))",
+            "Ngưỡng rảnh trước khi dừng: \(minuteCount(minutes))"
+        )
+    }
+
+    public var settingsProtectedAppsTitle: String {
+        t("Protected Apps & Processes", "Ứng dụng & Tiến trình được bảo vệ")
+    }
+    public var settingsProtectedAppsPlaceholder: String {
+        t("Enter Bundle ID or name (e.g. com.google.Chrome)", "Nhập Bundle ID hoặc tên (vd: com.google.Chrome)")
+    }
+    public var settingsAddButton: String { t("Add", "Thêm") }
+    public var settingsProtectedEmpty: String {
+        t(
+            "No custom entries added (built-in system & AI host protections are always active).",
+            "Chưa có mục nào được thêm thủ công (các ứng dụng AI & hệ thống luôn được bảo vệ mặc định)."
+        )
+    }
+
+    public var settingsOpenCodeTitle: String {
+        t("OpenCode Auto-Sleep", "Tự ngủ OpenCode khi rảnh")
+    }
+    public var settingsOpenCodeNotDetectedTitle: String {
+        t("OpenCode Auto-Sleep (not detected)", "Tự ngủ OpenCode (chưa phát hiện)")
+    }
+    public var settingsOpenCodeEnableToggle: String {
+        t("Enable OpenCode Auto-Sleep when idle", "Bật tự ngủ OpenCode khi rảnh")
+    }
+    public var settingsOpenCodePreviewOnlyToggle: String {
+        t("Preview only (no changes — simulates without stopping)", "Chỉ mô phỏng, chưa tắt thật (Preview only)")
+    }
+    public func settingsOpenCodeStepper(_ minutes: Int) -> String {
+        t(
+            "Idle threshold before sleep: \(minuteCount(minutes))",
+            "Ngưỡng rảnh trước khi ngủ: \(minuteCount(minutes))"
+        )
+    }
+    public var settingsOpenCodeFootnote: String {
+        t(
+            "Sleeps only when 5 safety checks pass + confirmed twice 60s apart (protects active terminal sessions).",
+            "Chỉ ngủ khi đủ 5 điều kiện an toàn + xác nhận 2 lần cách nhau 60 giây (bảo vệ phiên terminal đang chạy)."
+        )
+    }
+    public func settingsOpenCodeLastNote(_ note: String) -> String {
+        t("Latest preview/run note: \(note)", "Ghi nhận gần nhất: \(note)")
+    }
+    public func settingsOpenCodeLastFreed(_ mb: UInt64) -> String {
+        t("Freed in last sleep: ~\(formatMemoryMB(mb))", "Đã giải phóng ở lần tự ngủ gần nhất: ~\(formatMemoryMB(mb))")
+    }
+    public var settingsOpenCodeNoHistory: String {
+        t("No preview or sleep activity recorded yet.", "Chưa có ghi nhận mô phỏng hoặc tự ngủ gần đây.")
+    }
+
+    public var settingsHelperCardTitle: String {
+        t("Background Helper & Uninstall", "Trình nền Background Helper & Gỡ cài đặt")
+    }
+    public var settingsHelperStatusConnected: String { t("Running", "Đang chạy") }
+    public var settingsHelperStatusOffline: String { t("Not Running", "Chưa chạy") }
+    public func settingsHelperVersionLabel(_ version: String) -> String {
+        let display = version.isEmpty ? "—" : version
+        return t("Version: \(display)", "Phiên bản: \(display)")
+    }
+    public func settingsWrappedCountLabel(_ count: Int) -> String {
+        t("Start on Demand active for: \(serverCount(count))", "Đang bật Khởi động khi cần: \(serverCount(count))")
+    }
+    public var settingsReinstallHelperButton: String {
+        t("Reinstall / Update Helper", "Cài lại / Cập nhật Helper")
+    }
+    public var settingsUninstallHelperButton: String {
+        t("Uninstall Background Helper", "Gỡ cài đặt Background Helper")
+    }
+    public var settingsUninstallDialogTitle: String {
+        t("Uninstall Background Helper?", "Gỡ cài đặt Background Helper?")
+    }
+    public func settingsUninstallDialogMessage(wrappedCount: Int) -> String {
+        if language == .en {
+            return "Restore \(serverCount(wrappedCount)) to original configs, stop the background helper, and remove CLI/daemon binaries? Your config backups in ~/.local/share/mcp-pulse/backups/ will be kept."
+        }
+        return "Khôi phục \(serverCount(wrappedCount)) về cấu hình gốc, dừng trình nền và xóa các file CLI/daemon? Bản sao lưu cấu hình trong ~/.local/share/mcp-pulse/backups/ vẫn được giữ nguyên."
+    }
+    public var settingsUninstallConfirmButton: String {
+        t("Restore Configs & Uninstall", "Khôi phục & Gỡ cài đặt")
+    }
+
+    // MARK: - Settings Diff Values
+
+    public var diffOn: String { t("ON", "BẬT") }
+    public var diffOff: String { t("OFF", "TẮT") }
+    public var diffOpenCodePreview: String { t("Preview only", "Chỉ mô phỏng") }
+    public var diffOpenCodeActive: String { t("Active", "Bật thật") }
+    public var diffLabelStartOnDemand: String { t("Start on Demand", "Khởi động khi cần") }
+    public var diffLabelStartOnDemandIdle: String { t("Start on Demand sleep timer", "Thời gian ngủ Khởi động khi cần") }
+    public var diffLabelCleanOrphans: String { t("Clean up left-over servers", "Dọn server sót lại") }
+    public var diffLabelStopDirectIdle: String { t("Stop unused direct servers", "Tự dừng server chưa bọc") }
+    public var diffLabelStopDirectIdleTimer: String { t("Direct server idle timer", "Ngưỡng rảnh server chưa bọc") }
+    public var diffLabelProtectedApps: String { t("Protected apps list", "Danh sách ứng dụng bảo vệ") }
+    public var diffLabelOpenCodeMode: String { t("OpenCode Auto-Sleep", "Tự ngủ OpenCode") }
+    public var diffLabelOpenCodeTimer: String { t("OpenCode idle timer", "Ngưỡng rảnh OpenCode") }
+
+    // MARK: - Audit Tab
+
+    public var auditHeaderTitle: String { t("Activity & Cleanup Audit Log", "Nhật ký giao dịch & dọn dẹp") }
+    public var auditRefreshButton: String { t("Refresh", "Làm mới") }
+    public var auditEmptyTitle: String { t("No activity recorded yet", "Chưa có nhật ký hoạt động") }
+    public var auditLoadingText: String { t("Loading audit log...", "Đang tải nhật ký...") }
+    public var auditEmptyDescription: String {
+        t(
+            "Cleanups, stopped processes, and config toggles will appear here.",
+            "Các thao tác dọn rác, dừng tiến trình và bật/tắt config sẽ xuất hiện ở đây."
+        )
+    }
+    public var auditPreviewBadge: String { t("Preview", "Xem trước") }
+    public var auditUndoButton: String { t("Undo Config", "Hoàn tác Config") }
+    public var auditAutoCleanupBadge: String { t("Auto-Cleanup", "Tự động dọn") }
+
+    // MARK: - Coordinator Action Notices
+
+    public func noticeKillCompleted(pid: UInt32, freedMb: UInt64) -> String {
+        t(
+            "Stopped PID \(pid), freed ~\(formatMemoryMB(freedMb))",
+            "Đã dừng PID \(pid), giải phóng ~\(formatMemoryMB(freedMb))"
+        )
+    }
+    public func noticeKillingPid(pid: UInt32, jobPrefix: String) -> String {
+        t("Stopping PID \(pid) (Job \(jobPrefix))", "Đang dừng PID \(pid) (Job \(jobPrefix))")
+    }
+    public func noticeConfigChanged(client: String, server: String, enabled: Bool) -> String {
+        let state = enabled ? t("Enabled", "Đã bật") : t("Disabled", "Đã tắt")
+        return "\(state) \(server) (\(clientDisplayName(client)))"
+    }
+    public func noticeAutoCleanup(reason: String, count: Int, freedMb: UInt64) -> String {
+        t(
+            "Auto-Cleanup (\(reason)): stopped \(processCount(count)) (~\(formatMemoryMB(freedMb)))",
+            "Tự động dọn (\(reason)): đã dọn \(processCount(count)) (~\(formatMemoryMB(freedMb)))"
+        )
+    }
+    public func noticeFlagIgnored(client: String, server: String, reason: String) -> String {
+        t(
+            "\(clientDisplayName(client))/\(server) ignored disable flag (\(reason)) — stash required",
+            "\(clientDisplayName(client))/\(server) bỏ qua cờ tắt (\(reason)) — cần Stash"
+        )
+    }
+    public func noticeCleanedTrash(freedMb: UInt64?) -> String {
+        if let freedMb {
+            return t(
+                "Cleanup finished, freed ~\(formatMemoryMB(freedMb))",
+                "Đã dọn rác, giải phóng ~\(formatMemoryMB(freedMb))"
+            )
+        }
+        return t(
+            "Sent cleanup command for duplicate/left-over MCPs",
+            "Đã gửi lệnh dọn MCP trùng lặp / sót lại"
+        )
+    }
+    public func noticeProfileApplied(_ name: String) -> String {
+        t("Applied profile \(name)", "Đã áp dụng profile \(name)")
+    }
+    public var noticeSettingsSaved: String {
+        t("Settings saved.", "Đã lưu cấu hình.")
+    }
+    public func noticeGracefulQuitSent(_ name: String) -> String {
+        t("Sent quit request to \(name)", "Đã gửi yêu cầu đóng nhẹ tới \(name)")
+    }
+    public func errorGracefulQuitFailed(_ name: String) -> String {
+        t(
+            "Could not quit \(name) gracefully (may not be a .app bundle or PID changed)",
+            "Không thể đóng nhẹ \(name) (có thể không phải .app hoặc PID đã đổi)"
+        )
+    }
+    public func noticeWrap(client: String, server: String, dryRun: Bool) -> String {
+        if dryRun {
+            return t(
+                "Previewed Start on Demand for \(server) (\(clientDisplayName(client)))",
+                "Xem trước Khởi động khi cần cho \(server) (\(clientDisplayName(client)))"
+            )
+        }
+        return t(
+            "Enabled Start on Demand for \(server) (\(clientDisplayName(client)))",
+            "Đã bật Khởi động khi cần cho \(server) (\(clientDisplayName(client)))"
+        )
+    }
+    public func noticeUnwrap(client: String, server: String, dryRun: Bool) -> String {
+        if dryRun {
+            return t(
+                "Previewed switching \(server) (\(clientDisplayName(client))) to direct mode",
+                "Xem trước chuyển \(server) (\(clientDisplayName(client))) về trực tiếp"
+            )
+        }
+        return t(
+            "Switched \(server) (\(clientDisplayName(client))) back to direct mode",
+            "Đã chuyển \(server) (\(clientDisplayName(client))) về trực tiếp"
+        )
+    }
+    public func noticeUnwrapAll(count: UInt64?, dryRun: Bool) -> String {
+        if dryRun {
+            return count.map {
+                t("Preview: would switch \($0) wrapped server(s) to direct", "Xem trước: sẽ chuyển \($0) MCP về trực tiếp")
+            } ?? t("Previewed switching all servers to direct", "Đã xem trước chuyển toàn bộ về trực tiếp")
+        }
+        return count.map {
+            t("Switched \($0) wrapped server(s) back to direct", "Đã chuyển \($0) MCP về trực tiếp")
+        } ?? t("Switched all wrapped servers back to direct", "Đã chuyển toàn bộ MCP về trực tiếp")
+    }
+    public func noticeProxyWake(_ serverId: String) -> String {
+        t("Waking \(serverId)...", "Đang đánh thức \(serverId)...")
+    }
+    public func noticeProxySleep(_ serverId: String) -> String {
+        t("Put \(serverId) to sleep (0 MB)", "Đã cho \(serverId) ngủ (0 MB)")
+    }
+    public func noticeProxyRefresh(_ serverId: String) -> String {
+        t("Refreshed tool list cache for \(serverId)", "Đã làm mới danh sách tool cho \(serverId)")
+    }
+    public func noticeDismissedRestartBanner(_ client: String) -> String {
+        t(
+            "Dismissed restart reminder for \(clientDisplayName(client))",
+            "Đã ẩn nhắc mở lại cho \(clientDisplayName(client))"
+        )
+    }
+    public func noticeOpenCodeAutoSleep(enabled: Bool, dryRun: Bool, idleMinutes: UInt32) -> String {
+        guard enabled else {
+            return t("Disabled OpenCode Auto-Sleep", "Đã tắt Tự ngủ OpenCode")
+        }
+        let mode = dryRun ? diffOpenCodePreview : diffOpenCodeActive
+        return t(
+            "Saved OpenCode Auto-Sleep (\(mode), \(minuteCount(Int(idleMinutes))))",
+            "Đã lưu Tự ngủ OpenCode (\(mode), \(minuteCount(Int(idleMinutes))))"
+        )
+    }
+    public func noticeLazyProxyConfig(idleMinutes: UInt32, killSwitch: Bool) -> String {
+        if killSwitch {
+            return t(
+                "Kill-Switch activated — switched all servers back to direct mode",
+                "Đã kích hoạt Kill-Switch — gỡ toàn bộ về trực tiếp"
+            )
+        }
+        return t(
+            "Saved Start on Demand settings (sleep after \(minuteCount(Int(idleMinutes))))",
+            "Đã lưu Khởi động khi cần (ngủ sau \(minuteCount(Int(idleMinutes))))"
+        )
+    }
+}

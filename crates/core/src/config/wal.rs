@@ -1,0 +1,720 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::stash::{Plaintext0600Stash, StashCodec};
+use crate::config::{adapter_for, attach_config_path, ClientId, ConfigAdapter, DisableStrategy};
+use crate::fs_sync::{atomic_write_0600, full_fsync_dir, full_fsync_file};
+use crate::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
+use crate::storage::state_db::StateDb;
+use crate::{CoreError, Result};
+
+static TARGET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WalOpKind {
+    DisableStash,
+    DisableFlag,
+    EnableRestore,
+    EnableFlag,
+    WrapServer,
+    UnwrapServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WalState {
+    Preparing,
+    StashWritten,
+    TargetWritten,
+    StashRemoved,
+    Committed,
+    NeedsManualReview,
+}
+
+pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+fn default_journal_schema_version() -> u32 {
+    JOURNAL_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalJournal {
+    #[serde(default = "default_journal_schema_version")]
+    pub schema_version: u32,
+    pub tx_id: String,
+    pub op: WalOpKind,
+    pub state: WalState,
+    pub client: ClientId,
+    pub server_name: String,
+    pub target_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub stash_path: Option<PathBuf>,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub expected_server_exists_after: bool,
+    pub expected_enabled_after: Option<bool>,
+    pub caller_exe: String,
+    pub created_at_epoch_secs: i64,
+    #[serde(default)]
+    pub wrap_server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCrashPoint {
+    AfterPreparing,
+    AfterStashWritten,
+    BeforeTargetCas,
+    AfterTargetWritten,
+    AfterStashRemoved,
+    AfterCommitted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxOutcome {
+    pub tx_id: String,
+    pub client: ClientId,
+    pub server_name: String,
+    pub strategy_used: DisableStrategy,
+    pub backup_path: PathBuf,
+    pub sha256_before: String,
+    pub sha256_after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    NoJournal,
+    RolledBack,
+    CompletedCommit,
+    NeedsManualReview { tx_id: String, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub tx_id: Option<String>,
+    pub outcome: RecoveryOutcome,
+}
+
+pub struct WalEngine<'a> {
+    journal_path: &'a Path,
+    stash: &'a Plaintext0600Stash,
+    db: &'a StateDb,
+    audit: &'a AuditLog,
+}
+
+impl<'a> WalEngine<'a> {
+    pub fn new(
+        journal_path: &'a Path,
+        stash: &'a Plaintext0600Stash,
+        db: &'a StateDb,
+        audit: &'a AuditLog,
+    ) -> Self {
+        Self {
+            journal_path,
+            stash,
+            db,
+            audit,
+        }
+    }
+
+    pub fn execute_disable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+    ) -> Result<TxOutcome> {
+        self.execute_disable_with_hook(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            |_, _| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_disable_with_hook<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        mut hook: F,
+    ) -> Result<TxOutcome>
+    where
+        F: FnMut(WalCrashPoint, &WalJournal) -> Result<()>,
+    {
+        self.ensure_no_active_tx()?;
+
+        let strategy = self
+            .db
+            .get_strategy_override(client, server_name)?
+            .unwrap_or_else(|| client.default_strategy());
+        let adapter = adapter_for(client);
+
+        let raw_before_bytes = fs::read(target_path)?;
+        let sha256_before = sha256_hex(&raw_before_bytes);
+        let raw_before =
+            String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
+                client: client.slug().to_string(),
+                detail: format!("non-UTF-8 config file: {e}"),
+            })?;
+
+        // Step 0: Pre-validate patch in RAM before touching stash/target.
+        let (patched_text, stashed_block, op, expected_exists, expected_enabled) = match strategy {
+            DisableStrategy::StashAndRemove => {
+                let (patched, block) = adapter
+                    .patch_remove_for_stash(&raw_before, server_name)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+                adapter
+                    .validate_syntax(&patched)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+                (patched, Some(block), WalOpKind::DisableStash, false, None)
+            }
+            DisableStrategy::ToggleFlag => {
+                let patched = adapter
+                    .patch_toggle_flag(&raw_before, server_name, false)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+                adapter
+                    .validate_syntax(&patched)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+                (patched, None, WalOpKind::DisableFlag, true, Some(false))
+            }
+        };
+        let sha256_after = sha256_hex(patched_text.as_bytes());
+
+        // Step 1: Atomic rolling backup + F_FULLFSYNC -> journal PREPARING.
+        let backup_path = self
+            .stash
+            .create_backup(client, target_path, &raw_before_bytes)?;
+
+        let mut journal = WalJournal {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            tx_id: tx_id.to_string(),
+            op,
+            state: WalState::Preparing,
+            client,
+            server_name: server_name.to_string(),
+            target_path: target_path.to_path_buf(),
+            backup_path: Some(backup_path.clone()),
+            stash_path: None,
+            sha256_before: sha256_before.clone(),
+            sha256_after: sha256_after.clone(),
+            expected_server_exists_after: expected_exists,
+            expected_enabled_after: expected_enabled,
+            caller_exe: caller_exe.to_string(),
+            created_at_epoch_secs: now_epoch_secs,
+            wrap_server_id: None,
+        };
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterPreparing, &journal)?;
+
+        // Step 2: If StashAndRemove, write stash + F_FULLFSYNC -> journal STASH_WRITTEN.
+        if let Some(ref block) = stashed_block {
+            let stash_path = self.stash.write_stash(client, server_name, block)?;
+            journal.stash_path = Some(stash_path);
+            journal.state = WalState::StashWritten;
+            self.write_journal_atomic(&journal)?;
+            hook(WalCrashPoint::AfterStashWritten, &journal)?;
+        }
+
+        // Step 3: CAS check `sha256(target) == sha256_before` before touching target.
+        hook(WalCrashPoint::BeforeTargetCas, &journal)?;
+        let current_hash = sha256_hex(&fs::read(target_path)?);
+        if current_hash != sha256_before {
+            if stashed_block.is_some() {
+                let _ = self.stash.remove_stash(client, server_name);
+            }
+            let _ = self.unlink_journal();
+            return Err(CoreError::CasMismatch {
+                path: target_path.display().to_string(),
+                expected: sha256_before,
+                actual: current_hash,
+            });
+        }
+
+        // Step 4: target.tmp + F_FULLFSYNC + re-parse validate + rename + F_FULLFSYNC(dir) -> TARGET_WRITTEN.
+        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        journal.state = WalState::TargetWritten;
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterTargetWritten, &journal)?;
+
+        // Step 5: Idempotent audit + COMMITTED -> unlink journal + dir sync.
+        self.write_commit_audit(&journal, AuditAction::McpDisable)?;
+        journal.state = WalState::Committed;
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterCommitted, &journal)?;
+
+        self.unlink_journal()?;
+
+        Ok(TxOutcome {
+            tx_id: tx_id.to_string(),
+            client,
+            server_name: server_name.to_string(),
+            strategy_used: strategy,
+            backup_path,
+            sha256_before,
+            sha256_after,
+        })
+    }
+
+    pub fn execute_enable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+    ) -> Result<TxOutcome> {
+        self.execute_enable_with_hook(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            |_, _| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_enable_with_hook<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        mut hook: F,
+    ) -> Result<TxOutcome>
+    where
+        F: FnMut(WalCrashPoint, &WalJournal) -> Result<()>,
+    {
+        self.ensure_no_active_tx()?;
+
+        let adapter = adapter_for(client);
+        let raw_before_bytes = fs::read(target_path)?;
+        let sha256_before = sha256_hex(&raw_before_bytes);
+        let raw_before =
+            String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
+                client: client.slug().to_string(),
+                detail: format!("non-UTF-8 config file: {e}"),
+            })?;
+
+        let stashed = self.stash.read_stash(client, server_name)?;
+        let (patched_text, strategy, op, stash_path) = if let Some(ref block) = stashed {
+            let patched = adapter
+                .patch_restore_from_stash(&raw_before, server_name, block)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            adapter
+                .validate_syntax(&patched)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            (
+                patched,
+                DisableStrategy::StashAndRemove,
+                WalOpKind::EnableRestore,
+                Some(self.stash.stash_path(client, server_name)),
+            )
+        } else {
+            let patched = adapter
+                .patch_toggle_flag(&raw_before, server_name, true)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            adapter
+                .validate_syntax(&patched)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            (
+                patched,
+                DisableStrategy::ToggleFlag,
+                WalOpKind::EnableFlag,
+                None,
+            )
+        };
+        let sha256_after = sha256_hex(patched_text.as_bytes());
+
+        // Step 1: Backup + sync -> PREPARING.
+        let backup_path = self
+            .stash
+            .create_backup(client, target_path, &raw_before_bytes)?;
+
+        let mut journal = WalJournal {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            tx_id: tx_id.to_string(),
+            op,
+            state: WalState::Preparing,
+            client,
+            server_name: server_name.to_string(),
+            target_path: target_path.to_path_buf(),
+            backup_path: Some(backup_path.clone()),
+            stash_path,
+            sha256_before: sha256_before.clone(),
+            sha256_after: sha256_after.clone(),
+            expected_server_exists_after: true,
+            expected_enabled_after: if op == WalOpKind::EnableFlag {
+                Some(true)
+            } else {
+                None
+            },
+            caller_exe: caller_exe.to_string(),
+            created_at_epoch_secs: now_epoch_secs,
+            wrap_server_id: None,
+        };
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterPreparing, &journal)?;
+
+        // Step 2: CAS check before writing target.
+        hook(WalCrashPoint::BeforeTargetCas, &journal)?;
+        let current_hash = sha256_hex(&fs::read(target_path)?);
+        if current_hash != sha256_before {
+            let _ = self.unlink_journal();
+            return Err(CoreError::CasMismatch {
+                path: target_path.display().to_string(),
+                expected: sha256_before,
+                actual: current_hash,
+            });
+        }
+
+        // Step 3: Write target validated -> TARGET_WRITTEN.
+        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        journal.state = WalState::TargetWritten;
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterTargetWritten, &journal)?;
+
+        // Step 4: If EnableRestore, zero-and-unlink stash -> STASH_REMOVED.
+        if op == WalOpKind::EnableRestore {
+            self.stash.remove_stash(client, server_name)?;
+            journal.state = WalState::StashRemoved;
+            self.write_journal_atomic(&journal)?;
+            hook(WalCrashPoint::AfterStashRemoved, &journal)?;
+        }
+
+        // Step 5: Idempotent audit + COMMITTED -> unlink journal.
+        self.write_commit_audit(&journal, AuditAction::McpEnable)?;
+        journal.state = WalState::Committed;
+        self.write_journal_atomic(&journal)?;
+        hook(WalCrashPoint::AfterCommitted, &journal)?;
+
+        self.unlink_journal()?;
+
+        Ok(TxOutcome {
+            tx_id: tx_id.to_string(),
+            client,
+            server_name: server_name.to_string(),
+            strategy_used: strategy,
+            backup_path,
+            sha256_before,
+            sha256_after,
+        })
+    }
+
+    pub fn recover_on_startup(&self) -> Result<RecoveryReport> {
+        if !self.journal_path.exists() {
+            return Ok(RecoveryReport {
+                tx_id: None,
+                outcome: RecoveryOutcome::NoJournal,
+            });
+        }
+
+        let raw_journal = fs::read_to_string(self.journal_path)?;
+        let mut journal: WalJournal = serde_json::from_str(&raw_journal)?;
+        let tx_id = journal.tx_id.clone();
+
+        if journal.state == WalState::NeedsManualReview {
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id.clone()),
+                outcome: RecoveryOutcome::NeedsManualReview {
+                    tx_id,
+                    detail: "journal already marked NEEDS_MANUAL_REVIEW".to_string(),
+                },
+            });
+        }
+
+        let target_bytes = fs::read(&journal.target_path)?;
+        let current_hash = sha256_hex(&target_bytes);
+
+        if current_hash != journal.sha256_before && current_hash != journal.sha256_after {
+            let detail = format!(
+                "external modification detected on {} (hash {} matches neither before {} nor after {})",
+                journal.target_path.display(),
+                current_hash,
+                journal.sha256_before,
+                journal.sha256_after
+            );
+            journal.state = WalState::NeedsManualReview;
+            self.write_journal_atomic(&journal)?;
+            let _ = self.write_recovery_audit(
+                &journal,
+                AuditAction::WalManualReviewRequired,
+                "NEEDS_MANUAL_REVIEW",
+                Some(detail.clone()),
+            );
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id.clone()),
+                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+            });
+        }
+
+        if journal.state == WalState::Committed {
+            let action = match journal.op {
+                WalOpKind::DisableStash | WalOpKind::DisableFlag => AuditAction::McpDisable,
+                WalOpKind::EnableRestore | WalOpKind::EnableFlag => AuditAction::McpEnable,
+                WalOpKind::WrapServer | WalOpKind::UnwrapServer => AuditAction::ProfileApply,
+            };
+            self.write_commit_audit(&journal, action)?;
+            self.unlink_journal()?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id),
+                outcome: RecoveryOutcome::CompletedCommit,
+            });
+        }
+
+        if journal.state == WalState::StashRemoved {
+            if current_hash == journal.sha256_after
+                && semantic_postcondition_ok(&journal, &target_bytes)
+            {
+                self.write_commit_audit(&journal, AuditAction::McpEnable)?;
+                journal.state = WalState::Committed;
+                self.write_journal_atomic(&journal)?;
+                self.unlink_journal()?;
+                return Ok(RecoveryReport {
+                    tx_id: Some(tx_id),
+                    outcome: RecoveryOutcome::CompletedCommit,
+                });
+            }
+            let detail = "STASH_REMOVED state inconsistent with target file".to_string();
+            journal.state = WalState::NeedsManualReview;
+            self.write_journal_atomic(&journal)?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id.clone()),
+                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+            });
+        }
+
+        // States: Preparing, StashWritten, TargetWritten
+        if current_hash == journal.sha256_before {
+            // Rollback cleanly. On DisableStash, remove orphan stash we wrote;
+            // on WrapServer, delete orphan wrapped_servers row we inserted.
+            if journal.op == WalOpKind::DisableStash {
+                self.stash
+                    .remove_stash(journal.client, &journal.server_name)?;
+            } else if journal.op == WalOpKind::WrapServer {
+                if let Some(ref sid) = journal.wrap_server_id {
+                    let _ = self.db.delete_wrapped_server(sid);
+                }
+            }
+            self.unlink_journal()?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id),
+                outcome: RecoveryOutcome::RolledBack,
+            });
+        }
+
+        // current_hash == journal.sha256_after: verify semantic parse postcondition!
+        if !semantic_postcondition_ok(&journal, &target_bytes) {
+            let detail = "target hash matched sha256_after but parsed server postcondition failed"
+                .to_string();
+            journal.state = WalState::NeedsManualReview;
+            self.write_journal_atomic(&journal)?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id.clone()),
+                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+            });
+        }
+
+        if journal.op == WalOpKind::EnableRestore {
+            self.stash
+                .remove_stash(journal.client, &journal.server_name)?;
+            journal.state = WalState::StashRemoved;
+            self.write_journal_atomic(&journal)?;
+        } else if journal.op == WalOpKind::UnwrapServer {
+            if let Some(ref sid) = journal.wrap_server_id {
+                let _ = self.db.delete_wrapped_server(sid);
+            }
+        }
+
+        let action = match journal.op {
+            WalOpKind::DisableStash | WalOpKind::DisableFlag => AuditAction::McpDisable,
+            WalOpKind::EnableRestore | WalOpKind::EnableFlag => AuditAction::McpEnable,
+            WalOpKind::WrapServer | WalOpKind::UnwrapServer => AuditAction::ProfileApply,
+        };
+        self.write_commit_audit(&journal, action)?;
+        journal.state = WalState::Committed;
+        self.write_journal_atomic(&journal)?;
+        self.unlink_journal()?;
+
+        Ok(RecoveryReport {
+            tx_id: Some(tx_id),
+            outcome: RecoveryOutcome::CompletedCommit,
+        })
+    }
+
+    pub(crate) fn ensure_no_active_tx(&self) -> Result<()> {
+        if !self.journal_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(self.journal_path)?;
+        if let Ok(j) = serde_json::from_str::<WalJournal>(&raw) {
+            if j.state == WalState::NeedsManualReview {
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: j.tx_id,
+                    detail: "pending manual review blocks config writes".to_string(),
+                });
+            }
+            return Err(CoreError::TxInProgress(j.tx_id));
+        }
+        Err(CoreError::TxInProgress(
+            "active journal present".to_string(),
+        ))
+    }
+
+    pub(crate) fn write_journal_atomic(&self, journal: &WalJournal) -> Result<()> {
+        if let Some(parent) = self.journal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(journal)?;
+        atomic_write_0600(self.journal_path, &bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn unlink_journal(&self) -> Result<()> {
+        if self.journal_path.exists() {
+            fs::remove_file(self.journal_path)?;
+            let parent = self
+                .journal_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            full_fsync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    fn write_commit_audit(&self, journal: &WalJournal, action: AuditAction) -> Result<()> {
+        let entry = AuditEntry {
+            tx_id: journal.tx_id.clone(),
+            timestamp_utc: AuditEntry::format_utc(journal.created_at_epoch_secs),
+            epoch_secs: journal.created_at_epoch_secs,
+            action,
+            client: Some(journal.client),
+            server_name: Some(journal.server_name.clone()),
+            caller_exe: journal.caller_exe.clone(),
+            pid: None,
+            freed_bytes: None,
+            outcome: "COMMITTED".to_string(),
+            detail: None,
+        };
+        self.audit.append_idempotent(self.db, &entry)?;
+        Ok(())
+    }
+
+    fn write_recovery_audit(
+        &self,
+        journal: &WalJournal,
+        action: AuditAction,
+        outcome: &str,
+        detail: Option<String>,
+    ) -> Result<()> {
+        let entry = AuditEntry {
+            tx_id: format!("recovery-{}", journal.tx_id),
+            timestamp_utc: AuditEntry::format_utc(journal.created_at_epoch_secs),
+            epoch_secs: journal.created_at_epoch_secs,
+            action,
+            client: Some(journal.client),
+            server_name: Some(journal.server_name.clone()),
+            caller_exe: journal.caller_exe.clone(),
+            pid: None,
+            freed_bytes: None,
+            outcome: outcome.to_string(),
+            detail,
+        };
+        self.audit.append_idempotent(self.db, &entry)?;
+        Ok(())
+    }
+}
+
+fn semantic_postcondition_ok(journal: &WalJournal, target_bytes: &[u8]) -> bool {
+    let Ok(raw) = std::str::from_utf8(target_bytes) else {
+        return false;
+    };
+    let adapter = adapter_for(journal.client);
+    let Ok(servers) = adapter.list_servers(raw) else {
+        return false;
+    };
+    let found = servers.into_iter().find(|s| s.name == journal.server_name);
+    let exists = found.is_some();
+    if exists != journal.expected_server_exists_after {
+        return false;
+    }
+    if let Some(expected_en) = journal.expected_enabled_after {
+        return found.is_some_and(|s| s.enabled == expected_en);
+    }
+    true
+}
+
+pub(crate) fn atomic_write_target_validated(
+    target_path: &Path,
+    bytes: &[u8],
+    adapter: &dyn ConfigAdapter,
+) -> Result<()> {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let mode = fs::metadata(target_path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    let seq = TARGET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let res = (|| -> Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp_path)?;
+        let rc = unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode as libc::mode_t) };
+        if rc == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        tmp_file.write_all(bytes)?;
+        full_fsync_file(&tmp_file)?;
+        drop(tmp_file);
+
+        let verify_raw = fs::read_to_string(&tmp_path)?;
+        adapter.validate_syntax(&verify_raw)?;
+
+        fs::rename(&tmp_path, target_path)?;
+        full_fsync_dir(parent)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}

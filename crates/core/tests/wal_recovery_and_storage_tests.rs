@@ -1,0 +1,747 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use mcp_pulse_core::config::flag_verifier::{FlagVerifier, FlagVerifierConfig, LiveMcpObservation};
+use mcp_pulse_core::config::stash::{Plaintext0600Stash, StashCodec};
+use mcp_pulse_core::config::wal::{
+    RecoveryOutcome, WalCrashPoint, WalEngine, WalJournal, WalOpKind, WalState,
+};
+use mcp_pulse_core::config::{adapter_for, ClientId, DisableStrategy};
+use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
+use mcp_pulse_core::storage::state_db::StateDb;
+use mcp_pulse_core::CoreError;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+struct TestEnv {
+    _dir: TempDir,
+    target_path: std::path::PathBuf,
+    journal_path: std::path::PathBuf,
+    stash: Plaintext0600Stash,
+    db: StateDb,
+    audit: AuditLog,
+}
+
+impl TestEnv {
+    fn new(filename: &str, initial_content: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let target_path = dir.path().join(filename);
+        let journal_path = dir.path().join("journal.json");
+        let stash_dir = dir.path().join("stash");
+        let backups_dir = dir.path().join("backups");
+        let audit_dir = dir.path().join("audit");
+        let db_path = dir.path().join("state.db");
+        fs::create_dir_all(&stash_dir).unwrap();
+        fs::create_dir_all(&backups_dir).unwrap();
+        fs::create_dir_all(&audit_dir).unwrap();
+        fs::write(&target_path, initial_content).unwrap();
+
+        let stash = Plaintext0600Stash::new(stash_dir, backups_dir);
+        let db = StateDb::open(&db_path).unwrap();
+        let audit = AuditLog::new(audit_dir);
+        Self {
+            _dir: dir,
+            target_path,
+            journal_path,
+            stash,
+            db,
+            audit,
+        }
+    }
+
+    fn wal(&self) -> WalEngine<'_> {
+        WalEngine::new(&self.journal_path, &self.stash, &self.db, &self.audit)
+    }
+}
+
+const ANTIGRAVITY_SAMPLE: &str = r#"{
+  "mcpServers": {
+    "claude-mem": {
+      "command": "bun",
+      "args": ["mem.js"],
+      "env": {
+        "API_TOKEN": "secret-wal-token"
+      }
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "context7"]
+    }
+  }
+}
+"#;
+
+#[test]
+fn test_wal_crash_at_preparing_and_stash_written_target_unchanged_rolls_back() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+    let wal = env.wal();
+
+    // Crash at PREPARING
+    let res_prep = wal.execute_disable_with_hook(
+        "tx-prep-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "test-caller",
+        1_700_000_000,
+        |point, _| {
+            if point == WalCrashPoint::AfterPreparing {
+                Err(CoreError::InvalidState("simulated crash".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_prep.is_err());
+    assert!(env.journal_path.exists());
+
+    let rec_prep = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_prep.outcome, RecoveryOutcome::RolledBack);
+    assert!(!env.journal_path.exists());
+    assert_eq!(
+        fs::read_to_string(&env.target_path).unwrap(),
+        ANTIGRAVITY_SAMPLE
+    );
+
+    // Crash at STASH_WRITTEN with target still unchanged
+    let res_stash = wal.execute_disable_with_hook(
+        "tx-stash-rb-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "test-caller",
+        1_700_000_010,
+        |point, _| {
+            if point == WalCrashPoint::AfterStashWritten {
+                Err(CoreError::InvalidState("simulated crash".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_stash.is_err());
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_some());
+
+    let rec_stash = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_stash.outcome, RecoveryOutcome::RolledBack);
+    assert!(!env.journal_path.exists());
+    assert!(
+        env.stash
+            .read_stash(ClientId::Antigravity, "claude-mem")
+            .unwrap()
+            .is_none(),
+        "rollback MUST zero-unlink orphan stash"
+    );
+    assert_eq!(
+        fs::read_to_string(&env.target_path).unwrap(),
+        ANTIGRAVITY_SAMPLE
+    );
+}
+
+#[test]
+fn test_wal_crash_at_stash_written_with_target_after_commits_and_dedupes_audit() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+    let wal = env.wal();
+
+    let adapter = adapter_for(ClientId::Antigravity);
+    let (patched, _) = adapter
+        .patch_remove_for_stash(ANTIGRAVITY_SAMPLE, "claude-mem")
+        .unwrap();
+    let sha_after = sha256_hex(patched.as_bytes());
+
+    // Simulate crash right after STASH_WRITTEN, AND simulate target file already has `after` bytes
+    let res = wal.execute_disable_with_hook(
+        "tx-dedupe-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "test-caller",
+        1_700_000_100,
+        |point, _| {
+            if point == WalCrashPoint::AfterStashWritten {
+                fs::write(&env.target_path, patched.as_bytes()).unwrap();
+                Err(CoreError::InvalidState("simulated crash".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res.is_err());
+
+    let saved_journal_bytes = fs::read(&env.journal_path).unwrap();
+    let rec = wal.recover_on_startup().unwrap();
+    assert_eq!(rec.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!env.journal_path.exists());
+    assert_eq!(sha256_hex(&fs::read(&env.target_path).unwrap()), sha_after);
+
+    let entries = env.audit.read_entries_for_date("2023-11-14").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].tx_id, "tx-dedupe-1");
+
+    // Re-run recovery with the exact same journal re-planted: MUST NOT duplicate audit!
+    fs::write(&env.journal_path, saved_journal_bytes).unwrap();
+    let rec2 = wal.recover_on_startup().unwrap();
+    assert_eq!(rec2.outcome, RecoveryOutcome::CompletedCommit);
+    let entries_after = env.audit.read_entries_for_date("2023-11-14").unwrap();
+    assert_eq!(entries_after.len(), 1);
+}
+
+#[test]
+fn test_wal_crash_external_edit_enters_needs_manual_review_and_preserves_artifacts() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+    let wal = env.wal();
+
+    let res = wal.execute_disable_with_hook(
+        "tx-manual-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "test-caller",
+        1_700_000_200,
+        |point, _| {
+            if point == WalCrashPoint::AfterStashWritten {
+                // External user edit neither `before` nor `after`
+                fs::write(
+                    &env.target_path,
+                    r#"{"mcpServers":{"user-custom":{"command":"echo"}}}"#,
+                )
+                .unwrap();
+                Err(CoreError::InvalidState("simulated crash".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res.is_err());
+
+    let rec = wal.recover_on_startup().unwrap();
+    assert!(matches!(
+        rec.outcome,
+        RecoveryOutcome::NeedsManualReview { .. }
+    ));
+
+    // BOTH backup AND stash MUST remain untouched, and external edit is NEVER overwritten
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        env.stash.list_backups(ClientId::Antigravity).unwrap().len(),
+        1
+    );
+    assert!(fs::read_to_string(&env.target_path)
+        .unwrap()
+        .contains("user-custom"));
+
+    // Journal remains in NeedsManualReview and blocks further writes until resolved
+    let j: WalJournal =
+        serde_json::from_str(&fs::read_to_string(&env.journal_path).unwrap()).unwrap();
+    assert_eq!(j.state, WalState::NeedsManualReview);
+    let blocked = wal.execute_disable(
+        "tx-blocked",
+        ClientId::Antigravity,
+        "context7",
+        &env.target_path,
+        "test-caller",
+        1_700_000_205,
+    );
+    assert!(matches!(blocked, Err(CoreError::NeedsManualReview { .. })));
+}
+
+#[test]
+fn test_wal_enable_crash_at_target_written_and_stash_removed_and_committed() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+    let wal = env.wal();
+
+    // Disable normally first
+    wal.execute_disable(
+        "tx-dis-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_300,
+    )
+    .unwrap();
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_some());
+
+    // 1. Crash during Enable at TARGET_WRITTEN -> completes commit & removes stash
+    let res_tw = wal.execute_enable_with_hook(
+        "tx-en-tw",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_310,
+        |point, _| {
+            if point == WalCrashPoint::AfterTargetWritten {
+                Err(CoreError::InvalidState("crash at target written".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_tw.is_err());
+    let rec_tw = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_tw.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_none());
+
+    // Disable again, then crash during Enable at STASH_REMOVED
+    wal.execute_disable(
+        "tx-dis-2",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_320,
+    )
+    .unwrap();
+
+    let res_sr = wal.execute_enable_with_hook(
+        "tx-en-sr",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_330,
+        |point, _| {
+            if point == WalCrashPoint::AfterStashRemoved {
+                Err(CoreError::InvalidState("crash at stash removed".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_sr.is_err());
+    let j: WalJournal =
+        serde_json::from_str(&fs::read_to_string(&env.journal_path).unwrap()).unwrap();
+    assert_eq!(j.op, WalOpKind::EnableRestore);
+    assert_eq!(j.state, WalState::StashRemoved);
+
+    let rec_sr = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_sr.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!env.journal_path.exists());
+    let parsed = adapter_for(ClientId::Antigravity)
+        .list_servers(&fs::read_to_string(&env.target_path).unwrap())
+        .unwrap();
+    assert!(parsed.iter().any(|s| s.name == "claude-mem"));
+
+    // Disable again, then crash at COMMITTED -> clean journal unlink without duplicate audit
+    wal.execute_disable(
+        "tx-dis-3",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_340,
+    )
+    .unwrap();
+    let res_cm = wal.execute_enable_with_hook(
+        "tx-en-cm",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_350,
+        |point, _| {
+            if point == WalCrashPoint::AfterCommitted {
+                Err(CoreError::InvalidState("crash after committed".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_cm.is_err());
+    let rec_cm = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_cm.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!env.journal_path.exists());
+
+    // Disable again, crash at TARGET_WRITTEN -> completes Disable commit cleanly
+    let res_dis_tw = wal.execute_disable_with_hook(
+        "tx-dis-tw",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_360,
+        |point, _| {
+            if point == WalCrashPoint::AfterTargetWritten {
+                Err(CoreError::InvalidState("crash dis target written".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_dis_tw.is_err());
+    let rec_dis_tw = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_dis_tw.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_some());
+
+    // Crash during Enable at PREPARING -> rolls back cleanly while KEEPING stash intact!
+    let res_en_prep = wal.execute_enable_with_hook(
+        "tx-en-prep",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_370,
+        |point, _| {
+            if point == WalCrashPoint::AfterPreparing {
+                Err(CoreError::InvalidState("crash en preparing".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(res_en_prep.is_err());
+    let rec_en_prep = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_en_prep.outcome, RecoveryOutcome::RolledBack);
+    assert!(
+        env.stash
+            .read_stash(ClientId::Antigravity, "claude-mem")
+            .unwrap()
+            .is_some(),
+        "Enable PREPARING rollback MUST keep stash intact"
+    );
+}
+
+#[test]
+fn test_wal_cas_mismatch_aborts_cleanly_without_overwriting_external_edit() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+    let wal = env.wal();
+
+    let external = r#"{"mcpServers":{"claude-mem":{"command":"bun","args":["mem.js"]},"edited-externally":{"command":"ls"}}}"#;
+
+    let res = wal.execute_disable_with_hook(
+        "tx-cas-1",
+        ClientId::Antigravity,
+        "claude-mem",
+        &env.target_path,
+        "cli",
+        1_700_000_400,
+        |point, _| {
+            if point == WalCrashPoint::BeforeTargetCas {
+                fs::write(&env.target_path, external).unwrap();
+            }
+            Ok(())
+        },
+    );
+
+    assert!(matches!(res, Err(CoreError::CasMismatch { .. })));
+    assert!(!env.journal_path.exists());
+    assert!(env
+        .stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_none());
+    assert_eq!(fs::read_to_string(&env.target_path).unwrap(), external);
+}
+
+#[test]
+fn test_rolling_backups_0600_idempotency_cache_and_audit_log() {
+    let env = TestEnv::new("mcp_config.json", ANTIGRAVITY_SAMPLE);
+
+    // 25 backups -> rotates down to 20 newest, each 0600
+    for i in 0..25 {
+        let p = env
+            .stash
+            .create_backup(
+                ClientId::Antigravity,
+                &env.target_path,
+                format!("backup-{i}").as_bytes(),
+            )
+            .unwrap();
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let list = env.stash.list_backups(ClientId::Antigravity).unwrap();
+    assert_eq!(list.len(), 20);
+    assert_eq!(fs::read_to_string(&list[0]).unwrap(), "backup-5");
+    assert_eq!(fs::read_to_string(&list[19]).unwrap(), "backup-24");
+
+    // StateDb idempotency persistence across reopen & 24h prune
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("state.db");
+    {
+        let db = StateDb::open(&db_path).unwrap();
+        let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        db.put_idempotency(
+            "req-key-1",
+            r#"{"status":"OK","freed_mb":42}"#,
+            1_700_000_000,
+        )
+        .unwrap();
+    }
+    {
+        let db = StateDb::open(&db_path).unwrap();
+        let hit = db
+            .get_idempotency("req-key-1", 1_700_000_000 + 3600)
+            .unwrap();
+        assert_eq!(hit.as_deref(), Some(r#"{"status":"OK","freed_mb":42}"#));
+
+        // Expired after >24h
+        let expired = db
+            .get_idempotency("req-key-1", 1_700_000_000 + 86_401)
+            .unwrap();
+        assert!(expired.is_none());
+        let pruned = db
+            .prune_expired_idempotency(1_700_000_000 + 86_401)
+            .unwrap();
+        assert_eq!(pruned, 1);
+    }
+
+    // Audit log daily file + 30-day prune
+    let old_epoch = 1_700_000_000 - (35 * 86_400);
+    let now_epoch = 1_700_000_000;
+    env.audit
+        .append_idempotent(
+            &env.db,
+            &AuditEntry {
+                tx_id: "tx-old".into(),
+                timestamp_utc: "2023-10-10T00:00:00Z".into(),
+                epoch_secs: old_epoch,
+                action: AuditAction::McpDisable,
+                client: Some(ClientId::Antigravity),
+                server_name: Some("aki".into()),
+                caller_exe: "mcp-pulse".into(),
+                pid: None,
+                freed_bytes: None,
+                outcome: "OK".into(),
+                detail: None,
+            },
+        )
+        .unwrap();
+    env.audit
+        .append_idempotent(
+            &env.db,
+            &AuditEntry {
+                tx_id: "tx-now".into(),
+                timestamp_utc: "2023-11-14T22:13:20Z".into(),
+                epoch_secs: now_epoch,
+                action: AuditAction::McpDisable,
+                client: Some(ClientId::Antigravity),
+                server_name: Some("claude-mem".into()),
+                caller_exe: "mcp-pulse".into(),
+                pid: None,
+                freed_bytes: None,
+                outcome: "OK".into(),
+                detail: None,
+            },
+        )
+        .unwrap();
+
+    let pruned_files = env.audit.prune_older_than_days(30, now_epoch).unwrap();
+    assert_eq!(pruned_files, 1);
+    assert_eq!(
+        env.audit.read_entries_for_date("2023-11-14").unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn test_flag_verifier_lazy_respawn_rearm_and_external_clear() {
+    let opencode_raw = r#"{
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://context7.example.com/mcp",
+        "enabled": true
+      }
+    }
+  }
+}
+"#;
+    let env = TestEnv::new("opencode.jsonc", opencode_raw);
+    let wal = env.wal();
+
+    let t0 = 1_700_000_000i64;
+    let edited_abstime = 1_000_000_000u64;
+
+    // Disable OpenCodeJsonc via WAL ToggleFlag
+    let outcome = wal
+        .execute_disable(
+            "tx-oc-1",
+            ClientId::OpenCodeJsonc,
+            "context7",
+            &env.target_path,
+            "mcp-pulse",
+            t0,
+        )
+        .unwrap();
+    assert_eq!(outcome.strategy_used, DisableStrategy::ToggleFlag);
+
+    let verifier = FlagVerifier::with_config(FlagVerifierConfig {
+        floor_ttl_secs: 86_400,
+        max_rearm_secs: 7 * 86_400,
+        spawn_grace_ticks: 5_000,
+    });
+    verifier
+        .record_flag_disable(
+            &env.db,
+            ClientId::OpenCodeJsonc,
+            "context7",
+            &outcome.sha256_after,
+            t0,
+            edited_abstime,
+        )
+        .unwrap();
+
+    // 1. Within 5s grace window -> NOT flagged ignored
+    let early = verifier
+        .on_live_snapshot(
+            &env.db,
+            Some(&env.audit),
+            &[LiveMcpObservation {
+                client: Some(ClientId::OpenCodeJsonc),
+                server_name: "context7".into(),
+                pid: 901,
+                start_abstime: edited_abstime + 4_000,
+            }],
+            t0 + 1,
+        )
+        .unwrap();
+    assert!(early.is_empty());
+
+    // 2. Past 24h floor, config still disabled -> auto-rearms up to 7d
+    let parsed_disabled = adapter_for(ClientId::OpenCodeJsonc)
+        .list_servers(&fs::read_to_string(&env.target_path).unwrap())
+        .unwrap();
+    let tick = verifier
+        .tick_rearm_or_expire(
+            &env.db,
+            &[(ClientId::OpenCodeJsonc, parsed_disabled.clone())],
+            t0 + 86_405,
+        )
+        .unwrap();
+    assert_eq!(tick.rearmed, 1);
+    assert_eq!(tick.expired, 0);
+
+    // 3. Lazy-loaded respawn 26 hours later with start_abstime > edited_at + grace -> FLAG_IGNORED + StashAndRemove override!
+    let ignored = verifier
+        .on_live_snapshot(
+            &env.db,
+            Some(&env.audit),
+            &[LiveMcpObservation {
+                client: Some(ClientId::OpenCodeJsonc),
+                server_name: "context7".into(),
+                pid: 902,
+                start_abstime: edited_abstime + 999_999,
+            }],
+            t0 + 93_600,
+        )
+        .unwrap();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0].new_strategy, DisableStrategy::StashAndRemove);
+    assert_eq!(
+        env.db
+            .get_strategy_override(ClientId::OpenCodeJsonc, "context7")
+            .unwrap(),
+        Some(DisableStrategy::StashAndRemove)
+    );
+
+    // Subsequent WAL disable now uses StashAndRemove automatically!
+    let outcome_override = wal
+        .execute_disable(
+            "tx-oc-override",
+            ClientId::OpenCodeJsonc,
+            "context7",
+            &env.target_path,
+            "mcp-pulse",
+            t0 + 93_610,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome_override.strategy_used,
+        DisableStrategy::StashAndRemove
+    );
+    assert!(env
+        .stash
+        .read_stash(ClientId::OpenCodeJsonc, "context7")
+        .unwrap()
+        .is_some());
+
+    // 4. Test immediate clear on external reload when user manually re-enables
+    verifier
+        .record_flag_disable(
+            &env.db,
+            ClientId::OpenCodeJsonc,
+            "manual-srv",
+            "abc",
+            t0,
+            edited_abstime,
+        )
+        .unwrap();
+    assert!(env
+        .db
+        .get_flag_pending(ClientId::OpenCodeJsonc, "manual-srv")
+        .unwrap()
+        .is_some());
+
+    let manual_enabled = vec![mcp_pulse_core::config::ParsedServer {
+        name: "manual-srv".into(),
+        enabled: true,
+        command: Some("npx".into()),
+        args: vec![],
+        url: None,
+        has_env: false,
+        transport: mcp_pulse_core::config::TransportKind::Stdio,
+        wrappable: true,
+        warning: None,
+    }];
+    let cleared = verifier
+        .on_external_config_reload(&env.db, ClientId::OpenCodeJsonc, &manual_enabled)
+        .unwrap();
+    assert_eq!(cleared, vec!["manual-srv".to_string()]);
+    assert!(env
+        .db
+        .get_flag_pending(ClientId::OpenCodeJsonc, "manual-srv")
+        .unwrap()
+        .is_none());
+
+    // 5. Expiry after 7 days (max_rearm_secs) + default real Mach timebase check
+    verifier
+        .record_flag_disable(
+            &env.db,
+            ClientId::Hermes,
+            "expire-srv",
+            "hash1",
+            t0,
+            edited_abstime,
+        )
+        .unwrap();
+    let tick_expired = verifier
+        .tick_rearm_or_expire(&env.db, &[], t0 + (7 * 86_400) + 1)
+        .unwrap();
+    assert_eq!(tick_expired.expired, 1);
+    assert!(env
+        .db
+        .get_flag_pending(ClientId::Hermes, "expire-srv")
+        .unwrap()
+        .is_none());
+
+    assert!(FlagVerifierConfig::default().spawn_grace_ticks > 0);
+    assert!(mcp_pulse_core::config::flag_verifier::current_mach_abstime() > 0);
+}

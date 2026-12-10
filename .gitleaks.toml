@@ -1,0 +1,17 @@
+title = "MCP Pulse Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic secret-redaction unit test fixtures only"
+condition = "AND"
+paths = [
+  '''^crates/(core|broker)/tests/.*\.rs$''',
+]
+regexes = [
+  '''sk-(test-secret-12345|super-secret-(alpha|beta)|codex-999|shared-codegraph|same-123|different|proj-999888777|ant-(123456|ag-secret)|opencode-super-secret|vs-secret|oc-json-secret)''',
+  '''AIzaSySecret123''',
+  '''secret-bearer-999''',
+  '''secret-tok''',
+]

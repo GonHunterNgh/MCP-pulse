@@ -1,0 +1,668 @@
+use mcp_pulse_core::config::ClientId;
+use mcp_pulse_core::macos::fd_probe::FdProbeCapabilities;
+use mcp_pulse_core::macos::proc_collect::RawProcess;
+use mcp_pulse_core::model::classifier::{classify_snapshot_with_options, ClassifyOptions};
+use mcp_pulse_core::model::fingerprint::{
+    compute_logical_fingerprint, compute_secret_scope_digest, redact_log_line,
+};
+use mcp_pulse_core::model::orphan::LineageTracker;
+use mcp_pulse_core::model::{ConfiguredServer, McpStatus};
+use secrecy::SecretString;
+use tempfile::TempDir;
+
+#[allow(clippy::too_many_arguments)]
+fn make_proc(
+    pid: u32,
+    ppid: u32,
+    start_abstime: u64,
+    comm: &str,
+    exe_path: &str,
+    args: &[&str],
+    cwd: Option<&str>,
+    env: Vec<(&str, &str)>,
+    footprint: u64,
+) -> RawProcess {
+    RawProcess {
+        pid,
+        ppid,
+        pgid: pid,
+        uid: 501,
+        start_abstime,
+        comm: comm.to_string(),
+        exe_path: exe_path.to_string(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        cwd: cwd.map(|s| s.to_string()),
+        env_pairs_redacted_handle: env
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), SecretString::from(v.to_string())))
+            .collect(),
+        phys_footprint_bytes: footprint,
+        resident_bytes: footprint,
+        user_time_ns: 0,
+        sys_time_ns: 0,
+        disk_read_bytes: 0,
+        disk_write_bytes: 0,
+        has_controlling_tty: false,
+    }
+}
+
+fn default_caps() -> FdProbeCapabilities {
+    FdProbeCapabilities {
+        pipe_eof_supported: true,
+        socket_state_supported: true,
+    }
+}
+
+#[test]
+fn test_real_host_attribution_all_hosts_and_unknown_never_guesses() {
+    let salt = [7u8; 32];
+    let live_dir = TempDir::new().unwrap();
+    let live_cwd = live_dir.path().to_str().unwrap();
+
+    // Configured puts Antigravity FIRST — OpenCode MCP MUST still attribute to OpenCode!
+    let configured = vec![
+        ConfiguredServer {
+            client: ClientId::Antigravity,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::OpenCodeJsonc,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+    ];
+
+    let opencode_serve = make_proc(
+        100,
+        1,
+        100,
+        "opencode-cli",
+        "/opt/homebrew/bin/opencode-cli",
+        &["opencode-cli", "serve", "--service"],
+        None,
+        vec![],
+        50_000_000,
+    );
+    let opencode_mcp = make_proc(
+        101,
+        100,
+        101,
+        "codegraph-mcp",
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp", "--stdio"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+
+    let antigravity_app = make_proc(
+        200,
+        1,
+        200,
+        "Antigravity",
+        "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+        &["Antigravity"],
+        None,
+        vec![],
+        200_000_000,
+    );
+    let antigravity_ls = make_proc(
+        201,
+        200,
+        201,
+        "language_server",
+        "/Applications/Antigravity.app/Contents/Resources/app/bin/language_server_macos_arm",
+        &["language_server_macos_arm"],
+        None,
+        vec![],
+        100_000_000,
+    );
+    let antigravity_mcp = make_proc(
+        202,
+        201,
+        202,
+        "context7",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/context7-mcp/index.js"],
+        Some(live_cwd),
+        vec![],
+        40_000_000,
+    );
+
+    let hermes_py = make_proc(
+        300,
+        1,
+        300,
+        "python3.12",
+        "/Users/dev/.hermes/venv/bin/python3",
+        &["python3", "/Users/dev/.hermes/hermes-agent/run.py"],
+        None,
+        vec![],
+        80_000_000,
+    );
+    let hermes_mcp = make_proc(
+        301,
+        300,
+        301,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/custom-helper-mcp.js"],
+        Some(live_cwd),
+        vec![],
+        30_000_000,
+    );
+
+    let claude_app = make_proc(
+        400,
+        1,
+        400,
+        "Claude",
+        "/Applications/Claude.app/Contents/MacOS/Claude",
+        &["Claude"],
+        None,
+        vec![],
+        150_000_000,
+    );
+    let claude_mcp = make_proc(
+        401,
+        400,
+        401,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/memory-mcp.js"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let codex_app = make_proc(
+        500,
+        1,
+        500,
+        "ChatGPT",
+        "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+        &["ChatGPT"],
+        None,
+        vec![],
+        150_000_000,
+    );
+    let codex_mcp = make_proc(
+        501,
+        500,
+        501,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/node-repl-mcp.js"],
+        Some(live_cwd),
+        vec![],
+        25_000_000,
+    );
+
+    let vscode_helper = make_proc(
+        600,
+        1,
+        600,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let vscode_mcp = make_proc(
+        601,
+        600,
+        601,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/figma-mcp.js"],
+        Some(live_cwd),
+        vec![],
+        25_000_000,
+    );
+
+    // Unknown parent: even though `codegraph` is configured in Antigravity/OpenCode,
+    // real_host MUST be "Unknown" (NEVER guess first config client!).
+    let unknown_mcp = make_proc(
+        701,
+        1,
+        701,
+        "multi-model-mcp",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/multi-model-mcp.js"],
+        Some(live_cwd),
+        vec![],
+        15_000_000,
+    );
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            opencode_serve,
+            opencode_mcp,
+            antigravity_app,
+            antigravity_ls,
+            antigravity_mcp,
+            hermes_py,
+            hermes_mcp,
+            claude_app,
+            claude_mcp,
+            codex_app,
+            codex_mcp,
+            vscode_helper,
+            vscode_mcp,
+            unknown_mcp,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt,
+            include_system: false,
+        },
+    );
+
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find(101).real_host, "OpenCode");
+    assert_eq!(find(101).client, Some(ClientId::OpenCodeJsonc));
+    assert_eq!(find(202).real_host, "Antigravity");
+    assert_eq!(find(301).real_host, "Hermes");
+    assert_eq!(find(401).real_host, "Claude");
+    assert_eq!(find(501).real_host, "Codex");
+    assert_eq!(find(601).real_host, "VS Code");
+    assert_eq!(find(701).real_host, "Unknown");
+}
+
+#[test]
+fn test_reparented_mcp_uses_first_seen_ppid_lineage_for_real_host() {
+    let salt = [9u8; 32];
+    let opencode = make_proc(
+        100,
+        1,
+        100,
+        "opencode-cli",
+        "/opt/homebrew/bin/opencode-cli",
+        &["opencode-cli", "serve", "--service"],
+        None,
+        vec![],
+        50_000_000,
+    );
+    let wrapper = make_proc(
+        101,
+        100,
+        101,
+        "sh",
+        "/bin/sh",
+        &["sh", "-c", "codegraph-mcp"],
+        None,
+        vec![],
+        2_000_000,
+    );
+    let mcp_t0 = make_proc(
+        102,
+        101,
+        102,
+        "codegraph-mcp",
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp", "--stdio"],
+        None,
+        vec![],
+        50_000_000,
+    );
+
+    let mut lineage = LineageTracker::new();
+    let _ = classify_snapshot_with_options(
+        &[opencode.clone(), wrapper, mcp_t0],
+        &[],
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt,
+            include_system: false,
+        },
+    );
+
+    // Intermediate wrapper exited and mcp was reparented to PID 1 while opencode lives
+    let mcp_t1 = make_proc(
+        102,
+        1,
+        102,
+        "codegraph-mcp",
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp", "--stdio"],
+        None,
+        vec![],
+        50_000_000,
+    );
+    let snap_t1 = classify_snapshot_with_options(
+        &[opencode, mcp_t1],
+        &[],
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt,
+            include_system: false,
+        },
+    );
+    assert_eq!(snap_t1.mcps.len(), 1);
+    assert_eq!(snap_t1.mcps[0].real_host, "OpenCode");
+}
+
+#[test]
+fn test_6_cwd_logical_duplicate_grouping_profile_separation_and_stale_cwd() {
+    let salt = [21u8; 32];
+    let live_dirs: Vec<TempDir> = (0..5).map(|_| TempDir::new().unwrap()).collect();
+    let deleted_dir = "/tmp/mcp-pulse-nonexistent-workspace-deleted-99999";
+
+    let opencode = make_proc(
+        100,
+        1,
+        100,
+        "opencode-cli",
+        "/opt/homebrew/bin/opencode-cli",
+        &["opencode-cli", "serve", "--service"],
+        None,
+        vec![],
+        50_000_000,
+    );
+
+    let mut procs = vec![opencode];
+    // 6 codegraph instances across 6 different cwds and path/cwd/workspace flags
+    for (i, cwd_str) in live_dirs
+        .iter()
+        .map(|d| d.path().to_str().unwrap())
+        .chain(std::iter::once(deleted_dir))
+        .enumerate()
+    {
+        let p = match i % 4 {
+            0 => make_proc(
+                200 + i as u32,
+                100,
+                200 + i as u64,
+                "codegraph-mcp",
+                "/usr/local/bin/codegraph-mcp",
+                &["codegraph-mcp", "--path", cwd_str],
+                Some(cwd_str),
+                vec![("OPENAI_API_KEY", "sk-shared-codegraph")],
+                80_000_000,
+            ),
+            1 => make_proc(
+                200 + i as u32,
+                100,
+                200 + i as u64,
+                "codegraph-mcp",
+                "/usr/local/bin/codegraph-mcp",
+                &["codegraph-mcp", &format!("--path={cwd_str}")],
+                Some(cwd_str),
+                vec![("OPENAI_API_KEY", "sk-shared-codegraph")],
+                80_000_000,
+            ),
+            2 => make_proc(
+                200 + i as u32,
+                100,
+                200 + i as u64,
+                "codegraph-mcp",
+                "/usr/local/bin/codegraph-mcp",
+                &["codegraph-mcp", "--cwd", cwd_str],
+                Some(cwd_str),
+                vec![("OPENAI_API_KEY", "sk-shared-codegraph")],
+                80_000_000,
+            ),
+            _ => make_proc(
+                200 + i as u32,
+                100,
+                200 + i as u64,
+                "codegraph-mcp",
+                "/usr/local/bin/codegraph-mcp",
+                &["codegraph-mcp", "--workspace", cwd_str],
+                Some(cwd_str),
+                vec![("OPENAI_API_KEY", "sk-shared-codegraph")],
+                80_000_000,
+            ),
+        };
+        procs.push(p);
+    }
+
+    // Also add 2 browser profiles with distinct BROWSER_PROFILE_DIR — MUST stay distinct logical_fingerprint!
+    let profile_a = make_proc(
+        301,
+        100,
+        301,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/browser-mcp-server.mjs"],
+        Some(live_dirs[0].path().to_str().unwrap()),
+        vec![("BROWSER_PROFILE_DIR", "/Users/dev/.profile-a")],
+        40_000_000,
+    );
+    let profile_b = make_proc(
+        302,
+        100,
+        302,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "/opt/mcp/browser-mcp-server.mjs"],
+        Some(live_dirs[1].path().to_str().unwrap()),
+        vec![("BROWSER_PROFILE_DIR", "/Users/dev/.profile-b")],
+        40_000_000,
+    );
+    procs.push(profile_a);
+    procs.push(profile_b);
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &procs,
+        &[],
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt,
+            include_system: false,
+        },
+    );
+
+    let codegraphs: Vec<_> = snap
+        .mcps
+        .iter()
+        .filter(|m| m.root_pid >= 200 && m.root_pid < 300)
+        .collect();
+    assert_eq!(codegraphs.len(), 6);
+
+    let first_lfp = &codegraphs[0].logical_fingerprint;
+    for cg in &codegraphs {
+        assert_eq!(cg.real_host, "OpenCode");
+        assert_eq!(&cg.logical_fingerprint, first_lfp);
+        assert_eq!(cg.logical_duplicate_count, 6);
+        assert_eq!(cg.status, McpStatus::Duplicate);
+    }
+    // Deleted workspace marks stale_cwd = true, live workspaces false
+    assert!(!codegraphs[0].stale_cwd);
+    assert!(codegraphs[5].stale_cwd);
+
+    // Distinct instance fingerprints across different cwds
+    assert_ne!(codegraphs[0].fingerprint, codegraphs[1].fingerprint);
+
+    let m1 = snap.mcps.iter().find(|m| m.root_pid == 301).unwrap();
+    let m2 = snap.mcps.iter().find(|m| m.root_pid == 302).unwrap();
+    assert_ne!(m1.logical_fingerprint, m2.logical_fingerprint);
+    assert_eq!(m1.logical_duplicate_count, 1);
+    assert_eq!(m2.logical_duplicate_count, 1);
+    assert_eq!(m1.status, McpStatus::Active);
+    assert_eq!(m2.status, McpStatus::Active);
+    assert!(!m1.stale_cwd);
+
+    // Direct test on compute_logical_fingerprint with --cwd= form
+    let lfp_eq = compute_logical_fingerprint(
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp".into(), "--cwd=/tmp/a".into()],
+        &[],
+        &salt,
+    );
+    let lfp_space = compute_logical_fingerprint(
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp".into(), "--cwd".into(), "/tmp/b".into()],
+        &[],
+        &salt,
+    );
+    assert_eq!(lfp_eq, lfp_space);
+}
+
+#[test]
+fn test_secret_scope_digest_and_central_log_redactor() {
+    let salt = [33u8; 32];
+
+    // No secret envs -> None
+    let no_secrets = vec![(
+        "BROWSER_PROFILE_DIR".to_string(),
+        SecretString::from("/tmp/m"),
+    )];
+    assert_eq!(compute_secret_scope_digest(&no_secrets, &salt), None);
+
+    // Identical secret scope regardless of order and non-secret vars
+    let env_a = vec![
+        ("PORT".to_string(), SecretString::from("3000")),
+        (
+            "OPENAI_API_KEY".to_string(),
+            SecretString::from("sk-same-123"),
+        ),
+        ("GITHUB_TOKEN".to_string(), SecretString::from("ghp-abc")),
+    ];
+    let env_b = vec![
+        ("GITHUB_TOKEN".to_string(), SecretString::from("ghp-abc")),
+        ("PORT".to_string(), SecretString::from("4000")),
+        (
+            "OPENAI_API_KEY".to_string(),
+            SecretString::from("sk-same-123"),
+        ),
+    ];
+    let env_c = vec![
+        (
+            "OPENAI_API_KEY".to_string(),
+            SecretString::from("sk-different"),
+        ),
+        ("GITHUB_TOKEN".to_string(), SecretString::from("ghp-abc")),
+    ];
+
+    let dig_a = compute_secret_scope_digest(&env_a, &salt).unwrap();
+    let dig_b = compute_secret_scope_digest(&env_b, &salt).unwrap();
+    let dig_c = compute_secret_scope_digest(&env_c, &salt).unwrap();
+    assert_eq!(dig_a, dig_b);
+    assert_ne!(dig_a, dig_c);
+    assert!(!dig_a.contains("sk-same-123"));
+    assert!(!dig_a.contains("ghp-abc"));
+
+    // Central log redactor (RM2)
+    let home = "/Users/example";
+    let line = concat!(
+        "2026-12-07 WARN fail /Users/example/work/proj ",
+        "Authorization: Bearer sk-proj-999888777 ",
+        "https://api.example.com/v1?key=AIzaSySecret123&token=tok_xyz999 ",
+        "secret=my_top_secret password=\"p@ss w0rd\" ",
+        "Authorization: Basic dXNlcjpzZWNyZXQ= ",
+        "{\"apiKey\": \"sk-ant-123456\"} ",
+        "ask-me-later keyword=ok"
+    );
+    let redacted = redact_log_line(line, home);
+
+    assert!(!redacted.contains("/Users/example"));
+    assert!(redacted.contains("$HOME/work/proj"));
+    assert!(!redacted.contains("sk-proj-999888777"));
+    assert!(!redacted.contains("AIzaSySecret123"));
+    assert!(!redacted.contains("tok_xyz999"));
+    assert!(!redacted.contains("my_top_secret"));
+    assert!(!redacted.contains("p@ss w0rd"));
+    assert!(!redacted.contains("dXNlcjpzZWNyZXQ="));
+    assert!(!redacted.contains("sk-ant-123456"));
+    // Non-secret substrings preserved
+    assert!(redacted.contains("ask-me-later"));
+    assert!(redacted.contains("keyword=ok"));
+    // UTF-8 safety
+    let utf8 = redact_log_line(
+        "Lỗi kết nối tại /Users/example/dự_án với token=abc_123",
+        home,
+    );
+    assert!(utf8.contains("$HOME/dự_án"));
+    assert!(!utf8.contains("abc_123"));
+}
+
+#[test]
+fn test_antigravity_ide_and_agy_cli_host_attribution_and_denylist() {
+    use mcp_pulse_core::policy::denylist::is_protected_ai_host_fields;
+
+    let tmp = TempDir::new().unwrap();
+    let live_cwd = tmp.path().to_str().unwrap();
+
+    let agy_ide_helper = make_proc(
+        900,
+        1,
+        900,
+        "Antigravity IDE Helper",
+        "/Applications/Antigravity IDE.app/Contents/Frameworks/Antigravity IDE Helper.app/Contents/MacOS/Antigravity IDE Helper",
+        &["Antigravity IDE Helper"],
+        None,
+        vec![],
+        100_000_000,
+    );
+    let agy_cli = make_proc(
+        901,
+        900,
+        901,
+        "agy",
+        "/Users/example/.gemini/bin/agy",
+        &["agy"],
+        None,
+        vec![],
+        50_000_000,
+    );
+    let child_mcp = make_proc(
+        902,
+        901,
+        902,
+        "node",
+        "/Users/example/.codegraph/versions/v1.6.2/node",
+        &["node", "/Users/example/.codegraph/server.js", "mcp"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+
+    assert!(is_protected_ai_host_fields(
+        &agy_ide_helper.exe_path,
+        &agy_ide_helper.comm,
+        &agy_ide_helper.args
+    ));
+    assert!(is_protected_ai_host_fields(
+        &agy_cli.exe_path,
+        &agy_cli.comm,
+        &agy_cli.args
+    ));
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[agy_ide_helper, agy_cli, child_mcp],
+        &[],
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x42u8; 32],
+            include_system: false,
+        },
+    );
+    let mcp = snap
+        .mcps
+        .iter()
+        .find(|m| m.root_pid == 902)
+        .expect("child_mcp");
+    assert_eq!(mcp.real_host, "Antigravity");
+}

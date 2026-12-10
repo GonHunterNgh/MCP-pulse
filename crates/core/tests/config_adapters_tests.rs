@@ -1,0 +1,510 @@
+use std::fs;
+
+use mcp_pulse_core::config::{
+    adapter_for, detect_project_level_configs, discover_client_configs, ClientId, DisableStrategy,
+    LiveMcpHint,
+};
+use mcp_pulse_core::CoreError;
+use tempfile::TempDir;
+
+#[test]
+fn test_jsonc_opencode_toggle_canonicalization_4_positions_comments_and_urls() {
+    let adapter = adapter_for(ClientId::OpenCodeJsonc);
+
+    // 4-position + mixed enabled/disabled + comments + https:// URLs fixture.
+    let raw = r#"{
+  // Global OpenCode comment
+  "theme": "dark",
+  "mcp": {
+    /* Block comment describing servers */
+    "servers": {
+      // First: has enabled
+      "first_srv": {
+        "type": "remote",
+        "url": "https://mcp.example.com/sse?v=1", // inline url comment
+        "enabled": true
+      },
+      // Middle: has disabled only
+      "middle_srv": {
+        "type": "local",
+        "command": ["npx", "-y", "context7"],
+        "disabled": false
+      },
+      // Last: has BOTH enabled & disabled
+      "last_srv": {
+        "type": "remote",
+        "url": "https://api.example.org/mcp",
+        "enabled": true,
+        "disabled": true
+      }
+    }
+  }
+}
+"#;
+
+    // 1. First entry: has `enabled` -> flip false, then back to true
+    let out1 = adapter.patch_toggle_flag(raw, "first_srv", false).unwrap();
+    adapter.validate_syntax(&out1).unwrap();
+    assert!(out1.contains("// Global OpenCode comment"));
+    assert!(out1.contains("/* Block comment describing servers */"));
+    assert!(out1.contains("// inline url comment"));
+    assert!(out1.contains("https://mcp.example.com/sse?v=1"));
+    let s1 = adapter.list_servers(&out1).unwrap();
+    assert!(!s1.iter().find(|s| s.name == "first_srv").unwrap().enabled);
+
+    let out1_back = adapter.patch_toggle_flag(&out1, "first_srv", true).unwrap();
+    let s1_back = adapter.list_servers(&out1_back).unwrap();
+    assert!(
+        s1_back
+            .iter()
+            .find(|s| s.name == "first_srv")
+            .unwrap()
+            .enabled
+    );
+
+    // 2. Middle entry: has `disabled` only -> flip `disabled` to true when disabling
+    let out2 = adapter
+        .patch_toggle_flag(&out1, "middle_srv", false)
+        .unwrap();
+    adapter.validate_syntax(&out2).unwrap();
+    assert!(out2.contains("// Middle: has disabled only"));
+    let s2 = adapter.list_servers(&out2).unwrap();
+    assert!(!s2.iter().find(|s| s.name == "middle_srv").unwrap().enabled);
+    // Flip back to enabled=true -> `disabled` flips to false
+    let out2_back = adapter
+        .patch_toggle_flag(&out2, "middle_srv", true)
+        .unwrap();
+    assert!(
+        adapter
+            .list_servers(&out2_back)
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "middle_srv")
+            .unwrap()
+            .enabled
+    );
+
+    // 3. Last entry: has BOTH `enabled` and `disabled` -> remove `disabled` & set `enabled`
+    let out3 = adapter.patch_toggle_flag(&out2, "last_srv", false).unwrap();
+    adapter.validate_syntax(&out3).unwrap();
+    // Ensure `disabled` inside last_srv is gone while middle_srv still has its own disabled
+    let parsed_jsonc: serde_json::Value =
+        jsonc_parser::cst::CstRootNode::parse(out3.as_str(), &Default::default())
+            .unwrap()
+            .to_serde_value()
+            .unwrap();
+    let last_obj = parsed_jsonc["mcp"]["servers"]["last_srv"]
+        .as_object()
+        .unwrap();
+    assert!(last_obj.get("disabled").is_none());
+    assert_eq!(
+        last_obj.get("enabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    // 4. Sole entry with NEITHER enabled nor disabled -> insert `"enabled": false` at end of object
+    let sole_raw = r#"{
+  // Sole server fixture
+  "mcp": {
+    "servers": {
+      "sole_srv": {
+        "type": "remote",
+        "url": "https://sole.example.com/mcp"
+      }
+    }
+  }
+}
+"#;
+    let out4 = adapter
+        .patch_toggle_flag(sole_raw, "sole_srv", false)
+        .unwrap();
+    adapter.validate_syntax(&out4).unwrap();
+    assert!(out4.contains("// Sole server fixture"));
+    assert!(out4.contains("https://sole.example.com/mcp"));
+    let sole_parsed: serde_json::Value =
+        jsonc_parser::cst::CstRootNode::parse(out4.as_str(), &Default::default())
+            .unwrap()
+            .to_serde_value()
+            .unwrap();
+    let sole_obj = sole_parsed["mcp"]["servers"]["sole_srv"]
+        .as_object()
+        .unwrap();
+    let keys: Vec<&String> = sole_obj.keys().collect();
+    assert_eq!(keys.last().map(|s| s.as_str()), Some("enabled"));
+    assert_eq!(
+        sole_obj.get("enabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    // 5. OpenCodeJsonc Stash & Remove + Restore (preserving comments & trailing commas)
+    let jsonc_trailing = r#"{
+  // trailing comma JSONC
+  "mcp": {
+    "servers": {
+      "a": { "type": "local", "command": ["a"], "disabled": false, "enabled": true, },
+      "b": { "type": "local", "command": ["b"], },
+    },
+  },
+}
+"#;
+    let b_toggled = adapter
+        .patch_toggle_flag(jsonc_trailing, "b", false)
+        .unwrap();
+    adapter.validate_syntax(&b_toggled).unwrap();
+    assert!(
+        !adapter
+            .list_servers(&b_toggled)
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "b")
+            .unwrap()
+            .enabled
+    );
+
+    let a_toggled = adapter.patch_toggle_flag(&b_toggled, "a", false).unwrap();
+    adapter.validate_syntax(&a_toggled).unwrap();
+    assert!(
+        !adapter
+            .list_servers(&a_toggled)
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "a")
+            .unwrap()
+            .enabled
+    );
+
+    let (a_removed, a_stash) = adapter.patch_remove_for_stash(jsonc_trailing, "a").unwrap();
+    adapter.validate_syntax(&a_removed).unwrap();
+    assert!(a_removed.contains("// trailing comma JSONC"));
+    let a_restored = adapter
+        .patch_restore_from_stash(&a_removed, "a", &a_stash)
+        .unwrap();
+    adapter.validate_syntax(&a_restored).unwrap();
+    assert_eq!(adapter.list_servers(&a_restored).unwrap().len(), 2);
+}
+
+#[test]
+fn test_json_stash_and_restore_all_positions_and_preserve_inputs_and_secrets() {
+    // Test VS Code (servers + inputs preserved), plus Antigravity/ClaudeDesktop/ClaudeCode/OpenCodeJson
+    let vscode = adapter_for(ClientId::VsCode);
+    let vscode_raw = r#"{
+  "inputs": [
+    {
+      "id": "api-token",
+      "type": "promptString",
+      "password": true
+    }
+  ],
+  "servers": {
+    "first": {
+      "command": "node",
+      "args": ["first.js"],
+      "env": {
+        "API_TOKEN": "super-secret-first"
+      }
+    },
+    "middle": {
+      "command": "npx",
+      "args": ["-y", "context7"]
+    },
+    "last": {
+      "type": "http",
+      "url": "https://mcp.example.com/http"
+    }
+  }
+}"#;
+
+    // Remove first, verify strict JSON validity + inputs preserved + secret redacted in Debug
+    let (after_first, stash_first) = vscode.patch_remove_for_stash(vscode_raw, "first").unwrap();
+    vscode.validate_syntax(&after_first).unwrap();
+    assert!(!format!("{stash_first:?}").contains("super-secret-first"));
+    let v_after_first: serde_json::Value = serde_json::from_str(&after_first).unwrap();
+    assert_eq!(v_after_first["inputs"][0]["id"], "api-token");
+    assert!(v_after_first["servers"].get("first").is_none());
+
+    // Restore first and check exact semantic equivalence + env preserved
+    let restored_first = vscode
+        .patch_restore_from_stash(&after_first, "first", &stash_first)
+        .unwrap();
+    vscode.validate_syntax(&restored_first).unwrap();
+    let v_orig: serde_json::Value = serde_json::from_str(vscode_raw).unwrap();
+    let v_restored: serde_json::Value = serde_json::from_str(&restored_first).unwrap();
+    assert_eq!(v_orig, v_restored);
+
+    // Remove middle -> restore -> remove last -> remove sole
+    let (after_mid, stash_mid) = vscode.patch_remove_for_stash(vscode_raw, "middle").unwrap();
+    vscode.validate_syntax(&after_mid).unwrap();
+    let (after_last, stash_last) = vscode.patch_remove_for_stash(&after_mid, "last").unwrap();
+    vscode.validate_syntax(&after_last).unwrap();
+    let (after_sole, stash_sole) = vscode.patch_remove_for_stash(&after_last, "first").unwrap();
+    vscode.validate_syntax(&after_sole).unwrap();
+    assert_eq!(vscode.list_servers(&after_sole).unwrap().len(), 0);
+
+    // Restore from empty object -> restore all 3
+    let r1 = vscode
+        .patch_restore_from_stash(&after_sole, "first", &stash_sole)
+        .unwrap();
+    let r2 = vscode
+        .patch_restore_from_stash(&r1, "middle", &stash_mid)
+        .unwrap();
+    let r3 = vscode
+        .patch_restore_from_stash(&r2, "last", &stash_last)
+        .unwrap();
+    vscode.validate_syntax(&r3).unwrap();
+    let v_r3: serde_json::Value = serde_json::from_str(&r3).unwrap();
+    assert_eq!(v_r3, v_orig);
+
+    // Quick smoke check for Antigravity, ClaudeDesktop, ClaudeCode, OpenCodeJson
+    for (client, raw) in [
+        (
+            ClientId::Antigravity,
+            r#"{"mcpServers":{"claude-mem":{"command":"bun","args":["mem.js"],"env":{"KEY":"s1"}}}}"#,
+        ),
+        (
+            ClientId::ClaudeDesktop,
+            r#"{"mcpServers":{"codegraph":{"command":"codegraph","env":{"TOKEN":"s2"}}}}"#,
+        ),
+        (
+            ClientId::ClaudeCode,
+            r#"{"numStartups":5,"mcpServers":{"aki":{"command":"aki"}}}"#,
+        ),
+        (
+            ClientId::OpenCodeJson,
+            r#"{"mcp":{"context7":{"type":"remote","url":"https://context7.com/mcp","enabled":true}}}"#,
+        ),
+    ] {
+        let a = adapter_for(client);
+        let servers = a.list_servers(raw).unwrap();
+        assert_eq!(servers.len(), 1);
+        let name = servers[0].name.clone();
+        let (removed, block) = a.patch_remove_for_stash(raw, &name).unwrap();
+        a.validate_syntax(&removed).unwrap();
+        assert!(a.list_servers(&removed).unwrap().is_empty());
+        let restored = a.patch_restore_from_stash(&removed, &name, &block).unwrap();
+        a.validate_syntax(&restored).unwrap();
+        let orig_v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let rest_v: serde_json::Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(orig_v, rest_v);
+    }
+}
+
+#[test]
+fn test_toml_codex_atomic_stash_and_restore_with_env_subtable() {
+    let codex = adapter_for(ClientId::Codex);
+    let raw = r#"# Codex user configuration
+model = "gpt-5"
+
+[mcp_servers.alpha]
+command = "alpha-mcp"
+args = ["--stdio"]
+
+# Node REPL with secret env subtable
+[mcp_servers.node_repl]
+command = "npx"
+args = ["-y", "node-repl-mcp"]
+
+[mcp_servers.node_repl.env]
+NODE_ENV = "development"
+SECRET_API_KEY = "sk-codex-999"
+
+# Keep trailing server and comment
+[mcp_servers.zeta]
+command = "zeta-mcp"
+"#;
+
+    let servers = codex.list_servers(raw).unwrap();
+    assert_eq!(servers.len(), 3);
+    assert!(
+        servers
+            .iter()
+            .find(|s| s.name == "node_repl")
+            .unwrap()
+            .has_env
+    );
+
+    let (removed, stash) = codex.patch_remove_for_stash(raw, "node_repl").unwrap();
+    codex.validate_syntax(&removed).unwrap();
+    assert!(!removed.contains("mcp_servers.node_repl"));
+    assert!(!removed.contains("SECRET_API_KEY"));
+    assert!(removed.contains("# Codex user configuration"));
+    assert!(removed.contains("# Keep trailing server and comment"));
+    assert!(removed.contains("[mcp_servers.alpha]"));
+    assert!(removed.contains("[mcp_servers.zeta]"));
+    assert!(!format!("{stash:?}").contains("sk-codex-999"));
+
+    let restored = codex
+        .patch_restore_from_stash(&removed, "node_repl", &stash)
+        .unwrap();
+    codex.validate_syntax(&restored).unwrap();
+    assert!(restored.contains("sk-codex-999"));
+    assert!(restored.contains("NODE_ENV"));
+    let servers_after = codex.list_servers(&restored).unwrap();
+    assert_eq!(servers_after.len(), 3);
+    assert!(
+        servers_after
+            .iter()
+            .find(|s| s.name == "node_repl")
+            .unwrap()
+            .has_env
+    );
+
+    // Sole server removal and restoration in Codex TOML
+    let sole_toml = r#"model = "gpt-5"
+
+[mcp_servers.node_repl]
+command = "npx"
+
+[mcp_servers.node_repl.env]
+SECRET_KEY = "sole-secret"
+"#;
+    let (sole_removed, sole_block) = codex
+        .patch_remove_for_stash(sole_toml, "node_repl")
+        .unwrap();
+    codex.validate_syntax(&sole_removed).unwrap();
+    assert!(codex.list_servers(&sole_removed).unwrap().is_empty());
+    let sole_restored = codex
+        .patch_restore_from_stash(&sole_removed, "node_repl", &sole_block)
+        .unwrap();
+    codex.validate_syntax(&sole_restored).unwrap();
+    assert!(sole_restored.contains("sole-secret"));
+    assert_eq!(codex.list_servers(&sole_restored).unwrap().len(), 1);
+}
+
+#[test]
+fn test_yaml_hermes_in_place_flip_and_anchor_refusal_guard() {
+    let hermes = adapter_for(ClientId::Hermes);
+    let raw = r#"# Hermes config header
+x_common_env: &shared_env
+  LOG_LEVEL: info
+
+mcp_servers:
+  codegraph:
+    command: codegraph-mcp
+    enabled: true # active status comment
+    env:
+      <<: *shared_env
+  no_flag_srv:
+    command: python3
+    args:
+      - server.py
+  anchored_srv: &srv_anchor
+    command: npx
+    enabled: true
+"#;
+
+    // 1. In-place 1-line flip true -> false -> true preserves comments, anchors, aliases, indent
+    let disabled = hermes.patch_toggle_flag(raw, "codegraph", false).unwrap();
+    hermes.validate_syntax(&disabled).unwrap();
+    assert!(disabled.contains("# Hermes config header"));
+    assert!(disabled.contains("x_common_env: &shared_env"));
+    assert!(disabled.contains("<<: *shared_env"));
+    assert!(disabled.contains("enabled: false # active status comment"));
+
+    let reenabled = hermes
+        .patch_toggle_flag(&disabled, "codegraph", true)
+        .unwrap();
+    hermes.validate_syntax(&reenabled).unwrap();
+    assert!(reenabled.contains("enabled: true # active status comment"));
+
+    // 2. Server missing `enabled:` inserts `enabled: false` with proper indent
+    let added_flag = hermes.patch_toggle_flag(raw, "no_flag_srv", false).unwrap();
+    hermes.validate_syntax(&added_flag).unwrap();
+    let parsed = hermes.list_servers(&added_flag).unwrap();
+    assert!(
+        !parsed
+            .iter()
+            .find(|s| s.name == "no_flag_srv")
+            .unwrap()
+            .enabled
+    );
+
+    // 3. Anchor/alias refusal guard if block removal is invoked on an anchored/aliased node
+    let err_alias = hermes.patch_remove_for_stash(raw, "codegraph").unwrap_err();
+    assert!(matches!(err_alias, CoreError::UnsupportedOperation { .. }));
+
+    let err_anchor = hermes
+        .patch_remove_for_stash(raw, "anchored_srv")
+        .unwrap_err();
+    assert!(matches!(err_anchor, CoreError::UnsupportedOperation { .. }));
+
+    // 4. Non-anchored YAML server block removal & restoration
+    let (removed_nf, stash_nf) = hermes.patch_remove_for_stash(raw, "no_flag_srv").unwrap();
+    hermes.validate_syntax(&removed_nf).unwrap();
+    assert!(!removed_nf.contains("no_flag_srv"));
+    let restored_nf = hermes
+        .patch_restore_from_stash(&removed_nf, "no_flag_srv", &stash_nf)
+        .unwrap();
+    hermes.validate_syntax(&restored_nf).unwrap();
+    assert!(hermes
+        .list_servers(&restored_nf)
+        .unwrap()
+        .iter()
+        .any(|s| s.name == "no_flag_srv"));
+}
+
+#[test]
+fn test_discover_client_configs_and_detect_project_level_configs() {
+    let home = TempDir::new().unwrap();
+    let locs = discover_client_configs(home.path());
+    assert_eq!(locs.len(), 10);
+    assert!(locs.iter().all(|l| l.path.starts_with(home.path())));
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::Cursor)
+            .unwrap()
+            .strategy,
+        DisableStrategy::StashAndRemove
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::Windsurf)
+            .unwrap()
+            .strategy,
+        DisableStrategy::StashAndRemove
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::OpenCodeJsonc)
+            .unwrap()
+            .strategy,
+        DisableStrategy::ToggleFlag
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::Codex)
+            .unwrap()
+            .strategy,
+        DisableStrategy::StashAndRemove
+    );
+
+    let proj = TempDir::new().unwrap();
+    let nested = proj.path().join("packages/app");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(proj.path().join(".vscode")).unwrap();
+    fs::create_dir_all(proj.path().join(".opencode")).unwrap();
+    fs::write(
+        proj.path().join(".mcp.json"),
+        r#"{"mcpServers":{"proj-mcp":{"command":"node","env":{"SECRET":"dont-leak"}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".vscode/mcp.json"),
+        r#"{"servers":{"vs-proj":{"command":"npx"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".opencode/opencode.json"),
+        r#"{"mcp":{"oc-proj":{"type":"local"}}}"#,
+    )
+    .unwrap();
+
+    let hints = detect_project_level_configs(&[LiveMcpHint {
+        server_name: "proj-mcp".into(),
+        cwd: Some(nested.display().to_string()),
+    }]);
+    assert_eq!(hints.len(), 3);
+    assert!(hints.iter().all(|h| h.read_only));
+    assert!(hints.iter().all(|h| h.badge_vi == "Cấu hình theo dự án"));
+    let serialized = serde_json::to_string(&hints).unwrap();
+    assert!(!serialized.contains("dont-leak"));
+}

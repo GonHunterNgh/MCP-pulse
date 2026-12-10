@@ -1,0 +1,982 @@
+import Darwin
+import Dispatch
+import Foundation
+
+// MARK: - Binary Framing (crates/ipc/src/framing.rs)
+
+public enum FrameError: Error, Sendable, Equatable {
+    case unsupportedVersion(UInt8)
+    case frameTooLarge(Int)
+    case unexpectedEOF
+    case posixIO(Int32, String)
+}
+
+public enum IPCFrameCodec {
+    public static let protocolVersion: UInt8 = 0x01
+    public static let maxFrameSize: Int = 1_048_576
+    public static let headerSize: Int = 5
+
+    /// Encodes a single `[version: u8 = 0x01][length: u32 BE][payload]` frame.
+    public static func encodeFrame(_ payload: Data) throws -> Data {
+        guard payload.count <= maxFrameSize else {
+            throw FrameError.frameTooLarge(payload.count)
+        }
+        var frame = Data(capacity: headerSize + payload.count)
+        frame.append(protocolVersion)
+        let lengthBE = UInt32(payload.count).bigEndian
+        withUnsafeBytes(of: lengthBE) { frame.append(contentsOf: $0) }
+        frame.append(payload)
+        return frame
+    }
+
+    /// Reads a single `[version: u8][length: u32 BE][payload]` frame.
+    /// Validates the 5-byte header BEFORE reading or allocating the payload buffer.
+    public static func readFrame(
+        readExact: @Sendable (Int) async throws -> Data
+    ) async throws -> Data {
+        let header = try await readExact(headerSize)
+        guard header.count == headerSize else {
+            throw FrameError.unexpectedEOF
+        }
+
+        let ver = header[header.startIndex]
+        guard ver == protocolVersion else {
+            throw FrameError.unsupportedVersion(ver)
+        }
+
+        let length = header.dropFirst().reduce(0 as UInt32) { ($0 << 8) | UInt32($1) }
+        let payloadLen = Int(length)
+        guard payloadLen <= maxFrameSize else {
+            throw FrameError.frameTooLarge(payloadLen)
+        }
+
+        if payloadLen == 0 {
+            return Data()
+        }
+
+        let payload = try await readExact(payloadLen)
+        guard payload.count == payloadLen else {
+            throw FrameError.unexpectedEOF
+        }
+        return payload
+    }
+}
+
+// MARK: - Socket Path Resolution (crates/core/src/paths.rs)
+
+public enum SocketPathResolver {
+    public static let maxSunPathBytes = 103
+
+    public static func resolveSocketPath(
+        homeDirectory: String? = nil,
+        uid: uid_t = Darwin.getuid()
+    ) -> String {
+        let home = homeDirectory
+            ?? ProcessInfo.processInfo.environment["HOME"]
+            ?? NSHomeDirectory()
+        let primary = (home as NSString).appendingPathComponent(".local/share/mcp-pulse/pulse.sock")
+        if primary.utf8.count <= maxSunPathBytes {
+            return primary
+        }
+        return "/tmp/mcp-pulse-\(uid)/pulse.sock"
+    }
+}
+
+// MARK: - Non-blocking POSIX AF_UNIX Stream
+
+public enum SocketClientError: Error, Sendable, Equatable {
+    case socketPathTooLong(String)
+    case connectionFailed(Int32, String)
+    case notConnected
+    case missingIdempotencyKey
+    case invalidResponse
+}
+
+/// Non-blocking POSIX `AF_UNIX` stream confined to a private serial `DispatchQueue`.
+/// Prevents `SIGPIPE` via `SO_NOSIGPIPE` and never blocks Swift's cooperative thread pool.
+public final class POSIXUnixStream: @unchecked Sendable {
+    private let ioQueue = DispatchQueue(label: "dev.mcppulse.ipc.posix-stream")
+    private var fd: Int32
+    private var isClosed = false
+    private var readBuffer = Data()
+
+    private struct PendingRead {
+        let targetCount: Int
+        let continuation: CheckedContinuation<Data, Error>
+        let source: DispatchSourceRead
+    }
+
+    private struct PendingWrite {
+        let data: Data
+        var offset: Int
+        let continuation: CheckedContinuation<Void, Error>
+        let source: DispatchSourceWrite
+    }
+
+    private var pendingRead: PendingRead?
+    private var pendingWrite: PendingWrite?
+
+    public init(adoptingConnectedFileDescriptor fd: Int32) throws {
+        guard fd >= 0 else {
+            throw SocketClientError.connectionFailed(EBADF, "Invalid file descriptor")
+        }
+        try Self.configureSocketOptions(fd: fd)
+        self.fd = fd
+    }
+
+    private init(connectedFd: Int32) {
+        self.fd = connectedFd
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+
+    public static func connect(path: String, timeoutSeconds: TimeInterval = 2.0) async throws -> POSIXUnixStream {
+        let sockFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard sockFd >= 0 else {
+            let err = errno
+            throw SocketClientError.connectionFailed(err, String(cString: strerror(err)))
+        }
+
+        do {
+            try configureSocketOptions(fd: sockFd)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+            let pathBytes = Array(path.utf8)
+            guard pathBytes.count < maxLen else {
+                throw SocketClientError.socketPathTooLong(path)
+            }
+            withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+                rawPtr.initializeMemory(as: UInt8.self, repeating: 0)
+                for (index, byte) in pathBytes.enumerated() {
+                    rawPtr[index] = byte
+                }
+            }
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(sockFd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+
+            if rc == 0 {
+                return POSIXUnixStream(connectedFd: sockFd)
+            }
+
+            let err = errno
+            if err != EINPROGRESS && err != EAGAIN {
+                throw SocketClientError.connectionFailed(err, String(cString: strerror(err)))
+            }
+
+            try await waitForConnectCompletion(fd: sockFd, timeoutSeconds: timeoutSeconds)
+            return POSIXUnixStream(connectedFd: sockFd)
+        } catch {
+            Darwin.close(sockFd)
+            throw error
+        }
+    }
+
+    private static func configureSocketOptions(fd: Int32) throws {
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        let currentFlags = Darwin.fcntl(fd, F_GETFL, 0)
+        if currentFlags == -1 {
+            let err = errno
+            throw FrameError.posixIO(err, String(cString: strerror(err)))
+        }
+        if Darwin.fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK) == -1 {
+            let err = errno
+            throw FrameError.posixIO(err, String(cString: strerror(err)))
+        }
+    }
+
+    private static func waitForConnectCompletion(fd: Int32, timeoutSeconds: TimeInterval) async throws {
+        let queue = DispatchQueue(label: "dev.mcppulse.ipc.connect-wait")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            final class ConnectBox: @unchecked Sendable {
+                var finished = false
+                var source: DispatchSourceWrite?
+                var timeoutWork: DispatchWorkItem?
+            }
+            let box = ConnectBox()
+
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            let timeout = DispatchWorkItem {
+                guard !box.finished else { return }
+                box.finished = true
+                box.source?.cancel()
+                cont.resume(throwing: SocketClientError.connectionFailed(ETIMEDOUT, "Connect timed out"))
+            }
+            box.source = source
+            box.timeoutWork = timeout
+
+            source.setEventHandler {
+                guard !box.finished else { return }
+                box.finished = true
+                box.timeoutWork?.cancel()
+                source.cancel()
+                var soErr: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == -1 {
+                    let err = errno
+                    cont.resume(throwing: SocketClientError.connectionFailed(err, String(cString: strerror(err))))
+                } else if soErr != 0 {
+                    cont.resume(throwing: SocketClientError.connectionFailed(soErr, String(cString: strerror(soErr))))
+                } else {
+                    cont.resume(returning: ())
+                }
+            }
+
+            queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
+            source.resume()
+        }
+    }
+
+    public func readExact(_ count: Int) async throws -> Data {
+        if count == 0 {
+            return Data()
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                ioQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(throwing: FrameError.unexpectedEOF)
+                        return
+                    }
+                    self.startReadOnQueue(count: count, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            ioQueue.async { [weak self] in
+                self?.cancelPendingReadOnQueue(error: CancellationError())
+            }
+        }
+    }
+
+    public func writeAll(_ data: Data) async throws {
+        if data.isEmpty {
+            return
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                ioQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(throwing: SocketClientError.notConnected)
+                        return
+                    }
+                    self.startWriteOnQueue(data: data, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            ioQueue.async { [weak self] in
+                self?.cancelPendingWriteOnQueue(error: CancellationError())
+            }
+        }
+    }
+
+    public func close() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            ioQueue.async { [weak self] in
+                self?.closeOnQueue()
+                cont.resume()
+            }
+        }
+    }
+
+    // MARK: - Queue-confined implementation
+
+    private func startReadOnQueue(count: Int, continuation: CheckedContinuation<Data, Error>) {
+        if isClosed || fd < 0 {
+            continuation.resume(throwing: FrameError.unexpectedEOF)
+            return
+        }
+        if pendingRead != nil {
+            continuation.resume(throwing: FrameError.posixIO(EBUSY, "Concurrent read on stream"))
+            return
+        }
+
+        if let ready = drainUntilCountOrBlockedOnQueue(count: count) {
+            switch ready {
+            case .success(let data):
+                continuation.resume(returning: data)
+            case .failure(let error):
+                continuation.resume(throwing: error)
+            }
+            return
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        pendingRead = PendingRead(targetCount: count, continuation: continuation, source: source)
+        source.setEventHandler { [weak self] in
+            self?.handleReadReadyOnQueue()
+        }
+        source.resume()
+    }
+
+    private func handleReadReadyOnQueue() {
+        guard let current = pendingRead else { return }
+        if isClosed || fd < 0 {
+            cancelPendingReadOnQueue(error: FrameError.unexpectedEOF)
+            return
+        }
+        if let result = drainUntilCountOrBlockedOnQueue(count: current.targetCount) {
+            pendingRead = nil
+            current.source.cancel()
+            switch result {
+            case .success(let data):
+                current.continuation.resume(returning: data)
+            case .failure(let error):
+                current.continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func drainUntilCountOrBlockedOnQueue(count: Int) -> Result<Data, Error>? {
+        if readBuffer.count >= count {
+            return .success(popReadBufferOnQueue(count))
+        }
+
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while readBuffer.count < count {
+            let bytesRead = chunk.withUnsafeMutableBytes { buf in
+                Darwin.recv(fd, buf.baseAddress, buf.count, 0)
+            }
+            if bytesRead > 0 {
+                readBuffer.append(contentsOf: chunk[0..<bytesRead])
+                if readBuffer.count >= count {
+                    return .success(popReadBufferOnQueue(count))
+                }
+            } else if bytesRead == 0 {
+                return .failure(FrameError.unexpectedEOF)
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return nil
+                }
+                return .failure(FrameError.posixIO(err, String(cString: strerror(err))))
+            }
+        }
+        return .success(popReadBufferOnQueue(count))
+    }
+
+    private func popReadBufferOnQueue(_ count: Int) -> Data {
+        let result = Data(readBuffer.prefix(count))
+        if readBuffer.count == count {
+            readBuffer = Data()
+        } else {
+            readBuffer = Data(readBuffer.dropFirst(count))
+        }
+        return result
+    }
+
+    private func startWriteOnQueue(data: Data, continuation: CheckedContinuation<Void, Error>) {
+        if isClosed || fd < 0 {
+            continuation.resume(throwing: SocketClientError.notConnected)
+            return
+        }
+        if pendingWrite != nil {
+            continuation.resume(throwing: FrameError.posixIO(EBUSY, "Concurrent write on stream"))
+            return
+        }
+
+        var offset = 0
+        switch writeRemainingOnQueue(data: data, offset: &offset) {
+        case .done:
+            continuation.resume(returning: ())
+        case .blocked:
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
+            pendingWrite = PendingWrite(
+                data: data,
+                offset: offset,
+                continuation: continuation,
+                source: source
+            )
+            source.setEventHandler { [weak self] in
+                self?.handleWriteReadyOnQueue()
+            }
+            source.resume()
+        case .failed(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func handleWriteReadyOnQueue() {
+        guard var current = pendingWrite else { return }
+        if isClosed || fd < 0 {
+            cancelPendingWriteOnQueue(error: SocketClientError.notConnected)
+            return
+        }
+        switch writeRemainingOnQueue(data: current.data, offset: &current.offset) {
+        case .done:
+            pendingWrite = nil
+            current.source.cancel()
+            current.continuation.resume(returning: ())
+        case .blocked:
+            pendingWrite = current
+        case .failed(let error):
+            pendingWrite = nil
+            current.source.cancel()
+            current.continuation.resume(throwing: error)
+        }
+    }
+
+    private enum WriteStep {
+        case done
+        case blocked
+        case failed(Error)
+    }
+
+    private func writeRemainingOnQueue(data: Data, offset: inout Int) -> WriteStep {
+        while offset < data.count {
+            let sent = data.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+            }
+            if sent > 0 {
+                offset += sent
+            } else if sent == 0 {
+                return .failed(FrameError.unexpectedEOF)
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return .blocked
+                }
+                return .failed(FrameError.posixIO(err, String(cString: strerror(err))))
+            }
+        }
+        return .done
+    }
+
+    private func cancelPendingReadOnQueue(error: Error) {
+        guard let current = pendingRead else { return }
+        pendingRead = nil
+        current.source.cancel()
+        current.continuation.resume(throwing: error)
+    }
+
+    private func cancelPendingWriteOnQueue(error: Error) {
+        guard let current = pendingWrite else { return }
+        pendingWrite = nil
+        current.source.cancel()
+        current.continuation.resume(throwing: error)
+    }
+
+    private func closeOnQueue() {
+        guard !isClosed else { return }
+        isClosed = true
+        cancelPendingReadOnQueue(error: FrameError.unexpectedEOF)
+        cancelPendingWriteOnQueue(error: SocketClientError.notConnected)
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+}
+
+// MARK: - Connection State & SocketClient Actor
+
+public enum SocketConnectionState: Sendable, Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting(attempt: Int, message: String)
+}
+
+public actor SocketClient {
+    public let socketPath: String
+    private let backoffNanoseconds: [UInt64] = [
+        100_000_000,
+        200_000_000,
+        400_000_000,
+        1_000_000_000,
+        2_000_000_000,
+    ]
+
+    private var rpcStream: POSIXUnixStream?
+    private var eventStream: POSIXUnixStream?
+    private var reconnectTask: Task<Void, Never>?
+    private var eventTask: Task<Void, Never>?
+    private var isStarted = false
+
+    private var rpcBusy = false
+    private var rpcWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var onStateChange: (@Sendable (SocketConnectionState) -> Void)?
+    private var onSnapshotResync: (@Sendable (FullSnapshotDto) -> Void)?
+    private var onEvent: (@Sendable (DaemonEvent) -> Void)?
+
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    public init(socketPath: String = SocketPathResolver.resolveSocketPath()) {
+        self.socketPath = socketPath
+    }
+
+    public func setHandlers(
+        onStateChange: (@Sendable (SocketConnectionState) -> Void)?,
+        onSnapshotResync: (@Sendable (FullSnapshotDto) -> Void)?,
+        onEvent: (@Sendable (DaemonEvent) -> Void)?
+    ) {
+        self.onStateChange = onStateChange
+        self.onSnapshotResync = onSnapshotResync
+        self.onEvent = onEvent
+    }
+
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        scheduleReconnect(initialError: nil)
+    }
+
+    public func stop() async {
+        isStarted = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        eventTask?.cancel()
+        eventTask = nil
+        if let stream = rpcStream {
+            rpcStream = nil
+            await stream.close()
+        }
+        if let stream = eventStream {
+            eventStream = nil
+            await stream.close()
+        }
+        onStateChange?(.disconnected)
+    }
+
+    public func reconnectNow() {
+        guard isStarted, rpcStream == nil else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        scheduleReconnect(initialError: nil)
+    }
+
+    // MARK: - Typed RPC Methods
+
+    public func getSnapshot() async throws -> FullSnapshotDto {
+        try await send(.getSnapshot, idempotencyKey: nil, as: FullSnapshotDto.self)
+    }
+
+    public func status(compact: Bool = true) async throws -> CompactStatus {
+        try await send(.status(compact: compact), idempotencyKey: nil, as: CompactStatus.self)
+    }
+
+    public func sendForegroundHeartbeat(bundleId: String, pid: UInt32, tsUnixMs: UInt64) async throws {
+        _ = try await sendRaw(
+            .foregroundHeartbeat(bundleId: bundleId, pid: pid, tsUnixMs: tsUnixMs),
+            idempotencyKey: nil
+        )
+    }
+
+    public func requestUiConfirmNonce(
+        pid: UInt32,
+        startAbstime: UInt64,
+        action: String
+    ) async throws -> UiConfirmNonceDto {
+        try await send(
+            .requestUiConfirmNonce(pid: pid, startAbstime: startAbstime, action: action),
+            idempotencyKey: nil,
+            as: UiConfirmNonceDto.self
+        )
+    }
+
+    public func killProcess(
+        pid: UInt32,
+        startAbstime: UInt64,
+        force: Bool,
+        dryRun: Bool,
+        confirmNonce: String?,
+        idempotencyKey: String?
+    ) async throws -> KillJobAccepted {
+        try await send(
+            .killProcess(
+                pid: pid,
+                startAbstime: startAbstime,
+                force: force,
+                dryRun: dryRun,
+                confirmNonce: confirmNonce
+            ),
+            idempotencyKey: idempotencyKey,
+            as: KillJobAccepted.self
+        )
+    }
+
+    public func jobStatus(jobId: UUID) async throws -> KillJobResult {
+        try await send(.jobStatus(jobId: jobId), idempotencyKey: nil, as: KillJobResult.self)
+    }
+
+    public func clean(
+        orphans: Bool,
+        idle: Bool,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .clean(orphans: orphans, idle: idle, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func setMcp(
+        client: String,
+        server: String,
+        enabled: Bool,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .setMcp(client: client, server: server, enabled: enabled, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func listProfiles() async throws -> [ProfileDto] {
+        try await send(.listProfiles, idempotencyKey: nil, as: [ProfileDto].self)
+    }
+
+    public func applyProfile(
+        name: String,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .applyProfile(name: name, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func getAudit(limit: Int = 100) async throws -> [AuditRecordDto] {
+        try await send(.getAudit(limit: limit), idempotencyKey: nil, as: [AuditRecordDto].self)
+    }
+
+    public func updateAutoReap(
+        autoCleanOrphans: Bool,
+        autoIdleEnabled: Bool,
+        idleMinutes: UInt32,
+        protectedApps: [String],
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .updateAutoReap(
+                autoCleanOrphans: autoCleanOrphans,
+                autoIdleEnabled: autoIdleEnabled,
+                idleMinutes: idleMinutes,
+                protectedApps: protectedApps
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func wrapMcp(
+        client: String,
+        server: String,
+        shareMode: String?,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .wrapMcp(client: client, server: server, shareMode: shareMode, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func unwrapMcp(
+        client: String,
+        server: String,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .unwrapMcp(client: client, server: server, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func unwrapAll(
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .unwrapAll(dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func proxyList() async throws -> JSONValue {
+        try await send(.proxyList, idempotencyKey: nil, as: JSONValue.self)
+    }
+
+    public func proxyWake(serverId: String, idempotencyKey: String) async throws -> JSONValue {
+        try await send(
+            .proxyWake(serverId: serverId),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func proxySleep(serverId: String, idempotencyKey: String) async throws -> JSONValue {
+        try await send(
+            .proxySleep(serverId: serverId),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func proxyRefresh(serverId: String, idempotencyKey: String) async throws -> JSONValue {
+        try await send(
+            .proxyRefresh(serverId: serverId),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func updateOpenCodeAutoSleep(
+        enabled: Bool,
+        dryRun: Bool,
+        idleMinutes: UInt32,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .updateOpenCodeAutoSleep(enabled: enabled, dryRun: dryRun, idleMinutes: idleMinutes),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func updateLazyProxyConfig(
+        idleMinutes: UInt32,
+        killSwitch: Bool,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .updateLazyProxyConfig(idleMinutes: idleMinutes, killSwitch: killSwitch),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func dismissRestartBanner(
+        client: String,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .dismissRestartBanner(client: client),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    // MARK: - Core Framed RPC Execution
+
+    public func send<T: Decodable & Sendable>(
+        _ command: Command,
+        idempotencyKey: String?,
+        as responseType: T.Type
+    ) async throws -> T {
+        let data = try await executeFramedRequest(command: command, idempotencyKey: idempotencyKey)
+        let envelope = try decoder.decode(TypedResponseEnvelope<T>.self, from: data)
+        switch envelope.payload {
+        case .ok(let value):
+            return value
+        case .error(let apiError):
+            throw apiError
+        }
+    }
+
+    public func sendRaw(_ command: Command, idempotencyKey: String?) async throws -> JSONValue {
+        try await send(command, idempotencyKey: idempotencyKey, as: JSONValue.self)
+    }
+
+    private func executeFramedRequest(
+        command: Command,
+        idempotencyKey: String?
+    ) async throws -> Data {
+        if command.isMutation, (idempotencyKey ?? "").isEmpty {
+            throw SocketClientError.missingIdempotencyKey
+        }
+
+        await acquireRpcLock()
+        defer { releaseRpcLock() }
+
+        guard let stream = rpcStream else {
+            scheduleReconnect(initialError: "mcp-pulsed disconnected")
+            throw SocketClientError.notConnected
+        }
+
+        let envelope = RequestEnvelope(
+            requestId: UUID(),
+            idempotencyKey: idempotencyKey,
+            command: command
+        )
+        let payload = try encoder.encode(envelope)
+        let frame = try IPCFrameCodec.encodeFrame(payload)
+
+        do {
+            try await stream.writeAll(frame)
+            return try await IPCFrameCodec.readFrame { count in
+                try await stream.readExact(count)
+            }
+        } catch {
+            if let broken = rpcStream {
+                rpcStream = nil
+                await broken.close()
+            }
+            scheduleReconnect(initialError: describeTransportError(error))
+            throw error
+        }
+    }
+
+    private func acquireRpcLock() async {
+        if !rpcBusy {
+            rpcBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            rpcWaiters.append(continuation)
+        }
+    }
+
+    private func releaseRpcLock() {
+        if !rpcWaiters.isEmpty {
+            let next = rpcWaiters.removeFirst()
+            next.resume()
+        } else {
+            rpcBusy = false
+        }
+    }
+
+    // MARK: - Exponential Backoff Reconnect & Event Stream
+
+    private func scheduleReconnect(initialError: String?) {
+        guard isStarted, reconnectTask == nil else { return }
+        onStateChange?(.connecting)
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectLoop(initialError: initialError)
+        }
+    }
+
+    private func runReconnectLoop(initialError: String?) async {
+        var attempt = 0
+        var lastError = initialError ?? "Connecting to mcp-pulsed..."
+
+        while isStarted && !Task.isCancelled {
+            attempt += 1
+            onStateChange?(.reconnecting(attempt: attempt, message: lastError))
+
+            do {
+                let newRpc = try await POSIXUnixStream.connect(path: socketPath)
+                if let oldRpc = rpcStream {
+                    await oldRpc.close()
+                }
+                rpcStream = newRpc
+
+                // Immediately fetch FullSnapshotDto on reconnect to resync `seq` without gaps.
+                let snapshot = try await getSnapshot()
+                onSnapshotResync?(snapshot)
+                onStateChange?(.connected)
+
+                startEventSubscription()
+                reconnectTask = nil
+                return
+            } catch {
+                lastError = describeTransportError(error)
+                if let failed = rpcStream {
+                    rpcStream = nil
+                    await failed.close()
+                }
+            }
+
+            let delayIndex = min(attempt - 1, backoffNanoseconds.count - 1)
+            let delay = backoffNanoseconds[delayIndex]
+            try? await Task.sleep(nanoseconds: delay)
+        }
+        reconnectTask = nil
+    }
+
+    private func startEventSubscription() {
+        eventTask?.cancel()
+        eventTask = Task { [weak self] in
+            await self?.runEventStreamLoop()
+        }
+    }
+
+    private func runEventStreamLoop() async {
+        do {
+            let stream = try await POSIXUnixStream.connect(path: socketPath)
+            if let old = eventStream {
+                await old.close()
+            }
+            eventStream = stream
+
+            let subscribeEnv = RequestEnvelope(requestId: UUID(), command: .subscribeEvents)
+            let frame = try IPCFrameCodec.encodeFrame(encoder.encode(subscribeEnv))
+            try await stream.writeAll(frame)
+
+            while isStarted && !Task.isCancelled {
+                let bytes = try await IPCFrameCodec.readFrame { count in
+                    try await stream.readExact(count)
+                }
+                if let event = try? decoder.decode(DaemonEvent.self, from: bytes) {
+                    onEvent?(event)
+                } else if let resp = try? decoder.decode(ResponseEnvelope.self, from: bytes),
+                          case .error(let apiError) = resp.payload {
+                    throw apiError
+                }
+            }
+        } catch {
+            if let old = eventStream {
+                eventStream = nil
+                await old.close()
+            }
+            if isStarted && !Task.isCancelled {
+                scheduleReconnect(initialError: describeTransportError(error))
+            }
+        }
+    }
+
+    private func describeTransportError(_ error: Error) -> String {
+        if let sockErr = error as? SocketClientError {
+            switch sockErr {
+            case .connectionFailed(_, let msg):
+                return "mcp-pulsed offline (\(msg))"
+            case .notConnected:
+                return "Not connected to mcp-pulsed"
+            case .socketPathTooLong(let path):
+                return "Socket path too long: \(path)"
+            case .missingIdempotencyKey:
+                return "Missing idempotency_key"
+            case .invalidResponse:
+                return "Invalid IPC response"
+            }
+        }
+        if let frameErr = error as? FrameError {
+            return "IPC frame error: \(frameErr)"
+        }
+        return error.localizedDescription
+    }
+}

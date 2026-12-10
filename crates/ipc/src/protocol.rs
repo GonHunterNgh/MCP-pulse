@@ -1,0 +1,610 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::broker_protocol::{ProxyInstanceStateDto, SharedPoolEntryDto};
+use crate::errors::ApiError;
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lazy_idle_minutes() -> u32 {
+    10
+}
+
+fn default_opencode_idle_minutes() -> u32 {
+    15
+}
+
+/// Top-level IPC request envelope. All DTOs in this module are strictly secret-free
+/// and never carry raw `env` values, tokens, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub command: Command,
+}
+
+/// Tagged IPC command variants dispatched by CLI and SwiftUI clients to `mcp-pulsed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    Status {
+        #[serde(default)]
+        compact: bool,
+    },
+    ListMcps {
+        #[serde(default)]
+        compact: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    ListApps {
+        #[serde(default)]
+        compact: bool,
+        #[serde(default)]
+        include_system: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    GetSnapshot,
+    SubscribeEvents,
+    ForegroundHeartbeat {
+        bundle_id: String,
+        pid: u32,
+        ts_unix_ms: u64,
+    },
+    RequestUiConfirmNonce {
+        pid: u32,
+        start_abstime: u64,
+        action: String,
+    },
+    KillProcess {
+        pid: u32,
+        start_abstime: u64,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_nonce: Option<String>,
+    },
+    JobStatus {
+        job_id: Uuid,
+    },
+    Clean {
+        #[serde(default)]
+        orphans: bool,
+        #[serde(default)]
+        idle: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    SetMcp {
+        client: String,
+        server: String,
+        enabled: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ListProfiles,
+    ApplyProfile {
+        name: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    GetAudit {
+        limit: usize,
+    },
+    UpdateAutoReap {
+        auto_clean_orphans: bool,
+        auto_idle_enabled: bool,
+        idle_minutes: u32,
+        protected_apps: Vec<String>,
+    },
+    WrapMcp {
+        client: String,
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_mode: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    UnwrapMcp {
+        client: String,
+        server: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    UnwrapAll {
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ProxyList,
+    ProxyWake {
+        server_id: String,
+    },
+    ProxySleep {
+        server_id: String,
+    },
+    ProxyRefresh {
+        server_id: String,
+    },
+    UpdateOpenCodeAutoSleep {
+        enabled: bool,
+        dry_run: bool,
+        idle_minutes: u32,
+    },
+    UpdateLazyProxyConfig {
+        idle_minutes: u32,
+        kill_switch: bool,
+    },
+    DismissRestartBanner {
+        client: String,
+    },
+}
+
+impl Command {
+    /// Returns `true` when the command mutates live processes, config files, or reaper policy.
+    /// Dry-run invocations are read-only and return `false`.
+    pub fn is_mutation(&self) -> bool {
+        match self {
+            Self::KillProcess { dry_run, .. }
+            | Self::Clean { dry_run, .. }
+            | Self::SetMcp { dry_run, .. }
+            | Self::ApplyProfile { dry_run, .. }
+            | Self::WrapMcp { dry_run, .. }
+            | Self::UnwrapMcp { dry_run, .. }
+            | Self::UnwrapAll { dry_run } => !dry_run,
+            Self::UpdateAutoReap { .. }
+            | Self::ProxyWake { .. }
+            | Self::ProxySleep { .. }
+            | Self::ProxyRefresh { .. }
+            | Self::UpdateOpenCodeAutoSleep { .. }
+            | Self::UpdateLazyProxyConfig { .. }
+            | Self::DismissRestartBanner { .. } => true,
+            Self::Status { .. }
+            | Self::ListMcps { .. }
+            | Self::ListApps { .. }
+            | Self::GetSnapshot
+            | Self::SubscribeEvents
+            | Self::ForegroundHeartbeat { .. }
+            | Self::RequestUiConfirmNonce { .. }
+            | Self::JobStatus { .. }
+            | Self::ListProfiles
+            | Self::GetAudit { .. }
+            | Self::ProxyList => false,
+        }
+    }
+}
+
+/// Top-level IPC response envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub request_id: Uuid,
+    pub replayed: bool,
+    pub payload: ResponsePayload,
+}
+
+impl ResponseEnvelope {
+    pub fn ok(
+        request_id: Uuid,
+        replayed: bool,
+        value: impl Serialize,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            request_id,
+            replayed,
+            payload: ResponsePayload::Ok(serde_json::to_value(value)?),
+        })
+    }
+
+    pub fn err(request_id: Uuid, replayed: bool, error: ApiError) -> Self {
+        Self {
+            request_id,
+            replayed,
+            payload: ResponsePayload::Error(error),
+        }
+    }
+}
+
+/// IPC response body carrying either a JSON payload or a structured `ApiError`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsePayload {
+    Ok(serde_json::Value),
+    Error(ApiError),
+}
+
+/// Ultra-low-token status summary for AI agents (`mcp-pulse status --compact`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactStatus {
+    pub ram: String,
+    pub pressure: String,
+    pub mcp_on: usize,
+    pub dup: usize,
+    pub dup_mb: u64,
+    pub orphan: usize,
+    pub can_free_mb: u64,
+    pub seq: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sleeping: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub saved_mb: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub broker_alive: bool,
+}
+
+/// Compact MCP item (`mcp-pulse list --compact`), omitting null fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactMcpItem {
+    pub n: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub st: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dup_group: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_cwd: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+/// Compact `.app` group item (`mcp-pulse apps --compact`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactAppItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub pid: u32,
+    pub procs: usize,
+    pub self_mb: u64,
+    pub tree_mb: u64,
+    pub protected: bool,
+}
+
+/// Immediate non-blocking acknowledgment for an asynchronous kill request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillJobAccepted {
+    pub job_id: Uuid,
+    pub status: String,
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_pids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_free_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KillJobState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    DryRun,
+}
+
+/// Terminal or in-progress result returned by `JobStatus` or `DaemonEvent::KillCompleted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillJobResult {
+    pub job_id: Uuid,
+    pub state: KillJobState,
+    pub pid: u32,
+    pub start_abstime: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub killed_pids: Vec<u32>,
+    pub freed_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+
+/// Single-use, target-bound confirmation nonce issued only to verified UI sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfirmNonceDto {
+    pub nonce: String,
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub action: String,
+    pub expires_at_unix_ms: u64,
+}
+
+/// Asynchronous events pushed over `SubscribeEvents` streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    SnapshotUpdated {
+        seq: u64,
+    },
+    KillCompleted {
+        result: KillJobResult,
+    },
+    ConfigChanged {
+        client: String,
+        server: String,
+        enabled: bool,
+    },
+    AutoReapTriggered {
+        reason: String,
+        pids: Vec<u32>,
+        freed_mb: u64,
+    },
+    FlagIgnored {
+        client: String,
+        server: String,
+        reason: String,
+    },
+    ForegroundStateChanged {
+        bundle_id: Option<String>,
+        unknown: bool,
+    },
+}
+
+/// Pending client restart notification after wrapping one or more MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingClientRestartDto {
+    pub client: String,
+    pub client_display_name: String,
+    pub server_count: usize,
+    pub host_was_running: bool,
+    pub host_still_running: bool,
+    pub banner_dismissed: bool,
+}
+
+/// Full Dashboard snapshot returned by `Command::GetSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullSnapshotDto {
+    pub seq: u64,
+    pub timestamp_unix_ms: u64,
+    pub system_memory: SystemMemoryDto,
+    pub mcps: Vec<McpEntryDto>,
+    pub apps: Vec<AppGroupDto>,
+    pub profiles: Vec<ProfileDto>,
+    pub auto_reap_settings: AutoReapConfigDto,
+    pub daemon_pid: u32,
+    pub daemon_self_mb: u64,
+    pub foreground_state_unknown: bool,
+    #[serde(default)]
+    pub shared_pool: Vec<SharedPoolEntryDto>,
+    #[serde(default)]
+    pub opencode_auto_sleep: OpenCodeAutoSleepConfigDto,
+    #[serde(default)]
+    pub v2_kill_switch_active: bool,
+    #[serde(default)]
+    pub broker_alive: bool,
+    #[serde(default = "default_lazy_idle_minutes")]
+    pub lazy_idle_minutes: u32,
+    #[serde(default)]
+    pub pending_restarts: Vec<PendingClientRestartDto>,
+    #[serde(default)]
+    pub opencode_detected: bool,
+    #[serde(default)]
+    pub daemon_version: String,
+}
+
+/// Guarded Auto-Sleep configuration & last outcome for `opencode-cli serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeAutoSleepConfigDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default = "default_opencode_idle_minutes")]
+    pub idle_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dry_run_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sleep_freed_mb: Option<u64>,
+}
+
+impl Default for OpenCodeAutoSleepConfigDto {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: true,
+            idle_minutes: 15,
+            last_dry_run_note: None,
+            last_sleep_freed_mb: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPressureDto {
+    Normal,
+    Warn,
+    Critical,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemMemoryDto {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub active_bytes: u64,
+    pub inactive_bytes: u64,
+    pub free_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub pressure: MemoryPressureDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_raw: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum McpStatusDto {
+    Active,
+    Idle,
+    Duplicate,
+    Orphan,
+    SuspectedOrphan,
+    Indexing,
+    Protected,
+    HostManaged,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEntryDto {
+    pub name: String,
+    pub client: String,
+    pub description_vi: String,
+    pub status: McpStatusDto,
+    pub configured_enabled: bool,
+    pub project_scoped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_abstime: Option<u64>,
+    pub self_phys_footprint_mb: u64,
+    pub tree_upper_bound_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_pids: Vec<u32>,
+    pub protected: bool,
+    pub can_toggle: bool,
+    pub can_kill: bool,
+    #[serde(default)]
+    pub real_host: String,
+    #[serde(default)]
+    pub logical_fingerprint: String,
+    #[serde(default)]
+    pub logical_duplicate_count: usize,
+    #[serde(default)]
+    pub stale_cwd: bool,
+    #[serde(default)]
+    pub proxy_state: ProxyInstanceStateDto,
+    #[serde(default)]
+    pub share_mode: String,
+    #[serde(default)]
+    pub can_wrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub description_en: String,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub tools_count: Option<u32>,
+    #[serde(default)]
+    pub tools_cached: bool,
+    #[serde(default)]
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppChildProcDto {
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub name: String,
+    pub self_phys_footprint_mb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppGroupDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    pub root_pid: u32,
+    pub root_start_abstime: u64,
+    pub process_count: usize,
+    pub self_phys_footprint_mb: u64,
+    pub tree_upper_bound_mb: u64,
+    pub is_system: bool,
+    pub is_ai_host: bool,
+    pub protected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<AppChildProcDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDto {
+    pub name: String,
+    pub display_name_vi: String,
+    pub description_vi: String,
+    #[serde(default)]
+    pub display_name_en: String,
+    #[serde(default)]
+    pub description_en: String,
+    pub builtin: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoReapConfigDto {
+    pub auto_clean_orphans: bool,
+    pub auto_idle_enabled: bool,
+    pub idle_minutes: u32,
+    pub protected_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecordDto {
+    pub tx_id: String,
+    pub timestamp_unix_ms: u64,
+    pub caller: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_exe: Option<String>,
+    pub action: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    pub freed_mb: u64,
+    pub dry_run: bool,
+    pub undoable: bool,
+    pub summary: String,
+}

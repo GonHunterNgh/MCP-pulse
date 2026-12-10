@@ -1,0 +1,520 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use mcp_pulse_core::macos::proc_collect::{collect_descendant_pids, read_process_rusage_sample};
+use mcp_pulse_ipc::broker_protocol::{
+    BrokerPoolStatsDto, BrokerReport, ProxyInstanceStateDto, SharedPoolEntryDto,
+};
+use secrecy::SecretString;
+use serde_json::Value;
+use tokio::sync::{oneshot, Notify};
+use uuid::Uuid;
+
+use crate::child::UpstreamChildHandle;
+
+pub const MAX_IN_FLIGHT_PER_INSTANCE: usize = 8;
+pub const REPORT_QUEUE_CAP: usize = 100;
+const IDLE_CPU_PCT_MAX: f64 = 0.2;
+const IDLE_DISK_BYTES_MAX: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShareMode {
+    IsolatePerCwd,
+    LazyOnlyNoShare,
+    SharedGlobal,
+}
+
+impl ShareMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lazy_only" | "lazy_only_no_share" | "no_share" => Self::LazyOnlyNoShare,
+            "shared_global" | "shared" => Self::SharedGlobal,
+            _ => Self::IsolatePerCwd,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IsolatePerCwd => "ISOLATE_PER_CWD",
+            Self::LazyOnlyNoShare => "LAZY_ONLY_NO_SHARE",
+            Self::SharedGlobal => "SHARED_GLOBAL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PoolKey {
+    IsolatePerCwd {
+        server_id: String,
+        cwd: String,
+    },
+    LazyOnly {
+        server_id: String,
+        session_id: Uuid,
+    },
+    SharedGlobal {
+        server_id: String,
+        secret_scope_digest: Option<String>,
+    },
+}
+
+/// Evaluates the 6 mandatory Share eligibility gates before admitting a server to `SHARED_GLOBAL`.
+pub fn check_6_share_gates(
+    server_name: &str,
+    args: &[String],
+    env_pairs: &[(String, SecretString)],
+    de_shared: bool,
+) -> Result<(), &'static str> {
+    let lower_name = server_name.to_ascii_lowercase();
+    let joined_args = args.join(" ").to_ascii_lowercase();
+
+    // 1. Stateless gate
+    for stateful in [
+        "chrome-devtools",
+        "chatgpt",
+        "node_repl",
+        "node-repl",
+        "playwright",
+        "puppeteer",
+        "browser-use",
+        "browser",
+        "selenium",
+        "chromium",
+        "msedge",
+        "webkit",
+    ] {
+        if lower_name.contains(stateful) || joined_args.contains(stateful) {
+            return Err("failed gate 1 (stateless): stateful/browser server");
+        }
+    }
+
+    // 2. No-Cwd gate
+    if lower_name.contains("codegraph")
+        || args.iter().any(|a| {
+            a == "--path"
+                || a == "--cwd"
+                || a == "--workspace"
+                || a.starts_with("--path=")
+                || a.starts_with("--cwd=")
+                || a.starts_with("--workspace=")
+        })
+    {
+        return Err("failed gate 2 (no-cwd): workspace-scoped server");
+    }
+
+    // 3. No-Profile gate
+    if args
+        .iter()
+        .any(|a| a.contains("--user-data-dir") || a.contains("--profile"))
+        || env_pairs.iter().any(|(k, _)| {
+            let ku = k.to_ascii_uppercase();
+            ku.ends_with("_PROFILE") || ku.contains("USER_DATA_DIR") || ku.starts_with("CHROME_")
+        })
+    {
+        return Err("failed gate 3 (no-profile): profile-bound configuration");
+    }
+
+    // 4. Roots/Sampling-safe gate
+    if de_shared {
+        return Err("failed gate 4 (roots/sampling-safe): previously de-shared on divergence");
+    }
+
+    // 5. No-Side-Effect gate
+    for side_effect in [
+        "filesystem",
+        "sqlite",
+        "postgres",
+        "mysql",
+        "shell",
+        "terminal",
+    ] {
+        if lower_name.contains(side_effect) {
+            return Err("failed gate 5 (no-side-effect): side-effectful server");
+        }
+    }
+
+    // Gate 6 (identical secret_scope_digest) is enforced structurally by `PoolKey::SharedGlobal`.
+    Ok(())
+}
+
+/// Bounded ring queue (`cap = 100`) for Broker -> Daemon reports.
+/// `ManifestCaptured`, `DeShareNotice`, and `ServerUnhealthy` have priority over
+/// droppable `PoolMetricsSnapshot`s so JSON-RPC never blocks.
+#[derive(Debug)]
+pub struct ReportQueue {
+    inner: std::sync::Mutex<VecDeque<BrokerReport>>,
+    notify: Notify,
+}
+
+impl Default for ReportQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReportQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(VecDeque::with_capacity(REPORT_QUEUE_CAP)),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn push(&self, report: BrokerReport) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.len() >= REPORT_QUEUE_CAP {
+            if matches!(report, BrokerReport::PoolMetricsSnapshot(_)) {
+                return;
+            }
+            if let Some(pos) = guard
+                .iter()
+                .position(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+            {
+                guard.remove(pos);
+            } else {
+                guard.pop_front();
+            }
+        }
+        guard.push_back(report);
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    pub fn pop_front(&self) -> Option<BrokerReport> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.pop_front()
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedCall {
+    pub session_id: Uuid,
+    pub stream_id: u32,
+    pub downstream_id: Value,
+    pub method: String,
+    pub payload_json: Value,
+    pub progress_token: Option<Value>,
+    pub queued_at: Instant,
+    pub last_wake_progress_at: Instant,
+    pub wake_progress_step: u64,
+    pub is_discovery: bool,
+    pub needs_manifest_refresh: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InFlightCall {
+    pub upstream_id: u64,
+    pub session_id: Uuid,
+    pub stream_id: u32,
+    pub downstream_id: Value,
+    pub method: String,
+    pub downstream_progress_token: Option<Value>,
+    pub upstream_progress_token: Option<String>,
+    pub cancelled: bool,
+    pub started_at: Instant,
+    pub deadline: Instant,
+    pub max_deadline: Instant,
+    pub last_progress_val: Option<f64>,
+    pub last_progress_total: Option<f64>,
+    pub last_progress_msg: Option<String>,
+    pub had_advancing_progress: bool,
+}
+
+#[derive(Debug)]
+pub struct PendingUpstreamRequest {
+    pub upstream_id: Value,
+    pub session_id: Uuid,
+    pub method: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientSessionInfo {
+    pub session_id: Uuid,
+    pub client: String,
+    pub kernel_cwd: String,
+    pub capabilities: Value,
+    pub protocol_version: Option<String>,
+}
+
+pub struct PoolInstance {
+    pub instance_id: Uuid,
+    pub key: PoolKey,
+    pub server_id: String,
+    pub server_name: String,
+    pub share_mode: ShareMode,
+    pub effective_cwd: Option<String>,
+    pub state: ProxyInstanceStateDto,
+    pub config_version: u64,
+    pub child: Option<std::sync::Arc<UpstreamChildHandle>>,
+    pub in_flight: HashMap<u64, InFlightCall>,
+    pub fifo_queue: VecDeque<QueuedCall>,
+    pub warming_waiters: Vec<QueuedCall>,
+    pub warming_started_at: Option<Instant>,
+    pub next_upstream_id: u64,
+    pub internal_waiters: HashMap<u64, oneshot::Sender<Value>>,
+    pub pending_upstream_reqs: HashMap<u64, PendingUpstreamRequest>,
+    pub progress_token_to_up_id: HashMap<String, u64>,
+    pub attached_sessions: HashSet<Uuid>,
+    pub attached_clients: Vec<String>,
+    pub idle_timeout: Duration,
+    pub call_timeout: Duration,
+    pub last_rpc_activity: Instant,
+    pub last_server_notification: Instant,
+    pub last_call_unix_ms: Option<u64>,
+    pub idle_since: Option<Instant>,
+    pub rusage_prev: HashMap<u32, (u64, u64, Instant)>,
+    pub crash_times: VecDeque<Instant>,
+    pub unhealthy_until: Option<Instant>,
+    pub unhealthy_reason: Option<String>,
+    pub de_shared: bool,
+    pub dirty_draining: bool,
+    pub dirty_marked_at: Option<Instant>,
+    pub last_phys_footprint_mb: u64,
+    pub peak_saved_mb: u64,
+    pub manifest_cached: bool,
+    pub tools_count: Option<u32>,
+    pub cached_protocol_version: Option<String>,
+    pub cached_capabilities: Option<Value>,
+}
+
+impl PoolInstance {
+    pub fn new(
+        key: PoolKey,
+        server_id: String,
+        server_name: String,
+        share_mode: ShareMode,
+        effective_cwd: Option<String>,
+        idle_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            instance_id: Uuid::new_v4(),
+            key,
+            server_id,
+            server_name,
+            share_mode,
+            effective_cwd,
+            state: ProxyInstanceStateDto::Sleeping,
+            config_version: 1,
+            child: None,
+            in_flight: HashMap::new(),
+            fifo_queue: VecDeque::new(),
+            warming_waiters: Vec::new(),
+            warming_started_at: None,
+            next_upstream_id: 1,
+            internal_waiters: HashMap::new(),
+            pending_upstream_reqs: HashMap::new(),
+            progress_token_to_up_id: HashMap::new(),
+            attached_sessions: HashSet::new(),
+            attached_clients: Vec::new(),
+            idle_timeout,
+            call_timeout,
+            last_rpc_activity: now,
+            last_server_notification: now,
+            last_call_unix_ms: None,
+            idle_since: None,
+            rusage_prev: HashMap::new(),
+            crash_times: VecDeque::new(),
+            unhealthy_until: None,
+            unhealthy_reason: None,
+            de_shared: false,
+            dirty_draining: false,
+            dirty_marked_at: None,
+            last_phys_footprint_mb: 0,
+            peak_saved_mb: 0,
+            manifest_cached: false,
+            tools_count: None,
+            cached_protocol_version: None,
+            cached_capabilities: None,
+        }
+    }
+
+    pub fn alloc_upstream_id(&mut self) -> u64 {
+        let id = self.next_upstream_id;
+        self.next_upstream_id = self.next_upstream_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn is_idle_ready_4_signals(&mut self, now: Instant) -> bool {
+        if self.state != ProxyInstanceStateDto::Active || self.dirty_draining {
+            self.idle_since = None;
+            return false;
+        }
+        let Some(ref child) = self.child else {
+            self.idle_since = None;
+            return false;
+        };
+        let pid = child.pid;
+
+        // Signal 1: in_flight == 0 and no queued RPCs.
+        if !self.in_flight.is_empty() || !self.fifo_queue.is_empty() {
+            self.idle_since = None;
+            self.rusage_prev.clear();
+            return false;
+        }
+        // Signal 3: 0 server notifications within idle window.
+        if now.duration_since(self.last_rpc_activity) < self.idle_timeout
+            || now.duration_since(self.last_server_notification) < self.idle_timeout
+        {
+            return false;
+        }
+
+        // Signals 2 & 4: upstream AND all descendant workers have cpu_pct <= 0.2% and disk_io < 4096B.
+        let mut pids_to_check = vec![pid];
+        pids_to_check.extend(collect_descendant_pids(pid));
+
+        let mut all_had_prev = true;
+        let mut active_detected = false;
+        let mut next_prev = HashMap::with_capacity(pids_to_check.len());
+
+        for check_pid in pids_to_check {
+            if let Some((_, cur_cpu_ns, cur_disk)) = read_process_rusage_sample(check_pid) {
+                if let Some(&(prev_cpu, prev_disk, prev_at)) = self.rusage_prev.get(&check_pid) {
+                    let dt_ns = now.duration_since(prev_at).as_nanos() as u64;
+                    let cpu_delta = cur_cpu_ns.saturating_sub(prev_cpu);
+                    let disk_delta = cur_disk.saturating_sub(prev_disk);
+                    let cpu_pct = if dt_ns > 0 {
+                        (cpu_delta as f64 / dt_ns as f64) * 100.0
+                    } else if cpu_delta > 0 {
+                        100.0
+                    } else {
+                        0.0
+                    };
+                    if cpu_pct >= IDLE_CPU_PCT_MAX || disk_delta >= IDLE_DISK_BYTES_MAX {
+                        active_detected = true;
+                    }
+                } else {
+                    all_had_prev = false;
+                }
+                next_prev.insert(check_pid, (cur_cpu_ns, cur_disk, now));
+            }
+        }
+        self.rusage_prev = next_prev;
+
+        if active_detected {
+            self.idle_since = None;
+            self.last_rpc_activity = now;
+            return false;
+        }
+
+        if all_had_prev && self.idle_since.is_none() {
+            self.idle_since = Some(now);
+        }
+        true
+    }
+
+    pub fn to_shared_pool_dto(&self, now: Instant) -> SharedPoolEntryDto {
+        let pid = self.child.as_ref().map(|c| c.pid);
+        let phys_footprint_mb = pid
+            .and_then(mcp_pulse_core::macos::proc_collect::read_process_footprint_bytes)
+            .map(|b| b.saturating_add(524_288) / 1_048_576)
+            .unwrap_or(0);
+        let saved_mb = if self.state == ProxyInstanceStateDto::Sleeping {
+            self.peak_saved_mb.max(self.last_phys_footprint_mb)
+        } else if self.share_mode == ShareMode::SharedGlobal && self.attached_clients.len() > 1 {
+            phys_footprint_mb.saturating_mul((self.attached_clients.len() - 1) as u64)
+        } else {
+            0
+        };
+        let idle_seconds_remaining =
+            if self.state == ProxyInstanceStateDto::Active && self.in_flight.is_empty() {
+                let elapsed = now.duration_since(self.last_rpc_activity);
+                Some(self.idle_timeout.saturating_sub(elapsed).as_secs())
+            } else {
+                None
+            };
+        SharedPoolEntryDto {
+            server_id: self.server_id.clone(),
+            server_name: self.server_name.clone(),
+            share_mode: self.share_mode.as_str().to_string(),
+            state: self.state,
+            attached_clients: self.attached_clients.clone(),
+            cwd: self.effective_cwd.clone(),
+            pid,
+            phys_footprint_mb,
+            saved_mb,
+            in_flight_calls: self.in_flight.len(),
+            last_call_unix_ms: self.last_call_unix_ms,
+            idle_seconds_remaining,
+            manifest_cached: self.manifest_cached,
+            tools_count: self.tools_count,
+            unhealthy_reason: self.unhealthy_reason.clone(),
+        }
+    }
+}
+
+pub struct PoolState {
+    pub instances: HashMap<PoolKey, PoolInstance>,
+    pub draining: HashMap<Uuid, PoolInstance>,
+    pub de_shared_servers: HashSet<String>,
+}
+
+impl Default for PoolState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PoolState {
+    pub fn new() -> Self {
+        Self {
+            instances: HashMap::new(),
+            draining: HashMap::new(),
+            de_shared_servers: HashSet::new(),
+        }
+    }
+
+    pub fn build_stats(&self, broker_pid: u32, broker_epoch: &str) -> BrokerPoolStatsDto {
+        let now = Instant::now();
+        let broker_self_mb =
+            mcp_pulse_core::macos::proc_collect::read_process_footprint_bytes(broker_pid)
+                .map(|b| b.saturating_add(524_288) / 1_048_576)
+                .unwrap_or(0);
+
+        let mut instances_dto = Vec::new();
+        let mut sleeping = 0usize;
+        let mut warming = 0usize;
+        let mut active = 0usize;
+        let mut saved_total = 0u64;
+        let mut active_sessions = HashSet::new();
+
+        for inst in self.instances.values().chain(self.draining.values()) {
+            let dto = inst.to_shared_pool_dto(now);
+            match dto.state {
+                ProxyInstanceStateDto::Sleeping => sleeping += 1,
+                ProxyInstanceStateDto::Warming => warming += 1,
+                ProxyInstanceStateDto::Active | ProxyInstanceStateDto::DirtyDraining => active += 1,
+                _ => {}
+            }
+            saved_total = saved_total.saturating_add(dto.saved_mb);
+            for sid in &inst.attached_sessions {
+                active_sessions.insert(*sid);
+            }
+            instances_dto.push(dto);
+        }
+
+        BrokerPoolStatsDto {
+            broker_pid,
+            broker_epoch: broker_epoch.to_string(),
+            broker_self_mb,
+            active_sessions: active_sessions.len(),
+            sleeping_servers: sleeping,
+            warming_servers: warming,
+            active_servers: active,
+            estimated_saved_mb: saved_total,
+            instances: instances_dto,
+            active_stub_config_versions: std::collections::BTreeMap::new(),
+        }
+    }
+}

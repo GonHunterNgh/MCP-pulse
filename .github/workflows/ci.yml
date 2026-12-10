@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - "feature/*"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package (macOS ARM64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check Swift toolchain (>= 6.0)
+        run: |
+          swift --version
+          SWIFT_MAJOR="$(swift --version | sed -nE 's/.*Swift version ([0-9]+)\..*/\1/p' | head -n1)"
+          if [[ -z "$SWIFT_MAJOR" || "$SWIFT_MAJOR" -lt 6 ]]; then
+            echo "ERROR: Swift 6.0+ is required (found: $(swift --version))" >&2
+            exit 1
+          fi
+
+      - name: Personal scrub-grep & sensitive-file gate
+        run: |
+          set -euo pipefail
+          if git grep -nIE '\.gemini/antigravity/scratch' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Local scratch path detected in repository." >&2
+            exit 1
+          fi
+
+          SENSITIVE_TRACKED="$(git ls-files | grep -E '(^|/)(user_profiles\.toml|state\.db.*|\.env(\..*)?|.*\.bak|.*\.sock)$' || true)"
+          if [[ -n "$SENSITIVE_TRACKED" ]]; then
+            echo "ERROR: Sensitive runtime/state file tracked in git:" >&2
+            printf '%s\n' "$SENSITIVE_TRACKED" >&2
+            exit 1
+          fi
+
+          ALLOWLIST_REGEX="$(grep -vE '^[[:space:]]*(#|$)' .github/scrub-allowlist.txt | paste -sd'|' -)"
+          MATCHES="$(git grep -n "/Users/" -- ':!.github/scrub-allowlist.txt' || true)"
+          if [[ -n "$MATCHES" ]]; then
+            if [[ -n "$ALLOWLIST_REGEX" ]]; then
+              UNEXPECTED="$(printf '%s\n' "$MATCHES" | grep -vE "$ALLOWLIST_REGEX" || true)"
+            else
+              UNEXPECTED="$MATCHES"
+            fi
+            if [[ -n "$UNEXPECTED" ]]; then
+              echo "ERROR: Unexpected /Users/ paths outside .github/scrub-allowlist.txt:" >&2
+              printf '%s\n' "$UNEXPECTED" >&2
+              exit 1
+            fi
+          fi
+          echo "Scrub-grep gate passed cleanly."
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked --all-targets
+
+      - name: Run Swift tests
+        run: swift test --package-path apps/macos-ui -Xswiftc -warnings-as-errors
+
+      - name: Package release archive with ditto & verify bundle
+        run: ./scripts/package-release.sh
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcppulse-macos-arm64
+          path: |
+            dist/MCPPulse-v*-macos-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-base')
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mcppulse-macos-arm64
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            dist/MCPPulse-v*-macos-arm64.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ## MCP Pulse Release (${{ github.ref_name }})
+
+            ### Unsigned / Ad-Hoc Community Build Notice
+            - This prebuilt `.zip` is **ad-hoc signed** and is **not notarized** with an Apple Developer ID.
+            - `SHA256SUMS.txt` is an integrity checksum only, not a cryptographic signature.
+            - On macOS 15+, drag `MCPPulse.app` to `/Applications` (never run directly from `~/Downloads`) and strip quarantine **before first launch**:
+              ```bash
+              xattr -dr com.apple.quarantine /Applications/MCPPulse.app
+              ```
+            - LaunchAgent background helpers (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`) have no macOS "Open Anyway" UI dialog; clearing quarantine on `/Applications/MCPPulse.app` before first launch prevents Gatekeeper from silently killing the helpers.
+            - Never use `sudo spctl --master-disable` or `sudo`.

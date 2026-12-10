@@ -1,0 +1,256 @@
+import Foundation
+
+public struct SettingDiffItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let oldValue: String
+    public let newValue: String
+
+    public init(id: String, label: String, oldValue: String, newValue: String) {
+        self.id = id
+        self.label = label
+        self.oldValue = oldValue
+        self.newValue = newValue
+    }
+}
+
+public struct SettingsDraft: Equatable, Sendable {
+    public var lazyIdleMinutes: Int
+    public var v2KillSwitchActive: Bool
+    public var autoCleanOrphans: Bool
+    public var autoIdleEnabled: Bool
+    public var autoIdleMinutes: Int
+    public var protectedApps: [String]
+    public var openCodeAutoSleepEnabled: Bool
+    public var openCodeAutoSleepDryRun: Bool
+    public var openCodeIdleMinutes: Int
+
+    public init(
+        lazyIdleMinutes: Int = 10,
+        v2KillSwitchActive: Bool = false,
+        autoCleanOrphans: Bool = false,
+        autoIdleEnabled: Bool = false,
+        autoIdleMinutes: Int = 15,
+        protectedApps: [String] = [],
+        openCodeAutoSleepEnabled: Bool = false,
+        openCodeAutoSleepDryRun: Bool = true,
+        openCodeIdleMinutes: Int = 15
+    ) {
+        self.lazyIdleMinutes = lazyIdleMinutes
+        self.v2KillSwitchActive = v2KillSwitchActive
+        self.autoCleanOrphans = autoCleanOrphans
+        self.autoIdleEnabled = autoIdleEnabled
+        self.autoIdleMinutes = autoIdleMinutes
+        self.protectedApps = protectedApps
+        self.openCodeAutoSleepEnabled = openCodeAutoSleepEnabled
+        self.openCodeAutoSleepDryRun = openCodeAutoSleepDryRun
+        self.openCodeIdleMinutes = openCodeIdleMinutes
+    }
+
+    public init(snapshot: FullSnapshotDto) {
+        self.init(
+            lazyIdleMinutes: max(2, min(60, Int(snapshot.lazyIdleMinutes))),
+            v2KillSwitchActive: snapshot.v2KillSwitchActive,
+            autoCleanOrphans: snapshot.autoReapSettings.autoCleanOrphans,
+            autoIdleEnabled: snapshot.autoReapSettings.autoIdleEnabled,
+            autoIdleMinutes: max(1, Int(snapshot.autoReapSettings.idleMinutes)),
+            protectedApps: snapshot.autoReapSettings.protectedApps,
+            openCodeAutoSleepEnabled: snapshot.opencodeAutoSleep.enabled,
+            openCodeAutoSleepDryRun: snapshot.opencodeAutoSleep.dryRun,
+            openCodeIdleMinutes: max(1, Int(snapshot.opencodeAutoSleep.idleMinutes))
+        )
+    }
+
+    public static func recommended(preserving current: SettingsDraft) -> SettingsDraft {
+        SettingsDraft(
+            lazyIdleMinutes: 10,
+            v2KillSwitchActive: false,
+            autoCleanOrphans: true,
+            autoIdleEnabled: false,
+            autoIdleMinutes: current.autoIdleMinutes,
+            protectedApps: current.protectedApps,
+            openCodeAutoSleepEnabled: true,
+            openCodeAutoSleepDryRun: true,
+            openCodeIdleMinutes: 15
+        )
+    }
+
+    public func isDirty(comparedTo committed: SettingsDraft) -> Bool {
+        self != committed
+    }
+
+    public func lazyConfigChangedFrom(_ baseline: SettingsDraft) -> Bool {
+        lazyIdleMinutes != baseline.lazyIdleMinutes || v2KillSwitchActive != baseline.v2KillSwitchActive
+    }
+
+    public func autoReapChangedFrom(_ baseline: SettingsDraft) -> Bool {
+        autoCleanOrphans != baseline.autoCleanOrphans
+            || autoIdleEnabled != baseline.autoIdleEnabled
+            || autoIdleMinutes != baseline.autoIdleMinutes
+            || protectedApps != baseline.protectedApps
+    }
+
+    public func openCodeChangedFrom(_ baseline: SettingsDraft) -> Bool {
+        openCodeAutoSleepEnabled != baseline.openCodeAutoSleepEnabled
+            || openCodeAutoSleepDryRun != baseline.openCodeAutoSleepDryRun
+            || openCodeIdleMinutes != baseline.openCodeIdleMinutes
+    }
+
+    @MainActor
+    public func diffItems(from baseline: SettingsDraft, l10n: L10n) -> [SettingDiffItem] {
+        var items: [SettingDiffItem] = []
+
+        if v2KillSwitchActive != baseline.v2KillSwitchActive {
+            items.append(
+                SettingDiffItem(
+                    id: "start_on_demand_enabled",
+                    label: l10n.diffLabelStartOnDemand,
+                    oldValue: baseline.v2KillSwitchActive ? l10n.diffOff : l10n.diffOn,
+                    newValue: v2KillSwitchActive ? l10n.diffOff : l10n.diffOn
+                )
+            )
+        }
+
+        if lazyIdleMinutes != baseline.lazyIdleMinutes {
+            items.append(
+                SettingDiffItem(
+                    id: "start_on_demand_idle",
+                    label: l10n.diffLabelStartOnDemandIdle,
+                    oldValue: l10n.minuteCount(baseline.lazyIdleMinutes),
+                    newValue: l10n.minuteCount(lazyIdleMinutes)
+                )
+            )
+        }
+
+        if autoCleanOrphans != baseline.autoCleanOrphans {
+            items.append(
+                SettingDiffItem(
+                    id: "clean_orphans",
+                    label: l10n.diffLabelCleanOrphans,
+                    oldValue: baseline.autoCleanOrphans ? l10n.diffOn : l10n.diffOff,
+                    newValue: autoCleanOrphans ? l10n.diffOn : l10n.diffOff
+                )
+            )
+        }
+
+        if autoIdleEnabled != baseline.autoIdleEnabled {
+            items.append(
+                SettingDiffItem(
+                    id: "stop_direct_idle",
+                    label: l10n.diffLabelStopDirectIdle,
+                    oldValue: baseline.autoIdleEnabled ? l10n.diffOn : l10n.diffOff,
+                    newValue: autoIdleEnabled ? l10n.diffOn : l10n.diffOff
+                )
+            )
+        }
+
+        if autoIdleMinutes != baseline.autoIdleMinutes {
+            items.append(
+                SettingDiffItem(
+                    id: "stop_direct_idle_minutes",
+                    label: l10n.diffLabelStopDirectIdleTimer,
+                    oldValue: l10n.minuteCount(baseline.autoIdleMinutes),
+                    newValue: l10n.minuteCount(autoIdleMinutes)
+                )
+            )
+        }
+
+        if protectedApps != baseline.protectedApps {
+            items.append(
+                SettingDiffItem(
+                    id: "protected_apps",
+                    label: l10n.diffLabelProtectedApps,
+                    oldValue: "\(baseline.protectedApps.count)",
+                    newValue: "\(protectedApps.count)"
+                )
+            )
+        }
+
+        let oldOpenCode = Self.formatOpenCodeMode(
+            enabled: baseline.openCodeAutoSleepEnabled,
+            dryRun: baseline.openCodeAutoSleepDryRun,
+            l10n: l10n
+        )
+        let newOpenCode = Self.formatOpenCodeMode(
+            enabled: openCodeAutoSleepEnabled,
+            dryRun: openCodeAutoSleepDryRun,
+            l10n: l10n
+        )
+        if oldOpenCode != newOpenCode {
+            items.append(
+                SettingDiffItem(
+                    id: "opencode_mode",
+                    label: l10n.diffLabelOpenCodeMode,
+                    oldValue: oldOpenCode,
+                    newValue: newOpenCode
+                )
+            )
+        }
+
+        if openCodeIdleMinutes != baseline.openCodeIdleMinutes {
+            items.append(
+                SettingDiffItem(
+                    id: "opencode_idle_minutes",
+                    label: l10n.diffLabelOpenCodeTimer,
+                    oldValue: l10n.minuteCount(baseline.openCodeIdleMinutes),
+                    newValue: l10n.minuteCount(openCodeIdleMinutes)
+                )
+            )
+        }
+
+        return items
+    }
+
+    @MainActor
+    private static func formatOpenCodeMode(enabled: Bool, dryRun: Bool, l10n: L10n) -> String {
+        guard enabled else { return l10n.diffOff }
+        return dryRun ? l10n.diffOpenCodePreview : l10n.diffOpenCodeActive
+    }
+}
+
+public struct SettingsEditorState: Equatable, Sendable {
+    public private(set) var committed: SettingsDraft
+    public var draft: SettingsDraft
+    public var showRecommendedBanner: Bool = false
+
+    public init(committed: SettingsDraft = SettingsDraft()) {
+        self.committed = committed
+        self.draft = committed
+    }
+
+    public var isDirty: Bool {
+        draft != committed
+    }
+
+    public mutating func syncFromSnapshot(_ snapshot: FullSnapshotDto) {
+        let fresh = SettingsDraft(snapshot: snapshot)
+        if !isDirty {
+            committed = fresh
+            draft = fresh
+        } else {
+            committed = fresh
+        }
+    }
+
+    public mutating func forceResetFromSnapshot(_ snapshot: FullSnapshotDto) {
+        let fresh = SettingsDraft(snapshot: snapshot)
+        committed = fresh
+        draft = fresh
+        showRecommendedBanner = false
+    }
+
+    public mutating func applyRecommendedSetup() {
+        draft = SettingsDraft.recommended(preserving: draft)
+        showRecommendedBanner = true
+    }
+
+    public mutating func discard() {
+        draft = committed
+        showRecommendedBanner = false
+    }
+
+    public mutating func didCommitSave() {
+        committed = draft
+        showRecommendedBanner = false
+    }
+}

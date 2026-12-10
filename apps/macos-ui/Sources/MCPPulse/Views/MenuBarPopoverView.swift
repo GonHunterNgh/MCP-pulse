@@ -1,0 +1,298 @@
+import AppKit
+import SwiftUI
+
+struct MenuBarPopoverView: View {
+    @Bindable var coordinator: AppCoordinator
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
+
+    private var l10n: L10n { coordinator.l10n }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            connectionBanner
+
+            Divider()
+
+            memorySection
+
+            Divider()
+
+            mcpSection
+
+            Divider()
+
+            profileSection
+
+            Divider()
+
+            topAppsSection
+
+            Divider()
+
+            footerSection
+        }
+        .padding(14)
+        .frame(width: 390)
+    }
+
+    private var connectionBanner: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(coordinator.isConnected ? Color.green : Color.orange)
+                .frame(width: 8, height: 8)
+
+            switch coordinator.connectionState {
+            case .connected:
+                Text(l10n.menuHelperOnline)
+                    .font(.caption.weight(.medium))
+                Spacer()
+                if let snap = coordinator.snapshot {
+                    Text(l10n.menuDaemonSelfMb(snap.daemonSelfMb))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .connecting:
+                Text(l10n.menuConnecting)
+                    .font(.caption.weight(.medium))
+                Spacer()
+            case .reconnecting(let attempt, _):
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.menuReconnecting(attempt))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(l10n.menuReconnectingHint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            case .disconnected:
+                Text(l10n.menuDisconnected)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+    }
+
+    private var memorySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(
+                    "RAM: \(l10n.formatDecimal(coordinator.usedGb)) / \(l10n.formatDecimal(coordinator.totalGb, fractionDigits: 0)) GB (\(coordinator.usedPercent)%)"
+                )
+                .font(.headline.monospacedDigit())
+
+                Spacer()
+
+                Text(l10n.menuPressure(coordinator.pressure))
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(coordinator.pressure.swiftUIColor.opacity(0.16))
+                    .foregroundStyle(coordinator.pressure.swiftUIColor)
+                    .clipShape(Capsule())
+                    .fixedSize()
+            }
+
+            ProgressView(value: Double(min(max(coordinator.usedPercent, 0), 100)), total: 100)
+                .tint(coordinator.pressure.swiftUIColor)
+
+            HStack {
+                Text("Swap: \(l10n.formatDecimal(coordinator.swapUsedGb, fractionDigits: 2)) GB")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let snap = coordinator.snapshot, snap.foregroundStateUnknown {
+                    Text(l10n.menuAutoSleepPaused)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private var mcpSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(
+                    l10n.menuRunningMcps(
+                        count: coordinator.activeMcpCount,
+                        mb: coordinator.activeMcpTotalMb
+                    )
+                )
+                .font(.subheadline.weight(.medium))
+                Spacer()
+                let trashCount = coordinator.duplicateOrOrphanMcps.count
+                if trashCount > 0 {
+                    Text(l10n.duplicateOrOrphanBadge(trashCount))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .fixedSize()
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(
+                    l10n.menuSleepingSummary(
+                        count: coordinator.sleepingMcpCount,
+                        savedMb: coordinator.estimatedSavedMb
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(coordinator.sleepingMcpCount > 0 ? .teal : .secondary)
+
+                Spacer()
+
+                brokerStatusPill
+            }
+
+            Button {
+                coordinator.cleanTrashNow()
+            } label: {
+                HStack {
+                    Image(systemName: "bolt.fill")
+                    Text(l10n.menuCleanNow(mb: coordinator.estimatedCleanableMb))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .disabled(
+                !coordinator.isConnected
+                    || coordinator.duplicateOrOrphanMcps.isEmpty
+                    || coordinator.isBusyAction
+            )
+        }
+    }
+
+    private var brokerStatusPill: some View {
+        let (label, color): (String, Color) = {
+            if coordinator.v2KillSwitchActive {
+                return (l10n.menuKillSwitchPill, .red)
+            }
+            if coordinator.brokerAlive {
+                return (l10n.menuHelperOnDemandActive, .teal)
+            }
+            return (l10n.menuHelperOnDemandStandby, .secondary)
+        }()
+
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+            .fixedSize()
+    }
+
+    private var profileSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.menuQuickProfiles)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            let profiles = coordinator.snapshot?.profiles ?? []
+            if profiles.isEmpty {
+                HStack(spacing: 6) {
+                    quickFallbackButton(name: "memory_saver", label: l10n.t("Memory Saver", "Tiết kiệm RAM"))
+                    quickFallbackButton(name: "all_enabled", label: l10n.t("Enable All", "Bật tất cả"))
+                }
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(profiles.prefix(4)) { profile in
+                        Button {
+                            coordinator.applyProfile(name: profile.name)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if profile.active {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.caption2)
+                                }
+                                Text(l10n.profileDisplayName(profile))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(profile.active ? .accentColor : .secondary)
+                        .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                    }
+                }
+            }
+        }
+    }
+
+    private func quickFallbackButton(name: String, label: String) -> some View {
+        Button(label) {
+            coordinator.applyProfile(name: name)
+        }
+        .buttonStyle(.bordered)
+        .frame(maxWidth: .infinity)
+        .disabled(true)
+    }
+
+    private var topAppsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.menuTopApps)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            if coordinator.topUserApps.isEmpty {
+                Text(coordinator.isConnected ? l10n.menuNoAppsData : l10n.menuWaitingHelper)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(coordinator.topUserApps) { app in
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(app.name)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(l10n.processCount(app.processCount))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(l10n.formatMemoryMB(app.selfPhysFootprintMb))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        Button {
+                            coordinator.quitUserApp(app)
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(l10n.menuGracefulQuitHelp(app.name))
+                        .disabled(app.protected || app.isAiHost)
+                    }
+                }
+            }
+        }
+    }
+
+    private var footerSection: some View {
+        HStack {
+            Button(l10n.menuOpenDashboard) {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "dashboard")
+                dismiss()
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .buttonStyle(.bordered)
+
+            Spacer()
+
+            Button(l10n.menuQuitApp) {
+                NSApp.terminate(nil)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+    }
+}
