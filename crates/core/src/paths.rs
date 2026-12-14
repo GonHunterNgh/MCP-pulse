@@ -29,6 +29,7 @@ pub struct AppPaths {
     pub salt_path: PathBuf,
     pub settings_path: PathBuf,
     pub profiles_path: PathBuf,
+    pub user_profiles_path: PathBuf,
 }
 
 impl AppPaths {
@@ -77,6 +78,7 @@ impl AppPaths {
             salt_path: data_dir.join("fingerprint.salt"),
             settings_path: config_dir.join("settings.toml"),
             profiles_path: config_dir.join("profiles.toml"),
+            user_profiles_path: config_dir.join("user_profiles.toml"),
             config_dir,
             stash_dir,
             data_dir,

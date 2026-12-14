@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::ClientId;
 use crate::macos::bundle::{extract_outermost_app_root, identify_bundled_ai_host};
 use crate::macos::fd_probe::{FdProbeCapabilities, FdSummary};
@@ -14,6 +16,83 @@ use crate::model::{
     McpTransport, UserAppGroup,
 };
 use crate::policy::denylist::is_protected_ai_host_fields;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyClass {
+    Browser,
+    Stateful,
+    Stateless,
+}
+
+impl SafetyClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SafetyClass::Browser => "browser",
+            SafetyClass::Stateful => "stateful",
+            SafetyClass::Stateless => "stateless",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "browser" => SafetyClass::Browser,
+            "stateful" => SafetyClass::Stateful,
+            _ => SafetyClass::Stateless,
+        }
+    }
+
+    pub fn requires_single_consumer_lock(self) -> bool {
+        matches!(self, SafetyClass::Browser | SafetyClass::Stateful)
+    }
+}
+
+pub fn classify_safety_class(
+    server_name: &str,
+    command: Option<&str>,
+    args: &[String],
+    env_keys: &[String],
+) -> SafetyClass {
+    const BROWSER_KEYWORDS: &[&str] = &[
+        "playwright",
+        "puppeteer",
+        "chrome-devtools",
+        "browser-use",
+        "selenium",
+        "chromium",
+        "msedge",
+        "webkit",
+    ];
+    const BROWSER_ENV_PATTERNS: &[&str] = &["PROFILE_DIR", "USER_DATA_DIR", "CHROME_", "BROWSER_"];
+    const STATEFUL_KEYWORDS: &[&str] = &[
+        "sqlite", "postgres", "mysql", "redis", "mongo", "memory", "session", "terminal", "shell",
+        "tmux", "ssh", "docker",
+    ];
+    const STATEFUL_ENV_PATTERNS: &[&str] = &["SESSION", "COOKIE", "STORAGE_DIR"];
+
+    let name_lower = server_name.to_ascii_lowercase();
+    let cmd_lower = command.map(|c| c.to_ascii_lowercase());
+    let args_lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let env_upper: Vec<String> = env_keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+
+    let matches_any = |keywords: &[&str], env_pats: &[&str]| -> bool {
+        keywords.iter().any(|kw| {
+            name_lower.contains(kw)
+                || cmd_lower.as_deref().is_some_and(|c| c.contains(kw))
+                || args_lower.iter().any(|a| a.contains(kw))
+        }) || env_pats
+            .iter()
+            .any(|pat| env_upper.iter().any(|k| k.contains(pat)))
+    };
+
+    if matches_any(BROWSER_KEYWORDS, BROWSER_ENV_PATTERNS) {
+        SafetyClass::Browser
+    } else if matches_any(STATEFUL_KEYWORDS, STATEFUL_ENV_PATTERNS) {
+        SafetyClass::Stateful
+    } else {
+        SafetyClass::Stateless
+    }
+}
 
 pub fn classify_snapshot(
     procs: &[RawProcess],

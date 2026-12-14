@@ -6,7 +6,7 @@
 
 ---
 
-## Tính năng cốt lõi (v2.1)
+## Tính năng cốt lõi (v2.2)
 
 - **0 MB RAM khi MCP rảnh (Start on Demand):** `mcp-pulse-broker` + `mcp-pulse proxy` trả `initialize` và `tools/list` trong `<50 ms` từ cache `0600` (`Tools: N (cached)`), chỉ bật server thật khi có `tools/call` đầu tiên và tự cho ngủ lại sau 10 phút rảnh (kiểm tra 4 tín hiệu) mà không làm đứt kết nối với IDE.
 - **Nhận diện đúng Host cha tới 16 cấp `.app` Bundle ID:** Đọc `CFBundleIdentifier` từ `Info.plist` bao ngoài để phân biệt chuẩn tiến trình thuộc `Cursor`, `Windsurf`, `OpenCode`, `Antigravity`, `Claude`, `Codex`, `VS Code`... kèm gom nhóm trùng lặp 2 tầng và gắn cờ workspace đã xóa (`stale_cwd`).
@@ -55,12 +55,12 @@ open ~/Applications/MCPPulse.app
 ```
 
 ### Cách 2: Tải gói `.zip` dựng sẵn (macOS 15+ Gatekeeper)
-1. Tải `MCPPulse-v2.1.0-macos-arm64.zip` và `SHA256SUMS.txt` từ mục [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Tải `MCPPulse-v2.2.0-macos-arm64.zip` và `SHA256SUMS.txt` từ mục [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Kiểm tra checksum (**lưu ý trung thực:** `SHA256SUMS.txt` chỉ là mã kiểm tra toàn vẹn file, **không** phải chữ ký mật mã hay Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Giải nén (nhấp đúp trong Finder hoặc chạy `ditto -x -k MCPPulse-v2.1.0-macos-arm64.zip .`) và kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`) — **không** mở trực tiếp từ `~/Downloads` để tránh macOS App Translocation.
+3. Giải nén (nhấp đúp trong Finder hoặc chạy `ditto -x -k MCPPulse-v2.2.0-macos-arm64.zip .`) và kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`) — **không** mở trực tiếp từ `~/Downloads` để tránh macOS App Translocation.
 4. **TRƯỚC KHI mở lần đầu**, xóa cờ quarantine bằng Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app

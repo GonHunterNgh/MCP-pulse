@@ -5,7 +5,7 @@ use serde_yaml_ng::Value;
 
 use crate::config::{
     classify_transport, ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock,
-    TransportKind, WrappedNodePatch,
+    StubRemovalOutcome, TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -105,10 +105,17 @@ impl ConfigAdapter for YamlAdapter {
             if classification.kind == TransportKind::InvalidOrEmpty {
                 continue;
             }
-            let has_env = srv_map
+            let mut env_refs: Vec<String> = srv_map
                 .get(Value::String("env".to_string()))
                 .and_then(|e| e.as_mapping())
-                .is_some_and(|m| !m.is_empty());
+                .map(|m| {
+                    m.keys()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            env_refs.sort();
+            let has_env = !env_refs.is_empty();
 
             servers.push(ParsedServer {
                 name: name.to_string(),
@@ -117,6 +124,7 @@ impl ConfigAdapter for YamlAdapter {
                 args,
                 url,
                 has_env,
+                env_refs,
                 transport: classification.kind,
                 wrappable: classification.wrappable,
                 warning: classification.warning,
@@ -297,6 +305,32 @@ impl ConfigAdapter for YamlAdapter {
         Err(CoreError::UnsupportedOperation {
             client: ClientId::Hermes.slug().to_string(),
             detail: "Hermes YAML is NO_WRAP_V2".to_string(),
+        })
+    }
+
+    fn patch_inject_proxy_stub(
+        &self,
+        _raw: &str,
+        _target_server_name: &str,
+        _source_server_id: &str,
+        _proxy_bin: &str,
+        _client_flag: &str,
+    ) -> Result<(String, String)> {
+        Err(CoreError::UnsupportedOperation {
+            client: ClientId::Hermes.slug().to_string(),
+            detail: "Hermes YAML is NO_SYNC_V2".to_string(),
+        })
+    }
+
+    fn patch_remove_proxy_stub_if_canonical(
+        &self,
+        _raw: &str,
+        _target_server_name: &str,
+        _expected_source_server_id: &str,
+    ) -> Result<StubRemovalOutcome> {
+        Err(CoreError::UnsupportedOperation {
+            client: ClientId::Hermes.slug().to_string(),
+            detail: "Hermes YAML is NO_SYNC_V2".to_string(),
         })
     }
 }

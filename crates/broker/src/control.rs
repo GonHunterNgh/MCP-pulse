@@ -118,7 +118,7 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
                                 continue;
                             }
                         };
-                        let (reply, should_exit) = dispatch_control_command(&core, cmd);
+                        let (reply, should_exit) = dispatch_control_command(&core, cmd).await;
                         if let Ok(bytes) = serde_json::to_vec(&reply) {
                             let _ = reply_tx.send((msg.stream_id, FLAG_CONTROL, bytes));
                         }
@@ -139,7 +139,7 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
     requested_shutdown
 }
 
-fn dispatch_control_command(
+async fn dispatch_control_command(
     core: &Arc<BrokerCore>,
     cmd: BrokerControlCommand,
 ) -> (BrokerControlReply, bool) {
@@ -185,6 +185,24 @@ fn dispatch_control_command(
         }
         BrokerControlCommand::GetPoolStats => {
             (BrokerControlReply::PoolStats(core.pool_stats()), false)
+        }
+        BrokerControlCommand::EnterDrainMode { timeout_secs } => {
+            core.enter_drain_mode(timeout_secs).await;
+            (
+                BrokerControlReply::Ack {
+                    config_version: None,
+                },
+                false,
+            )
+        }
+        BrokerControlCommand::BreakServerLock { server_id } => {
+            core.break_server_lock(&server_id).await;
+            (
+                BrokerControlReply::Ack {
+                    config_version: None,
+                },
+                false,
+            )
         }
         BrokerControlCommand::Shutdown => (
             BrokerControlReply::Ack {

@@ -1,5 +1,17 @@
 import SwiftUI
 
+public enum ProfileDisplayHelper: Sendable {
+    public static func splitProfiles(_ profiles: [ProfileDto]) -> (builtins: [ProfileDto], userSnapshots: [ProfileDto]) {
+        let builtins = profiles.filter { $0.builtin && !$0.isUserSnapshot }
+        let userSnapshots = profiles.filter { $0.isUserSnapshot || !$0.builtin }
+        return (builtins: builtins, userSnapshots: userSnapshots)
+    }
+
+    public static func canDelete(_ profile: ProfileDto) -> Bool {
+        !profile.builtin
+    }
+}
+
 struct ProfilesAutoTabView: View {
     @Bindable var coordinator: AppCoordinator
 
@@ -9,6 +21,8 @@ struct ProfilesAutoTabView: View {
     @State private var showKillSwitchConfirm = false
     @State private var showUninstallConfirm = false
     @State private var hasSyncedInitialSnapshot = false
+    @State private var showSaveProfileSheet = false
+    @State private var profilePendingDelete: ProfileDto? = nil
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -73,6 +87,29 @@ struct ProfilesAutoTabView: View {
         } message: {
             Text(l10n.settingsUninstallDialogMessage(wrappedCount: coordinator.wrappedServerCount))
         }
+        .confirmationDialog(
+            profilePendingDelete.map { l10n.settingsDeleteProfileConfirmTitle(name: $0.name) } ?? "",
+            isPresented: Binding(
+                get: { profilePendingDelete != nil },
+                set: { if !$0 { profilePendingDelete = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: profilePendingDelete
+        ) { profile in
+            Button(l10n.settingsDeleteProfileButton, role: .destructive) {
+                let targetName = profile.name
+                profilePendingDelete = nil
+                coordinator.deleteProfile(name: targetName)
+            }
+            Button(l10n.cancel, role: .cancel) {
+                profilePendingDelete = nil
+            }
+        } message: { profile in
+            Text(l10n.settingsDeleteProfileConfirmMessage(name: profile.name))
+        }
+        .sheet(isPresented: $showSaveProfileSheet) {
+            SaveProfileSheet(coordinator: coordinator)
+        }
     }
 
     private var recommendedSetupCard: some View {
@@ -136,60 +173,218 @@ struct ProfilesAutoTabView: View {
     }
 
     private var profilesSection: some View {
-        GroupBox(l10n.settingsProfilesSectionTitle) {
-            let profiles = coordinator.snapshot?.profiles ?? []
-            if profiles.isEmpty {
-                Text(l10n.settingsNoProfiles)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                    ForEach(profiles) { profile in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(l10n.profileDisplayName(profile))
-                                    .font(.headline)
-                                Spacer()
-                                if profile.active {
-                                    Text(l10n.settingsProfileActiveBadge)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Color.green.opacity(0.16))
-                                        .foregroundStyle(.green)
-                                        .clipShape(Capsule())
-                                }
-                            }
+        GroupBox {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(l10n.settingsProfilesSectionTitle)
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        showSaveProfileSheet = true
+                    } label: {
+                        Label(l10n.settingsSaveCurrentProfileButton, systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
 
-                            Text(l10n.profileDescription(profile))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                if let applyResult = coordinator.lastApplyProfileResult {
+                    profileApplyFeedbackBanner(applyResult)
+                }
 
-                            Text(
-                                l10n.settingsProfileCounts(
-                                    enabled: profile.enabledServers.count,
-                                    disabled: profile.disabledServers.count
-                                )
-                            )
-                            .font(.caption2)
+                let split = ProfileDisplayHelper.splitProfiles(coordinator.snapshot?.profiles ?? [])
+                if split.builtins.isEmpty && split.userSnapshots.isEmpty {
+                    Text(l10n.settingsNoProfiles)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    if !split.builtins.isEmpty {
+                        Text(l10n.settingsBuiltinProfilesTitle)
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(.secondary)
 
-                            Button(profile.active ? l10n.settingsProfileActiveBadge : l10n.settingsProfileApply) {
-                                coordinator.applyProfile(name: profile.name)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                            ForEach(split.builtins) { profile in
+                                profileCard(profile)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!coordinator.isConnected || profile.active || coordinator.isBusyAction)
                         }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.background.secondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Text(l10n.settingsUserSnapshotsTitle)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    if split.userSnapshots.isEmpty {
+                        Text(l10n.settingsNoUserSnapshots)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                            ForEach(split.userSnapshots) { profile in
+                                profileCard(profile)
+                            }
+                        }
                     }
                 }
-                .padding(6)
+            }
+            .padding(6)
+        }
+    }
+
+    private func profileCard(_ profile: ProfileDto) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(l10n.profileDisplayName(profile))
+                    .font(.headline)
+                Spacer()
+                if profile.active {
+                    Text(l10n.settingsProfileActiveBadge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.16))
+                        .foregroundStyle(.green)
+                        .clipShape(Capsule())
+                }
+            }
+
+            let desc = l10n.profileDescription(profile)
+            if !desc.isEmpty {
+                Text(desc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                if profile.isUserSnapshot || profile.entryCount > 0 {
+                    Text(l10n.settingsProfileEntryCount(profile.entryCount))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(
+                        l10n.settingsProfileCounts(
+                            enabled: profile.enabledServers.count,
+                            disabled: profile.disabledServers.count
+                        )
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+
+                if let created = profile.createdAtUnix {
+                    Text("· \(l10n.formatUnixDate(created))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button(profile.active ? l10n.settingsProfileActiveBadge : l10n.settingsProfileApply) {
+                    coordinator.applyProfile(name: profile.name)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!coordinator.isConnected || profile.active || coordinator.isBusyAction)
+
+                if ProfileDisplayHelper.canDelete(profile) {
+                    Spacer()
+                    Button(role: .destructive) {
+                        profilePendingDelete = profile
+                    } label: {
+                        Label(l10n.settingsDeleteProfileButton, systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
             }
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background.secondary)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func profileApplyFeedbackBanner(_ result: ApplyProfileResult) -> some View {
+        let isMemorySaverNoOp = result.profile == "memory_saver"
+            && result.appliedCount == 0
+            && result.skippedMissing.isEmpty
+        let hasWarnings = !result.skippedMissing.isEmpty || !result.warnings.isEmpty
+        let tintColor: Color = hasWarnings ? .orange : (isMemorySaverNoOp ? .secondary : .green)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: hasWarnings ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(tintColor)
+
+                if isMemorySaverNoOp {
+                    Text(l10n.profileMemorySaverNoChanges)
+                        .font(.caption.weight(.semibold))
+                } else if !result.skippedMissing.isEmpty {
+                    Text(
+                        l10n.profileRestoreMissingWarning(
+                            profile: result.profile,
+                            applied: result.appliedCount,
+                            missingCount: result.skippedMissing.count
+                        )
+                    )
+                    .font(.caption.weight(.semibold))
+                } else {
+                    Text(
+                        l10n.profileRestoreAppliedSummary(
+                            profile: result.profile,
+                            count: result.appliedCount
+                        )
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+
+                Spacer()
+
+                Button {
+                    coordinator.lastApplyProfileResult = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !result.skippedMissing.isEmpty {
+                Text(l10n.profileRestoreMissingListTitle)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(result.skippedMissing.enumerated()), id: \.offset) { _, pair in
+                    let client = pair.first ?? ""
+                    let server = pair.count > 1 ? pair[1] : ""
+                    Text("• \(l10n.clientDisplayName(client)) / \(server)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !result.warnings.isEmpty {
+                Text(l10n.profileRestoreWarningsTitle)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                ForEach(result.warnings, id: \.self) { warning in
+                    Text("• \(warning)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tintColor.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var startOnDemandSection: some View {
@@ -527,6 +722,123 @@ struct ProfilesAutoTabView: View {
         let committed = editorState.committed
         coordinator.saveSettingsDraft(draft, from: committed) {
             editorState.didCommitSave()
+        }
+    }
+}
+
+private struct SaveProfileSheet: View {
+    @Bindable var coordinator: AppCoordinator
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var description = ""
+    @State private var isSubmitting = false
+    @State private var duplicateNamePrompt: String? = nil
+    @State private var errorMessage: String? = nil
+
+    private var l10n: L10n { coordinator.l10n }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l10n.saveProfileSheetTitle)
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.saveProfileNameLabel)
+                    .font(.caption.weight(.semibold))
+                TextField(l10n.saveProfileNamePlaceholder, text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: name) { _, _ in
+                        duplicateNamePrompt = nil
+                        errorMessage = nil
+                    }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.saveProfileDescriptionLabel)
+                    .font(.caption.weight(.semibold))
+                TextField(l10n.saveProfileDescriptionPlaceholder, text: $description)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if let dupName = duplicateNamePrompt {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(l10n.saveProfileOverwritePrompt(name: dupName))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                    HStack {
+                        Button(l10n.saveProfileOverwriteConfirmButton, role: .destructive) {
+                            Task {
+                                await performSave(overwrite: true)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(isSubmitting)
+
+                        Button(l10n.cancel) {
+                            duplicateNamePrompt = nil
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            Divider()
+
+            HStack {
+                Button(l10n.cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button(l10n.saveProfileSaveButton) {
+                    Task {
+                        await performSave(overwrite: false)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(trimmedName.isEmpty || isSubmitting)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func performSave(overwrite: Bool) async {
+        guard !trimmedName.isEmpty else { return }
+        isSubmitting = true
+        errorMessage = nil
+        duplicateNamePrompt = nil
+        defer { isSubmitting = false }
+
+        do {
+            try await coordinator.saveCurrentProfile(
+                name: trimmedName,
+                description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                overwrite: overwrite
+            )
+            dismiss()
+        } catch let apiErr as ApiError where apiErr.code == .errConfigConflict && !overwrite {
+            duplicateNamePrompt = trimmedName
+        } catch {
+            errorMessage = l10n.friendlyError(error)
         }
     }
 }

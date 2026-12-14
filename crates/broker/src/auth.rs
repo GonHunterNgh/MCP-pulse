@@ -1,15 +1,22 @@
+use std::collections::HashSet;
 use std::fs;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mcp_pulse_core::macos::bundle::{
+    extract_outermost_app_root, identify_bundled_ai_host, resolve_bundle_id, CURSOR_BUNDLE_ID,
+    WINDSURF_BUNDLE_ID,
+};
 use mcp_pulse_core::macos::code_sign::{
     verify_peer_audit_token, PeerAuditToken, PeerCodeSignStatus,
 };
 use mcp_pulse_core::macos::proc_collect::{
-    read_process_args_and_env, read_process_cwd, read_process_pidpath,
+    collect_process_identity_with_meta, read_process_args_and_env, read_process_cwd,
+    read_process_pidpath, verify_pid_identity, RawProcess,
 };
+use mcp_pulse_core::model::classifier::match_host_signature;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_ipc::broker_protocol::{
     BrokerChallenge, BrokerHello, BrokerHelloAck, BROKER_CHALLENGE_TTL_MS,
@@ -32,6 +39,9 @@ pub struct AuthSession {
     pub server_id: String,
     pub client: String,
     pub stub_pid: u32,
+    pub stub_start_abstime: u64,
+    pub owner_euid: u32,
+    pub owner_host_label: String,
     pub kernel_cwd: String,
     pub manifest_path: PathBuf,
 }
@@ -261,10 +271,25 @@ pub async fn authenticate_stub_connection(
         }
     }
 
-    // 7. Read kernel cwd directly via PROC_PIDVNODEPATHINFO(stub_pid).
-    let kernel_cwd = read_process_cwd(stub_pid)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| paths.data_dir.display().to_string());
+    // 7. Read kernel metadata: start_abstime, cwd via PROC_PIDVNODEPATHINFO, and PPID host attribution.
+    let owner_euid = euid;
+    let fallback_cwd = paths.data_dir.display().to_string();
+    let hello_client_for_label = hello.client.clone();
+    let (stub_start_abstime, kernel_cwd, owner_host_label) =
+        tokio::task::spawn_blocking(move || {
+            let stub_start_abstime = verify_pid_identity(stub_pid)
+                .ok()
+                .flatten()
+                .map(|i| i.start_abstime)
+                .unwrap_or(0);
+            let kernel_cwd = read_process_cwd(stub_pid)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_cwd);
+            let owner_host_label = derive_owner_host_label(stub_pid, &hello_client_for_label);
+            (stub_start_abstime, kernel_cwd, owner_host_label)
+        })
+        .await
+        .map_err(|e| AuthFailure::Io(std::io::Error::other(e.to_string())))?;
 
     let session_id = hello.session_id.unwrap_or_else(Uuid::new_v4);
     let manifest_path = paths.manifest_cache_path(&hello.server_id);
@@ -285,6 +310,9 @@ pub async fn authenticate_stub_connection(
         server_id: hello.server_id,
         client: hello.client,
         stub_pid,
+        stub_start_abstime,
+        owner_euid,
+        owner_host_label,
         kernel_cwd,
         manifest_path,
     })
@@ -348,4 +376,303 @@ fn extract_flag_value(argv: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcChainNode {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub uid: u32,
+    pub start_abstime: u64,
+    pub exe_path: String,
+    pub comm: String,
+    pub args: Vec<String>,
+}
+
+pub fn derive_owner_host_label(stub_pid: u32, hello_client: &str) -> String {
+    let stub_node = collect_process_identity_with_meta(stub_pid)
+        .ok()
+        .flatten()
+        .map(|(ident, comm, args)| ProcChainNode {
+            pid: ident.pid,
+            ppid: ident.ppid,
+            pgid: ident.pgid,
+            uid: ident.uid,
+            start_abstime: ident.start_abstime,
+            exe_path: ident.exe_path,
+            comm,
+            args,
+        });
+
+    let mut ancestors = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(stub_pid);
+    let mut cur_pid = stub_node.as_ref().map(|n| n.ppid).unwrap_or(0);
+
+    for _ in 0..32 {
+        if cur_pid <= 1 || !seen.insert(cur_pid) {
+            break;
+        }
+        let Ok(Some((ident, comm, args))) = collect_process_identity_with_meta(cur_pid) else {
+            break;
+        };
+        let next_ppid = ident.ppid;
+        ancestors.push(ProcChainNode {
+            pid: ident.pid,
+            ppid: ident.ppid,
+            pgid: ident.pgid,
+            uid: ident.uid,
+            start_abstime: ident.start_abstime,
+            exe_path: ident.exe_path,
+            comm,
+            args,
+        });
+        cur_pid = next_ppid;
+    }
+
+    resolve_owner_host_label_from_chain(stub_node.as_ref(), &ancestors, hello_client)
+}
+
+pub fn resolve_owner_host_label_from_chain(
+    stub: Option<&ProcChainNode>,
+    ancestors: &[ProcChainNode],
+    hello_client: &str,
+) -> String {
+    if stub.is_some_and(is_test_harness_proc) {
+        return sanitize_client_label(hello_client);
+    }
+
+    for node in ancestors {
+        if is_test_harness_proc(node) {
+            return sanitize_client_label(hello_client);
+        }
+        if node.uid == 0 || node.pid <= 1 || node.exe_path.starts_with("/System/") {
+            continue;
+        }
+        if is_self_process_node(node) {
+            continue;
+        }
+        if let Some(host) = identify_bundled_ai_host(&node.exe_path) {
+            return host.to_string();
+        }
+        let raw_proc = RawProcess {
+            pid: node.pid,
+            ppid: node.ppid,
+            pgid: node.pgid,
+            uid: node.uid,
+            start_abstime: node.start_abstime,
+            comm: node.comm.clone(),
+            exe_path: node.exe_path.clone(),
+            args: node.args.clone(),
+            cwd: None,
+            env_pairs_redacted_handle: Vec::new(),
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            user_time_ns: 0,
+            sys_time_ns: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            has_controlling_tty: false,
+        };
+        if let Some(host) = match_host_signature(&raw_proc) {
+            return host.to_string();
+        }
+        if let Some((app_name, bundle_path)) = extract_outermost_app_root(&node.exe_path) {
+            if let Some(bundle_host) = resolve_non_terminal_app_host(&app_name, &bundle_path) {
+                return bundle_host;
+            }
+        }
+    }
+
+    sanitize_client_label(hello_client)
+}
+
+pub fn sanitize_client_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "antigravity" => "Antigravity".to_string(),
+        "opencode" | "opencode_jsonc" | "opencode_json" | "opencode-cli" => "OpenCode".to_string(),
+        "cursor" => "Cursor".to_string(),
+        "windsurf" => "Windsurf".to_string(),
+        "claude_desktop" | "claude-desktop" => "Claude Desktop".to_string(),
+        "claude_code" | "claude-code" => "Claude Code".to_string(),
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "vscode" | "vs-code" | "vs code" => "VS Code".to_string(),
+        "hermes" => "Hermes".to_string(),
+        _ => trimmed.chars().take(64).collect(),
+    }
+}
+
+fn exe_base_lower(exe_path: &str) -> String {
+    Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_test_harness_proc(node: &ProcChainNode) -> bool {
+    let exe_lower = node.exe_path.to_ascii_lowercase();
+    let base = exe_base_lower(&node.exe_path);
+    if exe_lower.contains("/debug/deps/") || exe_lower.contains("/release/deps/") {
+        return true;
+    }
+    if base == "cargo"
+        && node
+            .args
+            .iter()
+            .any(|a| a == "test" || a == "nextest" || a == "run")
+    {
+        return true;
+    }
+    matches!(
+        base.as_str(),
+        "cargo-nextest" | "nextest" | "pytest" | "xctest"
+    )
+}
+
+fn is_self_process_node(node: &ProcChainNode) -> bool {
+    let exe_lower = node.exe_path.to_ascii_lowercase();
+    let comm_lower = node.comm.to_ascii_lowercase();
+    exe_lower.contains("mcp-pulse")
+        || exe_lower.contains("mcp-pulsed")
+        || exe_lower.contains("mcppulse")
+        || comm_lower.contains("mcp-pulse")
+        || comm_lower.contains("mcp-pulsed")
+}
+
+fn resolve_non_terminal_app_host(app_name: &str, bundle_path: &str) -> Option<String> {
+    if let Some(bundle_id) = resolve_bundle_id(Path::new(bundle_path)) {
+        match bundle_id.as_str() {
+            CURSOR_BUNDLE_ID => return Some("Cursor".to_string()),
+            WINDSURF_BUNDLE_ID => return Some("Windsurf".to_string()),
+            "com.anthropic.claudefordesktop" => return Some("Claude".to_string()),
+            "com.microsoft.VSCode" | "com.microsoft.VSCodeInsiders" => {
+                return Some("VS Code".to_string())
+            }
+            "com.openai.chat" | "com.openai.codex" => return Some("Codex".to_string()),
+            "dev.zed.Zed" | "dev.zed.Zed-Preview" => return Some("Zed".to_string()),
+            "dev.mcppulse.app" | "dev.mcppulse.cli" => return None,
+            "com.apple.Terminal"
+            | "com.googlecode.iterm2"
+            | "com.mitchellh.ghostty"
+            | "io.alacritty"
+            | "org.alacritty"
+            | "net.kovidgoyal.kitty"
+            | "com.github.wez.wezterm" => return None,
+            _ => {}
+        }
+    }
+    if is_generic_terminal_name(app_name) || app_name.eq_ignore_ascii_case("mcppulse") {
+        return None;
+    }
+    Some(app_name.to_string())
+}
+
+fn is_generic_terminal_name(app_name: &str) -> bool {
+    matches!(
+        app_name.to_ascii_lowercase().as_str(),
+        "terminal" | "iterm" | "iterm2" | "ghostty" | "alacritty" | "kitty" | "wezterm"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(pid: u32, ppid: u32, exe: &str, comm: &str, args: &[&str]) -> ProcChainNode {
+        ProcChainNode {
+            pid,
+            ppid,
+            pgid: pid,
+            uid: 501,
+            start_abstime: 100,
+            exe_path: exe.to_string(),
+            comm: comm.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn host_attribution_prefers_kernel_parent_over_custom_flag() {
+        let stub = node(50, 40, "/usr/local/bin/mcp-pulse", "mcp-pulse", &[]);
+        let ancestors = vec![
+            node(40, 30, "/bin/zsh", "zsh", &[]),
+            node(
+                30,
+                1,
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+                "Cursor Helper",
+                &[],
+            ),
+        ];
+        assert_eq!(
+            resolve_owner_host_label_from_chain(Some(&stub), &ancestors, "custom"),
+            "Cursor"
+        );
+    }
+
+    #[test]
+    fn host_attribution_stops_at_test_harness_and_sanitizes_fallback() {
+        let stub = node(
+            60,
+            50,
+            "/repo/target/debug/deps/v2_2_broker_tests-1234",
+            "v2_2_broker_tests",
+            &[],
+        );
+        let ancestors = vec![node(
+            50,
+            1,
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            "Antigravity",
+            &[],
+        )];
+        assert_eq!(
+            resolve_owner_host_label_from_chain(Some(&stub), &ancestors, "codex"),
+            "Codex"
+        );
+        assert_eq!(
+            resolve_owner_host_label_from_chain(None, &[], "  custom\n\x07client  "),
+            "customclient"
+        );
+    }
+
+    #[test]
+    fn host_attribution_uses_bundle_id_even_for_renamed_app() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app_contents = tmp.path().join("RenamedEditor.app/Contents");
+        let macos_dir = app_contents.join("MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let exe = macos_dir.join("Editor");
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(
+            app_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.todesktop.230313mzl4w4u92</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let stub = node(70, 60, "/usr/local/bin/mcp-pulse", "mcp-pulse", &[]);
+        let ancestors = vec![node(60, 1, &exe.to_string_lossy(), "Editor", &[])];
+        assert_eq!(
+            resolve_owner_host_label_from_chain(Some(&stub), &ancestors, "custom"),
+            "Cursor"
+        );
+    }
 }

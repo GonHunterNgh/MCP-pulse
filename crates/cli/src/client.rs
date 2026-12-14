@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const MAX_SUN_PATH_BYTES: usize = 103;
 pub const KICKSTART_POLL_TIMEOUT: Duration = Duration::from_secs(10);
-pub const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub const RPC_IO_TIMEOUT: Duration = Duration::from_secs(75);
 pub const LAUNCHD_LABEL: &str = "dev.mcppulse.daemon";
 
 #[derive(Debug)]
@@ -18,7 +18,7 @@ pub enum CliClientError {
     MissingHome,
     NotInstalled { plist_path: PathBuf },
     DaemonDown { detail: String },
-    Api(ApiError),
+    Api(Box<ApiError>),
     Transport(String),
 }
 
@@ -45,12 +45,21 @@ impl CliClientError {
             Self::Api(api) => {
                 let code_val = serde_json::to_value(api.code)
                     .unwrap_or_else(|_| serde_json::Value::String("ERR_INTERNAL".into()));
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "error": code_val,
                     "code": code_val,
                     "message": api.message,
                     "hint": api.hint,
-                })
+                });
+                if let Some(ref conflict) = api.conflict {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert(
+                            "conflict".to_string(),
+                            serde_json::to_value(conflict).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                }
+                obj
             }
             Self::Transport(msg) => serde_json::json!({
                 "error": "ERR_INTERNAL",
@@ -173,7 +182,7 @@ impl DaemonSession {
                         detail: api.message,
                     })
                 } else {
-                    Err(CliClientError::Api(api))
+                    Err(CliClientError::Api(Box::new(api)))
                 }
             }
         }

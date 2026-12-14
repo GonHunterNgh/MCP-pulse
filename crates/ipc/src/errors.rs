@@ -31,6 +31,17 @@ pub enum ErrorCode {
     ErrUnsupportedWrap,
     ErrAlreadyWrapped,
     ErrNotWrapped,
+    ErrTxTimeout,
+}
+
+/// Structured conflict detail returned on `ERR_CONFIG_CONFLICT` during sync or unwrap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictDetail {
+    pub target_client: String,
+    pub target_server_name: String,
+    pub existing_kind: String, // "user_server" | "other_pulse_link"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_source_id: Option<String>,
 }
 
 /// Structured secret-free error returned over IPC and CLI JSON output.
@@ -43,6 +54,8 @@ pub struct ApiError {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_versions: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictDetail>,
 }
 
 impl ApiError {
@@ -52,11 +65,17 @@ impl ApiError {
             message: message.into(),
             hint: None,
             supported_versions: None,
+            conflict: None,
         }
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_conflict(mut self, conflict: ConflictDetail) -> Self {
+        self.conflict = Some(conflict);
         self
     }
 }

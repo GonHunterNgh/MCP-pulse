@@ -66,6 +66,7 @@ impl FrameV2Error {
                 message: format!("unsupported IPC v2 protocol version: {ver}"),
                 hint: Some(format!("Use protocol version {PROTOCOL_V2_VERSION}")),
                 supported_versions: Some(vec![PROTOCOL_V2_VERSION]),
+                conflict: None,
             },
             Self::FrameTooLarge(_) | Self::MessageTooLarge { .. } => {
                 ApiError::new(ErrorCode::ErrFrameTooLarge, self.to_string())

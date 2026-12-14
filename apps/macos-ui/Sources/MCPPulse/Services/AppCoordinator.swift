@@ -185,6 +185,27 @@ public final class DashboardViewModel {
 
 // MARK: - AppCoordinator (@Observable @MainActor)
 
+public struct CascadeUnwrapPrompt: Sendable, Equatable, Identifiable {
+    public let client: String
+    public let server: String
+    public let linkedClients: [String]
+    public let serverMessage: String?
+
+    public var id: String { "\(client)::\(server)" }
+
+    public init(
+        client: String,
+        server: String,
+        linkedClients: [String],
+        serverMessage: String? = nil
+    ) {
+        self.client = client
+        self.server = server
+        self.linkedClients = linkedClients
+        self.serverMessage = serverMessage
+    }
+}
+
 @Observable
 @MainActor
 public final class AppCoordinator {
@@ -201,9 +222,16 @@ public final class AppCoordinator {
     public var showOnboardingSheet: Bool
     public var helperInstallState: HelperInstallUIState = .idle
     public var lastErrorMessage: String?
+    public var warningNotice: String?
     public var bannerNotice: String?
     public var isBusyAction: Bool = false
     public private(set) var dashboardViewModel: DashboardViewModel?
+    public var wrapAllSafePreview: WrapAllSafeResult?
+    public var wrapAllSafeResult: WrapAllSafeResult?
+    public var lastApplyProfileResult: ApplyProfileResult?
+    public var lastSyncServerResult: SyncServerResult?
+    public var lastSyncConflict: ConflictDetail?
+    public var pendingCascadeUnwrap: CascadeUnwrapPrompt?
 
     public var l10n: L10n {
         L10n(language)
@@ -576,18 +604,38 @@ public final class AppCoordinator {
         let actionId = "apply_profile:\(name)"
         let key = intentTracker.key(forAction: actionId)
         isBusyAction = true
+        lastErrorMessage = nil
+        warningNotice = nil
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isBusyAction = false }
             do {
-                _ = try await self.client.applyProfile(
+                let result = try await self.client.applyProfile(
                     name: name,
                     dryRun: false,
                     idempotencyKey: key
                 )
                 self.intentTracker.settle(actionId: actionId)
-                self.bannerNotice = self.l10n.noticeProfileApplied(name)
+                self.lastApplyProfileResult = result
+                if !result.skippedMissing.isEmpty {
+                    self.warningNotice = self.l10n.profileRestoreMissingWarning(
+                        profile: name,
+                        applied: result.appliedCount,
+                        missingCount: result.skippedMissing.count
+                    )
+                    self.bannerNotice = nil
+                } else if name == "memory_saver" && result.appliedCount == 0 {
+                    self.bannerNotice = self.l10n.profileMemorySaverNoChanges
+                } else if !result.warnings.isEmpty {
+                    self.warningNotice = result.warnings.joined(separator: " · ")
+                    self.bannerNotice = self.l10n.profileRestoreAppliedSummary(
+                        profile: name,
+                        count: result.appliedCount
+                    )
+                } else {
+                    self.bannerNotice = self.l10n.noticeProfileApplied(name)
+                }
                 self.refreshSnapshot()
                 self.refreshAudit()
             } catch {
@@ -679,6 +727,26 @@ public final class AppCoordinator {
         helperInstallState = .idle
     }
 
+    public var proxyBinaryPath: String {
+        helperInstaller.proxyBinaryPath
+    }
+
+    public var isProxyBinaryInstalled: Bool {
+        FileManager.default.isExecutableFile(atPath: proxyBinaryPath)
+    }
+
+    public func proxyCommandString(serverId: String, clientFlag: String) -> String {
+        "\(proxyBinaryPath) proxy --server-id \(serverId) --client \(clientFlag)"
+    }
+
+    public func copyProxyCommand(serverId: String, client: String) {
+        let flag = SyncClientTarget.proxyClientFlag(for: client)
+        let cmd = proxyCommandString(serverId: serverId, clientFlag: flag)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        bannerNotice = l10n.mcpCopiedProxyCommand
+    }
+
     public func copyToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -751,24 +819,17 @@ public final class AppCoordinator {
         let result = try await client.unwrapAll(dryRun: false, idempotencyKey: key)
         intentTracker.settle(actionId: actionId)
 
-        if let errorsValue = result["errors"],
-           case .array(let arr) = errorsValue,
-           !arr.isEmpty {
-            let messages = arr.compactMap(\.stringValue)
-            throw HelperInstallerError.unwrapErrors(
-                messages.isEmpty ? ["One or more servers failed to unwrap"] : messages
-            )
-        }
-
-        if let remaining = result["remaining_wrapped"]?.uint64Value, remaining > 0 {
-            throw HelperInstallerError.remainingWrappedServers(Int(remaining))
-        }
+        try HelperInstaller.validateUnwrapAllResponse(result)
 
         let fresh = try await client.getSnapshot()
         applySnapshot(fresh)
         let stillWrapped = fresh.mcps.filter { $0.proxyState != .direct }.count
         if stillWrapped > 0 {
             throw HelperInstallerError.remainingWrappedServers(stillWrapped)
+        }
+        let stillLinked = fresh.mcps.reduce(0) { $0 + $1.syncedLinks.count }
+        if stillLinked > 0 {
+            throw HelperInstallerError.remainingSyncedLinks(stillLinked)
         }
     }
 
@@ -878,17 +939,252 @@ public final class AppCoordinator {
     public func unwrapMcp(
         client clientName: String,
         server: String,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        cascadeLinks: Bool = false
     ) {
-        let actionId = "unwrap_mcp:\(clientName):\(server)"
-        runTrackedAction(actionId: actionId, dryRun: dryRun) { sock, key in
-            _ = try await sock.unwrapMcp(
-                client: clientName,
-                server: server,
+        let actionId = "unwrap_mcp:\(clientName):\(server):cascade=\(cascadeLinks)"
+        let key = dryRun ? nil : intentTracker.key(forAction: actionId)
+        inFlightActionCount += 1
+        isBusyAction = true
+        let sock = self.client
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.inFlightActionCount = max(0, self.inFlightActionCount - 1)
+                self.isBusyAction = self.inFlightActionCount > 0
+            }
+            do {
+                _ = try await sock.unwrapMcp(
+                    client: clientName,
+                    server: server,
+                    dryRun: dryRun,
+                    cascadeLinks: cascadeLinks,
+                    idempotencyKey: key
+                )
+                if !dryRun {
+                    self.intentTracker.settle(actionId: actionId)
+                }
+                if self.pendingCascadeUnwrap?.client == clientName && self.pendingCascadeUnwrap?.server == server {
+                    self.pendingCascadeUnwrap = nil
+                }
+                self.bannerNotice = self.l10n.noticeUnwrap(client: clientName, server: server, dryRun: dryRun)
+                self.refreshSnapshot()
+                self.refreshAudit()
+            } catch let apiErr as ApiError where apiErr.code == .errConfigConflict && !cascadeLinks {
+                if !dryRun {
+                    self.intentTracker.settle(actionId: actionId)
+                }
+                let entryLinks = self.snapshot?.mcps.first(where: {
+                    $0.client == clientName && $0.name == server
+                })?.syncedLinks.map(\.targetClient) ?? []
+                let linkedClients: [String]
+                if !entryLinks.isEmpty {
+                    linkedClients = entryLinks
+                } else if let conflict = apiErr.conflict {
+                    linkedClients = [conflict.targetClient]
+                } else {
+                    linkedClients = []
+                }
+                self.pendingCascadeUnwrap = CascadeUnwrapPrompt(
+                    client: clientName,
+                    server: server,
+                    linkedClients: linkedClients,
+                    serverMessage: apiErr.message
+                )
+            } catch {
+                self.recordError(error)
+            }
+        }
+    }
+
+    // MARK: - v2.2 Batch Wrap, Cross-App Sync, Lock Break & User Profiles
+
+    @discardableResult
+    public func previewWrapAllSafe() async throws -> WrapAllSafeResult {
+        inFlightActionCount += 1
+        isBusyAction = true
+        defer {
+            inFlightActionCount = max(0, inFlightActionCount - 1)
+            isBusyAction = inFlightActionCount > 0
+        }
+
+        let result = try await client.wrapAllSafe(dryRun: true, targets: nil, idempotencyKey: nil)
+        wrapAllSafePreview = result
+        wrapAllSafeResult = nil
+        return result
+    }
+
+    @discardableResult
+    public func executeWrapAllSafe(targets: [[String]]? = nil) async throws -> WrapAllSafeResult {
+        let targetDesc = targets?
+            .map { $0.joined(separator: ":") }
+            .sorted()
+            .joined(separator: ",") ?? "all"
+        let actionId = "wrap_all_safe:\(targetDesc)"
+        let key = intentTracker.key(forAction: actionId)
+        inFlightActionCount += 1
+        isBusyAction = true
+        defer {
+            inFlightActionCount = max(0, inFlightActionCount - 1)
+            isBusyAction = inFlightActionCount > 0
+        }
+
+        let result = try await client.wrapAllSafe(
+            dryRun: false,
+            targets: targets,
+            idempotencyKey: key
+        )
+        intentTracker.settle(actionId: actionId)
+        wrapAllSafeResult = result
+
+        if !result.failed.isEmpty {
+            // Partial failure MUST NEVER display global success.
+            bannerNotice = nil
+            lastErrorMessage = l10n.wrapAllSafePartialFailureSummary(
+                wrapped: result.wrapped.count,
+                failed: result.failed.count
+            )
+        } else {
+            lastErrorMessage = nil
+            bannerNotice = l10n.wrapAllSafeSuccessSummary(
+                wrapped: result.wrapped.count,
+                skipped: result.skipped.count
+            )
+        }
+
+        refreshSnapshot()
+        refreshAudit()
+        return result
+    }
+
+    @discardableResult
+    public func syncServerToClients(
+        sourceClient: String,
+        sourceServer: String,
+        targetClients: [String],
+        conflictPolicy: String = "skip",
+        allowStatefulSync: Bool = false,
+        dryRun: Bool = false
+    ) async throws -> SyncServerResult {
+        let targetsPart = targetClients.sorted().joined(separator: ",")
+        let actionId = "sync_server:\(sourceClient):\(sourceServer):\(targetsPart):\(conflictPolicy):\(allowStatefulSync)"
+        let key = dryRun ? nil : intentTracker.key(forAction: actionId)
+        inFlightActionCount += 1
+        isBusyAction = true
+        lastSyncConflict = nil
+        defer {
+            inFlightActionCount = max(0, inFlightActionCount - 1)
+            isBusyAction = inFlightActionCount > 0
+        }
+
+        do {
+            let result = try await client.syncServerToClients(
+                sourceClient: sourceClient,
+                sourceServer: sourceServer,
+                targetClients: targetClients,
+                conflictPolicy: conflictPolicy,
+                allowStatefulSync: allowStatefulSync,
                 dryRun: dryRun,
                 idempotencyKey: key
             )
-            return self.l10n.noticeUnwrap(client: clientName, server: server, dryRun: dryRun)
+            if !dryRun {
+                intentTracker.settle(actionId: actionId)
+            }
+            lastSyncServerResult = result
+            if let conflict = result.skippedConflicts.first {
+                lastSyncConflict = conflict
+            }
+            if !result.warnings.isEmpty {
+                warningNotice = result.warnings.joined(separator: " · ")
+            }
+            if !result.synced.isEmpty {
+                bannerNotice = l10n.noticeSyncCompleted(
+                    count: result.synced.count,
+                    server: sourceServer,
+                    dryRun: dryRun
+                )
+            }
+            if !dryRun {
+                refreshSnapshot()
+                refreshAudit()
+            }
+            return result
+        } catch let apiErr as ApiError where apiErr.code == .errConfigConflict {
+            if !dryRun {
+                intentTracker.settle(actionId: actionId)
+            }
+            lastSyncConflict = apiErr.conflict
+            throw apiErr
+        }
+    }
+
+    public func unsyncServer(
+        sourceServerId: String,
+        targetClient: String,
+        targetServerName: String,
+        dryRun: Bool = false
+    ) {
+        let actionId = "unsync:\(sourceServerId):\(targetClient):\(targetServerName)"
+        runTrackedAction(actionId: actionId, dryRun: dryRun) { sock, key in
+            _ = try await sock.unsyncServer(
+                sourceServerId: sourceServerId,
+                targetClient: targetClient,
+                targetServerName: targetServerName,
+                dryRun: dryRun,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeUnsyncCompleted(client: targetClient, server: targetServerName)
+        }
+    }
+
+    public func breakServerLock(serverId: String) {
+        let actionId = "break_server_lock:\(serverId)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.breakServerLock(serverId: serverId, idempotencyKey: key)
+            return self.l10n.noticeBreakServerLock(serverId)
+        }
+    }
+
+    public func saveCurrentProfile(
+        name: String,
+        description: String = "",
+        overwrite: Bool = false
+    ) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actionId = "save_profile:\(trimmed):overwrite=\(overwrite)"
+        let key = intentTracker.key(forAction: actionId)
+        inFlightActionCount += 1
+        isBusyAction = true
+        defer {
+            inFlightActionCount = max(0, inFlightActionCount - 1)
+            isBusyAction = inFlightActionCount > 0
+        }
+
+        do {
+            _ = try await client.saveCurrentProfile(
+                name: trimmed,
+                description: description,
+                overwrite: overwrite,
+                idempotencyKey: key
+            )
+            intentTracker.settle(actionId: actionId)
+            bannerNotice = l10n.noticeProfileSaved(name: trimmed)
+            refreshSnapshot()
+            refreshAudit()
+        } catch let apiErr as ApiError where apiErr.code == .errConfigConflict {
+            intentTracker.settle(actionId: actionId)
+            throw apiErr
+        }
+    }
+
+    public func deleteProfile(name: String) {
+        let actionId = "delete_profile:\(name)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.deleteProfile(name: name, idempotencyKey: key)
+            return self.l10n.noticeProfileDeleted(name: name)
         }
     }
 

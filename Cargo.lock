@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-pulse-broker"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-pulse-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "libc",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-pulse-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-pulse-daemon"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-pulse-ipc"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -1264,7 +1264,7 @@ final class IPCClientTests: XCTestCase {
                                 {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"wrapped":true}}}
                                 """
                             }
-                        case .unwrapMcp(let client, let server, let dryRun):
+                        case .unwrapMcp(let client, let server, let dryRun, _):
                             await recorder.record(command: "unwrap:\(client):\(server):\(dryRun)", key: req.idempotencyKey)
                             respJson = """
                             {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"unwrapped":true}}}

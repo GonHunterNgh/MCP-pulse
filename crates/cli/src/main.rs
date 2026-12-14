@@ -147,6 +147,20 @@ enum ProfileSubcommand {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
+    Save {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    Delete {
+        name: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -175,6 +189,42 @@ enum ProxySubcommand {
         server: String,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        cascade_links: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    WrapAll {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    Sync {
+        source_client: String,
+        source_server: String,
+        #[arg(long = "to", value_delimiter = ',', required = true)]
+        to: Vec<String>,
+        #[arg(long, default_value = "skip")]
+        conflict: String,
+        #[arg(long)]
+        allow_stateful: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    Unsync {
+        source_server_id: String,
+        target_client: String,
+        target_server_name: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    BreakLock {
+        server_id: String,
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -472,6 +522,31 @@ async fn dispatch(
                     .send(Command::ApplyProfile { name, dry_run }, key)
                     .await
             }
+            ProfileSubcommand::Save {
+                name,
+                description,
+                overwrite,
+                idempotency_key,
+            } => {
+                let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+                session
+                    .send(
+                        Command::SaveCurrentProfile {
+                            name,
+                            description,
+                            overwrite,
+                        },
+                        key,
+                    )
+                    .await
+            }
+            ProfileSubcommand::Delete {
+                name,
+                idempotency_key,
+            } => {
+                let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+                session.send(Command::DeleteProfile { name }, key).await
+            }
         },
         TopCommand::Audit { limit } => session.send(Command::GetAudit { limit }, None).await,
         TopCommand::Proxy {
@@ -501,6 +576,7 @@ async fn dispatch(
                 client,
                 server,
                 dry_run,
+                cascade_links,
                 idempotency_key,
             } => {
                 let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
@@ -510,9 +586,78 @@ async fn dispatch(
                             client,
                             server,
                             dry_run,
+                            cascade_links,
                         },
                         key,
                     )
+                    .await
+            }
+            ProxySubcommand::WrapAll {
+                dry_run,
+                idempotency_key,
+            } => {
+                let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
+                session
+                    .send(
+                        Command::WrapAllSafe {
+                            dry_run,
+                            targets: None,
+                        },
+                        key,
+                    )
+                    .await
+            }
+            ProxySubcommand::Sync {
+                source_client,
+                source_server,
+                to,
+                conflict,
+                allow_stateful,
+                dry_run,
+                idempotency_key,
+            } => {
+                let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
+                session
+                    .send(
+                        Command::SyncServerToClients {
+                            source_client,
+                            source_server,
+                            target_clients: to,
+                            conflict_policy: conflict,
+                            allow_stateful_sync: allow_stateful,
+                            dry_run,
+                        },
+                        key,
+                    )
+                    .await
+            }
+            ProxySubcommand::Unsync {
+                source_server_id,
+                target_client,
+                target_server_name,
+                dry_run,
+                idempotency_key,
+            } => {
+                let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
+                session
+                    .send(
+                        Command::UnsyncServer {
+                            source_server_id,
+                            target_client,
+                            target_server_name,
+                            dry_run,
+                        },
+                        key,
+                    )
+                    .await
+            }
+            ProxySubcommand::BreakLock {
+                server_id,
+                idempotency_key,
+            } => {
+                let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+                session
+                    .send(Command::BreakServerLock { server_id }, key)
                     .await
             }
             ProxySubcommand::List | ProxySubcommand::Status => {

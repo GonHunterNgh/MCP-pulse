@@ -3,6 +3,8 @@ pub mod classifier;
 pub mod fingerprint;
 pub mod orphan;
 
+pub use crate::model::classifier::{classify_safety_class, SafetyClass};
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::ClientId;

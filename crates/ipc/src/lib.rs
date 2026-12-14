@@ -6,10 +6,10 @@ pub mod protocol;
 
 pub use broker_protocol::{
     BrokerChallenge, BrokerControlCommand, BrokerControlReply, BrokerHello, BrokerHelloAck,
-    BrokerPoolStatsDto, BrokerReport, ProxyInstanceStateDto, SharedPoolEntryDto,
+    BrokerPoolStatsDto, BrokerReport, LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto,
     BROKER_CHALLENGE_TTL_MS,
 };
-pub use errors::{ApiError, ErrorCode};
+pub use errors::{ApiError, ConflictDetail, ErrorCode};
 pub use framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 pub use framing_v2::{
     read_chunked_message, sync_framing_v2, write_chunked_message, BytePermit, ChunkedMessage,

@@ -707,6 +707,7 @@ fn test_flag_verifier_lazy_respawn_rearm_and_external_clear() {
         args: vec![],
         url: None,
         has_env: false,
+        env_refs: vec![],
         transport: mcp_pulse_core::config::TransportKind::Stdio,
         wrappable: true,
         warning: None,

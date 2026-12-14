@@ -609,3 +609,151 @@ async fn test_proxy_subcommands_and_zero_tokio_stub_resilience() {
     assert!(exit_status.success());
     let _ = fs::remove_file(&broker_sock);
 }
+
+#[tokio::test]
+async fn test_v2_2_cli_subcommands_dispatch_accurately() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = socket_path_for_home(tmp.path());
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&sock_path);
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let recorded_cmds: Arc<Mutex<Vec<RequestEnvelope>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded_cmds);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_clone);
+            loop {
+                let Ok(frame) = read_frame(&mut stream).await else {
+                    break;
+                };
+                let req: RequestEnvelope = serde_json::from_slice(&frame).unwrap();
+                recorded.lock().unwrap().push(req.clone());
+                let resp = ResponseEnvelope::ok(
+                    req.request_id,
+                    false,
+                    json!({ "ok": true, "echo": format!("{:?}", req.command) }),
+                )
+                .unwrap();
+                let bytes = serde_json::to_vec(&resp).unwrap();
+                let _ = write_frame(&mut stream, &bytes).await;
+            }
+        }
+    });
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "profile",
+            "save",
+            "daily",
+            "--description",
+            "Daily stack",
+            "--overwrite",
+        ],
+        vec!["profile", "delete", "daily"],
+        vec![
+            "proxy",
+            "unwrap",
+            "antigravity",
+            "context7",
+            "--cascade-links",
+        ],
+        vec!["proxy", "wrap-all", "--dry-run"],
+        vec![
+            "proxy",
+            "sync",
+            "antigravity",
+            "context7",
+            "--to",
+            "cursor,windsurf",
+            "--conflict",
+            "alias",
+            "--allow-stateful",
+            "--dry-run",
+        ],
+        vec![
+            "proxy",
+            "unsync",
+            "antigravity__context7",
+            "cursor",
+            "context7",
+            "--dry-run",
+        ],
+        vec!["proxy", "break-lock", "antigravity__playwright"],
+    ];
+
+    for args in &cases {
+        let out = run_cli(tmp.path(), args).await;
+        assert!(
+            out.status.success(),
+            "CLI `{args:?}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cmds: Vec<Command> = recorded_cmds
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.command.clone())
+        .collect();
+    assert_eq!(cmds.len(), 7);
+    assert!(matches!(
+        &cmds[0],
+        Command::SaveCurrentProfile { name, description, overwrite: true }
+        if name == "daily" && description == "Daily stack"
+    ));
+    assert!(matches!(&cmds[1], Command::DeleteProfile { name } if name == "daily"));
+    assert!(matches!(
+        &cmds[2],
+        Command::UnwrapMcp { client, server, dry_run: false, cascade_links: true }
+        if client == "antigravity" && server == "context7"
+    ));
+    assert!(matches!(
+        &cmds[3],
+        Command::WrapAllSafe {
+            dry_run: true,
+            targets: None
+        }
+    ));
+    assert!(matches!(
+        &cmds[4],
+        Command::SyncServerToClients {
+            source_client,
+            source_server,
+            target_clients,
+            conflict_policy,
+            allow_stateful_sync: true,
+            dry_run: true,
+        }
+        if source_client == "antigravity"
+            && source_server == "context7"
+            && target_clients == &vec!["cursor".to_string(), "windsurf".to_string()]
+            && conflict_policy == "alias"
+    ));
+    assert!(matches!(
+        &cmds[5],
+        Command::UnsyncServer {
+            source_server_id,
+            target_client,
+            target_server_name,
+            dry_run: true,
+        }
+        if source_server_id == "antigravity__context7"
+            && target_client == "cursor"
+            && target_server_name == "context7"
+    ));
+    assert!(matches!(
+        &cmds[6],
+        Command::BreakServerLock { server_id } if server_id == "antigravity__playwright"
+    ));
+
+    server_task.abort();
+    let _ = fs::remove_file(&sock_path);
+}

@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 use crate::config::{
-    classify_transport, ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock,
-    TransportKind, WrappedNodePatch,
+    classify_transport, matches_canonical_proxy_stub, ClientId, ConfigAdapter, ConfigFormat,
+    ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -80,10 +80,13 @@ impl ConfigAdapter for TomlAdapter {
             if classification.kind == TransportKind::InvalidOrEmpty {
                 continue;
             }
-            let has_env = tbl
+            let mut env_refs: Vec<String> = tbl
                 .get("env")
                 .and_then(|i| i.as_table_like())
-                .is_some_and(|t| !t.is_empty());
+                .map(|t| t.iter().map(|(k, _)| k.to_string()).collect())
+                .unwrap_or_default();
+            env_refs.sort();
+            let has_env = !env_refs.is_empty();
 
             servers.push(ParsedServer {
                 name: name.to_string(),
@@ -92,6 +95,7 @@ impl ConfigAdapter for TomlAdapter {
                 args,
                 url,
                 has_env,
+                env_refs,
                 transport: classification.kind,
                 wrappable: classification.wrappable,
                 warning: classification.warning,
@@ -247,6 +251,153 @@ impl ConfigAdapter for TomlAdapter {
     fn extract_server_node_sha256(&self, raw: &str, server: &str) -> Result<Option<String>> {
         TomlAdapter::extract_server_node_sha256(self, raw, server)
     }
+
+    fn inspect_server_entry(
+        &self,
+        raw: &str,
+        server: &str,
+    ) -> Result<Option<(Option<String>, Vec<String>)>> {
+        let doc = raw
+            .parse::<DocumentMut>()
+            .map_err(|e| CoreError::ConfigParse {
+                client: ClientId::Codex.slug().to_string(),
+                detail: e.to_string(),
+            })?;
+        let Some(mcp_servers) = doc.get("mcp_servers").and_then(|i| i.as_table()) else {
+            return Ok(None);
+        };
+        let Some(item) = mcp_servers.get(server) else {
+            return Ok(None);
+        };
+        Ok(Some(extract_toml_entry_cmd_args(item)))
+    }
+
+    fn patch_inject_proxy_stub(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        source_server_id: &str,
+        proxy_bin: &str,
+        client_flag: &str,
+    ) -> Result<(String, String)> {
+        let mut doc = raw
+            .parse::<DocumentMut>()
+            .map_err(|e| CoreError::ConfigParse {
+                client: ClientId::Codex.slug().to_string(),
+                detail: e.to_string(),
+            })?;
+        let mcp_servers = doc
+            .entry("mcp_servers")
+            .or_insert_with(|| {
+                let mut t = Table::new();
+                t.set_implicit(true);
+                Item::Table(t)
+            })
+            .as_table_mut()
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: ClientId::Codex.slug().to_string(),
+                detail: "mcp_servers is not a TOML table".to_string(),
+            })?;
+
+        if mcp_servers.contains_key(target_server_name) {
+            return Err(CoreError::ServerAlreadyExists {
+                client: ClientId::Codex.slug().to_string(),
+                server: target_server_name.to_string(),
+            });
+        }
+
+        let mut srv_tbl = Table::new();
+        srv_tbl.insert("command", value(proxy_bin));
+        let mut arr = Array::new();
+        for a in [
+            "proxy",
+            "--server-id",
+            source_server_id,
+            "--client",
+            client_flag,
+        ] {
+            arr.push(a);
+        }
+        srv_tbl.insert("args", Item::Value(toml_edit::Value::Array(arr)));
+        mcp_servers.insert(target_server_name, Item::Table(srv_tbl));
+
+        let patched_text = doc.to_string();
+        self.validate_syntax(&patched_text)?;
+        let injected_sha256 = self
+            .extract_server_node_sha256(&patched_text, target_server_name)?
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: ClientId::Codex.slug().to_string(),
+                detail: format!("injected proxy stub '{target_server_name}' missing after patch"),
+            })?;
+        Ok((patched_text, injected_sha256))
+    }
+
+    fn patch_remove_proxy_stub_if_canonical(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+    ) -> Result<StubRemovalOutcome> {
+        let mut doc = raw
+            .parse::<DocumentMut>()
+            .map_err(|e| CoreError::ConfigParse {
+                client: ClientId::Codex.slug().to_string(),
+                detail: e.to_string(),
+            })?;
+        let Some(mcp_servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_mut()) else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+        let Some(item) = mcp_servers.get(target_server_name) else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+
+        let (cmd, args) = extract_toml_entry_cmd_args(item);
+        if !matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id) {
+            return Ok(StubRemovalOutcome::UserModifiedSkipped {
+                detail: format!(
+                    "target entry '{target_server_name}' in codex was modified and does not match canonical mcp-pulse proxy stub for '{expected_source_server_id}'"
+                ),
+            });
+        }
+
+        mcp_servers.remove(target_server_name);
+        let patched_text = doc.to_string();
+        self.validate_syntax(&patched_text)?;
+        Ok(StubRemovalOutcome::Removed { patched_text })
+    }
+}
+
+fn extract_toml_entry_cmd_args(item: &Item) -> (Option<String>, Vec<String>) {
+    let Some(tbl) = item.as_table_like() else {
+        return (None, Vec::new());
+    };
+    let command = tbl
+        .get("command")
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
+    let args_item = tbl.get("args");
+    let args_is_non_array = args_item.is_some_and(|i| !i.is_array());
+    let classification = classify_transport(
+        tbl.get("type").and_then(|i| i.as_str()),
+        tbl.get("transport").and_then(|i| i.as_str()),
+        command.as_deref(),
+        args_is_non_array,
+        tbl.get("url").and_then(|i| i.as_str()),
+        tbl.get("serverUrl").and_then(|i| i.as_str()),
+        tbl.get("httpUrl").and_then(|i| i.as_str()),
+    );
+    if classification.kind == TransportKind::Remote {
+        return (None, Vec::new());
+    }
+    let args = args_item
+        .and_then(|i| i.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (command, args)
 }
 
 impl TomlAdapter {

@@ -90,6 +90,38 @@ struct DashboardView: View {
         ) { modal in
             KillConfirmationSheet(coordinator: coordinator, modal: modal)
         }
+        .confirmationDialog(
+            coordinator.pendingCascadeUnwrap.map { l10n.unwrapCascadeDialogTitle(server: $0.server) } ?? "",
+            isPresented: Binding(
+                get: { coordinator.pendingCascadeUnwrap != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        coordinator.pendingCascadeUnwrap = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: coordinator.pendingCascadeUnwrap
+        ) { prompt in
+            Button(l10n.unwrapCascadeConfirmButton, role: .destructive) {
+                coordinator.pendingCascadeUnwrap = nil
+                coordinator.unwrapMcp(
+                    client: prompt.client,
+                    server: prompt.server,
+                    dryRun: false,
+                    cascadeLinks: true
+                )
+            }
+            Button(l10n.cancel, role: .cancel) {
+                coordinator.pendingCascadeUnwrap = nil
+            }
+        } message: { prompt in
+            if !prompt.linkedClients.isEmpty {
+                Text(l10n.unwrapCascadeDialogMessage(server: prompt.server, clients: prompt.linkedClients))
+            } else {
+                Text(prompt.serverMessage ?? l10n.unwrapCascadeDialogMessage(server: prompt.server, clients: []))
+            }
+        }
     }
 
     private var headerBar: some View {
@@ -171,6 +203,11 @@ struct DashboardView: View {
         if let notice = coordinator.bannerNotice {
             bannerView(text: notice, color: .accentColor) {
                 coordinator.bannerNotice = nil
+            }
+        }
+        if let warning = coordinator.warningNotice {
+            bannerView(text: warning, color: .orange) {
+                coordinator.warningNotice = nil
             }
         }
         if let err = coordinator.lastErrorMessage {

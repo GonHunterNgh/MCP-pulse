@@ -23,6 +23,7 @@ const SOL_LOCAL: libc::c_int = 0;
 const LOCAL_PEERPID: libc::c_int = 0x002;
 const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(75);
 const ESTABLISHED_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const EVENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -235,25 +236,23 @@ async fn handle_connection(
                 reap_reason: None,
                 reply_tx: Some(tx),
             }) {
-                Ok(()) => match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                Ok(()) => match tokio::time::timeout(CONTROL_RPC_TIMEOUT, rx).await {
                     Ok(Ok(ActorReply::Immediate(r))) => r,
                     Ok(Ok(ActorReply::Coalesced {
                         request_id,
                         rx: mut bcast_rx,
-                    })) => {
-                        match tokio::time::timeout(Duration::from_secs(15), bcast_rx.recv()).await {
-                            Ok(Ok(payload)) => ResponseEnvelope {
-                                request_id,
-                                replayed: true,
-                                payload,
-                            },
-                            _ => ResponseEnvelope::err(
-                                request_id,
-                                false,
-                                ApiError::new(ErrorCode::ErrInternal, "coalesced waiter failed"),
-                            ),
-                        }
-                    }
+                    })) => match tokio::time::timeout(CONTROL_RPC_TIMEOUT, bcast_rx.recv()).await {
+                        Ok(Ok(payload)) => ResponseEnvelope {
+                            request_id,
+                            replayed: true,
+                            payload,
+                        },
+                        _ => ResponseEnvelope::err(
+                            request_id,
+                            false,
+                            ApiError::new(ErrorCode::ErrInternal, "coalesced waiter failed"),
+                        ),
+                    },
                     _ => ResponseEnvelope::err(
                         req_id,
                         false,

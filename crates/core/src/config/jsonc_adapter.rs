@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    classify_json_server_object, ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock,
-    TransportKind, WrappedNodePatch,
+    classify_json_server_object, matches_canonical_proxy_stub, ClientId, ConfigAdapter,
+    ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -370,11 +370,14 @@ impl ConfigAdapter for JsoncAdapter {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let has_env = obj
+            let mut env_refs: Vec<String> = obj
                 .get("env")
                 .or_else(|| obj.get("environment"))
                 .and_then(|v| v.as_object())
-                .is_some_and(|m| !m.is_empty());
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            env_refs.sort();
+            let has_env = !env_refs.is_empty();
 
             servers.push(ParsedServer {
                 name,
@@ -383,6 +386,7 @@ impl ConfigAdapter for JsoncAdapter {
                 args,
                 url,
                 has_env,
+                env_refs,
                 transport: classification.kind,
                 wrappable: classification.wrappable,
                 warning: classification.warning,
@@ -530,6 +534,141 @@ impl ConfigAdapter for JsoncAdapter {
     fn extract_server_node_sha256(&self, raw: &str, server: &str) -> Result<Option<String>> {
         JsoncAdapter::extract_server_node_sha256(self, raw, server)
     }
+
+    fn inspect_server_entry(
+        &self,
+        raw: &str,
+        server: &str,
+    ) -> Result<Option<(Option<String>, Vec<String>)>> {
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let root = self.parse_root(raw)?;
+        let Some(container) = self.find_container(&root) else {
+            return Ok(None);
+        };
+        let Some(prop) = container.get(server) else {
+            return Ok(None);
+        };
+        Ok(Some(extract_json_entry_cmd_args(&prop)))
+    }
+
+    fn patch_inject_proxy_stub(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        source_server_id: &str,
+        proxy_bin: &str,
+        client_flag: &str,
+    ) -> Result<(String, String)> {
+        let effective_raw = if raw.trim().is_empty() { "{}\n" } else { raw };
+        let root = self.parse_root(effective_raw)?;
+        let container = self.find_or_create_container(&root);
+        if container.get(target_server_name).is_some() {
+            return Err(CoreError::ServerAlreadyExists {
+                client: self.client.slug().to_string(),
+                server: target_server_name.to_string(),
+            });
+        }
+
+        let proxy_args = [
+            "proxy",
+            "--server-id",
+            source_server_id,
+            "--client",
+            client_flag,
+        ];
+        let stub_val = if matches!(
+            self.client,
+            ClientId::OpenCodeJsonc | ClientId::OpenCodeJson
+        ) {
+            let mut full_cmd = Vec::with_capacity(1 + proxy_args.len());
+            full_cmd.push(CstInputValue::String(proxy_bin.to_string()));
+            full_cmd.extend(
+                proxy_args
+                    .iter()
+                    .map(|s| CstInputValue::String((*s).into())),
+            );
+            CstInputValue::Object(vec![
+                ("type".to_string(), CstInputValue::String("local".into())),
+                ("command".to_string(), CstInputValue::Array(full_cmd)),
+                ("enabled".to_string(), CstInputValue::Bool(true)),
+            ])
+        } else {
+            CstInputValue::Object(vec![
+                (
+                    "command".to_string(),
+                    CstInputValue::String(proxy_bin.to_string()),
+                ),
+                (
+                    "args".to_string(),
+                    CstInputValue::Array(
+                        proxy_args
+                            .iter()
+                            .map(|s| CstInputValue::String((*s).into()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        };
+
+        container.append(target_server_name, stub_val);
+        let patched_text = root.to_string();
+        self.validate_syntax(&patched_text)?;
+        let injected_sha256 = self
+            .extract_server_node_sha256(&patched_text, target_server_name)?
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: self.client.slug().to_string(),
+                detail: format!("injected proxy stub '{target_server_name}' missing after patch"),
+            })?;
+        Ok((patched_text, injected_sha256))
+    }
+
+    fn patch_remove_proxy_stub_if_canonical(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+    ) -> Result<StubRemovalOutcome> {
+        if raw.trim().is_empty() {
+            return Ok(StubRemovalOutcome::NotFound);
+        }
+        let root = self.parse_root(raw)?;
+        let Some(container) = self.find_container(&root) else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+        let Some(prop) = container.get(target_server_name) else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+
+        let (cmd, args) = extract_json_entry_cmd_args(&prop);
+        if !matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id) {
+            return Ok(StubRemovalOutcome::UserModifiedSkipped {
+                detail: format!(
+                    "target entry '{target_server_name}' in {} was modified and does not match canonical mcp-pulse proxy stub for '{expected_source_server_id}'",
+                    self.client.slug()
+                ),
+            });
+        }
+
+        prop.remove();
+        let patched_text = root.to_string();
+        self.validate_syntax(&patched_text)?;
+        Ok(StubRemovalOutcome::Removed { patched_text })
+    }
+}
+
+fn extract_json_entry_cmd_args(prop: &CstObjectProp) -> (Option<String>, Vec<String>) {
+    let Some(val) = prop.to_serde_value() else {
+        return (None, Vec::new());
+    };
+    let Some(obj) = val.as_object() else {
+        return (None, Vec::new());
+    };
+    if classify_json_server_object(obj).kind == TransportKind::Remote {
+        return (None, Vec::new());
+    }
+    parse_command_and_args(obj)
 }
 
 fn set_bool_prop(prop: &CstObjectProp, val: bool) {

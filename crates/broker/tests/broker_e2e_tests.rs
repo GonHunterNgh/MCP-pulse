@@ -68,6 +68,7 @@ fn register_wrapped_mock_server(
         host_main_pid_at_wrap: None,
         host_main_start_abstime_at_wrap: None,
         restart_banner_dismissed: true,
+        safety_class: "stateless".to_string(),
     })
     .unwrap();
     server_id

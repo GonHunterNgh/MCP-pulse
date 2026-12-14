@@ -17,6 +17,9 @@ use crate::{CoreError, Result};
 
 static TARGET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub const EMPTY_NEW_FILE_SHA: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WalOpKind {
@@ -26,6 +29,8 @@ pub enum WalOpKind {
     EnableFlag,
     WrapServer,
     UnwrapServer,
+    SyncLink,
+    UnsyncLink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +40,8 @@ pub enum WalState {
     StashWritten,
     TargetWritten,
     StashRemoved,
+    IntentWritten,
+    TargetRenamed,
     Committed,
     NeedsManualReview,
 }
@@ -65,6 +72,8 @@ pub struct WalJournal {
     pub created_at_epoch_secs: i64,
     #[serde(default)]
     pub wrap_server_id: Option<String>,
+    #[serde(default)]
+    pub sync_link_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +228,7 @@ impl<'a> WalEngine<'a> {
             caller_exe: caller_exe.to_string(),
             created_at_epoch_secs: now_epoch_secs,
             wrap_server_id: None,
+            sync_link_id: None,
         };
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
@@ -373,6 +383,7 @@ impl<'a> WalEngine<'a> {
             caller_exe: caller_exe.to_string(),
             created_at_epoch_secs: now_epoch_secs,
             wrap_server_id: None,
+            sync_link_id: None,
         };
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
@@ -444,6 +455,128 @@ impl<'a> WalEngine<'a> {
             });
         }
 
+        if journal.state == WalState::Committed {
+            let action = audit_action_for_op(journal.op);
+            self.write_commit_audit(&journal, action)?;
+            self.unlink_journal()?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id),
+                outcome: RecoveryOutcome::CompletedCommit,
+            });
+        }
+
+        if journal.state == WalState::IntentWritten {
+            let (matches_before, live_desc) = if journal.target_path.exists() {
+                let target_bytes = fs::read(&journal.target_path)?;
+                let live_sha = sha256_hex(&target_bytes);
+                (live_sha == journal.sha256_before, live_sha)
+            } else {
+                (
+                    journal.sha256_before == EMPTY_NEW_FILE_SHA,
+                    "<missing>".to_string(),
+                )
+            };
+
+            if matches_before {
+                cleanup_leftover_tmp_files(&journal.target_path);
+                self.cleanup_partial_db_rows(&journal);
+                self.unlink_journal()?;
+                return Ok(RecoveryReport {
+                    tx_id: Some(tx_id),
+                    outcome: RecoveryOutcome::RolledBack,
+                });
+            }
+
+            let detail = format!(
+                "external modification detected on {} during IntentWritten (live {} != before {})",
+                journal.target_path.display(),
+                live_desc,
+                journal.sha256_before,
+            );
+            return self.enter_manual_review(&mut journal, detail);
+        }
+
+        if journal.state == WalState::TargetRenamed {
+            let current_hash_opt = if journal.target_path.exists() {
+                Some(sha256_hex(&fs::read(&journal.target_path)?))
+            } else {
+                None
+            };
+
+            if current_hash_opt.as_deref() == Some(journal.sha256_after.as_str()) {
+                if let Some(ref bak_path) = journal.backup_path {
+                    if !bak_path.exists() {
+                        let detail = format!(
+                            "backup missing at {} while rolling back TargetRenamed for {}",
+                            bak_path.display(),
+                            journal.target_path.display()
+                        );
+                        return self.enter_manual_review(&mut journal, detail);
+                    }
+                    let bak_bytes = fs::read(bak_path)?;
+                    atomic_write_target_raw(&journal.target_path, &bak_bytes)?;
+                } else if journal.sha256_before == EMPTY_NEW_FILE_SHA {
+                    if journal.target_path.exists() {
+                        fs::remove_file(&journal.target_path)?;
+                        let parent = journal
+                            .target_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        full_fsync_dir(parent)?;
+                    }
+                } else {
+                    let detail = format!(
+                        "missing backup_path while rolling back TargetRenamed for {}",
+                        journal.target_path.display()
+                    );
+                    return self.enter_manual_review(&mut journal, detail);
+                }
+
+                cleanup_leftover_tmp_files(&journal.target_path);
+                self.cleanup_partial_db_rows(&journal);
+                self.unlink_journal()?;
+                return Ok(RecoveryReport {
+                    tx_id: Some(tx_id),
+                    outcome: RecoveryOutcome::RolledBack,
+                });
+            }
+
+            let already_before = current_hash_opt.as_deref()
+                == Some(journal.sha256_before.as_str())
+                || (current_hash_opt.is_none()
+                    && journal.sha256_before == EMPTY_NEW_FILE_SHA
+                    && journal.backup_path.is_none());
+            if already_before {
+                cleanup_leftover_tmp_files(&journal.target_path);
+                self.cleanup_partial_db_rows(&journal);
+                self.unlink_journal()?;
+                return Ok(RecoveryReport {
+                    tx_id: Some(tx_id),
+                    outcome: RecoveryOutcome::RolledBack,
+                });
+            }
+
+            let live_desc = current_hash_opt.unwrap_or_else(|| "<missing>".to_string());
+            let detail = format!(
+                "external modification detected on {} during TargetRenamed (hash {} matches neither before {} nor after {})",
+                journal.target_path.display(),
+                live_desc,
+                journal.sha256_before,
+                journal.sha256_after
+            );
+            return self.enter_manual_review(&mut journal, detail);
+        }
+
+        if !journal.target_path.exists() {
+            let detail = format!(
+                "target config {} missing during recovery of state {:?}",
+                journal.target_path.display(),
+                journal.state
+            );
+            return self.enter_manual_review(&mut journal, detail);
+        }
+
         let target_bytes = fs::read(&journal.target_path)?;
         let current_hash = sha256_hex(&target_bytes);
 
@@ -455,32 +588,7 @@ impl<'a> WalEngine<'a> {
                 journal.sha256_before,
                 journal.sha256_after
             );
-            journal.state = WalState::NeedsManualReview;
-            self.write_journal_atomic(&journal)?;
-            let _ = self.write_recovery_audit(
-                &journal,
-                AuditAction::WalManualReviewRequired,
-                "NEEDS_MANUAL_REVIEW",
-                Some(detail.clone()),
-            );
-            return Ok(RecoveryReport {
-                tx_id: Some(tx_id.clone()),
-                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
-            });
-        }
-
-        if journal.state == WalState::Committed {
-            let action = match journal.op {
-                WalOpKind::DisableStash | WalOpKind::DisableFlag => AuditAction::McpDisable,
-                WalOpKind::EnableRestore | WalOpKind::EnableFlag => AuditAction::McpEnable,
-                WalOpKind::WrapServer | WalOpKind::UnwrapServer => AuditAction::ProfileApply,
-            };
-            self.write_commit_audit(&journal, action)?;
-            self.unlink_journal()?;
-            return Ok(RecoveryReport {
-                tx_id: Some(tx_id),
-                outcome: RecoveryOutcome::CompletedCommit,
-            });
+            return self.enter_manual_review(&mut journal, detail);
         }
 
         if journal.state == WalState::StashRemoved {
@@ -547,11 +655,7 @@ impl<'a> WalEngine<'a> {
             }
         }
 
-        let action = match journal.op {
-            WalOpKind::DisableStash | WalOpKind::DisableFlag => AuditAction::McpDisable,
-            WalOpKind::EnableRestore | WalOpKind::EnableFlag => AuditAction::McpEnable,
-            WalOpKind::WrapServer | WalOpKind::UnwrapServer => AuditAction::ProfileApply,
-        };
+        let action = audit_action_for_op(journal.op);
         self.write_commit_audit(&journal, action)?;
         journal.state = WalState::Committed;
         self.write_journal_atomic(&journal)?;
@@ -560,6 +664,38 @@ impl<'a> WalEngine<'a> {
         Ok(RecoveryReport {
             tx_id: Some(tx_id),
             outcome: RecoveryOutcome::CompletedCommit,
+        })
+    }
+
+    fn cleanup_partial_db_rows(&self, journal: &WalJournal) {
+        if journal.op == WalOpKind::SyncLink {
+            if let Some(ref lid) = journal.sync_link_id {
+                let _ = self.db.delete_synced_link_by_id(lid);
+            }
+        } else if journal.op == WalOpKind::WrapServer {
+            if let Some(ref sid) = journal.wrap_server_id {
+                let _ = self.db.delete_wrapped_server(sid);
+            }
+        }
+    }
+
+    fn enter_manual_review(
+        &self,
+        journal: &mut WalJournal,
+        detail: String,
+    ) -> Result<RecoveryReport> {
+        let tx_id = journal.tx_id.clone();
+        journal.state = WalState::NeedsManualReview;
+        self.write_journal_atomic(journal)?;
+        let _ = self.write_recovery_audit(
+            journal,
+            AuditAction::WalManualReviewRequired,
+            "NEEDS_MANUAL_REVIEW",
+            Some(detail.clone()),
+        );
+        Ok(RecoveryReport {
+            tx_id: Some(tx_id.clone()),
+            outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
         })
     }
 
@@ -668,10 +804,52 @@ fn semantic_postcondition_ok(journal: &WalJournal, target_bytes: &[u8]) -> bool 
     true
 }
 
+fn audit_action_for_op(op: WalOpKind) -> AuditAction {
+    match op {
+        WalOpKind::DisableStash | WalOpKind::DisableFlag => AuditAction::McpDisable,
+        WalOpKind::EnableRestore | WalOpKind::EnableFlag => AuditAction::McpEnable,
+        WalOpKind::WrapServer | WalOpKind::UnwrapServer => AuditAction::ProfileApply,
+        WalOpKind::SyncLink => AuditAction::CrossAppSync,
+        WalOpKind::UnsyncLink => AuditAction::CrossAppUnsync,
+    }
+}
+
+fn cleanup_leftover_tmp_files(target_path: &Path) {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = target_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.tmp.");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn atomic_write_target_raw(target_path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_target_inner(target_path, bytes, None)
+}
+
 pub(crate) fn atomic_write_target_validated(
     target_path: &Path,
     bytes: &[u8],
     adapter: &dyn ConfigAdapter,
+) -> Result<()> {
+    atomic_write_target_inner(target_path, bytes, Some(adapter))
+}
+
+fn atomic_write_target_inner(
+    target_path: &Path,
+    bytes: &[u8],
+    adapter: Option<&dyn ConfigAdapter>,
 ) -> Result<()> {
     let parent = target_path
         .parent()
@@ -701,8 +879,10 @@ pub(crate) fn atomic_write_target_validated(
         full_fsync_file(&tmp_file)?;
         drop(tmp_file);
 
-        let verify_raw = fs::read_to_string(&tmp_path)?;
-        adapter.validate_syntax(&verify_raw)?;
+        if let Some(ad) = adapter {
+            let verify_raw = fs::read_to_string(&tmp_path)?;
+            ad.validate_syntax(&verify_raw)?;
+        }
 
         fs::rename(&tmp_path, target_path)?;
         full_fsync_dir(parent)?;

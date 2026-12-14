@@ -6,6 +6,21 @@ use crate::errors::ApiError;
 /// Default TTL in milliseconds for `BrokerChallenge` nonces (30 seconds).
 pub const BROKER_CHALLENGE_TTL_MS: u64 = 30_000;
 
+fn default_drain_timeout_secs() -> u32 {
+    30
+}
+
+/// Active single-consumer lock holder metadata for `browser`/`stateful` MCP servers.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockOwnerDto {
+    pub owner_host_label: String,
+    pub owner_stub_pid: u32,
+    pub acquired_at_unix_ms: u64,
+    pub last_activity_unix_ms: u64,
+    #[serde(default)]
+    pub in_flight_calls: usize,
+}
+
 /// Challenge sent first by `mcp-pulse-broker` upon accepting a connection on `broker.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerChallenge {
@@ -52,6 +67,13 @@ pub enum BrokerControlCommand {
         server_id: String,
     },
     GetPoolStats,
+    EnterDrainMode {
+        #[serde(default = "default_drain_timeout_secs")]
+        timeout_secs: u32,
+    },
+    BreakServerLock {
+        server_id: String,
+    },
     Shutdown,
 }
 
@@ -98,6 +120,10 @@ pub enum BrokerReport {
         config_version: u64,
         #[serde(default)]
         stub_started_after_wrap: bool,
+        #[serde(default)]
+        stub_pid: u32,
+        #[serde(default)]
+        stub_start_abstime: u64,
     },
 }
 
@@ -144,6 +170,10 @@ pub struct SharedPoolEntryDto {
     pub tools_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unhealthy_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub safety_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_owner: Option<LockOwnerDto>,
 }
 
 /// Aggregated broker pool snapshot reported to `mcp-pulsed` and UI clients.

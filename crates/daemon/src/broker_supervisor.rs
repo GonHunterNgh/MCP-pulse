@@ -68,6 +68,7 @@ enum SupervisorCmd {
         reply_tx: oneshot::Sender<Result<BrokerControlReply, ApiError>>,
     },
     Shutdown(oneshot::Sender<()>),
+    KillSwitchChanged(bool),
 }
 
 impl BrokerSupervisorHandle {
@@ -86,15 +87,27 @@ impl BrokerSupervisorHandle {
                         let _ = done.send(());
                         break;
                     }
+                    SupervisorCmd::KillSwitchChanged(_) => {}
                 }
             }
         });
         Self { cmd_tx }
     }
 
+    #[allow(clippy::result_large_err)]
     pub async fn send_control(
         &self,
         cmd: BrokerControlCommand,
+    ) -> Result<BrokerControlReply, ApiError> {
+        self.send_control_with_timeout(cmd, Duration::from_secs(2))
+            .await
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub async fn send_control_with_timeout(
+        &self,
+        cmd: BrokerControlCommand,
+        timeout: Duration,
     ) -> Result<BrokerControlReply, ApiError> {
         let (tx, rx) = oneshot::channel();
         if self
@@ -107,7 +120,7 @@ impl BrokerSupervisorHandle {
                 "broker supervisor offline",
             ));
         }
-        match tokio::time::timeout(Duration::from_secs(2), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(ApiError::new(
                 ErrorCode::ErrDaemonDown,
@@ -369,6 +382,7 @@ pub fn spawn_broker_supervisor(
     // Monitor ~/.config/mcp-pulse/disable-v2 kill-switch file -> auto-unwrap_all.
     let ks_paths = paths.clone();
     let ks_tx = internal_tx.clone();
+    let ks_sup_tx = cmd_tx.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut was_active = false;
@@ -377,8 +391,10 @@ pub fn spawn_broker_supervisor(
             let active = check_kill_switch_file(&ks_paths);
             if active && !was_active {
                 let _ = ks_tx.send(InternalMsg::DisableV2Detected);
+                let _ = ks_sup_tx.send(SupervisorCmd::KillSwitchChanged(true));
             } else if !active && was_active {
                 let _ = ks_tx.send(InternalMsg::DisableV2Cleared);
+                let _ = ks_sup_tx.send(SupervisorCmd::KillSwitchChanged(false));
             }
             was_active = active;
         }
@@ -433,7 +449,7 @@ async fn supervisor_loop(
         let mut expected_pid: Option<u32> = None;
         let mut active_conn: Option<ActiveControlConn> = None;
 
-        if config.enable_broker {
+        if config.enable_broker && !check_kill_switch_file(&paths) {
             if let Some(ref bin) = broker_bin {
                 // Reap stale epochs before EVERY broker respawn (RC1).
                 let rp = paths.clone();
@@ -454,6 +470,7 @@ async fn supervisor_loop(
                                 "mcp-pulse-broker is starting",
                             )));
                         }
+                        SupervisorCmd::KillSwitchChanged(_) => {}
                     }
                 }
 
@@ -482,11 +499,12 @@ async fn supervisor_loop(
 
         let spawned_at = Instant::now();
         let mut audit_tick = tokio::time::interval(ZOMBIE_AUDIT_INTERVAL);
-        let mut respawn_at: Option<Instant> = if config.enable_broker && child.is_none() {
-            Some(Instant::now() + Duration::from_millis(backoff_ms))
-        } else {
-            None
-        };
+        let mut respawn_at: Option<Instant> =
+            if config.enable_broker && child.is_none() && !check_kill_switch_file(&paths) {
+                Some(Instant::now() + Duration::from_millis(backoff_ms))
+            } else {
+                None
+            };
 
         loop {
             let sleep_until =
@@ -554,7 +572,11 @@ async fn supervisor_loop(
                     if shutting_down {
                         return;
                     }
-                    respawn_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+                    respawn_at = if !check_kill_switch_file(&paths) {
+                        Some(Instant::now() + Duration::from_millis(backoff_ms))
+                    } else {
+                        None
+                    };
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
@@ -604,6 +626,13 @@ async fn supervisor_loop(
                             let _ = fs::remove_file(&paths.broker_ctl_socket_path);
                             let _ = done.send(());
                             return;
+                        }
+                        SupervisorCmd::KillSwitchChanged(active) => {
+                            if active {
+                                respawn_at = None;
+                            } else if config.enable_broker && child.is_none() {
+                                respawn_at = Some(Instant::now() + Duration::from_millis(50));
+                            }
                         }
                     }
                 }

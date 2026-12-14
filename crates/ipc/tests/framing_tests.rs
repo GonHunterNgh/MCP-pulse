@@ -492,6 +492,11 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
             tools_count: Some(12),
             tools_cached: true,
             restart_required: false,
+            env_refs: vec!["OPENAI_API_KEY".to_string()],
+            safety_class: "stateless".to_string(),
+            synced_links: Vec::new(),
+            lock_owner: None,
+            pending_first_launch: false,
         }],
         apps: vec![AppGroupDto {
             name: "Google Chrome".to_string(),
@@ -522,6 +527,9 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
             active: false,
             enabled_servers: vec!["codegraph".to_string()],
             disabled_servers: vec!["chrome-devtools".to_string()],
+            created_at_unix: None,
+            entry_count: 2,
+            is_user_snapshot: false,
         }],
         auto_reap_settings: AutoReapConfigDto {
             auto_clean_orphans: false,

@@ -485,6 +485,7 @@ for line in sys.stdin:
                 client: "claude_code".into(),
                 server: "demo".into(),
                 dry_run: false,
+                cascade_links: false,
             },
         )
         .await,

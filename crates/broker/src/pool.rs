@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use mcp_pulse_core::macos::proc_collect::{collect_descendant_pids, read_process_rusage_sample};
 use mcp_pulse_ipc::broker_protocol::{
-    BrokerPoolStatsDto, BrokerReport, ProxyInstanceStateDto, SharedPoolEntryDto,
+    BrokerPoolStatsDto, BrokerReport, LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto,
 };
 use secrecy::SecretString;
 use serde_json::Value;
@@ -246,11 +246,27 @@ pub struct ClientSessionInfo {
     pub protocol_version: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServerLock {
+    pub server_id: String,
+    pub owner_session_id: Uuid,
+    pub owner_host_label: String,
+    pub owner_stub_pid: u32,
+    pub owner_stub_start_abstime: u64,
+    pub owner_euid: u32,
+    pub acquired_at: Instant,
+    pub acquired_at_unix_ms: u64,
+    pub last_activity_at: Instant,
+    pub last_activity_unix_ms: u64,
+    pub broker_epoch: String,
+}
+
 pub struct PoolInstance {
     pub instance_id: Uuid,
     pub key: PoolKey,
     pub server_id: String,
     pub server_name: String,
+    pub safety_class: String,
     pub share_mode: ShareMode,
     pub effective_cwd: Option<String>,
     pub state: ProxyInstanceStateDto,
@@ -288,10 +304,12 @@ pub struct PoolInstance {
 }
 
 impl PoolInstance {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         key: PoolKey,
         server_id: String,
         server_name: String,
+        safety_class: String,
         share_mode: ShareMode,
         effective_cwd: Option<String>,
         idle_timeout: Duration,
@@ -303,6 +321,7 @@ impl PoolInstance {
             key,
             server_id,
             server_name,
+            safety_class,
             share_mode,
             effective_cwd,
             state: ProxyInstanceStateDto::Sleeping,
@@ -358,7 +377,10 @@ impl PoolInstance {
         let pid = child.pid;
 
         // Signal 1: in_flight == 0 and no queued RPCs.
-        if !self.in_flight.is_empty() || !self.fifo_queue.is_empty() {
+        if !self.in_flight.is_empty()
+            || !self.fifo_queue.is_empty()
+            || !self.warming_waiters.is_empty()
+        {
             self.idle_since = None;
             self.rusage_prev.clear();
             return false;
@@ -450,6 +472,8 @@ impl PoolInstance {
             manifest_cached: self.manifest_cached,
             tools_count: self.tools_count,
             unhealthy_reason: self.unhealthy_reason.clone(),
+            safety_class: self.safety_class.clone(),
+            lock_owner: None,
         }
     }
 }
@@ -458,6 +482,8 @@ pub struct PoolState {
     pub instances: HashMap<PoolKey, PoolInstance>,
     pub draining: HashMap<Uuid, PoolInstance>,
     pub de_shared_servers: HashSet<String>,
+    pub server_locks: HashMap<String, ServerLock>,
+    pub displaced_sessions: HashMap<(String, Uuid), String>,
 }
 
 impl Default for PoolState {
@@ -472,7 +498,18 @@ impl PoolState {
             instances: HashMap::new(),
             draining: HashMap::new(),
             de_shared_servers: HashSet::new(),
+            server_locks: HashMap::new(),
+            displaced_sessions: HashMap::new(),
         }
+    }
+
+    pub fn total_in_flight_for_server(&self, server_id: &str) -> usize {
+        self.instances
+            .values()
+            .chain(self.draining.values())
+            .filter(|inst| inst.server_id == server_id)
+            .map(|inst| inst.in_flight.len() + inst.warming_waiters.len() + inst.fifo_queue.len())
+            .sum()
     }
 
     pub fn build_stats(&self, broker_pid: u32, broker_epoch: &str) -> BrokerPoolStatsDto {
@@ -490,7 +527,16 @@ impl PoolState {
         let mut active_sessions = HashSet::new();
 
         for inst in self.instances.values().chain(self.draining.values()) {
-            let dto = inst.to_shared_pool_dto(now);
+            let mut dto = inst.to_shared_pool_dto(now);
+            if let Some(lock) = self.server_locks.get(&inst.server_id) {
+                dto.lock_owner = Some(LockOwnerDto {
+                    owner_host_label: lock.owner_host_label.clone(),
+                    owner_stub_pid: lock.owner_stub_pid,
+                    acquired_at_unix_ms: lock.acquired_at_unix_ms,
+                    last_activity_unix_ms: lock.last_activity_unix_ms,
+                    in_flight_calls: self.total_in_flight_for_server(&inst.server_id),
+                });
+            }
             match dto.state {
                 ProxyInstanceStateDto::Sleeping => sleeping += 1,
                 ProxyInstanceStateDto::Warming => warming += 1,
@@ -502,6 +548,32 @@ impl PoolState {
                 active_sessions.insert(*sid);
             }
             instances_dto.push(dto);
+        }
+
+        let present_ids: HashSet<String> = instances_dto
+            .iter()
+            .map(|dto| dto.server_id.clone())
+            .collect();
+        for (server_id, lock) in &self.server_locks {
+            if !present_ids.contains(server_id) {
+                sleeping += 1;
+                instances_dto.push(SharedPoolEntryDto {
+                    server_id: server_id.clone(),
+                    server_name: server_id.clone(),
+                    share_mode: ShareMode::IsolatePerCwd.as_str().to_string(),
+                    state: ProxyInstanceStateDto::Sleeping,
+                    attached_clients: vec![lock.owner_host_label.clone()],
+                    safety_class: "stateful".to_string(),
+                    lock_owner: Some(LockOwnerDto {
+                        owner_host_label: lock.owner_host_label.clone(),
+                        owner_stub_pid: lock.owner_stub_pid,
+                        acquired_at_unix_ms: lock.acquired_at_unix_ms,
+                        last_activity_unix_ms: lock.last_activity_unix_ms,
+                        in_flight_calls: self.total_in_flight_for_server(server_id),
+                    }),
+                    ..Default::default()
+                });
+            }
         }
 
         BrokerPoolStatsDto {

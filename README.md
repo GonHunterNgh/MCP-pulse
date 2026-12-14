@@ -69,12 +69,12 @@ Locally compiled binaries never receive `com.apple.quarantine`, so macOS Gatekee
 
 ### Path 2: Prebuilt `.zip` (macOS 15+ Gatekeeper Steps)
 
-1. Download `MCPPulse-v2.1.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Download `MCPPulse-v2.2.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Verify download integrity (**note:** `SHA256SUMS.txt` is an integrity checksum, **not** a cryptographic signature or Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Unzip (double-click in Finder or run `ditto -x -k MCPPulse-v2.1.0-macos-arm64.zip .`) and drag `MCPPulse.app` into `/Applications` (or `~/Applications`).
+3. Unzip (double-click in Finder or run `ditto -x -k MCPPulse-v2.2.0-macos-arm64.zip .`) and drag `MCPPulse.app` into `/Applications` (or `~/Applications`).
    - Do **not** launch directly from `~/Downloads` — macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation until moved.
 4. **Before opening `MCPPulse.app` for the first time**, strip the quarantine attribute in Terminal:
    ```bash
@@ -97,6 +97,11 @@ mcp-pulse apps --compact --limit 10          # User .app RAM groups
 mcp-pulse clean --orphans --dry-run          # Preview eligible orphan cleanup
 mcp-pulse mcp disable cursor context7 --dry-run
 mcp-pulse proxy wrap cursor context7 --dry-run
+mcp-pulse proxy wrap-all --dry-run
+mcp-pulse proxy sync cursor context7 --to antigravity,opencode_jsonc --dry-run
+mcp-pulse proxy unsync cursor__context7 antigravity context7 --dry-run
+mcp-pulse proxy break-lock cursor__playwright
+mcp-pulse profile save "my-setup" --description "Daily stack"
 mcp-pulse unwrap --all --dry-run
 ```
 

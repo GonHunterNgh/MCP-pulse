@@ -51,6 +51,7 @@ public enum HelperInstallerError: Error, Sendable, Equatable, LocalizedError {
     case checksumMismatch(binary: String, expected: String, actual: String)
     case posixFailure(String)
     case remainingWrappedServers(Int)
+    case remainingSyncedLinks(Int)
     case unwrapErrors([String])
 
     public var errorDescription: String? {
@@ -67,6 +68,8 @@ public enum HelperInstallerError: Error, Sendable, Equatable, LocalizedError {
             return detail
         case .remainingWrappedServers(let count):
             return "Cannot uninstall while \(count) wrapped server(s) still remain."
+        case .remainingSyncedLinks(let count):
+            return "Cannot uninstall while \(count) synced cross-app link(s) still remain."
         case .unwrapErrors(let errors):
             return "Failed to restore wrapped servers: \(errors.joined(separator: "; "))"
         }
@@ -250,6 +253,34 @@ public struct HelperInstaller: Sendable {
 
     public init(environment: HelperInstallerEnvironment = .live) {
         self.env = environment
+    }
+
+    public var proxyBinaryPath: String {
+        env.localBinURL.appendingPathComponent("mcp-pulse").path
+    }
+
+    public static func validateUnwrapAllResponse(_ result: JSONValue) throws {
+        if let errorsValue = result["errors"] {
+            if case .array(let arr) = errorsValue, !arr.isEmpty {
+                let messages = arr.compactMap(\.stringValue)
+                throw HelperInstallerError.unwrapErrors(
+                    messages.isEmpty ? ["One or more servers failed to unwrap"] : messages
+                )
+            }
+            if let errorCount = errorsValue.uint64Value, errorCount > 0 {
+                throw HelperInstallerError.unwrapErrors(
+                    ["\(errorCount) error(s) occurred while restoring configs"]
+                )
+            }
+        }
+
+        if let remaining = result["remaining_wrapped"]?.uint64Value, remaining > 0 {
+            throw HelperInstallerError.remainingWrappedServers(Int(remaining))
+        }
+
+        if let remainingLinks = result["remaining_links"]?.uint64Value, remainingLinks > 0 {
+            throw HelperInstallerError.remainingSyncedLinks(Int(remainingLinks))
+        }
     }
 
     // MARK: - Pure Unit-Testable Helpers

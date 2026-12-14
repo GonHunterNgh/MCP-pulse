@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::Result;
+use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,6 +178,62 @@ pub struct ClientConfigLocation {
     pub path: PathBuf,
     pub exists: bool,
     pub strategy: DisableStrategy,
+}
+
+pub fn resolve_opencode_target(
+    home: &Path,
+    requested_slug: &str,
+    server_name: Option<&str>,
+) -> Result<(ClientId, Option<String>)> {
+    let slug = requested_slug.trim();
+    if slug == "opencode" {
+        let jsonc_path = ClientId::OpenCodeJsonc.default_config_path(home);
+        let json_path = ClientId::OpenCodeJson.default_config_path(home);
+        return match (jsonc_path.is_file(), json_path.is_file()) {
+            (false, false) | (true, false) => Ok((ClientId::OpenCodeJsonc, None)),
+            (false, true) => Ok((ClientId::OpenCodeJson, None)),
+            (true, true) => Err(CoreError::ConfigConflict {
+                detail: "Both opencode.jsonc and opencode.json exist — specify `opencode_jsonc` or `opencode_json` explicitly, or remove the unused file".into(),
+            }),
+        };
+    }
+
+    if slug == "opencode_jsonc" || slug == "opencode_json" {
+        let chosen = if slug == "opencode_jsonc" {
+            ClientId::OpenCodeJsonc
+        } else {
+            ClientId::OpenCodeJson
+        };
+        let sibling = if chosen == ClientId::OpenCodeJsonc {
+            ClientId::OpenCodeJson
+        } else {
+            ClientId::OpenCodeJsonc
+        };
+        let warning = if let Some(srv) = server_name {
+            let sib_path = sibling.default_config_path(home);
+            if sib_path.is_file() {
+                std::fs::read_to_string(&sib_path)
+                    .ok()
+                    .and_then(|raw| adapter_for(sibling).list_servers(&raw).ok())
+                    .filter(|list| list.iter().any(|s| s.name == srv))
+                    .map(|_| {
+                        format!(
+                            "sibling OpenCode config {} also defines server '{srv}'",
+                            sib_path.display()
+                        )
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Ok((chosen, warning));
+    }
+
+    ClientId::from_slug(slug)
+        .map(|client| (client, None))
+        .ok_or_else(|| CoreError::InvalidState(format!("unknown client slug '{slug}'")))
 }
 
 pub fn discover_client_configs(home: &Path) -> Vec<ClientConfigLocation> {
@@ -368,9 +424,17 @@ pub struct ParsedServer {
     pub args: Vec<String>,
     pub url: Option<String>,
     pub has_env: bool,
+    pub env_refs: Vec<String>,
     pub transport: TransportKind,
     pub wrappable: bool,
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StubRemovalOutcome {
+    Removed { patched_text: String },
+    NotFound,
+    UserModifiedSkipped { detail: String },
 }
 
 #[derive(Clone)]
@@ -422,6 +486,85 @@ pub trait ConfigAdapter: Send + Sync {
     ) -> Result<String>;
     fn extract_server_node_sha256(&self, raw: &str, server: &str) -> Result<Option<String>>;
     fn validate_syntax(&self, raw: &str) -> Result<()>;
+
+    fn inspect_server_entry(
+        &self,
+        _raw: &str,
+        _server: &str,
+    ) -> Result<Option<(Option<String>, Vec<String>)>> {
+        Ok(None)
+    }
+
+    fn patch_inject_proxy_stub(
+        &self,
+        _raw: &str,
+        _target_server_name: &str,
+        _source_server_id: &str,
+        _proxy_bin: &str,
+        _client_flag: &str,
+    ) -> Result<(String, String)> {
+        Err(CoreError::UnsupportedOperation {
+            client: self.client().slug().to_string(),
+            detail: "cross-app sync is not supported for this client".to_string(),
+        })
+    }
+
+    fn patch_remove_proxy_stub_if_canonical(
+        &self,
+        _raw: &str,
+        _target_server_name: &str,
+        _expected_source_server_id: &str,
+    ) -> Result<StubRemovalOutcome> {
+        Err(CoreError::UnsupportedOperation {
+            client: self.client().slug().to_string(),
+            detail: "cross-app unsync is not supported for this client".to_string(),
+        })
+    }
+}
+
+pub(crate) fn is_mcp_pulse_bin(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|base| base == "mcp-pulse")
+}
+
+pub(crate) fn detect_pulse_proxy_entry(command: Option<&str>, args: &[String]) -> Option<String> {
+    let cmd = command?;
+    if !is_mcp_pulse_bin(cmd) || !args.iter().any(|a| a == "proxy") {
+        return None;
+    }
+    Some(
+        args.windows(2)
+            .find(|w| w[0] == "--server-id")
+            .map(|w| w[1].clone())
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) fn extract_pulse_proxy_server_id(
+    command: Option<&str>,
+    args: &[String],
+) -> Option<String> {
+    let cmd = command?;
+    if !is_mcp_pulse_bin(cmd) || !args.iter().any(|a| a == "proxy") {
+        return None;
+    }
+    args.windows(2)
+        .find(|w| w[0] == "--server-id")
+        .map(|w| w[1].clone())
+}
+
+pub(crate) fn matches_canonical_proxy_stub(
+    command: Option<&str>,
+    args: &[String],
+    expected_source_server_id: &str,
+) -> bool {
+    extract_pulse_proxy_server_id(command, args).is_some_and(|sid| sid == expected_source_server_id)
 }
 
 pub fn attach_config_path(err: crate::CoreError, path: &Path) -> crate::CoreError {

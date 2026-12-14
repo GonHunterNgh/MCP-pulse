@@ -182,15 +182,27 @@ public struct L10n: Sendable {
         switch raw.lowercased() {
         case "antigravity": return "Antigravity"
         case "opencode": return "OpenCode"
+        case "opencode_jsonc": return "OpenCode (JSONC)"
+        case "opencode_json": return "OpenCode (JSON)"
         case "hermes": return "Hermes"
         case "claude", "claude-desktop": return "Claude"
-        case "claude-code": return "Claude Code"
+        case "claude_desktop": return "Claude Desktop"
+        case "claude-code", "claude_code": return "Claude Code"
         case "vscode": return "VS Code"
         case "codex": return "Codex"
         case "cursor": return "Cursor"
         case "windsurf": return "Windsurf"
         default: return raw
         }
+    }
+
+    public func formatUnixDate(_ unixSeconds: Int64) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        let date = Date(timeIntervalSince1970: TimeInterval(unixSeconds))
+        return formatter.string(from: date)
     }
 
     public func mcpDescription(_ entry: McpEntryDto) -> String {
@@ -391,6 +403,11 @@ public struct L10n: Sendable {
             return t(
                 "This MCP server is currently running directly (not wrapped).",
                 "MCP này đang chạy trực tiếp (chưa bọc)."
+            )
+        case .errTxTimeout:
+            return t(
+                "Config transaction timed out after 30s and was safely rolled back.",
+                "Giao dịch ghi cấu hình quá 30 giây và đã được hoàn tác an toàn."
             )
         case .unknown(let raw):
             if fallback.isEmpty {
@@ -1112,5 +1129,290 @@ public struct L10n: Sendable {
             "Saved Start on Demand settings (sleep after \(minuteCount(Int(idleMinutes))))",
             "Đã lưu Khởi động khi cần (ngủ sau \(minuteCount(Int(idleMinutes))))"
         )
+    }
+
+    // MARK: - v2.2 Tab 1 Filters, WrapAllSafe, Restart Banner & Cross-App Sync
+
+    public var mcpFilterRunning: String { t("Running", "Đang chạy") }
+    public var mcpFilterStartOnDemand: String { t("Start on Demand", "Khởi động khi cần") }
+    public var mcpFilterDirect: String { t("Direct", "Trực tiếp") }
+    public var mcpFilterAll: String { t("All", "Tất cả") }
+    public var mcpClientFilterAllApps: String { t("All Apps", "Tất cả ứng dụng") }
+
+    public func mcpWrapAllSafeButton(count: Int) -> String {
+        t(
+            "Enable Start on Demand for All Safe (\(count))",
+            "Bật Khởi động khi cần cho tất cả mục an toàn (\(count))"
+        )
+    }
+    public var wrapAllSafeModalTitle: String {
+        t("Enable Start on Demand for All Safe", "Bật Khởi động khi cần cho các server an toàn")
+    }
+    public func wrapAllSafeCounts(toWrap: Int, alreadyWrapped: Int, excluded: Int) -> String {
+        t(
+            "\(toWrap) to wrap / \(alreadyWrapped) already wrapped (skip) / \(excluded) excluded",
+            "\(toWrap) sẽ bọc / \(alreadyWrapped) đã bọc (bỏ qua) / \(excluded) loại trừ"
+        )
+    }
+    public func safetyClassLabel(_ safetyClass: String) -> String {
+        switch safetyClass.lowercased() {
+        case "browser": return t("Browser", "Trình duyệt")
+        case "stateful": return t("Stateful", "Có trạng thái")
+        default: return t("Stateless", "Không trạng thái")
+        }
+    }
+    public var wrapAllSafeHasEnvBadge: String {
+        t("Env secrets (0600 local)", "Biến môi trường (0600 cục bộ)")
+    }
+    public var wrapAllSafeCandidatesTitle: String {
+        t("Eligible Servers to Enable", "Các server đủ điều kiện sẽ bọc")
+    }
+    public var wrapAllSafeExcludedTitle: String {
+        t("Excluded Targets", "Các mục được loại trừ")
+    }
+    public var wrapAllSafeNoCandidates: String {
+        t("No eligible unwrapped stdio servers found.", "Không có server stdio nào cần bọc thêm.")
+    }
+    public var wrapAllSafeConfirmCheckbox: String {
+        t(
+            "I understand these servers will start on demand and running apps will need a restart.",
+            "Tôi hiểu các server này sẽ khởi động khi cần và các ứng dụng đang chạy cần được mở lại."
+        )
+    }
+    public func wrapAllSafeExecuteButton(count: Int) -> String {
+        t("Enable Start on Demand (\(count))", "Bật Khởi động khi cần (\(count))")
+    }
+    public func wrapAllSafePartialFailureTitle(wrapped: Int, failed: Int) -> String {
+        t(
+            "Partial failure: \(wrapped) wrapped, \(failed) failed",
+            "Thất bại một phần: \(wrapped) thành công, \(failed) lỗi"
+        )
+    }
+    public func wrapAllSafePartialFailureSummary(wrapped: Int, failed: Int) -> String {
+        t(
+            "Wrap All Safe finished with errors: \(wrapped) wrapped, \(failed) failed.",
+            "Bật hàng loạt gặp lỗi: \(wrapped) thành công, \(failed) thất bại."
+        )
+    }
+    public func wrapAllSafeSuccessSummary(wrapped: Int, skipped: Int) -> String {
+        t(
+            "Enabled Start on Demand for \(wrapped) server(s) (\(skipped) already wrapped).",
+            "Đã bật Khởi động khi cần cho \(wrapped) server (\(skipped) đã bọc sẵn)."
+        )
+    }
+    public var wrapAllSafeRetryFailedOnly: String {
+        t("Retry Failed Only", "Thử lại các mục lỗi")
+    }
+    public var wrapAllSafeColumnClient: String { t("Client", "Ứng dụng") }
+    public var wrapAllSafeColumnServer: String { t("Server", "Server") }
+    public var wrapAllSafeColumnError: String { t("Error", "Lỗi") }
+    public var done: String { t("Done", "Xong") }
+
+    public func mcpAggregateRestartBanner(count: Int) -> String {
+        t(
+            "Restart \(count) apps to activate Start on Demand",
+            "Khởi động lại \(count) ứng dụng để kích hoạt Start on Demand"
+        )
+    }
+    public var mcpPendingFirstLaunchPill: String {
+        t("Pending first launch", "Chờ mở lần đầu")
+    }
+    public var mcpQuitAppButton: String { t("Quit App", "Đóng ứng dụng") }
+
+    public var mcpShareToAppsButton: String { t("Share to Apps…", "Chia sẻ sang app khác…") }
+    public var mcpCopyProxyCommandButton: String { t("Copy Proxy Command", "Sao chép lệnh Proxy") }
+    public var mcpInstallHelperFirstTooltip: String {
+        t("Install Background Helper first", "Hãy cài đặt Background Helper trước")
+    }
+    public var mcpCopiedProxyCommand: String {
+        t("Copied proxy command", "Đã sao chép lệnh proxy")
+    }
+    public var mcpReleaseLockSleepNowButton: String {
+        t("Release Lock / Sleep Now", "Gỡ khóa / Cho ngủ ngay")
+    }
+    public func mcpLockedByLabel(host: String, pid: UInt32) -> String {
+        t("Locked by \(host) (PID \(pid))", "Đang khóa bởi \(host) (PID \(pid))")
+    }
+    public func noticeBreakServerLock(_ serverId: String) -> String {
+        t(
+            "Released consumer lock and put \(serverId) to sleep",
+            "Đã gỡ khóa và cho \(serverId) ngủ"
+        )
+    }
+
+    public func shareSheetTitle(server: String) -> String {
+        t("Share \"\(server)\" to AI Apps", "Chia sẻ \"\(server)\" sang các AI App")
+    }
+    public func shareSheetSubtitle(sourceClient: String) -> String {
+        t(
+            "Source: \(clientDisplayName(sourceClient)) — injects lightweight proxy stub only (zero secrets copied).",
+            "Nguồn: \(clientDisplayName(sourceClient)) — chỉ chèn proxy stub nhẹ (không sao chép secret)."
+        )
+    }
+    public var shareTargetAppsTitle: String {
+        t("Select Target Configs", "Chọn cấu hình đích")
+    }
+    public var shareAlreadySyncedBadge: String {
+        t("Synced", "Đã đồng bộ")
+    }
+    public var shareHermesUnsupportedNote: String {
+        t(
+            "Hermes uses YAML config (toggle only — syncing is not supported).",
+            "Hermes dùng cấu hình YAML (chỉ hỗ trợ bật/tắt — không hỗ trợ đồng bộ)."
+        )
+    }
+    public var shareStatefulWarningTitle: String {
+        t("Single-Consumer Lock Warning", "Cảnh báo Khóa Đơn Tiêu Thụ")
+    }
+    public func shareStatefulWarningBody(safetyClass: String) -> String {
+        t(
+            "This \(safetyClassLabel(safetyClass)) server maintains stateful sessions or a browser profile, so only one AI app can hold it active at a time. Contending apps receive a busy lock until idle or released.",
+            "Server \(safetyClassLabel(safetyClass)) này giữ phiên trạng thái hoặc hồ sơ trình duyệt, nên chỉ một ứng dụng AI được chạy tại một thời điểm. Ứng dụng khác sẽ nhận báo bận cho tới khi được nhả khóa."
+        )
+    }
+    public var shareStatefulConfirmToggle: String {
+        t(
+            "I understand only one AI app can hold an active session lock at a time",
+            "Tôi hiểu mỗi thời điểm chỉ có một ứng dụng AI được giữ khóa hoạt động"
+        )
+    }
+    public func shareConfirmSyncButton(count: Int) -> String {
+        t("Share to \(count) App(s)", "Chia sẻ tới \(count) App")
+    }
+    public var shareConflictDialogTitle: String {
+        t("Target Name Conflict", "Xung đột tên ở ứng dụng đích")
+    }
+    public func shareConflictMessage(conflict: ConflictDetail) -> String {
+        let clientName = clientDisplayName(conflict.targetClient)
+        if conflict.existingKind == "other_pulse_link" {
+            return t(
+                "\(clientName) already has a server named \"\(conflict.targetServerName)\" linked from another Pulse source (\(conflict.existingSourceId ?? "unknown")).",
+                "\(clientName) đã có server tên \"\(conflict.targetServerName)\" đang liên kết từ một nguồn Pulse khác (\(conflict.existingSourceId ?? "không rõ"))."
+            )
+        }
+        return t(
+            "\(clientName) already defines its own server named \"\(conflict.targetServerName)\". Skip this target or create a shared alias?",
+            "\(clientName) đã có sẵn server riêng tên \"\(conflict.targetServerName)\". Bỏ qua app này hay tạo tên thay thế?"
+        )
+    }
+    public var shareConflictSkipButton: String { t("Skip", "Bỏ qua") }
+    public func shareConflictUseAliasButton(alias: String) -> String {
+        t("Use Alias (\(alias))", "Dùng tên thay thế (\(alias))")
+    }
+    public func mcpUnsyncTooltip(client: String, server: String) -> String {
+        t(
+            "Remove synced link \"\(server)\" from \(clientDisplayName(client))",
+            "Gỡ liên kết \"\(server)\" khỏi \(clientDisplayName(client))"
+        )
+    }
+    public func noticeSyncCompleted(count: Int, server: String, dryRun: Bool) -> String {
+        if dryRun {
+            return t(
+                "Previewed sharing \(server) to \(count) app(s)",
+                "Đã xem trước chia sẻ \(server) tới \(count) ứng dụng"
+            )
+        }
+        return t(
+            "Shared \(server) to \(count) app(s)",
+            "Đã chia sẻ \(server) tới \(count) ứng dụng"
+        )
+    }
+    public func noticeUnsyncCompleted(client: String, server: String) -> String {
+        t(
+            "Removed synced link \(server) from \(clientDisplayName(client))",
+            "Đã gỡ liên kết \(server) khỏi \(clientDisplayName(client))"
+        )
+    }
+
+    public func unwrapCascadeDialogTitle(server: String) -> String {
+        t(
+            "Unwrap \"\(server)\" and Remove Synced Links?",
+            "Gỡ bọc \"\(server)\" và xóa các liên kết đồng bộ?"
+        )
+    }
+    public func unwrapCascadeDialogMessage(server: String, clients: [String]) -> String {
+        let list = clients.map { clientDisplayName($0) }.joined(separator: ", ")
+        return t(
+            "\"\(server)\" is currently shared to: \(list). Switching to Direct will remove those synced proxy entries from all linked apps first.",
+            "\"\(server)\" đang được chia sẻ tới: \(list). Chuyển về chạy trực tiếp sẽ gỡ các proxy đồng bộ khỏi những ứng dụng đó trước."
+        )
+    }
+    public var unwrapCascadeConfirmButton: String {
+        t("Switch to Direct & Unlink", "Chuyển về trực tiếp & Gỡ liên kết")
+    }
+
+    // MARK: - v2.2 Tab 3 Profiles & User Snapshots
+
+    public var settingsSaveCurrentProfileButton: String {
+        t("Save Current Setup as Profile", "Lưu thiết lập hiện tại thành Profile")
+    }
+    public var settingsBuiltinProfilesTitle: String {
+        t("Universal Presets", "Bộ cấu hình có sẵn")
+    }
+    public var settingsUserSnapshotsTitle: String {
+        t("Saved Snapshots", "Ảnh chụp cấu hình đã lưu")
+    }
+    public var settingsNoUserSnapshots: String {
+        t(
+            "No saved snapshots yet. Capture your current setup to switch configurations cleanly.",
+            "Chưa có snapshot nào. Lưu cấu hình hiện tại để chuyển đổi nhanh khi cần."
+        )
+    }
+    public func settingsProfileEntryCount(_ count: Int) -> String {
+        t("\(formatInt(count)) entries", "\(formatInt(count)) mục")
+    }
+    public var settingsDeleteProfileButton: String { t("Delete", "Xóa") }
+    public func settingsDeleteProfileConfirmTitle(name: String) -> String {
+        t("Delete Profile \"\(name)\"?", "Xóa Profile \"\(name)\"?")
+    }
+    public func settingsDeleteProfileConfirmMessage(name: String) -> String {
+        t(
+            "Remove saved snapshot \"\(name)\" from user_profiles.toml? Active MCP configs on disk will not be modified.",
+            "Xóa snapshot \"\(name)\" khỏi user_profiles.toml? Các cấu hình MCP đang chạy sẽ không bị thay đổi."
+        )
+    }
+    public var saveProfileSheetTitle: String {
+        t("Save Current Setup as Profile", "Lưu thiết lập hiện tại thành Profile")
+    }
+    public var saveProfileNameLabel: String { t("Profile Name", "Tên Profile") }
+    public var saveProfileNamePlaceholder: String { t("e.g. coding-minimal", "vd: coding-minimal") }
+    public var saveProfileDescriptionLabel: String { t("Description (optional)", "Mô tả (không bắt buộc)") }
+    public var saveProfileDescriptionPlaceholder: String {
+        t("What this setup is optimized for", "Ghi chú cho cấu hình này")
+    }
+    public var saveProfileSaveButton: String { t("Save Profile", "Lưu Profile") }
+    public func saveProfileOverwritePrompt(name: String) -> String {
+        t(
+            "A profile named \"\(name)\" already exists. Overwrite it?",
+            "Đã có profile tên \"\(name)\". Bạn có muốn ghi đè không?"
+        )
+    }
+    public var saveProfileOverwriteConfirmButton: String { t("Overwrite", "Ghi đè") }
+    public func noticeProfileSaved(name: String) -> String {
+        t("Saved current setup as profile \"\(name)\"", "Đã lưu thiết lập hiện tại thành profile \"\(name)\"")
+    }
+    public func noticeProfileDeleted(name: String) -> String {
+        t("Deleted profile \"\(name)\"", "Đã xóa profile \"\(name)\"")
+    }
+    public var profileMemorySaverNoChanges: String {
+        t("No heavy browser MCPs detected (0 changes)", "Không phát hiện MCP trình duyệt nặng nào (0 thay đổi)")
+    }
+    public func profileRestoreAppliedSummary(profile: String, count: Int) -> String {
+        t(
+            "Applied profile \"\(profile)\" (\(count) change(s))",
+            "Đã áp dụng profile \"\(profile)\" (\(count) thay đổi)"
+        )
+    }
+    public func profileRestoreMissingWarning(profile: String, applied: Int, missingCount: Int) -> String {
+        t(
+            "Applied \"\(profile)\" (\(applied) change(s)), skipped \(missingCount) missing server(s).",
+            "Đã áp dụng \"\(profile)\" (\(applied) thay đổi), bỏ qua \(missingCount) server không còn tồn tại."
+        )
+    }
+    public var profileRestoreMissingListTitle: String {
+        t("Missing servers skipped during restore:", "Các server không còn tồn tại đã được bỏ qua:")
+    }
+    public var profileRestoreWarningsTitle: String {
+        t("Warnings:", "Cảnh báo:")
     }
 }

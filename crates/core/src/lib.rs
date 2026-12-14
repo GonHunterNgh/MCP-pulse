@@ -20,6 +20,8 @@ pub enum CoreError {
     Syscall { op: &'static str, detail: String },
     #[error("config parse/validation error for {client}: {detail}")]
     ConfigParse { client: String, detail: String },
+    #[error("config conflict: {detail}")]
+    ConfigConflict { detail: String },
     #[error("server '{server}' not found in {client} config")]
     ServerNotFound { client: String, server: String },
     #[error("server '{server}' already exists in {client} config")]

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,7 @@ pub struct UpstreamLaunchSpec {
     pub exe_realpath: String,
     pub args: Vec<String>,
     pub env_map: HashMap<String, SecretString>,
+    pub server_only_env_secrets: Vec<SecretString>,
     pub logical_fingerprint: String,
     pub secret_scope_digest: Option<String>,
 }
@@ -101,6 +102,7 @@ impl UpstreamLaunchSpec {
                 env_map.insert(k, SecretString::from(v));
             }
         }
+        let mut server_only_env: HashMap<String, SecretString> = HashMap::new();
         for (k, v) in raw_env {
             let s = match v {
                 Value::String(s) => s,
@@ -108,8 +110,11 @@ impl UpstreamLaunchSpec {
                 Value::Number(n) => n.to_string(),
                 other => other.to_string(),
             };
-            env_map.insert(k, SecretString::from(s));
+            let secret = SecretString::from(s);
+            server_only_env.insert(k.clone(), secret.clone());
+            env_map.insert(k, secret);
         }
+        let server_only_env_secrets = collect_literal_env_secrets(&server_only_env);
 
         let resolved_cmd = resolve_executable(&command);
         let exe_realpath = fs::canonicalize(&resolved_cmd)
@@ -135,6 +140,7 @@ impl UpstreamLaunchSpec {
             exe_realpath,
             args,
             env_map,
+            server_only_env_secrets,
             logical_fingerprint,
             secret_scope_digest,
         })
@@ -323,6 +329,7 @@ pub fn spawn_upstream_child(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let server_label = spec.record.server_id.clone();
+    let literal_secrets = spec.server_only_env_secrets.clone();
 
     let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
@@ -330,7 +337,7 @@ pub fn spawn_upstream_child(
             match read_bounded_ndjson_line(&mut reader, STDERR_LINE_CAP).await {
                 Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                    let redacted = redact_log_line(trimmed, &home_dir);
+                    let redacted = scrub_stderr_line(trimmed, &home_dir, &literal_secrets);
                     if let Ok(mut ring) = stderr_ring_clone.lock() {
                         ring.push_redacted(redacted.clone());
                     }
@@ -414,4 +421,158 @@ fn resolve_executable(cmd: &str) -> String {
         }
     }
     cmd.to_string()
+}
+
+pub fn collect_literal_env_secrets(env_map: &HashMap<String, SecretString>) -> Vec<SecretString> {
+    let mut unique = HashSet::new();
+    for val in env_map.values() {
+        let raw = val.expose_secret();
+        if raw.len() >= 6 && raw != "[REDACTED]" && raw != "[REDACTED_ENV]" {
+            unique.insert(raw.to_string());
+        }
+    }
+    let mut sorted: Vec<String> = unique.into_iter().collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted.into_iter().map(SecretString::from).collect()
+}
+
+pub fn scrub_stderr_line(
+    trimmed: &str,
+    home_dir: &str,
+    literal_secrets: &[SecretString],
+) -> String {
+    let mut ordered: Vec<&str> = literal_secrets
+        .iter()
+        .map(|s| s.expose_secret())
+        .filter(|raw| raw.len() >= 6 && *raw != "[REDACTED]" && *raw != "[REDACTED_ENV]")
+        .collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
+
+    let mut pre_scrubbed = trimmed.to_string();
+    for raw in ordered {
+        if pre_scrubbed.contains(raw) {
+            pre_scrubbed = pre_scrubbed.replace(raw, "[REDACTED_ENV]");
+        }
+    }
+    redact_log_line(&pre_scrubbed, home_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcp_pulse_core::config::ClientId;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_scrub_stderr_line_replaces_server_env_secrets_before_redact_log_line() {
+        let home_dir = "/Users/example";
+        let mut server_env = HashMap::new();
+        server_env.insert(
+            "TOKEN_PATH".to_string(),
+            SecretString::from("/Users/example/.tokens/secret_part_123".to_string()),
+        );
+        server_env.insert(
+            "API_KEY".to_string(),
+            SecretString::from("sk-abc123.tail_secret".to_string()),
+        );
+        server_env.insert(
+            "AUTH_HEADER".to_string(),
+            SecretString::from("Bearer tok1 extra_secret".to_string()),
+        );
+        let literal_secrets = collect_literal_env_secrets(&server_env);
+
+        let line = concat!(
+            "failed reading /Users/example/.tokens/secret_part_123; ",
+            "key sk-abc123.tail_secret; ",
+            "hdr Bearer tok1 extra_secret; ",
+            "cwd /Users/example/projects/demo; ",
+            "dyn sk-dynamic999999"
+        );
+        let scrubbed = scrub_stderr_line(line, home_dir, &literal_secrets);
+
+        assert!(
+            !scrubbed.contains("secret_part_123"),
+            "home-prefixed server env secret leaked: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("tail_secret"),
+            "dotted sk- server env secret tail leaked: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("extra_secret"),
+            "multi-token Bearer server env secret tail leaked: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("sk-dynamic999999"),
+            "dynamic sk- secret should still be redacted: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("/Users/example"),
+            "host home_dir must not remain in plaintext: {scrubbed}"
+        );
+        assert_eq!(
+            scrubbed,
+            "failed reading [REDACTED_ENV]; key [REDACTED_ENV]; hdr [REDACTED_ENV]; cwd $HOME/projects/demo; dyn [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn test_upstream_launch_spec_collects_server_only_env_secrets_excluding_host_env() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let db = StateDb::open(&db_path).unwrap();
+        db.upsert_wrapped_server(&WrappedServerRecord {
+            server_id: "cursor:demo".to_string(),
+            client: ClientId::Cursor,
+            config_source: tmp.path().join("mcp.json").display().to_string(),
+            server_name: "demo".to_string(),
+            original_raw_node: SecretString::from("{}".to_string()),
+            original_command_json: "\"/bin/echo\"".to_string(),
+            original_args_json: "[\"hi\"]".to_string(),
+            original_env_json: SecretString::from(
+                serde_json::json!({
+                    "SHORT": "12345",
+                    "LONG_TOKEN": "srv-secret-longest-999",
+                    "SUB_TOKEN": "srv-secret"
+                })
+                .to_string(),
+            ),
+            share_mode: "ISOLATE_PER_CWD".to_string(),
+            safety_class: "stateless".to_string(),
+            idle_minutes: 10,
+            call_timeout_secs: 120,
+            config_version: 1,
+            wrapped_node_sha256: "deadbeef".to_string(),
+            wrapped_at: 1,
+            wrapped_at_ms: 1,
+            wrapped_config_version: 1,
+            host_was_running_at_wrap: false,
+            host_main_pid_at_wrap: None,
+            host_main_start_abstime_at_wrap: None,
+            restart_banner_dismissed: false,
+        })
+        .unwrap();
+
+        let salt = [7u8; 32];
+        let spec = UpstreamLaunchSpec::load_from_state_db(&db_path, "cursor:demo", &salt).unwrap();
+        let collected: Vec<&str> = spec
+            .server_only_env_secrets
+            .iter()
+            .map(|s| s.expose_secret())
+            .collect();
+        assert_eq!(collected, vec!["srv-secret-longest-999", "srv-secret"]);
+
+        for host_var in ["HOME", "PATH"] {
+            if let Ok(val) = env::var(host_var) {
+                if val.len() >= 6 {
+                    assert!(
+                        !collected.contains(&val.as_str()),
+                        "host env {host_var} must NOT be in server_only_env_secrets"
+                    );
+                    assert!(spec.env_map.contains_key(host_var));
+                }
+            }
+        }
+    }
 }

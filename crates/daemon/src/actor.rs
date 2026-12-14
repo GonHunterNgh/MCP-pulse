@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,12 +14,12 @@ use mcp_pulse_core::config::manifest_cache::read_manifest_validated;
 use mcp_pulse_core::config::stash::{Plaintext0600Stash, StashCodec};
 use mcp_pulse_core::config::wal::{RecoveryOutcome, TxOutcome, WalEngine};
 use mcp_pulse_core::config::wrap::{
-    canonical_server_id, check_kill_switch_file, wrap_denylist_reason, UnwrapOutcome, WrapEngine,
-    WrapOutcome,
+    canonical_server_id, check_kill_switch_file, scan_dangling_proxy_entries, wrap_denylist_reason,
+    SyncConflictInfo, SyncLinkOutcome, UnsyncOutcome, UnwrapOutcome, WrapEngine, WrapOutcome,
 };
 use mcp_pulse_core::config::{
-    adapter_for, detect_project_level_configs, discover_client_configs, ClientId, DisableStrategy,
-    LiveMcpHint, ParsedServer, ProjectLevelConfigHint, TransportKind,
+    adapter_for, detect_project_level_configs, discover_client_configs, resolve_opencode_target,
+    ClientId, DisableStrategy, LiveMcpHint, ParsedServer, ProjectLevelConfigHint, TransportKind,
 };
 use mcp_pulse_core::fs_sync::atomic_write_0600;
 use mcp_pulse_core::macos::bundle::{identify_bundled_ai_host, resolve_bundle_executable};
@@ -32,8 +33,8 @@ use mcp_pulse_core::macos::proc_collect::{
 use mcp_pulse_core::macos::sys_memory::{read_system_memory, MemoryPressure, SystemMemory};
 use mcp_pulse_core::model::catalog_vi::{describe_server, describe_server_en};
 use mcp_pulse_core::model::classifier::{
-    attach_orphan_verdict, classify_snapshot_with_options, extract_outermost_app_bundle,
-    match_host_signature,
+    attach_orphan_verdict, classify_safety_class, classify_snapshot_with_options,
+    extract_outermost_app_bundle, match_host_signature, SafetyClass,
 };
 use mcp_pulse_core::model::fingerprint::{
     compute_fingerprint, compute_logical_fingerprint, load_or_create_salt,
@@ -48,21 +49,26 @@ use mcp_pulse_core::policy::opencode_sleep::{
     execute_opencode_sleep, OpenCodeSleepConfig, OpenCodeSleepDecision, OpenCodeSleepGuard,
     SleepReport,
 };
-use mcp_pulse_core::policy::profiles::ProfileStore;
+use mcp_pulse_core::policy::profiles::{
+    ProfileStore, UserProfileConfig, UserProfileEntry, UserProfileStore,
+};
 use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
-use mcp_pulse_core::storage::state_db::{ServerManifestRecord, StateDb, WrappedServerRecord};
+use mcp_pulse_core::storage::state_db::{
+    ServerManifestRecord, StateDb, SyncedLinkRecord, WrappedServerRecord,
+};
 use mcp_pulse_core::CoreError;
 use mcp_pulse_ipc::broker_protocol::{
     BrokerControlCommand, BrokerControlReply, BrokerPoolStatsDto, BrokerReport,
     ProxyInstanceStateDto, SharedPoolEntryDto,
 };
-use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
+use mcp_pulse_ipc::errors::{ApiError, ConflictDetail, ErrorCode};
 use mcp_pulse_ipc::protocol::{
-    AppChildProcDto, AppGroupDto, AuditRecordDto, AutoReapConfigDto, Command, CompactAppItem,
-    CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto, KillJobAccepted, KillJobResult,
-    KillJobState, McpEntryDto, McpStatusDto, MemoryPressureDto, OpenCodeAutoSleepConfigDto,
-    PendingClientRestartDto, ProfileDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
-    SystemMemoryDto, UiConfirmNonceDto,
+    AppChildProcDto, AppGroupDto, ApplyProfileResult, AuditRecordDto, AutoReapConfigDto, Command,
+    CompactAppItem, CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto, KillJobAccepted,
+    KillJobResult, KillJobState, McpEntryDto, McpStatusDto, MemoryPressureDto,
+    OpenCodeAutoSleepConfigDto, PendingClientRestartDto, ProfileDto, RequestEnvelope,
+    ResponseEnvelope, ResponsePayload, SyncServerResult, SyncedLinkDto, SystemMemoryDto,
+    UiConfirmNonceDto, WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult,
 };
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
@@ -88,6 +94,11 @@ pub struct DaemonConfig {
     pub telemetry_interval: Duration,
     pub ui_disconnect_grace: Duration,
     pub heartbeat_silence_timeout: Duration,
+    pub tx_watchdog_timeout: Duration,
+    #[doc(hidden)]
+    pub test_tx_delay: Option<Duration>,
+    #[doc(hidden)]
+    pub test_tx_ignore_cancel: bool,
     pub enable_watcher: bool,
     pub enable_broker: bool,
     pub broker_bin: Option<PathBuf>,
@@ -102,6 +113,9 @@ impl DaemonConfig {
             telemetry_interval: Duration::from_secs(2),
             ui_disconnect_grace: Duration::from_secs(15),
             heartbeat_silence_timeout: Duration::from_secs(20),
+            tx_watchdog_timeout: Duration::from_secs(30),
+            test_tx_delay: None,
+            test_tx_ignore_cancel: false,
             enable_watcher: true,
             enable_broker: true,
             broker_bin: None,
@@ -150,11 +164,11 @@ pub enum InternalMsg {
         report: KillReport,
     },
     WalFinished {
-        idempotency_key: Option<String>,
-        request_id: Uuid,
-        reply_tx: Option<oneshot::Sender<ActorReply>>,
-        coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
+        tx_id: String,
         result: WalWorkResult,
+    },
+    WalWorkerExited {
+        tx_id: String,
     },
     ProxyControlFinished {
         idempotency_key: Option<String>,
@@ -163,6 +177,7 @@ pub enum InternalMsg {
         coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
         payload: ResponsePayload,
         stats_update: Option<BrokerPoolStatsDto>,
+        break_lock_audit: Option<String>,
     },
     OpenCodeSleepFinished {
         report: SleepReport,
@@ -193,6 +208,18 @@ pub enum WalWorkResult {
     ApplyProfile {
         profile_name: String,
         applied: Vec<(ClientId, String, bool, TxOutcome)>,
+        warnings: Vec<String>,
+        outcome: Result<(), ApiError>,
+    },
+    ApplyUserSnapshot {
+        profile_name: String,
+        applied_count: usize,
+        toggled: Vec<(ClientId, String, bool, TxOutcome)>,
+        wrapped: Vec<WrapOutcome>,
+        unwrapped_ids: Vec<(ClientId, String, String, String)>,
+        unsynced_targets: Vec<(ClientId, String)>,
+        skipped_missing: Vec<(String, String)>,
+        warnings: Vec<String>,
         outcome: Result<(), ApiError>,
     },
     WrapMcp {
@@ -200,16 +227,49 @@ pub enum WalWorkResult {
         server: String,
         outcome: Result<WrapOutcome, ApiError>,
     },
+    WrapAllSafe {
+        wrapped_outcomes: Vec<WrapOutcome>,
+        wrapped_pairs: Vec<(String, String)>,
+        skipped_pairs: Vec<(String, String)>,
+        failed: Vec<WrapAllSafeFailureDto>,
+        outcome: Result<(), ApiError>,
+    },
+    SyncServerToClients {
+        source_server_id: String,
+        safety_class: String,
+        auto_wrapped_source: Option<WrapOutcome>,
+        synced_outcomes: Vec<SyncLinkOutcome>,
+        skipped_conflicts: Vec<ConflictDetail>,
+        warnings: Vec<String>,
+        outcome: Result<(), ApiError>,
+    },
+    UnsyncServer {
+        outcome: Result<UnsyncOutcome, ApiError>,
+    },
     UnwrapMcp {
         client: ClientId,
         server: String,
+        unsynced_targets: Vec<(ClientId, String)>,
         outcome: Result<UnwrapOutcome, ApiError>,
     },
     UnwrapAll {
-        outcome: Result<Vec<UnwrapOutcome>, ApiError>,
+        outcomes: Vec<UnwrapOutcome>,
+        removed_links: usize,
+        remaining_wrapped: usize,
+        remaining_links: usize,
+        dangling_entries: Vec<serde_json::Value>,
+        errors: Vec<String>,
+        outcome: Result<(), ApiError>,
     },
     KillSwitchActivate {
-        outcome: Result<Vec<UnwrapOutcome>, ApiError>,
+        outcomes: Vec<UnwrapOutcome>,
+        removed_links: usize,
+        remaining_wrapped: usize,
+        remaining_links: usize,
+        dangling_entries: Vec<serde_json::Value>,
+        errors: Vec<String>,
+        shutdown_broker: bool,
+        outcome: Result<(), ApiError>,
     },
 }
 
@@ -228,9 +288,88 @@ pub struct ActorHandle {
     pub event_tx: broadcast::Sender<DaemonEvent>,
 }
 
+#[derive(Debug, Clone)]
+struct ParsedServerMeta {
+    transport: TransportKind,
+    wrappable: bool,
+    has_env: bool,
+    env_refs: Vec<String>,
+    safety_class: SafetyClass,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct ConnectedStubRecord {
+    config_version: u64,
+    stub_pid: u32,
+    stub_start_abstime: u64,
+}
+
+#[derive(Default)]
+struct WrapAllSafePlan {
+    wrap_targets: Vec<(ClientId, String)>,
+    skipped: Vec<(String, String)>,
+    initial_failures: Vec<WrapAllSafeFailureDto>,
+    preview_candidates: Vec<WrapAllSafeCandidateDto>,
+    preview_excluded: Vec<WrapAllSafeCandidateDto>,
+}
+
+struct SyncPlan {
+    source_client: ClientId,
+    source_server_id: String,
+    safety_class: String,
+    already_wrapped: bool,
+    targets: Vec<ClientId>,
+    warnings: Vec<String>,
+}
+
+struct BlockingDoneGuard {
+    in_flight: Arc<AtomicBool>,
+    tx_id: String,
+    internal_tx: mpsc::UnboundedSender<InternalMsg>,
+}
+
+impl BlockingDoneGuard {
+    fn new(
+        in_flight: Arc<AtomicBool>,
+        tx_id: String,
+        internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    ) -> Self {
+        Self {
+            in_flight,
+            tx_id,
+            internal_tx,
+        }
+    }
+}
+
+impl Drop for BlockingDoneGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+        let _ = self.internal_tx.send(InternalMsg::WalWorkerExited {
+            tx_id: std::mem::take(&mut self.tx_id),
+        });
+    }
+}
+
+struct ActiveTx {
+    tx_id: String,
+    started_at: Instant,
+    deadline: Instant,
+    handle: tokio::task::JoinHandle<()>,
+    cancel_flag: Arc<AtomicBool>,
+    blocking_in_flight: Arc<AtomicBool>,
+    timed_out_waiting_for_worker: bool,
+    idempotency_key: Option<String>,
+    request_id: Uuid,
+    reply_tx: Option<oneshot::Sender<ActorReply>>,
+    coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
+}
+
 struct ConfiguredCache {
     all: Vec<ConfiguredServer>,
-    parsed_meta: HashMap<(ClientId, String), (TransportKind, bool)>,
+    parsed_meta: HashMap<(ClientId, String), ParsedServerMeta>,
+    parsed_by_client: HashMap<ClientId, Vec<ConfiguredServer>>,
     project_hints: Vec<ProjectLevelConfigHint>,
 }
 
@@ -245,11 +384,15 @@ struct ManagerState {
     policy: PolicyEngine,
     breaker: CircuitBreaker,
     profiles: ProfileStore,
+    user_profiles: UserProfileStore,
+    active_profile_name: String,
     flag_verifier: FlagVerifier,
     lineage: LineageTracker,
     fd_caps: FdProbeCapabilities,
     auto_reap: AutoReapConfigDto,
-    active_tx: Option<String>,
+    active_tx: Option<ActiveTx>,
+    pending_test_tx_delay: Option<Duration>,
+    pending_test_tx_ignore_cancel: bool,
     needs_manual_review: Option<(String, String)>,
     in_flight_idempotency: HashMap<String, broadcast::Sender<ResponsePayload>>,
     in_flight_kills: HashSet<(u32, u64)>,
@@ -264,7 +407,8 @@ struct ManagerState {
     latest_snapshot: ClassifiedSnapshot,
     latest_sys_mem: SystemMemory,
     latest_configured: Vec<ConfiguredServer>,
-    latest_parsed_meta: HashMap<(ClientId, String), (TransportKind, bool)>,
+    latest_parsed_meta: HashMap<(ClientId, String), ParsedServerMeta>,
+    last_known_servers_by_client: HashMap<ClientId, Vec<ConfiguredServer>>,
     latest_project_hints: Vec<ProjectLevelConfigHint>,
     latest_full_dto: FullSnapshotDto,
     bundle_id_cache: HashMap<PathBuf, Option<String>>,
@@ -279,6 +423,7 @@ struct ManagerState {
     broker_alive: bool,
     broker_pid: Option<u32>,
     latest_pool_stats: BrokerPoolStatsDto,
+    connected_stubs: HashMap<String, ConnectedStubRecord>,
     lazy_idle_minutes: u32,
     v2_kill_switch_active: bool,
     pending_kill_switch_unwrap: bool,
@@ -314,8 +459,6 @@ pub fn spawn_actor(
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(256);
 
     let salt = load_or_create_salt(&init.paths.salt_path).unwrap_or([0u8; 32]);
-    let profiles = ProfileStore::load_or_init_defaults(&init.paths.profiles_path)
-        .unwrap_or_else(|_| ProfileStore::defaults());
     let loaded_settings = load_or_default_settings(&init.paths.settings_path);
     let auto_reap = loaded_settings.auto_reap;
     let lazy_idle_minutes = loaded_settings.lazy_idle_minutes;
@@ -361,12 +504,16 @@ pub fn spawn_actor(
         salt,
         policy,
         breaker: CircuitBreaker::new(),
-        profiles,
+        profiles: ProfileStore::defaults(),
+        user_profiles: UserProfileStore::defaults(),
+        active_profile_name: "all_enabled".to_string(),
         flag_verifier: FlagVerifier::new(),
         lineage: LineageTracker::new(),
         fd_caps,
         auto_reap,
         active_tx: None,
+        pending_test_tx_delay: config.test_tx_delay,
+        pending_test_tx_ignore_cancel: config.test_tx_ignore_cancel,
         needs_manual_review,
         in_flight_idempotency: HashMap::new(),
         in_flight_kills: HashSet::new(),
@@ -382,6 +529,7 @@ pub fn spawn_actor(
         latest_sys_mem: sys_mem,
         latest_configured: Vec::new(),
         latest_parsed_meta: HashMap::new(),
+        last_known_servers_by_client: HashMap::new(),
         latest_project_hints: Vec::new(),
         latest_full_dto: FullSnapshotDto {
             seq: 0,
@@ -426,6 +574,7 @@ pub fn spawn_actor(
         broker_alive: false,
         broker_pid: None,
         latest_pool_stats: BrokerPoolStatsDto::default(),
+        connected_stubs: HashMap::new(),
         lazy_idle_minutes,
         v2_kill_switch_active: kill_switch_active,
         pending_kill_switch_unwrap: false,
@@ -438,6 +587,33 @@ pub fn spawn_actor(
         internal_tx: internal_tx.clone(),
         event_tx: event_tx.clone(),
     };
+
+    // Load configured servers first so v1->v2 profile migration can expand wildcards & validate server names.
+    state.reload_configured_servers();
+    match UserProfileStore::load_or_init_with_migration(
+        &state.paths.profiles_path,
+        &state.paths.user_profiles_path,
+        &state.latest_configured,
+    ) {
+        Ok((profiles, user_profiles, warnings)) => {
+            for w in warnings {
+                tracing::warn!(warning = %w, "profile v1->v2 migration warning");
+            }
+            state.active_profile_name = profiles.active_profile().to_string();
+            state.profiles = profiles;
+            state.user_profiles = user_profiles;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "user_profiles migration failed; falling back to defaults");
+            let profiles = ProfileStore::load_or_init_defaults(&state.paths.profiles_path)
+                .unwrap_or_else(|_| ProfileStore::defaults());
+            let user_profiles =
+                UserProfileStore::load(&state.paths.user_profiles_path).unwrap_or_default();
+            state.active_profile_name = profiles.active_profile().to_string();
+            state.profiles = profiles;
+            state.user_profiles = user_profiles;
+        }
+    }
 
     // Initial synchronous snapshot build from configs so initial queries immediately work.
     state.refresh_snapshot_from_raw(Vec::new(), &HashMap::new(), sys_mem, Instant::now());
@@ -456,6 +632,10 @@ pub fn spawn_actor(
             .min(Duration::from_millis(500))
             .max(Duration::from_millis(25));
         let mut heartbeat_guard_tick = tokio::time::interval(silence_check_period);
+        let watchdog_period = (config.tx_watchdog_timeout / 4)
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(25));
+        let mut tx_watchdog_tick = tokio::time::interval(watchdog_period);
 
         loop {
             tokio::select! {
@@ -473,6 +653,9 @@ pub fn spawn_actor(
                 }
                 Some(ctrl) = control_rx.recv() => {
                     state.handle_control(ctrl);
+                }
+                _ = tx_watchdog_tick.tick() => {
+                    state.check_active_tx_watchdog();
                 }
                 _ = heartbeat_guard_tick.tick() => {
                     state.check_foreground_heartbeat_guard();
@@ -610,6 +793,90 @@ impl ManagerState {
                 bundle_id: None,
                 unknown: true,
             });
+        }
+    }
+
+    fn check_active_tx_watchdog(&mut self) {
+        let now = Instant::now();
+        let Some(active) = self.active_tx.as_mut() else {
+            return;
+        };
+        if now < active.deadline {
+            return;
+        }
+
+        if !active.timed_out_waiting_for_worker {
+            active.timed_out_waiting_for_worker = true;
+            active.cancel_flag.store(true, Ordering::SeqCst);
+            active.handle.abort();
+
+            let elapsed_ms = active.started_at.elapsed().as_millis();
+            let now_secs = now_epoch_secs();
+            let _ = self.audit.append_redacted(&AuditEntry {
+                tx_id: active.tx_id.clone(),
+                timestamp_utc: AuditEntry::format_utc(now_secs),
+                epoch_secs: now_secs,
+                action: AuditAction::TxTimeout,
+                client: None,
+                server_name: None,
+                caller_exe: "mcp-pulsed".to_string(),
+                pid: Some(std::process::id()),
+                freed_bytes: None,
+                outcome: "TIMEOUT_ROLLED_BACK".to_string(),
+                detail: Some(format!(
+                    "Transaction '{}' exceeded {}ms watchdog and was rolled back",
+                    active.tx_id, elapsed_ms
+                )),
+            });
+
+            let payload = ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrTxTimeout,
+                "Config transaction timed out and was rolled back",
+            ));
+
+            if let Some(ref key) = active.idempotency_key {
+                self.in_flight_idempotency.remove(key);
+            }
+            if let Some(tx) = active.coalesce_tx.take() {
+                let _ = tx.send(payload.clone());
+            }
+            if let Some(tx) = active.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                    request_id: active.request_id,
+                    replayed: false,
+                    payload,
+                }));
+            }
+        }
+
+        if !active.blocking_in_flight.load(Ordering::Acquire) {
+            if let Some(active) = self.active_tx.take() {
+                self.complete_timed_out_tx_cleanup(active);
+            }
+        }
+    }
+
+    fn complete_timed_out_tx_cleanup(&mut self, _active: ActiveTx) {
+        let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
+        if let Ok(recovery) = wal.recover_on_startup() {
+            if let RecoveryOutcome::NeedsManualReview { tx_id, detail } = recovery.outcome {
+                self.needs_manual_review = Some((tx_id, detail));
+            }
+        }
+
+        self.reload_configured_servers();
+        self.seq = self.seq.saturating_add(1);
+        self.rebuild_dto_snapshot();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+
+        if self.pending_kill_switch_unwrap
+            && self.active_tx.is_none()
+            && self.needs_manual_review.is_none()
+        {
+            self.pending_kill_switch_unwrap = false;
+            self.start_async_kill_switch_unwrap();
         }
     }
 
@@ -755,14 +1022,51 @@ impl ManagerState {
                 self.jobs.insert(job_id, result.clone());
                 let _ = self.event_tx.send(DaemonEvent::KillCompleted { result });
             }
-            InternalMsg::WalFinished {
-                idempotency_key,
-                request_id,
-                reply_tx,
-                coalesce_tx,
-                result,
-            } => {
-                self.active_tx = None;
+            InternalMsg::WalWorkerExited { tx_id } => {
+                let ready_to_clean = self.active_tx.as_ref().is_some_and(|a| {
+                    a.tx_id == tx_id
+                        && a.timed_out_waiting_for_worker
+                        && !a.blocking_in_flight.load(Ordering::Acquire)
+                });
+                if ready_to_clean {
+                    if let Some(active) = self.active_tx.take() {
+                        self.complete_timed_out_tx_cleanup(active);
+                    }
+                }
+            }
+            InternalMsg::WalFinished { tx_id, result } => {
+                let Some(active) = self.active_tx.take() else {
+                    tracing::debug!(
+                        tx_id = %tx_id,
+                        "ignoring late WalFinished after watchdog cleared active_tx"
+                    );
+                    return;
+                };
+                if active.tx_id != tx_id {
+                    tracing::debug!(
+                        finished_tx_id = %tx_id,
+                        active_tx_id = %active.tx_id,
+                        "ignoring stale WalFinished for superseded or timed-out tx"
+                    );
+                    self.active_tx = Some(active);
+                    return;
+                }
+                if active.timed_out_waiting_for_worker {
+                    if active.blocking_in_flight.load(Ordering::Acquire) {
+                        self.active_tx = Some(active);
+                    } else {
+                        self.complete_timed_out_tx_cleanup(active);
+                    }
+                    return;
+                }
+                let ActiveTx {
+                    idempotency_key,
+                    request_id,
+                    reply_tx,
+                    coalesce_tx,
+                    ..
+                } = active;
+
                 let now_secs = now_epoch_secs();
                 let payload = match result {
                     WalWorkResult::SetMcp {
@@ -815,6 +1119,7 @@ impl ManagerState {
                     WalWorkResult::ApplyProfile {
                         profile_name,
                         applied,
+                        warnings,
                         outcome,
                     } => {
                         for (client, server, enabled, tx) in &applied {
@@ -842,6 +1147,7 @@ impl ManagerState {
 
                         match outcome {
                             Ok(()) => {
+                                self.active_profile_name = profile_name.clone();
                                 let _ = self.profiles.set_active(&profile_name);
                                 let _ = self.profiles.save(&self.paths.profiles_path);
                                 let _ = self.audit.append_redacted(&AuditEntry {
@@ -857,10 +1163,121 @@ impl ManagerState {
                                     outcome: "COMMITTED".to_string(),
                                     detail: Some(format!("changes={}", applied.len())),
                                 });
-                                ResponsePayload::Ok(json!({
-                                    "profile": profile_name,
-                                    "applied_count": applied.len(),
-                                }))
+                                let dto = ApplyProfileResult {
+                                    profile: profile_name,
+                                    applied_count: applied.len(),
+                                    dry_run: false,
+                                    skipped_missing: Vec::new(),
+                                    warnings,
+                                };
+                                ResponsePayload::Ok(
+                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+                                )
+                            }
+                            Err(api_err) => {
+                                if api_err.code == ErrorCode::ErrNeedsManualReview {
+                                    self.needs_manual_review =
+                                        Some(("wal".into(), api_err.message.clone()));
+                                }
+                                ResponsePayload::Error(api_err)
+                            }
+                        }
+                    }
+                    WalWorkResult::ApplyUserSnapshot {
+                        profile_name,
+                        applied_count,
+                        toggled,
+                        wrapped,
+                        unwrapped_ids,
+                        unsynced_targets,
+                        skipped_missing,
+                        warnings,
+                        outcome,
+                    } => {
+                        for (client, server, enabled, tx) in &toggled {
+                            let target_path = client.default_config_path(&self.config.home);
+                            self.recent_writes
+                                .record(&target_path, tx.sha256_after.clone());
+                            if !enabled && tx.strategy_used == DisableStrategy::ToggleFlag {
+                                let _ = self.flag_verifier.record_flag_disable(
+                                    &self.db,
+                                    *client,
+                                    server,
+                                    &tx.sha256_after,
+                                    now_secs,
+                                    current_mach_abstime(),
+                                );
+                            } else if *enabled {
+                                let _ = self.db.delete_flag_pending(*client, server);
+                            }
+                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                client: client.slug().to_string(),
+                                server: server.clone(),
+                                enabled: *enabled,
+                            });
+                        }
+                        for out in &wrapped {
+                            self.record_wrap_outcome_side_effects(out);
+                        }
+                        for (client, srv, server_id, sha_after) in &unwrapped_ids {
+                            self.connected_stubs.remove(server_id);
+                            let target_path = client.default_config_path(&self.config.home);
+                            self.recent_writes.record(&target_path, sha_after.clone());
+                            let _ = fs::remove_file(self.paths.manifest_cache_path(server_id));
+                            if let Some(ref sup) = self.broker_supervisor {
+                                sup.trigger_invalidate(server_id.clone(), 0);
+                            }
+                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                client: client.slug().to_string(),
+                                server: srv.clone(),
+                                enabled: true,
+                            });
+                        }
+                        for (client, srv) in &unsynced_targets {
+                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                client: client.slug().to_string(),
+                                server: srv.clone(),
+                                enabled: false,
+                            });
+                        }
+
+                        match outcome {
+                            Ok(()) => {
+                                self.active_profile_name = profile_name.clone();
+                                let skipped_desc = if skipped_missing.is_empty() {
+                                    String::new()
+                                } else {
+                                    let joined: Vec<String> = skipped_missing
+                                        .iter()
+                                        .map(|(c, s)| format!("{c}:{s}"))
+                                        .collect();
+                                    format!("; skipped_missing=[{}]", joined.join(","))
+                                };
+                                let _ = self.audit.append_redacted(&AuditEntry {
+                                    tx_id: format!("profile-{request_id}"),
+                                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                                    epoch_secs: now_secs,
+                                    action: AuditAction::ProfileApply,
+                                    client: None,
+                                    server_name: Some(profile_name.clone()),
+                                    caller_exe: "mcp-pulsed".to_string(),
+                                    pid: None,
+                                    freed_bytes: None,
+                                    outcome: "COMMITTED".to_string(),
+                                    detail: Some(format!(
+                                        "snapshot=true; changes={applied_count}{skipped_desc}"
+                                    )),
+                                });
+                                let dto = ApplyProfileResult {
+                                    profile: profile_name,
+                                    applied_count,
+                                    dry_run: false,
+                                    skipped_missing,
+                                    warnings,
+                                };
+                                ResponsePayload::Ok(
+                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+                                )
                             }
                             Err(api_err) => {
                                 if api_err.code == ErrorCode::ErrNeedsManualReview {
@@ -877,47 +1294,7 @@ impl ManagerState {
                         outcome,
                     } => match outcome {
                         Ok(out) => {
-                            let target_path = client.default_config_path(&self.config.home);
-                            self.recent_writes
-                                .record(&target_path, out.sha256_after.clone());
-                            if !out.already_wrapped {
-                                let config_version = self
-                                    .db
-                                    .get_wrapped_server(&out.server_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|r| r.config_version as u64)
-                                    .unwrap_or(1);
-                                let wrapped_at_ms = now_unix_ms() as i64;
-                                let main_host =
-                                    select_client_main_app_process(client, &self.latest_raw_procs);
-                                let (host_was_running, main_pid, main_start) = match main_host {
-                                    Some((pid, st)) => (true, Some(pid), Some(st)),
-                                    None => (false, None, None),
-                                };
-                                let _ = self.db.update_wrap_host_tracking(
-                                    &out.server_id,
-                                    wrapped_at_ms,
-                                    config_version,
-                                    host_was_running,
-                                    main_pid,
-                                    main_start,
-                                );
-                                if let Some(ref sup) = self.broker_supervisor {
-                                    sup.trigger_invalidate(out.server_id.clone(), config_version);
-                                }
-                                let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
-                                    client: client.slug().to_string(),
-                                    server: out.server_name.clone(),
-                                    enabled: true,
-                                });
-                                self.reload_configured_servers();
-                                self.seq = self.seq.saturating_add(1);
-                                self.rebuild_dto_snapshot();
-                                let _ = self
-                                    .event_tx
-                                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                            }
+                            self.record_wrap_outcome_side_effects(&out);
                             ResponsePayload::Ok(json!({
                                 "wrapped": true,
                                 "dry_run": false,
@@ -938,32 +1315,113 @@ impl ManagerState {
                             ResponsePayload::Error(api_err)
                         }
                     },
-                    WalWorkResult::UnwrapMcp {
-                        client,
-                        server: _,
+                    WalWorkResult::WrapAllSafe {
+                        wrapped_outcomes,
+                        wrapped_pairs,
+                        skipped_pairs,
+                        failed,
                         outcome,
-                    } => match outcome {
-                        Ok(out) => {
-                            let target_path = client.default_config_path(&self.config.home);
-                            self.recent_writes
-                                .record(&target_path, out.sha256_after.clone());
-                            let _ = fs::remove_file(self.paths.manifest_cache_path(&out.server_id));
-                            if let Some(ref sup) = self.broker_supervisor {
-                                sup.trigger_invalidate(out.server_id.clone(), 0);
+                    } => {
+                        for out in &wrapped_outcomes {
+                            self.record_wrap_outcome_side_effects(out);
+                        }
+                        match outcome {
+                            Ok(()) => {
+                                let dto = WrapAllSafeResult {
+                                    dry_run: false,
+                                    wrapped: wrapped_pairs,
+                                    skipped: skipped_pairs,
+                                    failed,
+                                    candidates: Vec::new(),
+                                    excluded: Vec::new(),
+                                };
+                                ResponsePayload::Ok(
+                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+                                )
+                            }
+                            Err(api_err) => {
+                                if api_err.code == ErrorCode::ErrNeedsManualReview {
+                                    self.needs_manual_review =
+                                        Some(("wal".into(), api_err.message.clone()));
+                                }
+                                ResponsePayload::Error(api_err)
+                            }
+                        }
+                    }
+                    WalWorkResult::SyncServerToClients {
+                        source_server_id,
+                        safety_class,
+                        auto_wrapped_source,
+                        synced_outcomes,
+                        skipped_conflicts,
+                        warnings,
+                        outcome,
+                    } => {
+                        if let Some(ref out) = auto_wrapped_source {
+                            self.record_wrap_outcome_side_effects(out);
+                        }
+                        let mut synced_dtos = Vec::with_capacity(synced_outcomes.len());
+                        for s_out in &synced_outcomes {
+                            let target_path = s_out
+                                .link
+                                .target_client
+                                .default_config_path(&self.config.home);
+                            if !s_out.already_synced {
+                                self.recent_writes
+                                    .record(&target_path, s_out.sha256_after.clone());
                             }
                             let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
-                                client: client.slug().to_string(),
-                                server: out.server_name.clone(),
+                                client: s_out.link.target_client.slug().to_string(),
+                                server: s_out.link.target_server_name.clone(),
                                 enabled: true,
                             });
+                            synced_dtos.push(synced_link_to_dto(&s_out.link));
+                        }
+                        match outcome {
+                            Ok(()) => {
+                                let dto = SyncServerResult {
+                                    dry_run: false,
+                                    source_server_id,
+                                    safety_class,
+                                    synced: synced_dtos,
+                                    skipped_conflicts,
+                                    warnings,
+                                };
+                                ResponsePayload::Ok(
+                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+                                )
+                            }
+                            Err(api_err) => {
+                                if api_err.code == ErrorCode::ErrNeedsManualReview {
+                                    self.needs_manual_review =
+                                        Some(("wal".into(), api_err.message.clone()));
+                                }
+                                ResponsePayload::Error(api_err)
+                            }
+                        }
+                    }
+                    WalWorkResult::UnsyncServer { outcome } => match outcome {
+                        Ok(out) => {
+                            if out.removed_from_config {
+                                let target_path =
+                                    out.target_client.default_config_path(&self.config.home);
+                                self.recent_writes
+                                    .record(&target_path, out.sha256_after.clone());
+                            }
+                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                client: out.target_client.slug().to_string(),
+                                server: out.target_server_name.clone(),
+                                enabled: false,
+                            });
                             ResponsePayload::Ok(json!({
-                                "unwrapped": true,
                                 "dry_run": false,
-                                "server_id": out.server_id,
-                                "client": client.slug(),
-                                "server": out.server_name,
-                                "sha256_before": out.sha256_before,
-                                "sha256_after": out.sha256_after,
+                                "removed": out.removed_from_config,
+                                "user_modified_skipped": out.skipped_user_modified,
+                                "skipped_not_found": out.skipped_not_found,
+                                "warning": out.detail,
+                                "source_server_id": out.source_server_id,
+                                "target_client": out.target_client.slug(),
+                                "target_server_name": out.target_server_name,
                             }))
                         }
                         Err(api_err) => {
@@ -974,13 +1432,82 @@ impl ManagerState {
                             ResponsePayload::Error(api_err)
                         }
                     },
-                    WalWorkResult::UnwrapAll { outcome } => match outcome {
-                        Ok(outcomes) => {
+                    WalWorkResult::UnwrapMcp {
+                        client,
+                        server: _,
+                        unsynced_targets,
+                        outcome,
+                    } => {
+                        for (c, s) in &unsynced_targets {
+                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                client: c.slug().to_string(),
+                                server: s.clone(),
+                                enabled: false,
+                            });
+                        }
+                        match outcome {
+                            Ok(out) => {
+                                self.connected_stubs.remove(&out.server_id);
+                                let target_path = client.default_config_path(&self.config.home);
+                                self.recent_writes
+                                    .record(&target_path, out.sha256_after.clone());
+                                let _ =
+                                    fs::remove_file(self.paths.manifest_cache_path(&out.server_id));
+                                if let Some(ref sup) = self.broker_supervisor {
+                                    sup.trigger_invalidate(out.server_id.clone(), 0);
+                                }
+                                let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                    client: client.slug().to_string(),
+                                    server: out.server_name.clone(),
+                                    enabled: true,
+                                });
+                                ResponsePayload::Ok(json!({
+                                    "unwrapped": true,
+                                    "dry_run": false,
+                                    "server_id": out.server_id,
+                                    "client": client.slug(),
+                                    "server": out.server_name,
+                                    "sha256_before": out.sha256_before,
+                                    "sha256_after": out.sha256_after,
+                                }))
+                            }
+                            Err(api_err) => {
+                                if api_err.code == ErrorCode::ErrNeedsManualReview {
+                                    self.needs_manual_review =
+                                        Some(("wal".into(), api_err.message.clone()));
+                                }
+                                ResponsePayload::Error(api_err)
+                            }
+                        }
+                    }
+                    WalWorkResult::UnwrapAll {
+                        outcomes,
+                        removed_links,
+                        remaining_wrapped,
+                        remaining_links,
+                        dangling_entries,
+                        errors,
+                        outcome,
+                    } => match outcome {
+                        Ok(()) => {
                             let server_ids = self.finish_unwrap_outcomes(&outcomes);
+                            if remaining_wrapped == 0 && remaining_links == 0 {
+                                if let Some(sup) = self.broker_supervisor.clone() {
+                                    tokio::spawn(async move {
+                                        let _ =
+                                            sup.send_control(BrokerControlCommand::Shutdown).await;
+                                    });
+                                }
+                            }
                             ResponsePayload::Ok(json!({
                                 "dry_run": false,
                                 "unwrapped": outcomes.len(),
                                 "server_ids": server_ids,
+                                "removed_links": removed_links,
+                                "remaining_wrapped": remaining_wrapped,
+                                "remaining_links": remaining_links,
+                                "dangling_entries": dangling_entries,
+                                "errors": errors,
                             }))
                         }
                         Err(api_err) => {
@@ -991,14 +1518,36 @@ impl ManagerState {
                             ResponsePayload::Error(api_err)
                         }
                     },
-                    WalWorkResult::KillSwitchActivate { outcome } => match outcome {
-                        Ok(outcomes) => {
+                    WalWorkResult::KillSwitchActivate {
+                        outcomes,
+                        removed_links,
+                        remaining_wrapped,
+                        remaining_links,
+                        dangling_entries,
+                        errors,
+                        shutdown_broker,
+                        outcome,
+                    } => match outcome {
+                        Ok(()) => {
                             let server_ids = self.finish_unwrap_outcomes(&outcomes);
+                            if shutdown_broker && remaining_wrapped == 0 && remaining_links == 0 {
+                                if let Some(sup) = self.broker_supervisor.clone() {
+                                    tokio::spawn(async move {
+                                        let _ =
+                                            sup.send_control(BrokerControlCommand::Shutdown).await;
+                                    });
+                                }
+                            }
                             ResponsePayload::Ok(json!({
                                 "lazy_idle_minutes": self.lazy_idle_minutes,
                                 "kill_switch": true,
                                 "unwrapped": outcomes.len(),
                                 "server_ids": server_ids,
+                                "removed_links": removed_links,
+                                "remaining_wrapped": remaining_wrapped,
+                                "remaining_links": remaining_links,
+                                "dangling_entries": dangling_entries,
+                                "errors": errors,
                             }))
                         }
                         Err(api_err) => {
@@ -1014,6 +1563,9 @@ impl ManagerState {
                 self.reload_configured_servers();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
                 if let Some(ref key) = idempotency_key {
                     if should_cache_idempotency_payload(&payload) {
@@ -1050,7 +1602,24 @@ impl ManagerState {
                 coalesce_tx,
                 payload,
                 stats_update,
+                break_lock_audit,
             } => {
+                if let Some(server_id) = break_lock_audit {
+                    let now_secs = now_epoch_secs();
+                    let _ = self.audit.append_redacted(&AuditEntry {
+                        tx_id: format!("break-lock-{request_id}"),
+                        timestamp_utc: AuditEntry::format_utc(now_secs),
+                        epoch_secs: now_secs,
+                        action: AuditAction::BreakLock,
+                        client: None,
+                        server_name: Some(server_id),
+                        caller_exe: "mcp-pulsed".to_string(),
+                        pid: self.broker_pid,
+                        freed_bytes: None,
+                        outcome: "COMMITTED".to_string(),
+                        detail: Some("single_consumer_lock_released".to_string()),
+                    });
+                }
                 if let Some(stats) = stats_update {
                     self.broker_alive = true;
                     self.broker_pid = Some(stats.broker_pid);
@@ -1227,13 +1796,27 @@ impl ManagerState {
             SetMcp(String, String, bool),
             ApplyProfile(String),
             WrapMcp(String, String, Option<String>),
-            UnwrapMcp(String, String),
+            WrapAllSafe(Option<Vec<(String, String)>>),
+            SyncServerToClients {
+                source_client: String,
+                source_server: String,
+                target_clients: Vec<String>,
+                conflict_policy: String,
+                allow_stateful_sync: bool,
+            },
+            UnsyncServer {
+                source_server_id: String,
+                target_client: String,
+                target_server_name: String,
+            },
+            UnwrapMcp(String, String, bool),
             UnwrapAll,
             KillSwitchActivate(u32),
             ProxyList,
             ProxyWake(String),
             ProxySleep(String),
             ProxyRefresh(String),
+            BreakServerLock(String),
         }
         let async_cmd = match &ctrl.request.command {
             Command::SetMcp {
@@ -1259,11 +1842,43 @@ impl ManagerState {
                 server.clone(),
                 share_mode.clone(),
             )),
+            Command::WrapAllSafe { dry_run, targets } if !*dry_run => {
+                Some(AsyncControlCmd::WrapAllSafe(targets.clone()))
+            }
+            Command::SyncServerToClients {
+                source_client,
+                source_server,
+                target_clients,
+                conflict_policy,
+                allow_stateful_sync,
+                dry_run,
+            } if !*dry_run => Some(AsyncControlCmd::SyncServerToClients {
+                source_client: source_client.clone(),
+                source_server: source_server.clone(),
+                target_clients: target_clients.clone(),
+                conflict_policy: conflict_policy.clone(),
+                allow_stateful_sync: *allow_stateful_sync,
+            }),
+            Command::UnsyncServer {
+                source_server_id,
+                target_client,
+                target_server_name,
+                dry_run,
+            } if !*dry_run => Some(AsyncControlCmd::UnsyncServer {
+                source_server_id: source_server_id.clone(),
+                target_client: target_client.clone(),
+                target_server_name: target_server_name.clone(),
+            }),
             Command::UnwrapMcp {
                 client,
                 server,
                 dry_run,
-            } if !*dry_run => Some(AsyncControlCmd::UnwrapMcp(client.clone(), server.clone())),
+                cascade_links,
+            } if !*dry_run => Some(AsyncControlCmd::UnwrapMcp(
+                client.clone(),
+                server.clone(),
+                *cascade_links,
+            )),
             Command::UnwrapAll { dry_run } if !*dry_run => Some(AsyncControlCmd::UnwrapAll),
             Command::UpdateLazyProxyConfig {
                 idle_minutes,
@@ -1276,6 +1891,9 @@ impl ManagerState {
             }
             Command::ProxyRefresh { server_id } => {
                 Some(AsyncControlCmd::ProxyRefresh(server_id.clone()))
+            }
+            Command::BreakServerLock { server_id } => {
+                Some(AsyncControlCmd::BreakServerLock(server_id.clone()))
             }
             _ => None,
         };
@@ -1290,11 +1908,42 @@ impl ManagerState {
                 AsyncControlCmd::WrapMcp(client, server, share_mode) => {
                     self.start_async_wrap_mcp(ctrl, client, server, share_mode);
                 }
-                AsyncControlCmd::UnwrapMcp(client, server) => {
-                    self.start_async_unwrap_mcp(ctrl, client, server);
+                AsyncControlCmd::WrapAllSafe(targets) => {
+                    self.start_async_wrap_all_safe(ctrl, targets);
+                }
+                AsyncControlCmd::SyncServerToClients {
+                    source_client,
+                    source_server,
+                    target_clients,
+                    conflict_policy,
+                    allow_stateful_sync,
+                } => {
+                    self.start_async_sync_server_to_clients(
+                        ctrl,
+                        source_client,
+                        source_server,
+                        target_clients,
+                        conflict_policy,
+                        allow_stateful_sync,
+                    );
+                }
+                AsyncControlCmd::UnsyncServer {
+                    source_server_id,
+                    target_client,
+                    target_server_name,
+                } => {
+                    self.start_async_unsync_server(
+                        ctrl,
+                        source_server_id,
+                        target_client,
+                        target_server_name,
+                    );
+                }
+                AsyncControlCmd::UnwrapMcp(client, server, cascade_links) => {
+                    self.start_async_unwrap_mcp(ctrl, client, server, cascade_links);
                 }
                 AsyncControlCmd::UnwrapAll => {
-                    self.start_async_unwrap_all(ctrl, false);
+                    self.start_async_unwrap_all(ctrl, false, false);
                 }
                 AsyncControlCmd::KillSwitchActivate(idle_minutes) => {
                     self.start_async_activate_kill_switch(ctrl, idle_minutes);
@@ -1310,6 +1959,9 @@ impl ManagerState {
                 }
                 AsyncControlCmd::ProxyRefresh(server_id) => {
                     self.start_async_proxy_server_cmd(ctrl, server_id, ProxyServerAction::Refresh);
+                }
+                AsyncControlCmd::BreakServerLock(server_id) => {
+                    self.start_async_break_server_lock(ctrl, server_id);
                 }
             }
             return;
@@ -1342,15 +1994,11 @@ impl ManagerState {
         }
     }
 
-    fn start_async_set_mcp(
-        &mut self,
-        ctrl: ControlEnvelope,
-        client_str: String,
-        server: String,
-        enabled: bool,
-    ) {
-        let req_id = ctrl.request.request_id;
-        let idem_key = ctrl.request.idempotency_key.clone();
+    fn check_tx_ready(
+        &self,
+        req_id: Uuid,
+        reply_tx: &mut Option<oneshot::Sender<ActorReply>>,
+    ) -> bool {
         if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
             let resp = ResponseEnvelope::err(
                 req_id,
@@ -1360,48 +2008,120 @@ impl ManagerState {
                     format!("WAL requires manual review for {tx_id}: {detail}"),
                 ),
             );
-            if let Some(tx) = ctrl.reply_tx {
+            if let Some(tx) = reply_tx.take() {
                 let _ = tx.send(ActorReply::Immediate(resp));
             }
-            return;
+            return false;
         }
         if let Some(ref cur) = self.active_tx {
+            let detail = if cur.timed_out_waiting_for_worker {
+                format!(
+                    "WAL transaction '{}' timed out and is waiting for blocking worker exit",
+                    cur.tx_id
+                )
+            } else {
+                format!("WAL transaction '{}' already in progress", cur.tx_id)
+            };
             let resp = ResponseEnvelope::err(
                 req_id,
                 false,
-                ApiError::new(
-                    ErrorCode::ErrTxInProgress,
-                    format!("WAL transaction '{cur}' already in progress"),
-                ),
+                ApiError::new(ErrorCode::ErrTxInProgress, detail),
             );
-            if let Some(tx) = ctrl.reply_tx {
+            if let Some(tx) = reply_tx.take() {
                 let _ = tx.send(ActorReply::Immediate(resp));
             }
-            return;
+            return false;
         }
+        true
+    }
 
-        let Some(client) = resolve_client_id(&client_str) else {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNotFound,
-                    format!("unknown client '{client_str}'"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
-            return;
-        };
+    fn take_test_tx_delay(&mut self) -> (Option<Duration>, bool) {
+        (
+            self.pending_test_tx_delay.take(),
+            std::mem::take(&mut self.pending_test_tx_ignore_cancel),
+        )
+    }
 
-        let tx_id = format!("tx-{}", Uuid::new_v4());
-        self.active_tx = Some(tx_id.clone());
-        let coalesce_tx = idem_key.as_ref().map(|k| {
+    fn prepare_coalesce_tx(
+        &mut self,
+        idem_key: &Option<String>,
+    ) -> Option<broadcast::Sender<ResponsePayload>> {
+        idem_key.as_ref().map(|k| {
             let (btx, _) = broadcast::channel(4);
             self.in_flight_idempotency.insert(k.clone(), btx.clone());
             btx
-        });
+        })
+    }
+
+    fn record_wrap_outcome_side_effects(&mut self, out: &WrapOutcome) {
+        let target_path = out.client.default_config_path(&self.config.home);
+        self.recent_writes
+            .record(&target_path, out.sha256_after.clone());
+        if !out.already_wrapped {
+            let config_version = self
+                .db
+                .get_wrapped_server(&out.server_id)
+                .ok()
+                .flatten()
+                .map(|r| r.config_version as u64)
+                .unwrap_or(1);
+            let wrapped_at_ms = now_unix_ms() as i64;
+            let main_host = select_client_main_app_process(out.client, &self.latest_raw_procs);
+            let (host_was_running, main_pid, main_start) = match main_host {
+                Some((pid, st)) => (true, Some(pid), Some(st)),
+                None => (false, None, None),
+            };
+            let _ = self.db.update_wrap_host_tracking(
+                &out.server_id,
+                wrapped_at_ms,
+                config_version,
+                host_was_running,
+                main_pid,
+                main_start,
+            );
+            if let Some(ref sup) = self.broker_supervisor {
+                sup.trigger_invalidate(out.server_id.clone(), config_version);
+            }
+            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                client: out.client.slug().to_string(),
+                server: out.server_name.clone(),
+                enabled: true,
+            });
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_async_set_mcp(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        client_str: String,
+        server: String,
+        enabled: bool,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+
+        let (client, _sibling_warn) =
+            match resolve_target_client(&self.config.home, &client_str, Some(&server)) {
+                Ok(pair) => pair,
+                Err(api_err) => {
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, api_err,
+                        )));
+                    }
+                    return;
+                }
+            };
+
+        let tx_id = format!("tx-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
         let paths = self.paths.clone();
         let target_path = client.default_config_path(&self.config.home);
@@ -1415,19 +2135,40 @@ impl ManagerState {
         let internal_tx = self.internal_tx.clone();
         let reply_tx = ctrl.reply_tx;
 
-        tokio::task::spawn_blocking(move || {
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
             let res = (|| -> Result<TxOutcome, ApiError> {
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                    return Err(ApiError::new(
+                        ErrorCode::ErrTxTimeout,
+                        "transaction cancelled by watchdog",
+                    ));
+                }
                 let db = StateDb::open(&paths.state_db_path).map_err(map_core_err)?;
                 let audit = AuditLog::new(paths.audit_dir.clone());
                 let stash =
                     Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
                 let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
                 let out = if enabled {
-                    wal.execute_enable(&tx_id, client, &server, &target_path, &caller_exe, now_secs)
-                        .map_err(map_core_err)?
+                    wal.execute_enable(
+                        &tx_id_w,
+                        client,
+                        &server,
+                        &target_path,
+                        &caller_exe,
+                        now_secs,
+                    )
+                    .map_err(map_core_err)?
                 } else {
                     wal.execute_disable(
-                        &tx_id,
+                        &tx_id_w,
                         client,
                         &server,
                         &target_path,
@@ -1441,10 +2182,7 @@ impl ManagerState {
             })();
 
             let _ = internal_tx.send(InternalMsg::WalFinished {
-                idempotency_key: idem_key,
-                request_id: req_id,
-                reply_tx,
-                coalesce_tx,
+                tx_id: tx_id_w,
                 result: WalWorkResult::SetMcp {
                     client,
                     server,
@@ -1453,152 +2191,592 @@ impl ManagerState {
                 },
             });
         });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
     }
 
-    fn start_async_apply_profile(&mut self, ctrl: ControlEnvelope, profile_name: String) {
+    fn start_async_apply_profile(&mut self, mut ctrl: ControlEnvelope, profile_name: String) {
         let req_id = ctrl.request.request_id;
         let idem_key = ctrl.request.idempotency_key.clone();
-        if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNeedsManualReview,
-                    format!("WAL requires manual review for {tx_id}: {detail}"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
-            return;
-        }
-        if let Some(ref cur) = self.active_tx {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrTxInProgress,
-                    format!("WAL transaction '{cur}' already in progress"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
             return;
         }
 
-        let Some(profile) = self.profiles.get(&profile_name).cloned() else {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNotFound,
-                    format!("unknown profile '{profile_name}'"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
+        if let Some(profile) = self.profiles.get(&profile_name).cloned() {
+            let ops = self.plan_profile_ops(&profile);
+            let mut warnings = Vec::new();
+            if profile_name == "memory_saver" && ops.is_empty() {
+                warnings.push("No heavy browser MCPs detected (0 changes)".to_string());
             }
-            return;
-        };
 
-        let ops = self.plan_profile_ops(&profile);
-        let tx_id_prefix = format!("profile-{}", Uuid::new_v4());
-        self.active_tx = Some(tx_id_prefix.clone());
-        let coalesce_tx = idem_key.as_ref().map(|k| {
-            let (btx, _) = broadcast::channel(4);
-            self.in_flight_idempotency.insert(k.clone(), btx.clone());
-            btx
-        });
+            let tx_id_prefix = format!("profile-{}", Uuid::new_v4());
+            let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let blocking_in_flight = Arc::new(AtomicBool::new(true));
+            let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
-        let paths = self.paths.clone();
-        let home = self.config.home.clone();
-        let recent_writes = self.recent_writes.clone();
-        let caller_exe = ctrl
-            .peer
-            .peer_exe
-            .clone()
-            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
-        let now_secs = now_epoch_secs();
-        let internal_tx = self.internal_tx.clone();
-        let reply_tx = ctrl.reply_tx;
+            let paths = self.paths.clone();
+            let home = self.config.home.clone();
+            let recent_writes = self.recent_writes.clone();
+            let caller_exe = ctrl
+                .peer
+                .peer_exe
+                .clone()
+                .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+            let now_secs = now_epoch_secs();
+            let internal_tx = self.internal_tx.clone();
+            let reply_tx = ctrl.reply_tx;
 
-        tokio::task::spawn_blocking(move || {
-            let mut applied = Vec::new();
-            let mut final_res: Result<(), ApiError> = Ok(());
+            let tx_id_w = tx_id_prefix.clone();
+            let cancel_w = cancel_flag.clone();
+            let blocking_done_guard = BlockingDoneGuard::new(
+                Arc::clone(&blocking_in_flight),
+                tx_id_w.clone(),
+                internal_tx.clone(),
+            );
+            let handle = tokio::task::spawn_blocking(move || {
+                let _blocking_done_guard = blocking_done_guard;
+                let mut applied = Vec::new();
+                let mut final_res: Result<(), ApiError> = Ok(());
 
-            match StateDb::open(&paths.state_db_path) {
-                Ok(db) => {
-                    let audit = AuditLog::new(paths.audit_dir.clone());
-                    let stash =
-                        Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
-                    let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                    return;
+                }
 
-                    for (idx, (client, server, enabled)) in ops.into_iter().enumerate() {
-                        let tx_id = format!("{tx_id_prefix}-{idx}");
-                        let target_path = client.default_config_path(&home);
-                        let step_res = if enabled {
-                            wal.execute_enable(
-                                &tx_id,
-                                client,
-                                &server,
-                                &target_path,
-                                &caller_exe,
-                                now_secs,
-                            )
-                        } else {
-                            wal.execute_disable(
-                                &tx_id,
-                                client,
-                                &server,
-                                &target_path,
-                                &caller_exe,
-                                now_secs,
-                            )
-                        };
+                match StateDb::open(&paths.state_db_path) {
+                    Ok(db) => {
+                        let audit = AuditLog::new(paths.audit_dir.clone());
+                        let stash = Plaintext0600Stash::new(
+                            paths.stash_dir.clone(),
+                            paths.backups_dir.clone(),
+                        );
+                        let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
 
-                        match step_res {
-                            Ok(outcome) => {
-                                recent_writes.record(&target_path, outcome.sha256_after.clone());
-                                applied.push((client, server, enabled, outcome));
+                        for (idx, (client, server, enabled)) in ops.into_iter().enumerate() {
+                            if cancel_w.load(Ordering::SeqCst) {
+                                return;
                             }
-                            Err(CoreError::NeedsManualReview { tx_id, detail }) => {
-                                // Strictly halt sequential apply_profile on NeedsManualReview.
-                                final_res = Err(ApiError::new(
-                                    ErrorCode::ErrNeedsManualReview,
-                                    format!(
-                                        "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
-                                    ),
-                                ));
-                                break;
-                            }
-                            Err(e) => {
-                                final_res = Err(map_core_err(e));
-                                break;
+                            let tx_id = format!("{tx_id_w}-{idx}");
+                            let target_path = client.default_config_path(&home);
+                            let step_res = if enabled {
+                                wal.execute_enable(
+                                    &tx_id,
+                                    client,
+                                    &server,
+                                    &target_path,
+                                    &caller_exe,
+                                    now_secs,
+                                )
+                            } else {
+                                wal.execute_disable(
+                                    &tx_id,
+                                    client,
+                                    &server,
+                                    &target_path,
+                                    &caller_exe,
+                                    now_secs,
+                                )
+                            };
+
+                            match step_res {
+                                Ok(outcome) => {
+                                    recent_writes
+                                        .record(&target_path, outcome.sha256_after.clone());
+                                    applied.push((client, server, enabled, outcome));
+                                }
+                                Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrNeedsManualReview,
+                                        format!(
+                                            "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                        ),
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    final_res = Err(map_core_err(e));
+                                    break;
+                                }
                             }
                         }
                     }
+                    Err(e) => final_res = Err(map_core_err(e)),
                 }
-                Err(e) => final_res = Err(map_core_err(e)),
-            }
 
-            let _ = internal_tx.send(InternalMsg::WalFinished {
+                let _ = internal_tx.send(InternalMsg::WalFinished {
+                    tx_id: tx_id_w,
+                    result: WalWorkResult::ApplyProfile {
+                        profile_name,
+                        applied,
+                        warnings,
+                        outcome: final_res,
+                    },
+                });
+            });
+
+            let now = Instant::now();
+            self.active_tx = Some(ActiveTx {
+                tx_id: tx_id_prefix,
+                started_at: now,
+                deadline: now + self.config.tx_watchdog_timeout,
+                handle,
+                cancel_flag,
+                blocking_in_flight,
+                timed_out_waiting_for_worker: false,
                 idempotency_key: idem_key,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx,
-                result: WalWorkResult::ApplyProfile {
-                    profile_name,
-                    applied,
-                    outcome: final_res,
-                },
             });
-        });
+            return;
+        }
+
+        if let Some(snapshot) = self.user_profiles.get(&profile_name).cloned() {
+            let tx_id_prefix = format!("profile-snap-{}", Uuid::new_v4());
+            let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let blocking_in_flight = Arc::new(AtomicBool::new(true));
+            let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+
+            let paths = self.paths.clone();
+            let home = self.config.home.clone();
+            let proxy_bin = resolve_binary_for_daemon(
+                &self.config.home,
+                self.config.proxy_bin.as_deref(),
+                "mcp-pulse",
+            )
+            .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+            let idle_mins = self.lazy_idle_minutes;
+            let recent_writes = self.recent_writes.clone();
+            let caller_exe = ctrl
+                .peer
+                .peer_exe
+                .clone()
+                .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+            let now_secs = now_epoch_secs();
+            let internal_tx = self.internal_tx.clone();
+            let reply_tx = ctrl.reply_tx;
+
+            let tx_id_w = tx_id_prefix.clone();
+            let cancel_w = cancel_flag.clone();
+            let blocking_done_guard = BlockingDoneGuard::new(
+                Arc::clone(&blocking_in_flight),
+                tx_id_w.clone(),
+                internal_tx.clone(),
+            );
+            let handle = tokio::task::spawn_blocking(move || {
+                let _blocking_done_guard = blocking_done_guard;
+                let mut applied_count = 0usize;
+                let mut toggled = Vec::new();
+                let mut wrapped = Vec::new();
+                let mut unwrapped_ids = Vec::new();
+                let mut unsynced_targets = Vec::new();
+                let mut skipped_missing = Vec::new();
+                let mut warnings = Vec::new();
+                let mut final_res: Result<(), ApiError> = Ok(());
+
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                    return;
+                }
+
+                match StateDb::open(&paths.state_db_path) {
+                    Ok(db) => {
+                        let audit = AuditLog::new(paths.audit_dir.clone());
+                        let stash = Plaintext0600Stash::new(
+                            paths.stash_dir.clone(),
+                            paths.backups_dir.clone(),
+                        );
+                        let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
+                        let wrap_engine =
+                            WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+
+                        for (idx, entry) in snapshot.entries.into_iter().enumerate() {
+                            if cancel_w.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let Some(client) = ClientId::from_slug(&entry.client)
+                                .or_else(|| resolve_client_id(&entry.client))
+                            else {
+                                skipped_missing
+                                    .push((entry.client.clone(), entry.server_name.clone()));
+                                warnings.push(format!(
+                                    "Skipped missing server {}:{}",
+                                    entry.client, entry.server_name
+                                ));
+                                continue;
+                            };
+
+                            let target_path = client.default_config_path(&home);
+                            let live_list = if target_path.is_file() {
+                                match fs::read_to_string(&target_path) {
+                                    Ok(raw) => match adapter_for(client).list_servers(&raw) {
+                                        Ok(list) => list,
+                                        Err(e) => {
+                                            final_res = Err(map_core_err(e));
+                                            break;
+                                        }
+                                    },
+                                    Err(e) => {
+                                        final_res = Err(ApiError::new(
+                                            ErrorCode::ErrInternal,
+                                            e.to_string(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let live_entry = live_list.iter().find(|s| s.name == entry.server_name);
+                            let sid = canonical_server_id(client, &entry.server_name);
+                            let wrapped_rec = match db.get_wrapped_server(&sid) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    final_res = Err(map_core_err(e));
+                                    break;
+                                }
+                            };
+                            let is_stashed = stash
+                                .read_stash(client, &entry.server_name)
+                                .ok()
+                                .flatten()
+                                .is_some();
+
+                            if live_entry.is_none() && wrapped_rec.is_none() && !is_stashed {
+                                skipped_missing
+                                    .push((client.slug().to_string(), entry.server_name.clone()));
+                                warnings.push(format!(
+                                    "Skipped missing server {}:{}",
+                                    client.slug(),
+                                    entry.server_name
+                                ));
+                                let _ = audit.append_redacted(&AuditEntry {
+                                    tx_id: format!("{tx_id_w}-missing-{idx}"),
+                                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                                    epoch_secs: now_secs,
+                                    action: AuditAction::ProfileApply,
+                                    client: Some(client),
+                                    server_name: Some(entry.server_name.clone()),
+                                    caller_exe: caller_exe.clone(),
+                                    pid: None,
+                                    freed_bytes: None,
+                                    outcome: "SKIPPED_MISSING".to_string(),
+                                    detail: Some(format!(
+                                        "Skipped missing server {}:{}",
+                                        client.slug(),
+                                        entry.server_name
+                                    )),
+                                });
+                                continue;
+                            }
+
+                            let mut cur_enabled = live_entry.is_some_and(|s| s.enabled);
+                            let mut cur_wrapped = wrapped_rec.is_some();
+                            let mut entry_changed = false;
+
+                            if !entry.enabled {
+                                if cur_wrapped {
+                                    if let Ok(links) = db.list_synced_links_for_source(&sid) {
+                                        for (lidx, link) in links.into_iter().enumerate() {
+                                            let lp = link.target_client.default_config_path(&home);
+                                            if let Ok(uout) = wrap_engine.unsync_server(
+                                                &format!("{tx_id_w}-unsync-{idx}-{lidx}"),
+                                                &sid,
+                                                link.target_client,
+                                                &link.target_server_name,
+                                                &lp,
+                                                false,
+                                                &caller_exe,
+                                                now_secs,
+                                            ) {
+                                                if uout.removed_from_config {
+                                                    recent_writes.record(&lp, uout.sha256_after);
+                                                }
+                                                unsynced_targets.push((
+                                                    link.target_client,
+                                                    link.target_server_name,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    match wrap_engine.unwrap_server_at(
+                                        &format!("{tx_id_w}-unwrap-{idx}"),
+                                        client,
+                                        &entry.server_name,
+                                        &target_path,
+                                        false,
+                                        &caller_exe,
+                                        now_secs,
+                                    ) {
+                                        Ok(uout) => {
+                                            recent_writes
+                                                .record(&target_path, uout.sha256_after.clone());
+                                            unwrapped_ids.push((
+                                                client,
+                                                entry.server_name.clone(),
+                                                uout.server_id,
+                                                uout.sha256_after,
+                                            ));
+                                            cur_enabled = true;
+                                            cur_wrapped = false;
+                                            entry_changed = true;
+                                        }
+                                        Err(e) => {
+                                            final_res = Err(map_wrap_err(e));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if cur_enabled {
+                                    match wal.execute_disable(
+                                        &format!("{tx_id_w}-dis-{idx}"),
+                                        client,
+                                        &entry.server_name,
+                                        &target_path,
+                                        &caller_exe,
+                                        now_secs,
+                                    ) {
+                                        Ok(tout) => {
+                                            recent_writes
+                                                .record(&target_path, tout.sha256_after.clone());
+                                            toggled.push((
+                                                client,
+                                                entry.server_name.clone(),
+                                                false,
+                                                tout,
+                                            ));
+                                            entry_changed = true;
+                                        }
+                                        Err(e) => {
+                                            final_res = Err(map_core_err(e));
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // entry.enabled == true
+                                if !entry.wrapped {
+                                    if cur_wrapped {
+                                        if let Ok(links) = db.list_synced_links_for_source(&sid) {
+                                            for (lidx, link) in links.into_iter().enumerate() {
+                                                let lp =
+                                                    link.target_client.default_config_path(&home);
+                                                if let Ok(uout) = wrap_engine.unsync_server(
+                                                    &format!("{tx_id_w}-unsync-{idx}-{lidx}"),
+                                                    &sid,
+                                                    link.target_client,
+                                                    &link.target_server_name,
+                                                    &lp,
+                                                    false,
+                                                    &caller_exe,
+                                                    now_secs,
+                                                ) {
+                                                    if uout.removed_from_config {
+                                                        recent_writes
+                                                            .record(&lp, uout.sha256_after);
+                                                    }
+                                                    unsynced_targets.push((
+                                                        link.target_client,
+                                                        link.target_server_name,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        match wrap_engine.unwrap_server_at(
+                                            &format!("{tx_id_w}-unwrap-{idx}"),
+                                            client,
+                                            &entry.server_name,
+                                            &target_path,
+                                            false,
+                                            &caller_exe,
+                                            now_secs,
+                                        ) {
+                                            Ok(uout) => {
+                                                recent_writes.record(
+                                                    &target_path,
+                                                    uout.sha256_after.clone(),
+                                                );
+                                                unwrapped_ids.push((
+                                                    client,
+                                                    entry.server_name.clone(),
+                                                    uout.server_id,
+                                                    uout.sha256_after,
+                                                ));
+                                                cur_enabled = true;
+                                                entry_changed = true;
+                                            }
+                                            Err(e) => {
+                                                final_res = Err(map_wrap_err(e));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !cur_enabled {
+                                        match wal.execute_enable(
+                                            &format!("{tx_id_w}-en-{idx}"),
+                                            client,
+                                            &entry.server_name,
+                                            &target_path,
+                                            &caller_exe,
+                                            now_secs,
+                                        ) {
+                                            Ok(tout) => {
+                                                recent_writes.record(
+                                                    &target_path,
+                                                    tout.sha256_after.clone(),
+                                                );
+                                                toggled.push((
+                                                    client,
+                                                    entry.server_name.clone(),
+                                                    true,
+                                                    tout,
+                                                ));
+                                                entry_changed = true;
+                                            }
+                                            Err(e) => {
+                                                final_res = Err(map_core_err(e));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // entry.enabled == true && entry.wrapped == true
+                                    if !cur_enabled {
+                                        match wal.execute_enable(
+                                            &format!("{tx_id_w}-en-{idx}"),
+                                            client,
+                                            &entry.server_name,
+                                            &target_path,
+                                            &caller_exe,
+                                            now_secs,
+                                        ) {
+                                            Ok(tout) => {
+                                                recent_writes.record(
+                                                    &target_path,
+                                                    tout.sha256_after.clone(),
+                                                );
+                                                toggled.push((
+                                                    client,
+                                                    entry.server_name.clone(),
+                                                    true,
+                                                    tout,
+                                                ));
+                                                entry_changed = true;
+                                            }
+                                            Err(e) => {
+                                                final_res = Err(map_core_err(e));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !cur_wrapped {
+                                        if client == ClientId::Hermes {
+                                            warnings.push(format!(
+                                                "Skipped wrap for Hermes NO_WRAP_V2 server {}",
+                                                entry.server_name
+                                            ));
+                                        } else {
+                                            match wrap_engine.wrap_server_at(
+                                                &format!("{tx_id_w}-wrap-{idx}"),
+                                                client,
+                                                &entry.server_name,
+                                                &target_path,
+                                                None,
+                                                Some(idle_mins),
+                                                false,
+                                                &caller_exe,
+                                                now_secs,
+                                            ) {
+                                                Ok(wout) => {
+                                                    recent_writes.record(
+                                                        &target_path,
+                                                        wout.sha256_after.clone(),
+                                                    );
+                                                    wrapped.push(wout);
+                                                    entry_changed = true;
+                                                }
+                                                Err(e) => {
+                                                    final_res = Err(map_wrap_err(e));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let _ = cur_wrapped;
+                            if entry_changed {
+                                applied_count += 1;
+                            }
+                        }
+                    }
+                    Err(e) => final_res = Err(map_core_err(e)),
+                }
+
+                let _ = internal_tx.send(InternalMsg::WalFinished {
+                    tx_id: tx_id_w,
+                    result: WalWorkResult::ApplyUserSnapshot {
+                        profile_name,
+                        applied_count,
+                        toggled,
+                        wrapped,
+                        unwrapped_ids,
+                        unsynced_targets,
+                        skipped_missing,
+                        warnings,
+                        outcome: final_res,
+                    },
+                });
+            });
+
+            let now = Instant::now();
+            self.active_tx = Some(ActiveTx {
+                tx_id: tx_id_prefix,
+                started_at: now,
+                deadline: now + self.config.tx_watchdog_timeout,
+                handle,
+                cancel_flag,
+                blocking_in_flight,
+                timed_out_waiting_for_worker: false,
+                idempotency_key: idem_key,
+                request_id: req_id,
+                reply_tx,
+                coalesce_tx,
+            });
+            return;
+        }
+
+        let resp = ResponseEnvelope::err(
+            req_id,
+            false,
+            ApiError::new(
+                ErrorCode::ErrNotFound,
+                format!("unknown profile '{profile_name}'"),
+            ),
+        );
+        if let Some(tx) = ctrl.reply_tx {
+            let _ = tx.send(ActorReply::Immediate(resp));
+        }
     }
 
+    #[allow(clippy::result_large_err)]
     fn start_async_wrap_mcp(
         &mut self,
-        ctrl: ControlEnvelope,
+        mut ctrl: ControlEnvelope,
         client_str: String,
         server: String,
         share_mode: Option<String>,
@@ -1619,49 +2797,22 @@ impl ManagerState {
             }
             return;
         }
-        if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNeedsManualReview,
-                    format!("WAL requires manual review for {tx_id}: {detail}"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
-            return;
-        }
-        if let Some(ref cur) = self.active_tx {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrTxInProgress,
-                    format!("WAL transaction '{cur}' already in progress"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
             return;
         }
 
-        let Some(client) = resolve_client_id(&client_str) else {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNotFound,
-                    format!("unknown client '{client_str}'"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
-            return;
-        };
+        let (client, _sibling_warn) =
+            match resolve_target_client(&self.config.home, &client_str, Some(&server)) {
+                Ok(pair) => pair,
+                Err(api_err) => {
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, api_err,
+                        )));
+                    }
+                    return;
+                }
+            };
         if client == ClientId::Hermes {
             let resp = ResponseEnvelope::err(
                 req_id,
@@ -1675,12 +2826,10 @@ impl ManagerState {
         }
 
         let tx_id = format!("wrap-{}", Uuid::new_v4());
-        self.active_tx = Some(tx_id.clone());
-        let coalesce_tx = idem_key.as_ref().map(|k| {
-            let (btx, _) = broadcast::channel(4);
-            self.in_flight_idempotency.insert(k.clone(), btx.clone());
-            btx
-        });
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
         let paths = self.paths.clone();
         let target_path = client.default_config_path(&self.config.home);
@@ -1702,7 +2851,18 @@ impl ManagerState {
         let reply_tx = ctrl.reply_tx;
         let server_clone = server.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
             let res = (|| -> Result<WrapOutcome, ApiError> {
                 let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
                 let audit = AuditLog::new(paths.audit_dir.clone());
@@ -1711,7 +2871,7 @@ impl ManagerState {
                 let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
                 let out = engine
                     .wrap_server_at(
-                        &tx_id,
+                        &tx_id_w,
                         client,
                         &server_clone,
                         &target_path,
@@ -1727,10 +2887,7 @@ impl ManagerState {
             })();
 
             let _ = internal_tx.send(InternalMsg::WalFinished {
-                idempotency_key: idem_key,
-                request_id: req_id,
-                reply_tx,
-                coalesce_tx,
+                tx_id: tx_id_w,
                 result: WalWorkResult::WrapMcp {
                     client,
                     server,
@@ -1738,23 +2895,37 @@ impl ManagerState {
                 },
             });
         });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
     }
 
-    fn start_async_unwrap_mcp(
+    fn start_async_wrap_all_safe(
         &mut self,
-        ctrl: ControlEnvelope,
-        client_str: String,
-        server: String,
+        mut ctrl: ControlEnvelope,
+        targets: Option<Vec<(String, String)>>,
     ) {
         let req_id = ctrl.request.request_id;
         let idem_key = ctrl.request.idempotency_key.clone();
-        if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
+        if self.v2_kill_switch_active || check_kill_switch_file(&self.paths) {
             let resp = ResponseEnvelope::err(
                 req_id,
                 false,
                 ApiError::new(
-                    ErrorCode::ErrNeedsManualReview,
-                    format!("WAL requires manual review for {tx_id}: {detail}"),
+                    ErrorCode::ErrUnsupportedWrap,
+                    "v2 kill-switch (disable-v2) is active; disable kill-switch before wrapping",
                 ),
             );
             if let Some(tx) = ctrl.reply_tx {
@@ -1762,14 +2933,389 @@ impl ManagerState {
             }
             return;
         }
-        if let Some(ref cur) = self.active_tx {
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+
+        let plan = self.plan_wrap_all_safe(targets.as_deref());
+        let tx_id_prefix = format!("wrap-all-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+
+        let paths = self.paths.clone();
+        let home = self.config.home.clone();
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let recent_writes = self.recent_writes.clone();
+        let idle_mins = self.lazy_idle_minutes;
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let tx_id_w = tx_id_prefix.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
+            let mut wrapped_outcomes = Vec::new();
+            let mut wrapped_pairs = Vec::new();
+            let mut skipped_pairs = plan.skipped;
+            let mut failed = plan.initial_failures;
+            let mut final_res: Result<(), ApiError> = Ok(());
+
+            match StateDb::open(&paths.state_db_path) {
+                Ok(db) => {
+                    let audit = AuditLog::new(paths.audit_dir.clone());
+                    let stash =
+                        Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                    let engine =
+                        WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+
+                    for (idx, (client, server_name)) in plan.wrap_targets.into_iter().enumerate() {
+                        if cancel_w.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let tx_id = format!("{tx_id_w}-{idx}");
+                        let target_path = client.default_config_path(&home);
+                        match engine.wrap_server_at(
+                            &tx_id,
+                            client,
+                            &server_name,
+                            &target_path,
+                            None,
+                            Some(idle_mins),
+                            false,
+                            &caller_exe,
+                            now_secs,
+                        ) {
+                            Ok(out) => {
+                                recent_writes.record(&target_path, out.sha256_after.clone());
+                                if out.already_wrapped {
+                                    skipped_pairs.push((client.slug().to_string(), server_name));
+                                } else {
+                                    wrapped_pairs
+                                        .push((client.slug().to_string(), out.server_name.clone()));
+                                    wrapped_outcomes.push(out);
+                                }
+                            }
+                            Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                final_res = Err(ApiError::new(
+                                    ErrorCode::ErrNeedsManualReview,
+                                    format!(
+                                        "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                    ),
+                                ));
+                                break;
+                            }
+                            Err(err) => {
+                                failed.push(WrapAllSafeFailureDto {
+                                    client: client.slug().to_string(),
+                                    server_name,
+                                    error: map_wrap_err(err).message,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => final_res = Err(map_wrap_err(e)),
+            }
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::WrapAllSafe {
+                    wrapped_outcomes,
+                    wrapped_pairs,
+                    skipped_pairs,
+                    failed,
+                    outcome: final_res,
+                },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id: tx_id_prefix,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
+    }
+
+    fn start_async_sync_server_to_clients(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        source_client_str: String,
+        source_server: String,
+        target_client_strs: Vec<String>,
+        conflict_policy: String,
+        allow_stateful_sync: bool,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if self.v2_kill_switch_active || check_kill_switch_file(&self.paths) {
             let resp = ResponseEnvelope::err(
                 req_id,
                 false,
                 ApiError::new(
-                    ErrorCode::ErrTxInProgress,
-                    format!("WAL transaction '{cur}' already in progress"),
+                    ErrorCode::ErrUnsupportedWrap,
+                    "v2 kill-switch (disable-v2) is active; disable kill-switch before syncing",
                 ),
+            );
+            if let Some(tx) = ctrl.reply_tx {
+                let _ = tx.send(ActorReply::Immediate(resp));
+            }
+            return;
+        }
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+
+        let plan = match self.prepare_sync_plan(
+            &source_client_str,
+            &source_server,
+            &target_client_strs,
+            &conflict_policy,
+            allow_stateful_sync,
+        ) {
+            Ok(p) => p,
+            Err(api_err) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id, false, api_err,
+                    )));
+                }
+                return;
+            }
+        };
+
+        let tx_id_prefix = format!("sync-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+
+        let paths = self.paths.clone();
+        let home = self.config.home.clone();
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let recent_writes = self.recent_writes.clone();
+        let idle_mins = self.lazy_idle_minutes;
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let tx_id_w = tx_id_prefix.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
+            let mut auto_wrapped_source = None;
+            let mut synced_outcomes = Vec::new();
+            let mut skipped_conflicts = Vec::new();
+            let warnings = plan.warnings;
+            let mut final_res: Result<(), ApiError> = Ok(());
+
+            match StateDb::open(&paths.state_db_path) {
+                Ok(db) => {
+                    let audit = AuditLog::new(paths.audit_dir.clone());
+                    let stash =
+                        Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                    let engine =
+                        WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+
+                    if !plan.already_wrapped {
+                        let src_path = plan.source_client.default_config_path(&home);
+                        match engine.wrap_server_at(
+                            &format!("{tx_id_w}-wrap-src"),
+                            plan.source_client,
+                            &source_server,
+                            &src_path,
+                            None,
+                            Some(idle_mins),
+                            false,
+                            &caller_exe,
+                            now_secs,
+                        ) {
+                            Ok(out) => {
+                                recent_writes.record(&src_path, out.sha256_after.clone());
+                                auto_wrapped_source = Some(out);
+                            }
+                            Err(e) => {
+                                final_res = Err(map_wrap_err(e));
+                            }
+                        }
+                    }
+
+                    if final_res.is_ok() {
+                        let target_count = plan.targets.len();
+                        for (idx, t_client) in plan.targets.into_iter().enumerate() {
+                            if cancel_w.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let t_path = t_client.default_config_path(&home);
+                            match engine.sync_server_to_client(
+                                &format!("{tx_id_w}-{idx}"),
+                                &plan.source_server_id,
+                                &source_server,
+                                t_client,
+                                &t_path,
+                                &conflict_policy,
+                                false,
+                                &caller_exe,
+                                now_secs,
+                            ) {
+                                Ok(Ok(s_out)) => {
+                                    if !s_out.already_synced {
+                                        recent_writes.record(&t_path, s_out.sha256_after.clone());
+                                    }
+                                    synced_outcomes.push(s_out);
+                                }
+                                Ok(Err(cinfo)) => {
+                                    skipped_conflicts.push(sync_conflict_to_detail(&cinfo));
+                                }
+                                Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrNeedsManualReview,
+                                        format!(
+                                            "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                        ),
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    final_res = Err(map_wrap_err(e));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if final_res.is_ok()
+                            && synced_outcomes.is_empty()
+                            && !skipped_conflicts.is_empty()
+                            && (target_count == 1 || skipped_conflicts.len() == target_count)
+                        {
+                            let first = skipped_conflicts.remove(0);
+                            final_res = Err(ApiError::new(
+                                ErrorCode::ErrConfigConflict,
+                                format!(
+                                    "Server '{}' already exists in {} ({})",
+                                    first.target_server_name,
+                                    first.target_client,
+                                    first.existing_kind
+                                ),
+                            )
+                            .with_conflict(first));
+                        }
+                    }
+                }
+                Err(e) => final_res = Err(map_wrap_err(e)),
+            }
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::SyncServerToClients {
+                    source_server_id: plan.source_server_id,
+                    safety_class: plan.safety_class,
+                    auto_wrapped_source,
+                    synced_outcomes,
+                    skipped_conflicts,
+                    warnings,
+                    outcome: final_res,
+                },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id: tx_id_prefix,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_async_unsync_server(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        source_server_id: String,
+        target_client_str: String,
+        target_server_name: String,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+
+        let (target_client, _warn) = match resolve_target_client(
+            &self.config.home,
+            &target_client_str,
+            Some(&target_server_name),
+        ) {
+            Ok(pair) => pair,
+            Err(api_err) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id, false, api_err,
+                    )));
+                }
+                return;
+            }
+        };
+        if target_client == ClientId::Hermes {
+            let resp = ResponseEnvelope::err(
+                req_id,
+                false,
+                ApiError::new(ErrorCode::ErrUnsupportedWrap, "Hermes YAML is NO_SYNC_V2"),
             );
             if let Some(tx) = ctrl.reply_tx {
                 let _ = tx.send(ActorReply::Immediate(resp));
@@ -1777,20 +3323,114 @@ impl ManagerState {
             return;
         }
 
-        let Some(client) = resolve_client_id(&client_str) else {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNotFound,
-                    format!("unknown client '{client_str}'"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
+        let tx_id = format!("unsync-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+
+        let paths = self.paths.clone();
+        let target_path = target_client.default_config_path(&self.config.home);
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let recent_writes = self.recent_writes.clone();
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
             }
+            let res = (|| -> Result<UnsyncOutcome, ApiError> {
+                let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
+                let audit = AuditLog::new(paths.audit_dir.clone());
+                let stash =
+                    Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+                let out = engine
+                    .unsync_server(
+                        &tx_id_w,
+                        &source_server_id,
+                        target_client,
+                        &target_server_name,
+                        &target_path,
+                        false,
+                        &caller_exe,
+                        now_secs,
+                    )
+                    .map_err(map_wrap_err)?;
+                if out.removed_from_config {
+                    recent_writes.record(&target_path, out.sha256_after.clone());
+                }
+                Ok(out)
+            })();
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::UnsyncServer { outcome: res },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn start_async_unwrap_mcp(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        client_str: String,
+        server: String,
+        cascade_links: bool,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
             return;
-        };
+        }
+
+        let (client, _sibling_warn) =
+            match resolve_target_client(&self.config.home, &client_str, Some(&server)) {
+                Ok(pair) => pair,
+                Err(api_err) => {
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, api_err,
+                        )));
+                    }
+                    return;
+                }
+            };
         if client == ClientId::Hermes {
             let resp = ResponseEnvelope::err(
                 req_id,
@@ -1803,15 +3443,51 @@ impl ManagerState {
             return;
         }
 
+        let server_id = canonical_server_id(client, &server);
+        let links = match self.db.list_synced_links_for_source(&server_id) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        map_core_err(e),
+                    )));
+                }
+                return;
+            }
+        };
+        if !links.is_empty() && !cascade_links {
+            let target_list: Vec<String> = links
+                .iter()
+                .map(|l| format!("{}:{}", l.target_client.slug(), l.target_server_name))
+                .collect();
+            let err = ApiError::new(
+                ErrorCode::ErrConfigConflict,
+                format!(
+                    "Server '{}' is synced to {} other app(s): {}. Pass cascade_links=true to remove synced links first.",
+                    server,
+                    links.len(),
+                    target_list.join(", ")
+                ),
+            )
+            .with_hint("Confirm cascade unwrap to remove linked proxy stubs first.");
+            if let Some(tx) = ctrl.reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id, false, err,
+                )));
+            }
+            return;
+        }
+
         let tx_id = format!("unwrap-{}", Uuid::new_v4());
-        self.active_tx = Some(tx_id.clone());
-        let coalesce_tx = idem_key.as_ref().map(|k| {
-            let (btx, _) = broadcast::channel(4);
-            self.in_flight_idempotency.insert(k.clone(), btx.clone());
-            btx
-        });
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
         let paths = self.paths.clone();
+        let home = self.config.home.clone();
         let target_path = client.default_config_path(&self.config.home);
         let proxy_bin = resolve_binary_for_daemon(
             &self.config.home,
@@ -1830,16 +3506,54 @@ impl ManagerState {
         let reply_tx = ctrl.reply_tx;
         let server_clone = server.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
+            let mut unsynced_targets = Vec::new();
             let res = (|| -> Result<UnwrapOutcome, ApiError> {
                 let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
                 let audit = AuditLog::new(paths.audit_dir.clone());
                 let stash =
                     Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
                 let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+
+                if cascade_links {
+                    let live_links = db
+                        .list_synced_links_for_source(&server_id)
+                        .map_err(map_wrap_err)?;
+                    for (idx, link) in live_links.into_iter().enumerate() {
+                        let lp = link.target_client.default_config_path(&home);
+                        let uout = engine
+                            .unsync_server(
+                                &format!("{tx_id_w}-unsync-{idx}"),
+                                &server_id,
+                                link.target_client,
+                                &link.target_server_name,
+                                &lp,
+                                false,
+                                &caller_exe,
+                                now_secs,
+                            )
+                            .map_err(map_wrap_err)?;
+                        if uout.removed_from_config {
+                            recent_writes.record(&lp, uout.sha256_after);
+                        }
+                        unsynced_targets.push((link.target_client, link.target_server_name));
+                    }
+                }
+
                 let out = engine
                     .unwrap_server_at(
-                        &tx_id,
+                        &tx_id_w,
                         client,
                         &server_clone,
                         &target_path,
@@ -1853,58 +3567,49 @@ impl ManagerState {
             })();
 
             let _ = internal_tx.send(InternalMsg::WalFinished {
-                idempotency_key: idem_key,
-                request_id: req_id,
-                reply_tx,
-                coalesce_tx,
+                tx_id: tx_id_w,
                 result: WalWorkResult::UnwrapMcp {
                     client,
                     server,
+                    unsynced_targets,
                     outcome: res,
                 },
             });
         });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
     }
 
-    fn start_async_unwrap_all(&mut self, ctrl: ControlEnvelope, is_kill_switch: bool) {
+    fn start_async_unwrap_all(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        is_kill_switch: bool,
+        shutdown_broker_on_clean: bool,
+    ) {
         let req_id = ctrl.request.request_id;
         let idem_key = ctrl.request.idempotency_key.clone();
-        if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrNeedsManualReview,
-                    format!("WAL requires manual review for {tx_id}: {detail}"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
-            return;
-        }
-        if let Some(ref cur) = self.active_tx {
-            let resp = ResponseEnvelope::err(
-                req_id,
-                false,
-                ApiError::new(
-                    ErrorCode::ErrTxInProgress,
-                    format!("WAL transaction '{cur}' already in progress"),
-                ),
-            );
-            if let Some(tx) = ctrl.reply_tx {
-                let _ = tx.send(ActorReply::Immediate(resp));
-            }
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
             return;
         }
 
         let tx_id = format!("unwrap-all-{}", Uuid::new_v4());
-        self.active_tx = Some(tx_id);
-        let coalesce_tx = idem_key.as_ref().map(|k| {
-            let (btx, _) = broadcast::channel(4);
-            self.in_flight_idempotency.insert(k.clone(), btx.clone());
-            btx
-        });
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(false));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
         let paths = self.paths.clone();
         let home = self.config.home.clone();
@@ -1915,38 +3620,250 @@ impl ManagerState {
         )
         .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
         let recent_writes = self.recent_writes.clone();
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
         let internal_tx = self.internal_tx.clone();
         let reply_tx = ctrl.reply_tx;
+        let broker_sup = if self.broker_alive {
+            self.broker_supervisor.clone()
+        } else {
+            None
+        };
 
-        tokio::task::spawn_blocking(move || {
-            let res = (|| -> Result<Vec<UnwrapOutcome>, ApiError> {
-                let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
-                let audit = AuditLog::new(paths.audit_dir.clone());
-                let stash =
-                    Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
-                let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
-                let outcomes = engine.unwrap_all(false).map_err(map_wrap_err)?;
-                for out in &outcomes {
-                    recent_writes.record(
-                        &out.client.default_config_path(&home),
-                        out.sha256_after.clone(),
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_in_flight_w = Arc::clone(&blocking_in_flight);
+        let handle = tokio::spawn(async move {
+            if let Some(ref sup) = broker_sup {
+                if let Err(e) = sup
+                    .send_control_with_timeout(
+                        BrokerControlCommand::EnterDrainMode { timeout_secs: 30 },
+                        Duration::from_secs(35),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        tx_id = %tx_id_w,
+                        is_kill_switch,
+                        error = %e.message,
+                        "EnterDrainMode failed or timed out; proceeding with unwrap"
                     );
                 }
-                Ok(outcomes)
-            })();
+            }
+            if cancel_w.load(Ordering::SeqCst) {
+                return;
+            }
+
+            blocking_in_flight_w.store(true, Ordering::Release);
+            let blocking_done_guard = BlockingDoneGuard::new(
+                Arc::clone(&blocking_in_flight_w),
+                tx_id_w.clone(),
+                internal_tx.clone(),
+            );
+            let cancel_b = cancel_w.clone();
+            let tx_id_b = tx_id_w.clone();
+            let block_res = tokio::task::spawn_blocking(move || {
+                let _blocking_done_guard = blocking_done_guard;
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_b) {
+                    return None;
+                }
+                let mut outcomes = Vec::new();
+                let mut removed_links = 0usize;
+                let mut errors = Vec::new();
+                let mut remaining_wrapped = 0usize;
+                let mut remaining_links = 0usize;
+                let mut outcome: Result<(), ApiError> = Ok(());
+
+                match StateDb::open(&paths.state_db_path) {
+                    Ok(db) => {
+                        let audit = AuditLog::new(paths.audit_dir.clone());
+                        let stash = Plaintext0600Stash::new(
+                            paths.stash_dir.clone(),
+                            paths.backups_dir.clone(),
+                        );
+                        let engine = WrapEngine::new(
+                            &paths.journal_path,
+                            &stash,
+                            &db,
+                            &audit,
+                            proxy_bin,
+                        );
+
+                        if let Ok(links) = db.list_synced_links() {
+                            for (idx, link) in links.into_iter().enumerate() {
+                                if cancel_b.load(Ordering::SeqCst) {
+                                    return None;
+                                }
+                                let lp = link.target_client.default_config_path(&home);
+                                match engine.unsync_server(
+                                    &format!("{tx_id_b}-unsync-{idx}"),
+                                    &link.source_server_id,
+                                    link.target_client,
+                                    &link.target_server_name,
+                                    &lp,
+                                    false,
+                                    &caller_exe,
+                                    now_secs,
+                                ) {
+                                    Ok(uout) => {
+                                        if uout.removed_from_config {
+                                            recent_writes.record(&lp, uout.sha256_after);
+                                        }
+                                        if uout.removed_from_config || uout.skipped_not_found {
+                                            removed_links += 1;
+                                        }
+                                    }
+                                    Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                        outcome = Err(ApiError::new(
+                                            ErrorCode::ErrNeedsManualReview,
+                                            format!(
+                                                "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        errors.push(format!(
+                                            "unsync {}:{}: {err}",
+                                            link.target_client.slug(),
+                                            link.target_server_name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        if outcome.is_ok() {
+                            if let Ok(wrapped_list) = db.list_wrapped_servers() {
+                                for (idx, rec) in wrapped_list.into_iter().enumerate() {
+                                    if cancel_b.load(Ordering::SeqCst) {
+                                        return None;
+                                    }
+                                    let target_path = rec.client.default_config_path(&home);
+                                    match engine.unwrap_server_at(
+                                        &format!("{tx_id_b}-unwrap-{idx}"),
+                                        rec.client,
+                                        &rec.server_name,
+                                        &target_path,
+                                        false,
+                                        &caller_exe,
+                                        now_secs,
+                                    ) {
+                                        Ok(uout) => {
+                                            recent_writes
+                                                .record(&target_path, uout.sha256_after.clone());
+                                            outcomes.push(uout);
+                                        }
+                                        Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                            outcome = Err(ApiError::new(
+                                                ErrorCode::ErrNeedsManualReview,
+                                                format!(
+                                                    "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            errors.push(format!(
+                                                "unwrap {}:{}: {err}",
+                                                rec.client.slug(),
+                                                rec.server_name
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        remaining_wrapped =
+                            db.list_wrapped_servers().map(|v| v.len()).unwrap_or(0);
+                        remaining_links = db.list_synced_links().map(|v| v.len()).unwrap_or(0);
+                    }
+                    Err(e) => outcome = Err(map_wrap_err(e)),
+                }
+
+                let dangling_entries: Vec<serde_json::Value> = scan_dangling_proxy_entries(&home)
+                    .into_iter()
+                    .map(|(client, server_name, server_id)| {
+                        json!({
+                            "client": client.slug(),
+                            "server_name": server_name,
+                            "server_id": server_id,
+                        })
+                    })
+                    .collect();
+
+                Some((
+                    outcomes,
+                    removed_links,
+                    remaining_wrapped,
+                    remaining_links,
+                    dangling_entries,
+                    errors,
+                    outcome,
+                ))
+            })
+            .await;
+
+            let Ok(Some((
+                outcomes,
+                removed_links,
+                remaining_wrapped,
+                remaining_links,
+                dangling_entries,
+                errors,
+                outcome,
+            ))) = block_res
+            else {
+                return;
+            };
 
             let result = if is_kill_switch {
-                WalWorkResult::KillSwitchActivate { outcome: res }
+                WalWorkResult::KillSwitchActivate {
+                    outcomes,
+                    removed_links,
+                    remaining_wrapped,
+                    remaining_links,
+                    dangling_entries,
+                    errors,
+                    shutdown_broker: shutdown_broker_on_clean,
+                    outcome,
+                }
             } else {
-                WalWorkResult::UnwrapAll { outcome: res }
+                WalWorkResult::UnwrapAll {
+                    outcomes,
+                    removed_links,
+                    remaining_wrapped,
+                    remaining_links,
+                    dangling_entries,
+                    errors,
+                    outcome,
+                }
             };
+
             let _ = internal_tx.send(InternalMsg::WalFinished {
-                idempotency_key: idem_key,
-                request_id: req_id,
-                reply_tx,
-                coalesce_tx,
+                tx_id: tx_id_w,
                 result,
             });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout + Duration::from_secs(38),
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
         });
     }
 
@@ -1980,7 +3897,10 @@ impl ManagerState {
             return;
         }
         self.v2_kill_switch_active = true;
-        self.start_async_unwrap_all(ctrl, true);
+        if self.active_tx.is_some() || self.needs_manual_review.is_some() {
+            self.pending_kill_switch_unwrap = true;
+        }
+        self.start_async_unwrap_all(ctrl, true, true);
     }
 
     fn start_async_kill_switch_unwrap(&mut self) {
@@ -1989,7 +3909,25 @@ impl ManagerState {
             .list_wrapped_servers()
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-        if !has_wrapped {
+        let has_links = self
+            .db
+            .list_synced_links()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !has_wrapped && !has_links {
+            if self.broker_alive {
+                if let Some(sup) = self.broker_supervisor.clone() {
+                    tokio::spawn(async move {
+                        let _ = sup
+                            .send_control_with_timeout(
+                                BrokerControlCommand::EnterDrainMode { timeout_secs: 30 },
+                                Duration::from_secs(35),
+                            )
+                            .await;
+                        let _ = sup.send_control(BrokerControlCommand::Shutdown).await;
+                    });
+                }
+            }
             return;
         }
         if self.needs_manual_review.is_some() || self.active_tx.is_some() {
@@ -2011,7 +3949,7 @@ impl ManagerState {
             reap_reason: None,
             reply_tx: None,
         };
-        self.start_async_unwrap_all(dummy_ctrl, false);
+        self.start_async_unwrap_all(dummy_ctrl, true, true);
     }
 
     fn start_async_proxy_list(&mut self, ctrl: ControlEnvelope) {
@@ -2066,6 +4004,7 @@ impl ManagerState {
                 coalesce_tx: None,
                 payload,
                 stats_update,
+                break_lock_audit: None,
             });
         });
     }
@@ -2116,11 +4055,7 @@ impl ManagerState {
             return;
         }
 
-        let coalesce_tx = idem_key.as_ref().map(|k| {
-            let (btx, _) = broadcast::channel(4);
-            self.in_flight_idempotency.insert(k.clone(), btx.clone());
-            btx
-        });
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
         let internal_tx = self.internal_tx.clone();
         let reply_tx = ctrl.reply_tx;
 
@@ -2144,6 +4079,7 @@ impl ManagerState {
             };
 
             let (payload, stats_update) = match sup.send_control(cmd).await {
+                Ok(BrokerControlReply::Error(err)) => (ResponsePayload::Error(err), None),
                 Ok(_) => {
                     let stats = match sup.send_control(BrokerControlCommand::GetPoolStats).await {
                         Ok(BrokerControlReply::PoolStats(s)) => Some(s),
@@ -2173,13 +4109,100 @@ impl ManagerState {
                 coalesce_tx,
                 payload,
                 stats_update,
+                break_lock_audit: None,
             });
         });
     }
 
-    fn finish_unwrap_outcomes(&self, outcomes: &[UnwrapOutcome]) -> Vec<String> {
+    fn start_async_break_server_lock(&mut self, ctrl: ControlEnvelope, raw_server_id: String) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        let resolved_id = match resolve_wrapped_server_id(&self.db, &raw_server_id) {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id, false, err,
+                    )));
+                }
+                return;
+            }
+        };
+        let Some(sup) = self.broker_supervisor.clone() else {
+            if let Some(tx) = ctrl.reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrBrokerUnavailable,
+                        "mcp-pulse-broker supervisor unavailable",
+                    ),
+                )));
+            }
+            return;
+        };
+        if !self.broker_alive {
+            if let Some(tx) = ctrl.reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrBrokerUnavailable,
+                        "mcp-pulse-broker is not connected",
+                    ),
+                )));
+            }
+            return;
+        }
+
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        tokio::spawn(async move {
+            let cmd = BrokerControlCommand::BreakServerLock {
+                server_id: resolved_id.clone(),
+            };
+            let (payload, stats_update, break_lock_audit) = match sup.send_control(cmd).await {
+                Ok(BrokerControlReply::Error(err)) => (ResponsePayload::Error(err), None, None),
+                Ok(_) => {
+                    let stats = match sup.send_control(BrokerControlCommand::GetPoolStats).await {
+                        Ok(BrokerControlReply::PoolStats(s)) => Some(s),
+                        _ => None,
+                    };
+                    (
+                        ResponsePayload::Ok(json!({
+                            "broken": true,
+                            "server_id": resolved_id,
+                        })),
+                        stats,
+                        Some(resolved_id),
+                    )
+                }
+                Err(mut err) => {
+                    if err.code == ErrorCode::ErrDaemonDown {
+                        err.code = ErrorCode::ErrBrokerUnavailable;
+                    }
+                    (ResponsePayload::Error(err), None, None)
+                }
+            };
+
+            let _ = internal_tx.send(InternalMsg::ProxyControlFinished {
+                idempotency_key: idem_key,
+                request_id: req_id,
+                reply_tx,
+                coalesce_tx,
+                payload,
+                stats_update,
+                break_lock_audit,
+            });
+        });
+    }
+
+    fn finish_unwrap_outcomes(&mut self, outcomes: &[UnwrapOutcome]) -> Vec<String> {
         let mut server_ids = Vec::with_capacity(outcomes.len());
         for out in outcomes {
+            self.connected_stubs.remove(&out.server_id);
             let target_path = out.client.default_config_path(&self.config.home);
             self.recent_writes
                 .record(&target_path, out.sha256_after.clone());
@@ -2324,20 +4347,51 @@ impl ManagerState {
                 client: _,
                 config_version,
                 stub_started_after_wrap,
+                stub_pid,
+                stub_start_abstime,
             } => {
                 self.broker_alive = true;
-                let mut cleared = false;
+                let prev_ver = self
+                    .connected_stubs
+                    .get(&server_id)
+                    .map(|c| c.config_version)
+                    .unwrap_or(0);
+                if stub_started_after_wrap || config_version >= prev_ver {
+                    tracing::debug!(
+                        server_id = %server_id,
+                        config_version,
+                        stub_pid,
+                        stub_start_abstime,
+                        "tracked connected proxy stub"
+                    );
+                    self.connected_stubs.insert(
+                        server_id.clone(),
+                        ConnectedStubRecord {
+                            config_version,
+                            stub_pid,
+                            stub_start_abstime,
+                        },
+                    );
+                }
+
+                let mut state_changed = false;
                 if let Ok(Some(rec)) = self.db.get_wrapped_server(&server_id) {
                     if config_version >= rec.wrapped_config_version
                         && (stub_started_after_wrap || rec.wrapped_at_ms <= 0)
                     {
-                        cleared = self
+                        if prev_ver < rec.wrapped_config_version {
+                            state_changed = true;
+                        }
+                        if self
                             .db
                             .clear_restart_required_for_server(&server_id)
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                        {
+                            state_changed = true;
+                        }
                     }
                 }
-                if cleared {
+                if state_changed {
                     self.seq = self.seq.saturating_add(1);
                     self.rebuild_dto_snapshot();
                     let _ = self
@@ -2435,7 +4489,7 @@ impl ManagerState {
                         "status": s,
                         "daemon_pid": std::process::id(),
                         "foreground_state_unknown": self.foreground_state_unknown,
-                        "active_profile": self.profiles.active_profile(),
+                        "active_profile": self.active_profile_name,
                     }))
                 }
             }
@@ -2581,46 +4635,19 @@ impl ManagerState {
                 dry_run: true,
             } => self.handle_set_mcp_dry_run(client, server, *enabled),
             Command::ListProfiles => {
-                let active = self.profiles.active_profile().to_string();
-                let list: Vec<ProfileDto> = self
-                    .profiles
-                    .list()
-                    .iter()
-                    .map(|p| ProfileDto {
-                        name: p.name.clone(),
-                        display_name_vi: p.display_name_vi.clone(),
-                        description_vi: p.description_vi.clone(),
-                        display_name_en: p.display_name_en.clone(),
-                        description_en: p.description_en.clone(),
-                        builtin: p.builtin,
-                        active: p.name == active,
-                        enabled_servers: p.enabled_servers.clone(),
-                        disabled_servers: p.disabled_servers.clone(),
-                    })
-                    .collect();
+                let list = self.build_profile_dtos();
                 ResponsePayload::Ok(serde_json::to_value(list).unwrap_or(serde_json::Value::Null))
             }
             Command::ApplyProfile {
                 name,
                 dry_run: true,
-            } => {
-                let Some(profile) = self.profiles.get(name).cloned() else {
-                    return ResponsePayload::Error(ApiError::new(
-                        ErrorCode::ErrNotFound,
-                        format!("unknown profile '{name}'"),
-                    ));
-                };
-                let ops = self.plan_profile_ops(&profile);
-                let changes: Vec<serde_json::Value> = ops
-                    .into_iter()
-                    .map(|(c, s, en)| json!({ "client": c.slug(), "server": s, "enabled": en }))
-                    .collect();
-                ResponsePayload::Ok(json!({
-                    "dry_run": true,
-                    "profile": name,
-                    "changes": changes,
-                }))
-            }
+            } => self.handle_apply_profile_dry_run(name),
+            Command::SaveCurrentProfile {
+                name,
+                description,
+                overwrite,
+            } => self.handle_save_current_profile(name, description, *overwrite),
+            Command::DeleteProfile { name } => self.handle_delete_profile(name),
             Command::GetAudit { limit } => {
                 let records = self.read_recent_audit(*limit);
                 ResponsePayload::Ok(
@@ -2666,8 +4693,37 @@ impl ManagerState {
                 client,
                 server,
                 dry_run: true,
-            } => self.handle_unwrap_mcp_dry_run(client, server),
+                cascade_links,
+            } => self.handle_unwrap_mcp_dry_run(client, server, *cascade_links),
             Command::UnwrapAll { dry_run: true } => self.handle_unwrap_all_dry_run(),
+            Command::WrapAllSafe {
+                dry_run: true,
+                targets,
+            } => self.handle_wrap_all_safe_dry_run(targets.as_deref()),
+            Command::SyncServerToClients {
+                source_client,
+                source_server,
+                target_clients,
+                conflict_policy,
+                allow_stateful_sync,
+                dry_run: true,
+            } => self.handle_sync_server_dry_run(
+                source_client,
+                source_server,
+                target_clients,
+                conflict_policy,
+                *allow_stateful_sync,
+            ),
+            Command::UnsyncServer {
+                source_server_id,
+                target_client,
+                target_server_name,
+                dry_run: true,
+            } => self.handle_unsync_server_dry_run(
+                source_server_id,
+                target_client,
+                target_server_name,
+            ),
             Command::UpdateOpenCodeAutoSleep {
                 enabled,
                 dry_run,
@@ -2773,6 +4829,10 @@ impl ManagerState {
             | Command::WrapMcp { dry_run: false, .. }
             | Command::UnwrapMcp { dry_run: false, .. }
             | Command::UnwrapAll { dry_run: false }
+            | Command::WrapAllSafe { dry_run: false, .. }
+            | Command::SyncServerToClients { dry_run: false, .. }
+            | Command::UnsyncServer { dry_run: false, .. }
+            | Command::BreakServerLock { .. }
             | Command::ProxyList
             | Command::ProxyWake { .. }
             | Command::ProxySleep { .. }
@@ -2783,6 +4843,827 @@ impl ManagerState {
                 ErrorCode::ErrInternal,
                 "unexpected command routing",
             )),
+        }
+    }
+
+    fn build_profile_dtos(&self) -> Vec<ProfileDto> {
+        let active = self.active_profile_name.as_str();
+        let mut out: Vec<ProfileDto> = self
+            .profiles
+            .list()
+            .iter()
+            .map(|p| ProfileDto {
+                name: p.name.clone(),
+                display_name_vi: p.display_name_vi.clone(),
+                description_vi: p.description_vi.clone(),
+                display_name_en: p.display_name_en.clone(),
+                description_en: p.description_en.clone(),
+                builtin: p.builtin,
+                active: p.name == active,
+                enabled_servers: p.enabled_servers.clone(),
+                disabled_servers: p.disabled_servers.clone(),
+                created_at_unix: None,
+                entry_count: 0,
+                is_user_snapshot: false,
+            })
+            .collect();
+
+        for up in self.user_profiles.list() {
+            out.push(Self::user_profile_to_dto(up, up.name == active));
+        }
+        out
+    }
+
+    fn user_profile_to_dto(up: &UserProfileConfig, active: bool) -> ProfileDto {
+        ProfileDto {
+            name: up.name.clone(),
+            display_name_vi: up.display_name.clone(),
+            description_vi: up.description.clone(),
+            display_name_en: up.display_name.clone(),
+            description_en: up.description.clone(),
+            builtin: false,
+            active,
+            enabled_servers: up
+                .entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| format!("{}:{}", e.client, e.server_name))
+                .collect(),
+            disabled_servers: up
+                .entries
+                .iter()
+                .filter(|e| !e.enabled)
+                .map(|e| format!("{}:{}", e.client, e.server_name))
+                .collect(),
+            created_at_unix: Some(up.created_at_unix),
+            entry_count: up.entries.len(),
+            is_user_snapshot: true,
+        }
+    }
+
+    fn handle_save_current_profile(
+        &mut self,
+        name: &str,
+        description: &str,
+        overwrite: bool,
+    ) -> ResponsePayload {
+        let mut entries = Vec::new();
+        for cfg in &self.latest_configured {
+            let is_synced_stub = self
+                .db
+                .find_synced_link_at_target(cfg.client, &cfg.server_name)
+                .ok()
+                .flatten()
+                .is_some();
+            if is_synced_stub {
+                continue;
+            }
+            let sid = canonical_server_id(cfg.client, &cfg.server_name);
+            let wrapped = self.db.get_wrapped_server(&sid).ok().flatten().is_some();
+            entries.push(UserProfileEntry {
+                client: cfg.client.slug().to_string(),
+                server_name: cfg.server_name.clone(),
+                enabled: cfg.enabled,
+                wrapped,
+            });
+        }
+        let now_secs = now_epoch_secs();
+        if let Err(err) =
+            self.user_profiles
+                .save_snapshot(name, description, entries, overwrite, now_secs)
+        {
+            return ResponsePayload::Error(map_core_err(err));
+        }
+        if let Err(err) = self.user_profiles.save(&self.paths.user_profiles_path) {
+            return ResponsePayload::Error(map_core_err(err));
+        }
+
+        let trimmed = name.trim().to_string();
+        let entry_count = self
+            .user_profiles
+            .get(&trimmed)
+            .map(|p| p.entries.len())
+            .unwrap_or(0);
+        let _ = self.audit.append_redacted(&AuditEntry {
+            tx_id: format!("profile-save-{trimmed}-{now_secs}"),
+            timestamp_utc: AuditEntry::format_utc(now_secs),
+            epoch_secs: now_secs,
+            action: AuditAction::ProfileSave,
+            client: None,
+            server_name: Some(trimmed.clone()),
+            caller_exe: "mcp-pulsed".to_string(),
+            pid: None,
+            freed_bytes: None,
+            outcome: "SAVED".to_string(),
+            detail: Some(format!("entries={entry_count}; overwrite={overwrite}")),
+        });
+
+        self.seq = self.seq.saturating_add(1);
+        self.rebuild_dto_snapshot();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+
+        let Some(saved) = self.user_profiles.get(&trimmed) else {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrInternal,
+                "saved user profile missing immediately after store",
+            ));
+        };
+        let dto = Self::user_profile_to_dto(saved, saved.name == self.active_profile_name);
+        ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn handle_delete_profile(&mut self, name: &str) -> ResponsePayload {
+        match self.user_profiles.delete_profile(name) {
+            Ok(true) => {}
+            Ok(false) => {
+                return ResponsePayload::Error(ApiError::new(
+                    ErrorCode::ErrNotFound,
+                    format!("profile '{name}' not found"),
+                ));
+            }
+            Err(err) => return ResponsePayload::Error(map_core_err(err)),
+        }
+        if let Err(err) = self.user_profiles.save(&self.paths.user_profiles_path) {
+            return ResponsePayload::Error(map_core_err(err));
+        }
+
+        let trimmed = name.trim().to_string();
+        if self.active_profile_name == trimmed {
+            self.active_profile_name = self.profiles.active_profile().to_string();
+        }
+        let now_secs = now_epoch_secs();
+        let _ = self.audit.append_redacted(&AuditEntry {
+            tx_id: format!("profile-delete-{trimmed}-{now_secs}"),
+            timestamp_utc: AuditEntry::format_utc(now_secs),
+            epoch_secs: now_secs,
+            action: AuditAction::ProfileDelete,
+            client: None,
+            server_name: Some(trimmed.clone()),
+            caller_exe: "mcp-pulsed".to_string(),
+            pid: None,
+            freed_bytes: None,
+            outcome: "DELETED".to_string(),
+            detail: None,
+        });
+
+        self.seq = self.seq.saturating_add(1);
+        self.rebuild_dto_snapshot();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+
+        ResponsePayload::Ok(json!({ "deleted": trimmed }))
+    }
+
+    fn handle_apply_profile_dry_run(&self, name: &str) -> ResponsePayload {
+        if let Some(profile) = self.profiles.get(name) {
+            let ops = self.plan_profile_ops(profile);
+            let mut warnings = Vec::new();
+            if name == "memory_saver" && ops.is_empty() {
+                warnings.push("No heavy browser MCPs detected (0 changes)".to_string());
+            }
+            let dto = ApplyProfileResult {
+                profile: name.to_string(),
+                applied_count: ops.len(),
+                dry_run: true,
+                skipped_missing: Vec::new(),
+                warnings,
+            };
+            return ResponsePayload::Ok(
+                serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+            );
+        }
+
+        if let Some(snapshot) = self.user_profiles.get(name) {
+            let mut applied_count = 0usize;
+            let mut skipped_missing = Vec::new();
+            let mut warnings = Vec::new();
+            for entry in &snapshot.entries {
+                let Some(client) =
+                    ClientId::from_slug(&entry.client).or_else(|| resolve_client_id(&entry.client))
+                else {
+                    skipped_missing.push((entry.client.clone(), entry.server_name.clone()));
+                    warnings.push(format!(
+                        "Skipped missing server {}:{}",
+                        entry.client, entry.server_name
+                    ));
+                    continue;
+                };
+                let existing = self
+                    .latest_configured
+                    .iter()
+                    .find(|c| c.client == client && c.server_name == entry.server_name);
+                let sid = canonical_server_id(client, &entry.server_name);
+                let cur_wrapped = self.db.get_wrapped_server(&sid).ok().flatten().is_some();
+                let is_stashed = self
+                    .stash
+                    .read_stash(client, &entry.server_name)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if existing.is_none() && !cur_wrapped && !is_stashed {
+                    skipped_missing.push((client.slug().to_string(), entry.server_name.clone()));
+                    warnings.push(format!(
+                        "Skipped missing server {}:{}",
+                        client.slug(),
+                        entry.server_name
+                    ));
+                    continue;
+                }
+                let cur_enabled = existing.is_some_and(|c| c.enabled);
+                if cur_enabled != entry.enabled || cur_wrapped != entry.wrapped {
+                    applied_count += 1;
+                }
+            }
+            let dto = ApplyProfileResult {
+                profile: name.to_string(),
+                applied_count,
+                dry_run: true,
+                skipped_missing,
+                warnings,
+            };
+            return ResponsePayload::Ok(
+                serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+            );
+        }
+
+        ResponsePayload::Error(ApiError::new(
+            ErrorCode::ErrNotFound,
+            format!("unknown profile '{name}'"),
+        ))
+    }
+
+    fn plan_wrap_all_safe(&self, targets: Option<&[(String, String)]>) -> WrapAllSafePlan {
+        let mut plan = WrapAllSafePlan::default();
+        let wrapped_ids: HashSet<String> = self
+            .db
+            .list_wrapped_servers()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.server_id)
+            .collect();
+        let synced_targets: HashSet<(ClientId, String)> = self
+            .db
+            .list_synced_links()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| (l.target_client, l.target_server_name))
+            .collect();
+        let kill_switch = self.v2_kill_switch_active || check_kill_switch_file(&self.paths);
+
+        if let Some(target_pairs) = targets {
+            let mut seen = HashSet::new();
+            for (raw_client, raw_server) in target_pairs {
+                let Ok((client, _warn)) =
+                    resolve_target_client(&self.config.home, raw_client, Some(raw_server))
+                else {
+                    plan.initial_failures.push(WrapAllSafeFailureDto {
+                        client: raw_client.clone(),
+                        server_name: raw_server.clone(),
+                        error: format!("invalid or ambiguous client '{raw_client}'"),
+                    });
+                    plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                        client: raw_client.clone(),
+                        server_name: raw_server.clone(),
+                        safety_class: "stateless".to_string(),
+                        has_env: false,
+                        excluded_reason: Some(format!("Invalid client '{raw_client}'")),
+                    });
+                    continue;
+                };
+                if client == ClientId::Hermes {
+                    plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                        client: client.slug().to_string(),
+                        server_name: raw_server.clone(),
+                        safety_class: "stateless".to_string(),
+                        has_env: false,
+                        excluded_reason: Some(
+                            "Hermes uses YAML (NO_WRAP_V2 — safe toggle only)".to_string(),
+                        ),
+                    });
+                    continue;
+                }
+                let path = client.default_config_path(&self.config.home);
+                let parsed_list = if path.is_file() {
+                    match fs::read_to_string(&path)
+                        .map_err(CoreError::Io)
+                        .and_then(|raw| adapter_for(client).list_servers(&raw))
+                    {
+                        Ok(list) => list,
+                        Err(e) => {
+                            let msg = map_core_err(e).message;
+                            plan.initial_failures.push(WrapAllSafeFailureDto {
+                                client: client.slug().to_string(),
+                                server_name: raw_server.clone(),
+                                error: msg.clone(),
+                            });
+                            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                                client: client.slug().to_string(),
+                                server_name: raw_server.clone(),
+                                safety_class: "stateless".to_string(),
+                                has_env: false,
+                                excluded_reason: Some(msg),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let matched: Vec<ParsedServer> = if raw_server == "*" {
+                    parsed_list
+                } else {
+                    parsed_list
+                        .into_iter()
+                        .filter(|p| &p.name == raw_server)
+                        .collect()
+                };
+                if matched.is_empty() && raw_server != "*" {
+                    plan.initial_failures.push(WrapAllSafeFailureDto {
+                        client: client.slug().to_string(),
+                        server_name: raw_server.clone(),
+                        error: format!("server '{raw_server}' not found in {}", client.slug()),
+                    });
+                    continue;
+                }
+
+                for p in matched {
+                    if !seen.insert((client, p.name.clone())) {
+                        continue;
+                    }
+                    self.classify_wrap_all_parsed(
+                        client,
+                        &p,
+                        &wrapped_ids,
+                        &synced_targets,
+                        kill_switch,
+                        &mut plan,
+                    );
+                }
+            }
+            return plan;
+        }
+
+        // Default scan across latest_configured plus any currently broken config files.
+        let mut seen_clients_broken: HashSet<ClientId> = HashSet::new();
+        for loc in discover_client_configs(&self.config.home) {
+            if loc.client == ClientId::Hermes || !loc.exists {
+                continue;
+            }
+            let parse_res = fs::read_to_string(&loc.path)
+                .map_err(CoreError::Io)
+                .and_then(|raw| adapter_for(loc.client).list_servers(&raw));
+            if let Err(err) = parse_res {
+                seen_clients_broken.insert(loc.client);
+                let msg = map_core_err(err).message;
+                let known_names: Vec<String> = self
+                    .last_known_servers_by_client
+                    .get(&loc.client)
+                    .map(|list| list.iter().map(|s| s.server_name.clone()).collect())
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .unwrap_or_else(|| vec!["*".to_string()]);
+                for sname in known_names {
+                    plan.initial_failures.push(WrapAllSafeFailureDto {
+                        client: loc.client.slug().to_string(),
+                        server_name: sname.clone(),
+                        error: msg.clone(),
+                    });
+                    plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                        client: loc.client.slug().to_string(),
+                        server_name: sname,
+                        safety_class: "stateless".to_string(),
+                        has_env: false,
+                        excluded_reason: Some(msg.clone()),
+                    });
+                }
+            }
+        }
+
+        for cfg in &self.latest_configured {
+            if seen_clients_broken.contains(&cfg.client) {
+                continue;
+            }
+            let meta = self
+                .latest_parsed_meta
+                .get(&(cfg.client, cfg.server_name.clone()));
+            let pseudo = ParsedServer {
+                name: cfg.server_name.clone(),
+                enabled: cfg.enabled,
+                command: cfg.command.clone(),
+                args: cfg.args.clone(),
+                url: cfg.url.clone(),
+                has_env: meta.is_some_and(|m| m.has_env),
+                env_refs: meta.map(|m| m.env_refs.clone()).unwrap_or_default(),
+                transport: meta.map(|m| m.transport).unwrap_or(TransportKind::Stdio),
+                wrappable: meta.is_some_and(|m| m.wrappable)
+                    || (cfg.command.is_some() && cfg.url.is_none()),
+                warning: None,
+            };
+            self.classify_wrap_all_parsed(
+                cfg.client,
+                &pseudo,
+                &wrapped_ids,
+                &synced_targets,
+                kill_switch,
+                &mut plan,
+            );
+        }
+
+        plan
+    }
+
+    fn classify_wrap_all_parsed(
+        &self,
+        client: ClientId,
+        parsed: &ParsedServer,
+        wrapped_ids: &HashSet<String>,
+        synced_targets: &HashSet<(ClientId, String)>,
+        kill_switch: bool,
+        plan: &mut WrapAllSafePlan,
+    ) {
+        let sid = canonical_server_id(client, &parsed.name);
+        let safety_class = classify_safety_class(
+            &parsed.name,
+            parsed.command.as_deref(),
+            &parsed.args,
+            &parsed.env_refs,
+        )
+        .as_str()
+        .to_string();
+
+        if synced_targets.contains(&(client, parsed.name.clone())) {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some("Synced proxy stub (cross-app link)".to_string()),
+            });
+            return;
+        }
+        if wrapped_ids.contains(&sid) {
+            plan.skipped
+                .push((client.slug().to_string(), parsed.name.clone()));
+            return;
+        }
+        if kill_switch {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some("Kill-Switch v2 is active".to_string()),
+            });
+            return;
+        }
+        if client == ClientId::Hermes {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some(
+                    "Hermes uses YAML (NO_WRAP_V2 — safe toggle only)".to_string(),
+                ),
+            });
+            return;
+        }
+        if !parsed.enabled {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some("Enable server before wrapping".to_string()),
+            });
+            return;
+        }
+        if parsed.transport == TransportKind::Remote {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some(
+                    "Remote HTTP/SSE server — no local process to wrap".to_string(),
+                ),
+            });
+            return;
+        }
+        if !parsed.wrappable {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some(
+                    "Non-standard server entry cannot be wrapped safely".to_string(),
+                ),
+            });
+            return;
+        }
+        if let Some(reason) = wrap_denylist_reason(parsed) {
+            plan.preview_excluded.push(WrapAllSafeCandidateDto {
+                client: client.slug().to_string(),
+                server_name: parsed.name.clone(),
+                safety_class,
+                has_env: parsed.has_env,
+                excluded_reason: Some(format!("Skipped by denylist: {reason}")),
+            });
+            return;
+        }
+
+        plan.wrap_targets.push((client, parsed.name.clone()));
+        plan.preview_candidates.push(WrapAllSafeCandidateDto {
+            client: client.slug().to_string(),
+            server_name: parsed.name.clone(),
+            safety_class,
+            has_env: parsed.has_env,
+            excluded_reason: None,
+        });
+    }
+
+    fn handle_wrap_all_safe_dry_run(
+        &self,
+        targets: Option<&[(String, String)]>,
+    ) -> ResponsePayload {
+        let plan = self.plan_wrap_all_safe(targets);
+        let dto = WrapAllSafeResult {
+            dry_run: true,
+            wrapped: Vec::new(),
+            skipped: plan.skipped,
+            failed: Vec::new(),
+            candidates: plan.preview_candidates,
+            excluded: plan.preview_excluded,
+        };
+        ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_sync_plan(
+        &self,
+        source_client_str: &str,
+        source_server: &str,
+        target_client_strs: &[String],
+        conflict_policy: &str,
+        allow_stateful_sync: bool,
+    ) -> Result<SyncPlan, ApiError> {
+        if !matches!(conflict_policy, "skip" | "alias") {
+            return Err(ApiError::new(
+                ErrorCode::ErrConfigConflict,
+                format!("invalid conflict_policy '{conflict_policy}' (expected 'skip' or 'alias')"),
+            ));
+        }
+
+        let (source_client, src_warn) =
+            resolve_target_client(&self.config.home, source_client_str, Some(source_server))?;
+        if source_client == ClientId::Hermes {
+            return Err(ApiError::new(
+                ErrorCode::ErrUnsupportedWrap,
+                "Hermes YAML is NO_WRAP_V2 and cannot be synced",
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        if let Some(w) = src_warn {
+            warnings.push(w);
+        }
+
+        let source_server_id = canonical_server_id(source_client, source_server);
+        let wrapped_rec = self
+            .db
+            .get_wrapped_server(&source_server_id)
+            .map_err(map_core_err)?;
+        let (already_wrapped, safety_class) = if let Some(rec) = wrapped_rec {
+            (true, rec.safety_class)
+        } else {
+            let src_path = source_client.default_config_path(&self.config.home);
+            let raw = fs::read_to_string(&src_path).map_err(|_| {
+                ApiError::new(
+                    ErrorCode::ErrNotFound,
+                    format!(
+                        "server '{source_server}' not found in {} (config missing)",
+                        source_client.slug()
+                    ),
+                )
+            })?;
+            let list = adapter_for(source_client)
+                .list_servers(&raw)
+                .map_err(map_core_err)?;
+            let parsed = list
+                .into_iter()
+                .find(|s| s.name == source_server)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!(
+                            "server '{source_server}' not found in {}",
+                            source_client.slug()
+                        ),
+                    )
+                })?;
+            if parsed.transport == TransportKind::Remote {
+                return Err(ApiError::new(
+                    ErrorCode::ErrUnsupportedWrap,
+                    "Remote HTTP/SSE MCPs cannot be wrapped or synced",
+                ));
+            }
+            if !parsed.enabled || !parsed.wrappable {
+                return Err(ApiError::new(
+                    ErrorCode::ErrUnsupportedWrap,
+                    "Server must be enabled and wrappable before syncing",
+                ));
+            }
+            if let Some(reason) = wrap_denylist_reason(&parsed) {
+                return Err(ApiError::new(
+                    ErrorCode::ErrUnsupportedWrap,
+                    format!("Server denied from proxy wrap/sync: {reason}"),
+                ));
+            }
+            let sc = classify_safety_class(
+                &parsed.name,
+                parsed.command.as_deref(),
+                &parsed.args,
+                &parsed.env_refs,
+            )
+            .as_str()
+            .to_string();
+            (false, sc)
+        };
+
+        if SafetyClass::from_str_lossy(&safety_class).requires_single_consumer_lock()
+            && !allow_stateful_sync
+        {
+            return Err(ApiError::new(
+                ErrorCode::ErrConfigConflict,
+                "Browser/stateful MCP requires explicit confirmation (allow_stateful_sync = true) for Single-Consumer Lock",
+            ));
+        }
+
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for raw_t in target_client_strs {
+            let (t_client, t_warn) =
+                resolve_target_client(&self.config.home, raw_t, Some(source_server))?;
+            if t_client == ClientId::Hermes {
+                return Err(ApiError::new(
+                    ErrorCode::ErrUnsupportedWrap,
+                    "Hermes YAML is NO_WRAP_V2 and cannot be a sync target",
+                ));
+            }
+            if let Some(w) = t_warn {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+            if t_client == source_client {
+                continue;
+            }
+            if seen.insert(t_client) {
+                targets.push(t_client);
+            }
+        }
+
+        Ok(SyncPlan {
+            source_client,
+            source_server_id,
+            safety_class,
+            already_wrapped,
+            targets,
+            warnings,
+        })
+    }
+
+    fn handle_sync_server_dry_run(
+        &self,
+        source_client_str: &str,
+        source_server: &str,
+        target_client_strs: &[String],
+        conflict_policy: &str,
+        allow_stateful_sync: bool,
+    ) -> ResponsePayload {
+        if self.v2_kill_switch_active || check_kill_switch_file(&self.paths) {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrUnsupportedWrap,
+                "v2 kill-switch (disable-v2) is active; disable kill-switch before syncing",
+            ));
+        }
+        let plan = match self.prepare_sync_plan(
+            source_client_str,
+            source_server,
+            target_client_strs,
+            conflict_policy,
+            allow_stateful_sync,
+        ) {
+            Ok(p) => p,
+            Err(e) => return ResponsePayload::Error(e),
+        };
+
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let engine = WrapEngine::new(
+            &self.paths.journal_path,
+            &self.stash,
+            &self.db,
+            &self.audit,
+            proxy_bin,
+        );
+        let now_secs = now_epoch_secs();
+        let mut synced = Vec::new();
+        let mut skipped_conflicts = Vec::new();
+
+        for t_client in &plan.targets {
+            let t_path = t_client.default_config_path(&self.config.home);
+            match engine.sync_server_to_client(
+                "dry-run",
+                &plan.source_server_id,
+                source_server,
+                *t_client,
+                &t_path,
+                conflict_policy,
+                true,
+                "mcp-pulsed",
+                now_secs,
+            ) {
+                Ok(Ok(s_out)) => synced.push(synced_link_to_dto(&s_out.link)),
+                Ok(Err(cinfo)) => skipped_conflicts.push(sync_conflict_to_detail(&cinfo)),
+                Err(e) => return ResponsePayload::Error(map_wrap_err(e)),
+            }
+        }
+
+        let dto = SyncServerResult {
+            dry_run: true,
+            source_server_id: plan.source_server_id,
+            safety_class: plan.safety_class,
+            synced,
+            skipped_conflicts,
+            warnings: plan.warnings,
+        };
+        ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn handle_unsync_server_dry_run(
+        &self,
+        source_server_id: &str,
+        target_client_str: &str,
+        target_server_name: &str,
+    ) -> ResponsePayload {
+        let (target_client, _warn) = match resolve_target_client(
+            &self.config.home,
+            target_client_str,
+            Some(target_server_name),
+        ) {
+            Ok(p) => p,
+            Err(e) => return ResponsePayload::Error(e),
+        };
+        if target_client == ClientId::Hermes {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrUnsupportedWrap,
+                "Hermes YAML is NO_SYNC_V2",
+            ));
+        }
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let engine = WrapEngine::new(
+            &self.paths.journal_path,
+            &self.stash,
+            &self.db,
+            &self.audit,
+            proxy_bin,
+        );
+        let t_path = target_client.default_config_path(&self.config.home);
+        match engine.unsync_server(
+            "dry-run",
+            source_server_id,
+            target_client,
+            target_server_name,
+            &t_path,
+            true,
+            "mcp-pulsed",
+            now_epoch_secs(),
+        ) {
+            Ok(out) => ResponsePayload::Ok(json!({
+                "dry_run": true,
+                "removed": out.removed_from_config,
+                "user_modified_skipped": out.skipped_user_modified,
+                "skipped_not_found": out.skipped_not_found,
+                "warning": out.detail,
+                "source_server_id": out.source_server_id,
+                "target_client": out.target_client.slug(),
+                "target_server_name": out.target_server_name,
+            })),
+            Err(e) => ResponsePayload::Error(map_wrap_err(e)),
         }
     }
 
@@ -2798,12 +5679,11 @@ impl ManagerState {
                 "v2 kill-switch (disable-v2) is active; disable kill-switch before wrapping",
             ));
         }
-        let Some(client) = resolve_client_id(client_str) else {
-            return ResponsePayload::Error(ApiError::new(
-                ErrorCode::ErrNotFound,
-                format!("unknown client '{client_str}'"),
-            ));
-        };
+        let (client, _sibling_warn) =
+            match resolve_target_client(&self.config.home, client_str, Some(server)) {
+                Ok(pair) => pair,
+                Err(api_err) => return ResponsePayload::Error(api_err),
+            };
         if client == ClientId::Hermes {
             return ResponsePayload::Error(ApiError::new(
                 ErrorCode::ErrUnsupportedWrap,
@@ -2849,18 +5729,45 @@ impl ManagerState {
         }
     }
 
-    fn handle_unwrap_mcp_dry_run(&self, client_str: &str, server: &str) -> ResponsePayload {
-        let Some(client) = resolve_client_id(client_str) else {
-            return ResponsePayload::Error(ApiError::new(
-                ErrorCode::ErrNotFound,
-                format!("unknown client '{client_str}'"),
-            ));
-        };
+    fn handle_unwrap_mcp_dry_run(
+        &self,
+        client_str: &str,
+        server: &str,
+        cascade_links: bool,
+    ) -> ResponsePayload {
+        let (client, _sibling_warn) =
+            match resolve_target_client(&self.config.home, client_str, Some(server)) {
+                Ok(pair) => pair,
+                Err(api_err) => return ResponsePayload::Error(api_err),
+            };
         if client == ClientId::Hermes {
             return ResponsePayload::Error(ApiError::new(
                 ErrorCode::ErrUnsupportedWrap,
                 "Hermes YAML is NO_WRAP_V2",
             ));
+        }
+        let server_id = canonical_server_id(client, server);
+        let links = self
+            .db
+            .list_synced_links_for_source(&server_id)
+            .unwrap_or_default();
+        if !links.is_empty() && !cascade_links {
+            let target_list: Vec<String> = links
+                .iter()
+                .map(|l| format!("{}:{}", l.target_client.slug(), l.target_server_name))
+                .collect();
+            return ResponsePayload::Error(
+                ApiError::new(
+                    ErrorCode::ErrConfigConflict,
+                    format!(
+                        "Server '{}' is synced to {} other app(s): {}. Pass cascade_links=true to remove synced links first.",
+                        server,
+                        links.len(),
+                        target_list.join(", ")
+                    ),
+                )
+                .with_hint("Confirm cascade unwrap to remove linked proxy stubs first."),
+            );
         }
         let target_path = client.default_config_path(&self.config.home);
         let proxy_bin = resolve_binary_for_daemon(
@@ -2884,6 +5791,7 @@ impl ManagerState {
                 "server_id": out.server_id,
                 "client": client.slug(),
                 "server": out.server_name,
+                "cascade_links_count": links.len(),
                 "sha256_before": out.sha256_before,
                 "sha256_after": out.sha256_after,
                 "valid": true,
@@ -2906,12 +5814,14 @@ impl ManagerState {
             &self.audit,
             proxy_bin,
         );
+        let links_count = self.db.list_synced_links().map(|v| v.len()).unwrap_or(0);
         match engine.unwrap_all(true) {
             Ok(outcomes) => {
                 let server_ids: Vec<&str> = outcomes.iter().map(|o| o.server_id.as_str()).collect();
                 ResponsePayload::Ok(json!({
                     "dry_run": true,
                     "unwrapped": outcomes.len(),
+                    "removed_links": links_count,
                     "server_ids": server_ids,
                 }))
             }
@@ -3250,6 +6160,7 @@ impl ManagerState {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn resolve_kill_target(
         &mut self,
         pid: u32,
@@ -3442,6 +6353,9 @@ impl ManagerState {
         self.prev_collected_at = Some(collected_at);
 
         let cfg_cache = self.load_configured_servers(&procs);
+        for (client, list) in cfg_cache.parsed_by_client {
+            self.last_known_servers_by_client.insert(client, list);
+        }
         self.latest_configured = cfg_cache.all;
         self.latest_parsed_meta = cfg_cache.parsed_meta;
         self.latest_project_hints = cfg_cache.project_hints;
@@ -3530,6 +6444,9 @@ impl ManagerState {
 
     fn reload_configured_servers(&mut self) {
         let cfg_cache = self.load_configured_servers(&self.latest_raw_procs);
+        for (client, list) in cfg_cache.parsed_by_client {
+            self.last_known_servers_by_client.insert(client, list);
+        }
         self.latest_configured = cfg_cache.all;
         self.latest_parsed_meta = cfg_cache.parsed_meta;
         self.latest_project_hints = cfg_cache.project_hints;
@@ -3594,26 +6511,30 @@ impl ManagerState {
 
         let mut by_client: HashMap<ClientId, Vec<ParsedServer>> = HashMap::new();
         for cfg in &self.latest_configured {
-            let (transport, wrappable) = self
+            let meta = self
                 .latest_parsed_meta
-                .get(&(cfg.client, cfg.server_name.clone()))
-                .copied()
-                .unwrap_or_else(|| {
-                    if cfg.command.is_none() && cfg.url.is_some() {
+                .get(&(cfg.client, cfg.server_name.clone()));
+            let (transport, wrappable, has_env, env_refs) = match meta {
+                Some(m) => (m.transport, m.wrappable, m.has_env, m.env_refs.clone()),
+                None => {
+                    let (t, w) = if cfg.command.is_none() && cfg.url.is_some() {
                         (TransportKind::Remote, false)
                     } else if cfg.command.is_some() {
                         (TransportKind::Stdio, true)
                     } else {
                         (TransportKind::InvalidOrEmpty, false)
-                    }
-                });
+                    };
+                    (t, w, false, Vec::new())
+                }
+            };
             by_client.entry(cfg.client).or_default().push(ParsedServer {
                 name: cfg.server_name.clone(),
                 enabled: cfg.enabled,
                 command: cfg.command.clone(),
                 args: cfg.args.clone(),
                 url: cfg.url.clone(),
-                has_env: false,
+                has_env,
+                env_refs,
                 transport,
                 wrappable,
                 warning: None,
@@ -3630,7 +6551,8 @@ impl ManagerState {
 
     fn load_configured_servers(&self, procs: &[RawProcess]) -> ConfiguredCache {
         let mut all = Vec::new();
-        let mut parsed_meta: HashMap<(ClientId, String), (TransportKind, bool)> = HashMap::new();
+        let mut parsed_meta: HashMap<(ClientId, String), ParsedServerMeta> = HashMap::new();
+        let mut parsed_by_client: HashMap<ClientId, Vec<ConfiguredServer>> = HashMap::new();
 
         for loc in discover_client_configs(&self.config.home) {
             if !loc.exists {
@@ -3643,13 +6565,27 @@ impl ManagerState {
             let Ok(parsed) = adapter.list_servers(&raw) else {
                 continue;
             };
+            let client_entries = parsed_by_client.entry(loc.client).or_default();
             for s in parsed {
                 let expected_fingerprint = s
                     .command
                     .as_ref()
                     .map(|cmd| compute_fingerprint(cmd, &s.args, None, &[], &self.salt));
-                parsed_meta.insert((loc.client, s.name.clone()), (s.transport, s.wrappable));
-                all.push(ConfiguredServer {
+                let mut env_refs = s.env_refs.clone();
+                env_refs.sort();
+                let safety_class =
+                    classify_safety_class(&s.name, s.command.as_deref(), &s.args, &env_refs);
+                parsed_meta.insert(
+                    (loc.client, s.name.clone()),
+                    ParsedServerMeta {
+                        transport: s.transport,
+                        wrappable: s.wrappable,
+                        has_env: s.has_env,
+                        env_refs,
+                        safety_class,
+                    },
+                );
+                let cfg = ConfiguredServer {
                     client: loc.client,
                     server_name: s.name,
                     command: s.command,
@@ -3658,7 +6594,9 @@ impl ManagerState {
                     enabled: s.enabled,
                     project_level: false,
                     expected_fingerprint,
-                });
+                };
+                client_entries.push(cfg.clone());
+                all.push(cfg);
             }
         }
 
@@ -3697,6 +6635,7 @@ impl ManagerState {
         ConfiguredCache {
             all,
             parsed_meta,
+            parsed_by_client,
             project_hints,
         }
     }
@@ -3724,6 +6663,22 @@ impl ManagerState {
         }
     }
 
+    fn is_pending_first_launch(&self, w: &WrappedServerRecord) -> bool {
+        if w.host_was_running_at_wrap {
+            return false;
+        }
+        let stub_connected_at_version = self
+            .connected_stubs
+            .get(&w.server_id)
+            .is_some_and(|s| s.config_version >= w.wrapped_config_version)
+            || self
+                .latest_pool_stats
+                .active_stub_config_versions
+                .get(&w.server_id)
+                .is_some_and(|&ver| ver >= w.wrapped_config_version);
+        !stub_connected_at_version
+    }
+
     fn rebuild_dto_snapshot(&mut self) {
         let mut mcps = Vec::new();
         let mut matched_configured = HashSet::new();
@@ -3735,6 +6690,16 @@ impl ManagerState {
             .into_iter()
             .map(|r| (r.server_id.clone(), r))
             .collect();
+        let all_synced_links = self.db.list_synced_links().unwrap_or_default();
+        let mut links_by_source: HashMap<String, Vec<SyncedLinkDto>> = HashMap::new();
+        let mut synced_targets: HashSet<(ClientId, String)> = HashSet::new();
+        for link in &all_synced_links {
+            synced_targets.insert((link.target_client, link.target_server_name.clone()));
+            links_by_source
+                .entry(link.source_server_id.clone())
+                .or_default()
+                .push(synced_link_to_dto(link));
+        }
 
         let mut pool_by_pid: HashMap<u32, &SharedPoolEntryDto> = HashMap::new();
         let mut pool_by_server_id: HashMap<&str, Vec<&SharedPoolEntryDto>> = HashMap::new();
@@ -3799,15 +6764,17 @@ impl ManagerState {
             let meta = effective_client.and_then(|c| {
                 self.latest_parsed_meta
                     .get(&(c, effective_server_name.clone()))
-                    .copied()
             });
-            let is_remote = meta.is_some_and(|(t, _)| t == TransportKind::Remote)
+            let is_remote = meta.is_some_and(|m| m.transport == TransportKind::Remote)
                 || matched_cfg.is_some_and(|c| c.command.is_none() && c.url.is_some());
+            let is_synced_stub = effective_client
+                .is_some_and(|c| synced_targets.contains(&(c, effective_server_name.clone())));
             let (can_wrap, wrap_blocked_reason) = compute_wrap_eligibility(
                 effective_client,
                 matched_cfg,
                 meta,
                 wrapped_rec.is_some(),
+                is_synced_stub,
                 kill_switch_active,
             );
             let desc_en = describe_server_en(
@@ -3819,6 +6786,37 @@ impl ManagerState {
             let tools_cached =
                 tools_count.is_some() && proxy_state != ProxyInstanceStateDto::Active;
             let restart_required = wrapped_rec.is_some_and(|w| w.host_was_running_at_wrap);
+            let env_refs = meta.map(|mt| mt.env_refs.clone()).unwrap_or_default();
+            let safety_class = wrapped_rec
+                .map(|w| w.safety_class.clone())
+                .or_else(|| meta.map(|mt| mt.safety_class.as_str().to_string()))
+                .unwrap_or_else(|| {
+                    classify_safety_class(
+                        &effective_server_name,
+                        matched_cfg.and_then(|c| c.command.as_deref()),
+                        matched_cfg.map(|c| c.args.as_slice()).unwrap_or(&[]),
+                        &env_refs,
+                    )
+                    .as_str()
+                    .to_string()
+                });
+            let synced_links = if wrapped_rec.is_some() {
+                server_id
+                    .as_deref()
+                    .and_then(|sid| links_by_source.get(sid))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let lock_owner = pool_match.and_then(|pe| pe.lock_owner.clone()).or_else(|| {
+                server_id.as_deref().and_then(|sid| {
+                    pool_by_server_id
+                        .get(sid)
+                        .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()))
+                })
+            });
+            let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
 
             mcps.push(McpEntryDto {
                 name: effective_server_name,
@@ -3862,6 +6860,11 @@ impl ManagerState {
                 tools_count,
                 tools_cached,
                 restart_required,
+                env_refs,
+                safety_class,
+                synced_links,
+                lock_owner,
+                pending_first_launch,
             });
         }
 
@@ -3895,15 +6898,16 @@ impl ManagerState {
                 .unwrap_or_default();
             let meta = self
                 .latest_parsed_meta
-                .get(&(cfg.client, cfg.server_name.clone()))
-                .copied();
-            let is_remote = meta.is_some_and(|(t, _)| t == TransportKind::Remote)
+                .get(&(cfg.client, cfg.server_name.clone()));
+            let is_remote = meta.is_some_and(|m| m.transport == TransportKind::Remote)
                 || (cfg.command.is_none() && cfg.url.is_some());
+            let is_synced_stub = synced_targets.contains(&(cfg.client, cfg.server_name.clone()));
             let (can_wrap, wrap_blocked_reason) = compute_wrap_eligibility(
                 Some(cfg.client),
                 Some(cfg),
                 meta,
                 wrapped_rec.is_some(),
+                is_synced_stub,
                 kill_switch_active,
             );
             let logical_fingerprint = cfg
@@ -3915,6 +6919,32 @@ impl ManagerState {
             let tools_cached =
                 tools_count.is_some() && proxy_state != ProxyInstanceStateDto::Active;
             let restart_required = wrapped_rec.is_some_and(|w| w.host_was_running_at_wrap);
+            let env_refs = meta.map(|mt| mt.env_refs.clone()).unwrap_or_default();
+            let safety_class = wrapped_rec
+                .map(|w| w.safety_class.clone())
+                .or_else(|| meta.map(|mt| mt.safety_class.as_str().to_string()))
+                .unwrap_or_else(|| {
+                    classify_safety_class(
+                        &cfg.server_name,
+                        cfg.command.as_deref(),
+                        &cfg.args,
+                        &env_refs,
+                    )
+                    .as_str()
+                    .to_string()
+                });
+            let synced_links = if wrapped_rec.is_some() {
+                links_by_source
+                    .get(sid.as_str())
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let lock_owner = pool_by_server_id
+                .get(sid.as_str())
+                .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()));
+            let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
 
             mcps.push(McpEntryDto {
                 name: cfg.server_name.clone(),
@@ -3950,6 +6980,11 @@ impl ManagerState {
                 tools_count,
                 tools_cached,
                 restart_required,
+                env_refs,
+                safety_class,
+                synced_links,
+                lock_owner,
+                pending_first_launch,
             });
         }
 
@@ -3989,6 +7024,13 @@ impl ManagerState {
                     tools_count: None,
                     tools_cached: false,
                     restart_required: false,
+                    env_refs: Vec::new(),
+                    safety_class: classify_safety_class(sname, None, &[], &[])
+                        .as_str()
+                        .to_string(),
+                    synced_links: Vec::new(),
+                    lock_owner: None,
+                    pending_first_launch: false,
                 });
             }
         }
@@ -4111,31 +7153,7 @@ impl ManagerState {
         }
         apps.sort_by_key(|a| std::cmp::Reverse(a.tree_upper_bound_mb));
 
-        let active_profile = self.profiles.active_profile().to_string();
-        let profiles: Vec<ProfileDto> = self
-            .profiles
-            .list()
-            .iter()
-            .map(|p| ProfileDto {
-                name: p.name.clone(),
-                display_name_vi: p.display_name_vi.clone(),
-                description_vi: p.description_vi.clone(),
-                display_name_en: if p.display_name_en.is_empty() {
-                    p.display_name_vi.clone()
-                } else {
-                    p.display_name_en.clone()
-                },
-                description_en: if p.description_en.is_empty() {
-                    p.description_vi.clone()
-                } else {
-                    p.description_en.clone()
-                },
-                builtin: p.builtin,
-                active: p.name == active_profile,
-                enabled_servers: p.enabled_servers.clone(),
-                disabled_servers: p.disabled_servers.clone(),
-            })
-            .collect();
+        let profiles = self.build_profile_dtos();
 
         let daemon_pid = std::process::id();
         let daemon_self_mb = read_process_footprint_bytes(daemon_pid)
@@ -4435,6 +7453,12 @@ impl ManagerState {
                     AuditAction::FlagIgnoredDetected => "flag_ignored_detected",
                     AuditAction::WalRecovered => "wal_recovered",
                     AuditAction::WalManualReviewRequired => "wal_manual_review_required",
+                    AuditAction::BreakLock => "break_lock",
+                    AuditAction::TxTimeout => "tx_timeout",
+                    AuditAction::CrossAppSync => "cross_app_sync",
+                    AuditAction::CrossAppUnsync => "cross_app_unsync",
+                    AuditAction::ProfileSave => "profile_save",
+                    AuditAction::ProfileDelete => "profile_delete",
                 }
                 .to_string();
                 let undoable = matches!(e.action, AuditAction::McpDisable | AuditAction::McpEnable)
@@ -4445,6 +7469,39 @@ impl ManagerState {
                     (_, Some(s), _) => s.clone(),
                     (_, _, Some(p)) => format!("pid:{p}"),
                     _ => "system".to_string(),
+                };
+                let summary = match (&e.action, e.detail) {
+                    (AuditAction::BreakLock, Some(d)) => {
+                        format!("Force-released single-consumer lock on {target} ({d})")
+                    }
+                    (AuditAction::BreakLock, None) => {
+                        format!("Force-released single-consumer lock on {target}")
+                    }
+                    (AuditAction::TxTimeout, Some(d)) => d,
+                    (AuditAction::TxTimeout, None) => {
+                        format!("Config transaction {} timed out and rolled back", e.tx_id)
+                    }
+                    (AuditAction::CrossAppSync, Some(d)) => {
+                        format!("Cross-app sync to {target} ({d})")
+                    }
+                    (AuditAction::CrossAppSync, None) => {
+                        format!("Cross-app sync to {target}: {}", e.outcome)
+                    }
+                    (AuditAction::CrossAppUnsync, Some(d)) => {
+                        format!("Cross-app unsync from {target} ({d})")
+                    }
+                    (AuditAction::CrossAppUnsync, None) => {
+                        format!("Cross-app unsync from {target}: {}", e.outcome)
+                    }
+                    (AuditAction::ProfileSave, Some(d)) => {
+                        format!("Saved profile snapshot '{target}' ({d})")
+                    }
+                    (AuditAction::ProfileSave, None) => {
+                        format!("Saved profile snapshot '{target}'")
+                    }
+                    (AuditAction::ProfileDelete, _) => format!("Deleted profile '{target}'"),
+                    (_, Some(d)) => d,
+                    (_, None) => e.outcome.clone(),
                 };
                 AuditRecordDto {
                     tx_id: e.tx_id,
@@ -4462,7 +7519,7 @@ impl ManagerState {
                     freed_mb: e.freed_bytes.map(bytes_to_mb_round).unwrap_or(0),
                     dry_run: false,
                     undoable,
-                    summary: e.detail.unwrap_or_else(|| e.outcome.clone()),
+                    summary,
                 }
             })
             .collect()
@@ -4533,6 +7590,7 @@ enum ProxyServerAction {
     Refresh,
 }
 
+#[allow(clippy::result_large_err)]
 fn resolve_wrapped_server_id(db: &StateDb, raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4740,11 +7798,91 @@ fn aggregate_proxy_state(entries: &[&SharedPoolEntryDto]) -> ProxyInstanceStateD
     }
 }
 
+fn sleep_test_delay(
+    delay: Option<Duration>,
+    ignore_cancel: bool,
+    cancel_flag: &AtomicBool,
+) -> bool {
+    if ignore_cancel {
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
+        return cancel_flag.load(Ordering::SeqCst);
+    }
+    sleep_cancellable(delay, cancel_flag)
+}
+
+fn sleep_cancellable(delay: Option<Duration>, cancel_flag: &AtomicBool) -> bool {
+    if let Some(d) = delay {
+        let step = Duration::from_millis(20);
+        let start = Instant::now();
+        while start.elapsed() < d {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            let remaining = d.saturating_sub(start.elapsed());
+            std::thread::sleep(remaining.min(step));
+        }
+    }
+    cancel_flag.load(Ordering::SeqCst)
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_target_client(
+    home: &Path,
+    raw: &str,
+    server_name: Option<&str>,
+) -> Result<(ClientId, Option<String>), ApiError> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "opencode"
+            | "opencode_jsonc"
+            | "opencode-jsonc"
+            | "opencode (jsonc)"
+            | "opencode_json"
+            | "opencode-json"
+            | "opencode (json)"
+    ) {
+        let canonical_req = match lower.as_str() {
+            "opencode" => "opencode",
+            "opencode_jsonc" | "opencode-jsonc" | "opencode (jsonc)" => "opencode_jsonc",
+            _ => "opencode_json",
+        };
+        return resolve_opencode_target(home, canonical_req, server_name).map_err(map_core_err);
+    }
+
+    resolve_client_id(trimmed)
+        .map(|c| (c, None))
+        .ok_or_else(|| ApiError::new(ErrorCode::ErrNotFound, format!("unknown client '{raw}'")))
+}
+
+fn synced_link_to_dto(r: &SyncedLinkRecord) -> SyncedLinkDto {
+    SyncedLinkDto {
+        link_id: r.link_id.clone(),
+        source_server_id: r.source_server_id.clone(),
+        target_client: r.target_client.slug().to_string(),
+        target_server_name: r.target_server_name.clone(),
+        created_at: r.created_at,
+    }
+}
+
+fn sync_conflict_to_detail(info: &SyncConflictInfo) -> ConflictDetail {
+    ConflictDetail {
+        target_client: info.target_client.slug().to_string(),
+        target_server_name: info.target_server_name.clone(),
+        existing_kind: info.existing_kind.clone(),
+        existing_source_id: info.existing_source_id.clone(),
+    }
+}
+
 fn compute_wrap_eligibility(
     client: Option<ClientId>,
     cfg: Option<&ConfiguredServer>,
-    parsed_meta: Option<(TransportKind, bool)>,
+    parsed_meta: Option<&ParsedServerMeta>,
     already_wrapped: bool,
+    is_synced_stub: bool,
     kill_switch_active: bool,
 ) -> (bool, Option<String>) {
     let Some(c) = client else {
@@ -4756,14 +7894,20 @@ fn compute_wrap_eligibility(
             Some("Hermes uses YAML (NO_WRAP_V2 — safe toggle only)".to_string()),
         );
     }
-    if let Some((transport, wrappable)) = parsed_meta {
-        if transport == TransportKind::Remote {
+    if is_synced_stub {
+        return (
+            false,
+            Some("Synced proxy stub (cross-app link)".to_string()),
+        );
+    }
+    if let Some(meta) = parsed_meta {
+        if meta.transport == TransportKind::Remote {
             return (
                 false,
                 Some("Remote HTTP/SSE server — no local process to wrap".to_string()),
             );
         }
-        if !wrappable {
+        if !meta.wrappable {
             return (
                 false,
                 Some("Non-standard server entry cannot be wrapped safely".to_string()),
@@ -4787,9 +7931,12 @@ fn compute_wrap_eligibility(
                 command: cfg.command.clone(),
                 args: cfg.args.clone(),
                 url: cfg.url.clone(),
-                has_env: false,
-                transport: parsed_meta.map(|(t, _)| t).unwrap_or(TransportKind::Stdio),
-                wrappable: parsed_meta.map(|(_, w)| w).unwrap_or(true),
+                has_env: parsed_meta.is_some_and(|m| m.has_env),
+                env_refs: parsed_meta.map(|m| m.env_refs.clone()).unwrap_or_default(),
+                transport: parsed_meta
+                    .map(|m| m.transport)
+                    .unwrap_or(TransportKind::Stdio),
+                wrappable: parsed_meta.is_none_or(|m| m.wrappable),
                 warning: None,
             };
             if let Some(reason) = wrap_denylist_reason(&pseudo) {
@@ -4849,6 +7996,7 @@ fn map_core_err(err: CoreError) -> ApiError {
             ErrorCode::ErrConfigConflict,
             format!("server '{server}' already exists in {client}"),
         ),
+        CoreError::ConfigConflict { detail } => ApiError::new(ErrorCode::ErrConfigConflict, detail),
         CoreError::UnsupportedOperation { client, detail } => {
             ApiError::new(ErrorCode::ErrConfigConflict, format!("{client}: {detail}"))
         }
@@ -5015,6 +8163,7 @@ fn should_cache_idempotency_payload(payload: &ResponsePayload) -> bool {
                 | ErrorCode::ErrNonceExpired
                 | ErrorCode::ErrCasMismatch
                 | ErrorCode::ErrForbiddenProtectedTarget
+                | ErrorCode::ErrTxTimeout
         ),
     }
 }
@@ -5144,6 +8293,8 @@ mod tests {
             policy: PolicyEngine::new(),
             breaker: CircuitBreaker::new(),
             profiles: ProfileStore::defaults(),
+            user_profiles: UserProfileStore::defaults(),
+            active_profile_name: "all_enabled".to_string(),
             flag_verifier: FlagVerifier::new(),
             lineage: LineageTracker::new(),
             fd_caps: FdProbeCapabilities {
@@ -5157,6 +8308,8 @@ mod tests {
                 protected_apps: Vec::new(),
             },
             active_tx: None,
+            pending_test_tx_delay: None,
+            pending_test_tx_ignore_cancel: false,
             needs_manual_review: None,
             in_flight_idempotency: HashMap::new(),
             in_flight_kills: HashSet::new(),
@@ -5172,6 +8325,7 @@ mod tests {
             latest_sys_mem: sys_mem,
             latest_configured: Vec::new(),
             latest_parsed_meta: HashMap::new(),
+            last_known_servers_by_client: HashMap::new(),
             latest_project_hints: Vec::new(),
             latest_full_dto: FullSnapshotDto {
                 seq: 0,
@@ -5210,6 +8364,7 @@ mod tests {
             broker_alive: false,
             broker_pid: None,
             latest_pool_stats: BrokerPoolStatsDto::default(),
+            connected_stubs: HashMap::new(),
             lazy_idle_minutes: 10,
             v2_kill_switch_active: false,
             pending_kill_switch_unwrap: false,
@@ -5760,6 +8915,7 @@ mod tests {
                 host_main_pid_at_wrap: None,
                 host_main_start_abstime_at_wrap: None,
                 restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
             })
             .unwrap();
 
@@ -5840,6 +8996,8 @@ mod tests {
                         manifest_cached: false,
                         tools_count: None,
                         unhealthy_reason: None,
+                        safety_class: "stateless".to_string(),
+                        lock_owner: None,
                     },
                     SharedPoolEntryDto {
                         server_id: "claude_code__idle".to_string(),
@@ -5857,6 +9015,8 @@ mod tests {
                         manifest_cached: true,
                         tools_count: Some(4),
                         unhealthy_reason: None,
+                        safety_class: "stateless".to_string(),
+                        lock_owner: None,
                     },
                 ],
                 active_stub_config_versions: std::collections::BTreeMap::new(),
@@ -5939,6 +9099,7 @@ mod tests {
                 host_main_pid_at_wrap: None,
                 host_main_start_abstime_at_wrap: None,
                 restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
             })
             .unwrap();
 
@@ -6169,6 +9330,7 @@ mod tests {
                     host_main_pid_at_wrap: Some(5100),
                     host_main_start_abstime_at_wrap: Some(111_000),
                     restart_banner_dismissed: false,
+                    safety_class: "stateless".to_string(),
                 })
                 .unwrap();
         }
@@ -6215,6 +9377,8 @@ mod tests {
                 client: "cursor".into(),
                 config_version: 1,
                 stub_started_after_wrap: true,
+                stub_pid: 6001,
+                stub_start_abstime: 222_000,
             },
         ));
         assert_eq!(state.latest_full_dto.pending_restarts[0].server_count, 2);
@@ -6226,6 +9390,8 @@ mod tests {
                 client: "cursor".into(),
                 config_version: 2,
                 stub_started_after_wrap: true,
+                stub_pid: 6002,
+                stub_start_abstime: 222_500,
             },
         ));
         assert_eq!(state.latest_full_dto.pending_restarts[0].server_count, 1);
@@ -6235,5 +9401,114 @@ mod tests {
         assert!(cleared);
         state.rebuild_dto_snapshot();
         assert!(state.latest_full_dto.pending_restarts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_active_tx_deadline_and_late_wal_finished_after_timeout_race() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+        state.config.tx_watchdog_timeout = Duration::from_millis(50);
+
+        let peer = PeerContext {
+            caller: CallerKind::CliOrAgent {
+                peer_pid: std::process::id(),
+                peer_exe: Some("test-cli".into()),
+            },
+            peer_pid: std::process::id(),
+            peer_exe: Some("test-cli".into()),
+            is_ui: false,
+        };
+
+        // 1. start_async_unwrap_all sets extended deadline (+38s) so 30s drain never trips 30s watchdog.
+        let (tx_u, _rx_u) = oneshot::channel();
+        state.start_async_unwrap_all(
+            ControlEnvelope {
+                request: RequestEnvelope {
+                    request_id: Uuid::new_v4(),
+                    idempotency_key: Some("unwrap-deadline-test".into()),
+                    command: Command::UnwrapAll { dry_run: false },
+                },
+                peer: peer.clone(),
+                reap_reason: None,
+                reply_tx: Some(tx_u),
+            },
+            false,
+            false,
+        );
+        let unwrap_active = state.active_tx.take().expect("unwrap_all active_tx");
+        let unwrap_window = unwrap_active
+            .deadline
+            .saturating_duration_since(unwrap_active.started_at);
+        assert!(
+            unwrap_window >= state.config.tx_watchdog_timeout + Duration::from_secs(38),
+            "unwrap_all deadline window must include +38s drain margin: {unwrap_window:?}"
+        );
+        unwrap_active.handle.abort();
+        state.in_flight_idempotency.clear();
+
+        // 2. Timed-out tx with blocking_in_flight=true holds active_tx across late WalFinished until worker exits.
+        let (tx_reply, rx_reply) = oneshot::channel();
+        let blocking_flag = Arc::new(AtomicBool::new(true));
+        let past_deadline = Instant::now() - Duration::from_millis(10);
+        let dummy_handle = tokio::spawn(async {});
+        state.active_tx = Some(ActiveTx {
+            tx_id: "tx-race-1".into(),
+            started_at: past_deadline - Duration::from_millis(50),
+            deadline: past_deadline,
+            handle: dummy_handle,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            blocking_in_flight: Arc::clone(&blocking_flag),
+            timed_out_waiting_for_worker: false,
+            idempotency_key: Some("race-idem-1".into()),
+            request_id: Uuid::new_v4(),
+            reply_tx: Some(tx_reply),
+            coalesce_tx: None,
+        });
+        state.pending_kill_switch_unwrap = true;
+
+        // First watchdog tick sends ErrTxTimeout immediately but preserves active_tx while blocking_in_flight=true.
+        state.check_active_tx_watchdog();
+        let ActorReply::Immediate(timeout_resp) = rx_reply.await.unwrap() else {
+            panic!("expected immediate timeout response");
+        };
+        assert!(matches!(
+            timeout_resp.payload,
+            ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrTxTimeout
+        ));
+        assert!(state.active_tx.is_some());
+        assert!(
+            state
+                .active_tx
+                .as_ref()
+                .unwrap()
+                .timed_out_waiting_for_worker
+        );
+        assert!(state.pending_kill_switch_unwrap);
+
+        // Late WalFinished arriving while blocking_in_flight is STILL true must NOT clear active_tx or double-reply.
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: "tx-race-1".into(),
+            result: WalWorkResult::UnsyncServer {
+                outcome: Err(ApiError::new(ErrorCode::ErrTxTimeout, "late")),
+            },
+        });
+        assert!(state.active_tx.is_some());
+
+        // Stale WalFinished for a different tx_id must also be ignored safely.
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: "tx-other".into(),
+            result: WalWorkResult::UnsyncServer {
+                outcome: Err(ApiError::new(ErrorCode::ErrTxTimeout, "other")),
+            },
+        });
+        assert!(state.active_tx.is_some());
+
+        // Once blocking worker exits, WalWorkerExited clears active_tx and drains pending_kill_switch_unwrap.
+        blocking_flag.store(false, Ordering::Release);
+        state.handle_internal(InternalMsg::WalWorkerExited {
+            tx_id: "tx-race-1".into(),
+        });
+        assert!(state.active_tx.is_none());
+        assert!(!state.pending_kill_switch_unwrap);
     }
 }

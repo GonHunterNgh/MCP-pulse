@@ -24,6 +24,12 @@ pub enum AuditAction {
     FlagIgnoredDetected,
     WalRecovered,
     WalManualReviewRequired,
+    BreakLock,
+    TxTimeout,
+    CrossAppSync,
+    CrossAppUnsync,
+    ProfileSave,
+    ProfileDelete,
 }
 
 /// Compile-time secret-free audit entry: carries only allowlisted metadata.

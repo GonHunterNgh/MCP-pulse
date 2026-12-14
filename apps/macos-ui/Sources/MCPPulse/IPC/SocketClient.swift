@@ -658,11 +658,11 @@ public actor SocketClient {
         name: String,
         dryRun: Bool,
         idempotencyKey: String?
-    ) async throws -> JSONValue {
+    ) async throws -> ApplyProfileResult {
         try await send(
             .applyProfile(name: name, dryRun: dryRun),
             idempotencyKey: idempotencyKey,
-            as: JSONValue.self
+            as: ApplyProfileResult.self
         )
     }
 
@@ -707,10 +707,11 @@ public actor SocketClient {
         client: String,
         server: String,
         dryRun: Bool,
+        cascadeLinks: Bool = false,
         idempotencyKey: String?
     ) async throws -> JSONValue {
         try await send(
-            .unwrapMcp(client: client, server: server, dryRun: dryRun),
+            .unwrapMcp(client: client, server: server, dryRun: dryRun, cascadeLinks: cascadeLinks),
             idempotencyKey: idempotencyKey,
             as: JSONValue.self
         )
@@ -786,6 +787,95 @@ public actor SocketClient {
     ) async throws -> JSONValue {
         try await send(
             .dismissRestartBanner(client: client),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func saveCurrentProfile(
+        name: String,
+        description: String,
+        overwrite: Bool,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .saveCurrentProfile(name: name, description: description, overwrite: overwrite),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func deleteProfile(
+        name: String,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .deleteProfile(name: name),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func wrapAllSafe(
+        dryRun: Bool,
+        targets: [[String]]? = nil,
+        idempotencyKey: String?
+    ) async throws -> WrapAllSafeResult {
+        try await send(
+            .wrapAllSafe(dryRun: dryRun, targets: targets),
+            idempotencyKey: idempotencyKey,
+            as: WrapAllSafeResult.self
+        )
+    }
+
+    public func syncServerToClients(
+        sourceClient: String,
+        sourceServer: String,
+        targetClients: [String],
+        conflictPolicy: String,
+        allowStatefulSync: Bool,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> SyncServerResult {
+        try await send(
+            .syncServerToClients(
+                sourceClient: sourceClient,
+                sourceServer: sourceServer,
+                targetClients: targetClients,
+                conflictPolicy: conflictPolicy,
+                allowStatefulSync: allowStatefulSync,
+                dryRun: dryRun
+            ),
+            idempotencyKey: idempotencyKey,
+            as: SyncServerResult.self
+        )
+    }
+
+    public func unsyncServer(
+        sourceServerId: String,
+        targetClient: String,
+        targetServerName: String,
+        dryRun: Bool,
+        idempotencyKey: String?
+    ) async throws -> JSONValue {
+        try await send(
+            .unsyncServer(
+                sourceServerId: sourceServerId,
+                targetClient: targetClient,
+                targetServerName: targetServerName,
+                dryRun: dryRun
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func breakServerLock(
+        serverId: String,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .breakServerLock(serverId: serverId),
             idempotencyKey: idempotencyKey,
             as: JSONValue.self
         )

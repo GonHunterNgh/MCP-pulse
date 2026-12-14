@@ -5,18 +5,19 @@ use std::time::Duration;
 
 use mcp_pulse_ipc::broker_protocol::{
     BrokerChallenge, BrokerControlCommand, BrokerControlReply, BrokerHello, BrokerHelloAck,
-    BrokerPoolStatsDto, BrokerReport, ProxyInstanceStateDto, SharedPoolEntryDto,
+    BrokerPoolStatsDto, BrokerReport, LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto,
     BROKER_CHALLENGE_TTL_MS,
 };
-use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
+use mcp_pulse_ipc::errors::{ApiError, ConflictDetail, ErrorCode};
 use mcp_pulse_ipc::framing_v2::{
     read_chunked_message, sync_framing_v2, write_chunked_message, FrameV2Error, GlobalByteBudget,
     DEFAULT_MAX_MESSAGE_SIZE, FLAG_CONTROL, FLAG_FIN, FLAG_JSONRPC, GLOBAL_BROKER_BUDGET_BYTES,
     HARD_MAX_MESSAGE_SIZE, MAX_CHUNK_SIZE, PROTOCOL_V2_VERSION, STREAM_FIN_TIMEOUT_SECS,
 };
 use mcp_pulse_ipc::protocol::{
-    Command, CompactMcpItem, CompactStatus, FullSnapshotDto, McpEntryDto,
-    OpenCodeAutoSleepConfigDto,
+    ApplyProfileResult, Command, CompactMcpItem, CompactStatus, FullSnapshotDto, McpEntryDto,
+    McpStatusDto, OpenCodeAutoSleepConfigDto, ProfileDto, SyncServerResult, SyncedLinkDto,
+    WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult,
 };
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
@@ -556,6 +557,8 @@ fn broker_protocol_round_trips_and_hello_has_no_cwd_field() {
             manifest_cached: true,
             tools_count: Some(7),
             unhealthy_reason: None,
+            safety_class: "stateless".to_string(),
+            lock_owner: None,
         }],
         active_stub_config_versions: std::collections::BTreeMap::from([(
             "context7-shared".to_string(),
@@ -759,6 +762,7 @@ fn v2_protocol_dtos_backwards_compatible_with_v1_json_and_commands() {
                 client: "opencode".to_string(),
                 server: "codegraph".to_string(),
                 dry_run: true,
+                cascade_links: false,
             },
             false,
         ),
@@ -767,6 +771,7 @@ fn v2_protocol_dtos_backwards_compatible_with_v1_json_and_commands() {
                 client: "opencode".to_string(),
                 server: "codegraph".to_string(),
                 dry_run: false,
+                cascade_links: false,
             },
             true,
         ),
@@ -830,8 +835,515 @@ fn v2_protocol_dtos_backwards_compatible_with_v1_json_and_commands() {
         client: "cursor".to_string(),
         config_version: 3,
         stub_started_after_wrap: true,
+        stub_pid: 4242,
+        stub_start_abstime: 999_111,
     };
     let report_json = serde_json::to_string(&stub_report).unwrap();
     let decoded_report: BrokerReport = serde_json::from_str(&report_json).unwrap();
     assert_eq!(decoded_report, stub_report);
+}
+
+#[test]
+fn v2_2_error_code_and_conflict_detail_round_trip() {
+    let tx_timeout = ErrorCode::ErrTxTimeout;
+    let tx_json = serde_json::to_string(&tx_timeout).unwrap();
+    assert_eq!(tx_json, "\"ERR_TX_TIMEOUT\"");
+    assert_eq!(
+        serde_json::from_str::<ErrorCode>(&tx_json).unwrap(),
+        ErrorCode::ErrTxTimeout
+    );
+
+    let plain_err = ApiError::new(ErrorCode::ErrTxTimeout, "tx timed out");
+    assert_eq!(plain_err.conflict, None);
+    let plain_json = serde_json::to_string(&plain_err).unwrap();
+    assert!(
+        !plain_json.contains("conflict"),
+        "None conflict must be omitted: {plain_json}"
+    );
+    let legacy_err: ApiError =
+        serde_json::from_str(r#"{"code":"ERR_CONFIG_CONFLICT","message":"conflict"}"#).unwrap();
+    assert_eq!(legacy_err.conflict, None);
+
+    let conflict = ConflictDetail {
+        target_client: "cursor".to_string(),
+        target_server_name: "context7".to_string(),
+        existing_kind: "other_pulse_link".to_string(),
+        existing_source_id: Some("antigravity-context7".to_string()),
+    };
+    let err_with_conflict = ApiError::new(ErrorCode::ErrConfigConflict, "target exists")
+        .with_hint("Choose alias policy")
+        .with_conflict(conflict.clone());
+    let encoded = serde_json::to_string(&err_with_conflict).unwrap();
+    let decoded: ApiError = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, err_with_conflict);
+    assert_eq!(decoded.conflict, Some(conflict));
+}
+
+#[test]
+fn v2_2_broker_protocol_extensions_and_backwards_compat() {
+    // Root crate re-exports must be accessible
+    let owner: mcp_pulse_ipc::LockOwnerDto = LockOwnerDto {
+        owner_host_label: "Cursor".to_string(),
+        owner_stub_pid: 9123,
+        acquired_at_unix_ms: 1_700_000_000_000,
+        last_activity_unix_ms: 1_700_000_005_000,
+        in_flight_calls: 2,
+    };
+    let owner_json = serde_json::to_string(&owner).unwrap();
+    assert_eq!(
+        serde_json::from_str::<LockOwnerDto>(&owner_json).unwrap(),
+        owner
+    );
+    let minimal_owner: LockOwnerDto = serde_json::from_str(
+        r#"{"owner_host_label":"Codex","owner_stub_pid":55,"acquired_at_unix_ms":10,"last_activity_unix_ms":20}"#,
+    )
+    .unwrap();
+    assert_eq!(minimal_owner.in_flight_calls, 0);
+
+    // EnterDrainMode default timeout_secs = 30
+    let drain_default: BrokerControlCommand =
+        serde_json::from_str(r#"{"type":"enter_drain_mode"}"#).unwrap();
+    assert_eq!(
+        drain_default,
+        BrokerControlCommand::EnterDrainMode { timeout_secs: 30 }
+    );
+    let drain_custom = BrokerControlCommand::EnterDrainMode { timeout_secs: 45 };
+    let drain_json = serde_json::to_string(&drain_custom).unwrap();
+    assert!(drain_json.contains(r#""type":"enter_drain_mode""#));
+    assert_eq!(
+        serde_json::from_str::<BrokerControlCommand>(&drain_json).unwrap(),
+        drain_custom
+    );
+
+    let break_lock = BrokerControlCommand::BreakServerLock {
+        server_id: "playwright-1".to_string(),
+    };
+    let break_json = serde_json::to_string(&break_lock).unwrap();
+    assert!(break_json.contains(r#""type":"break_server_lock""#));
+    assert_eq!(
+        serde_json::from_str::<BrokerControlCommand>(&break_json).unwrap(),
+        break_lock
+    );
+
+    // v2.1 StubConnected without stub_pid / stub_start_abstime deserializes cleanly
+    let v2_1_stub = r#"{"stub_connected":{"server_id":"s1","client":"cursor","config_version":2,"stub_started_after_wrap":true}}"#;
+    let parsed_stub: BrokerReport = serde_json::from_str(v2_1_stub).unwrap();
+    assert_eq!(
+        parsed_stub,
+        BrokerReport::StubConnected {
+            server_id: "s1".to_string(),
+            client: "cursor".to_string(),
+            config_version: 2,
+            stub_started_after_wrap: true,
+            stub_pid: 0,
+            stub_start_abstime: 0,
+        }
+    );
+
+    // SharedPoolEntryDto with safety_class & lock_owner + omission when default
+    let pool_entry = SharedPoolEntryDto {
+        server_id: "playwright-1".to_string(),
+        server_name: "playwright".to_string(),
+        share_mode: "SINGLE_CONSUMER".to_string(),
+        state: ProxyInstanceStateDto::Active,
+        safety_class: "browser".to_string(),
+        lock_owner: Some(owner),
+        ..Default::default()
+    };
+    let pool_json = serde_json::to_string(&pool_entry).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SharedPoolEntryDto>(&pool_json).unwrap(),
+        pool_entry
+    );
+
+    let v2_1_pool_json =
+        r#"{"server_id":"ctx","server_name":"context7","share_mode":"SHARED_GLOBAL"}"#;
+    let decoded_v2_1_pool: SharedPoolEntryDto = serde_json::from_str(v2_1_pool_json).unwrap();
+    assert!(decoded_v2_1_pool.safety_class.is_empty());
+    assert_eq!(decoded_v2_1_pool.lock_owner, None);
+    let reencoded_v2_1_pool = serde_json::to_string(&decoded_v2_1_pool).unwrap();
+    assert!(!reencoded_v2_1_pool.contains("safety_class"));
+    assert!(!reencoded_v2_1_pool.contains("lock_owner"));
+}
+
+#[test]
+fn v2_2_commands_json_defaults_and_is_mutation_truth_table() {
+    let cases = [
+        (
+            Command::SaveCurrentProfile {
+                name: "dev-focus".to_string(),
+                description: "Daily work profile".to_string(),
+                overwrite: false,
+            },
+            true,
+        ),
+        (
+            Command::DeleteProfile {
+                name: "dev-focus".to_string(),
+            },
+            true,
+        ),
+        (
+            Command::WrapAllSafe {
+                dry_run: true,
+                targets: None,
+            },
+            false,
+        ),
+        (
+            Command::WrapAllSafe {
+                dry_run: false,
+                targets: Some(vec![("cursor".to_string(), "context7".to_string())]),
+            },
+            true,
+        ),
+        (
+            Command::SyncServerToClients {
+                source_client: "antigravity".to_string(),
+                source_server: "context7".to_string(),
+                target_clients: vec!["cursor".to_string(), "codex".to_string()],
+                conflict_policy: "skip".to_string(),
+                allow_stateful_sync: false,
+                dry_run: true,
+            },
+            false,
+        ),
+        (
+            Command::SyncServerToClients {
+                source_client: "antigravity".to_string(),
+                source_server: "playwright".to_string(),
+                target_clients: vec!["cursor".to_string()],
+                conflict_policy: "alias".to_string(),
+                allow_stateful_sync: true,
+                dry_run: false,
+            },
+            true,
+        ),
+        (
+            Command::UnsyncServer {
+                source_server_id: "antigravity-context7".to_string(),
+                target_client: "cursor".to_string(),
+                target_server_name: "context7".to_string(),
+                dry_run: true,
+            },
+            false,
+        ),
+        (
+            Command::UnsyncServer {
+                source_server_id: "antigravity-context7".to_string(),
+                target_client: "cursor".to_string(),
+                target_server_name: "context7".to_string(),
+                dry_run: false,
+            },
+            true,
+        ),
+        (
+            Command::BreakServerLock {
+                server_id: "playwright-1".to_string(),
+            },
+            true,
+        ),
+        (
+            Command::UnwrapMcp {
+                client: "antigravity".to_string(),
+                server: "context7".to_string(),
+                dry_run: true,
+                cascade_links: true,
+            },
+            false,
+        ),
+        (
+            Command::UnwrapMcp {
+                client: "antigravity".to_string(),
+                server: "context7".to_string(),
+                dry_run: false,
+                cascade_links: true,
+            },
+            true,
+        ),
+    ];
+
+    for (cmd, expected_mut) in cases {
+        assert_eq!(cmd.is_mutation(), expected_mut, "cmd={cmd:?}");
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        let decoded: Command = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cmd);
+    }
+
+    // Minimal JSON defaults check + v2.1 UnwrapMcp backwards compatibility
+    assert_eq!(
+        serde_json::from_str::<Command>(r#"{"type":"save_current_profile","name":"work"}"#)
+            .unwrap(),
+        Command::SaveCurrentProfile {
+            name: "work".to_string(),
+            description: String::new(),
+            overwrite: false,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<Command>(r#"{"type":"wrap_all_safe"}"#).unwrap(),
+        Command::WrapAllSafe {
+            dry_run: false,
+            targets: None,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<Command>(
+            r#"{"type":"sync_server_to_clients","source_client":"cursor","source_server":"ctx","target_clients":["codex"]}"#
+        )
+        .unwrap(),
+        Command::SyncServerToClients {
+            source_client: "cursor".to_string(),
+            source_server: "ctx".to_string(),
+            target_clients: vec!["codex".to_string()],
+            conflict_policy: "skip".to_string(),
+            allow_stateful_sync: false,
+            dry_run: false,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<Command>(
+            r#"{"type":"unsync_server","source_server_id":"id-1","target_client":"codex","target_server_name":"ctx"}"#
+        )
+        .unwrap(),
+        Command::UnsyncServer {
+            source_server_id: "id-1".to_string(),
+            target_client: "codex".to_string(),
+            target_server_name: "ctx".to_string(),
+            dry_run: false,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<Command>(
+            r#"{"type":"unwrap_mcp","client":"cursor","server":"context7"}"#
+        )
+        .unwrap(),
+        Command::UnwrapMcp {
+            client: "cursor".to_string(),
+            server: "context7".to_string(),
+            dry_run: false,
+            cascade_links: false,
+        }
+    );
+}
+
+#[test]
+fn v2_2_dtos_round_trip_and_v2_1_backwards_compatibility() {
+    let link = SyncedLinkDto {
+        link_id: "lnk-1".to_string(),
+        source_server_id: "antigravity-context7".to_string(),
+        target_client: "cursor".to_string(),
+        target_server_name: "context7-shared".to_string(),
+        created_at: 1_700_000_123,
+    };
+    assert_eq!(
+        serde_json::from_str::<SyncedLinkDto>(&serde_json::to_string(&link).unwrap()).unwrap(),
+        link
+    );
+
+    let apply_res = ApplyProfileResult {
+        profile: "dev-focus".to_string(),
+        applied_count: 3,
+        dry_run: true,
+        skipped_missing: vec![("codex".to_string(), "removed-mcp".to_string())],
+        warnings: vec!["Hermes is toggle-only".to_string()],
+    };
+    assert_eq!(
+        serde_json::from_str::<ApplyProfileResult>(&serde_json::to_string(&apply_res).unwrap())
+            .unwrap(),
+        apply_res
+    );
+    let minimal_apply: ApplyProfileResult =
+        serde_json::from_str(r#"{"profile":"all_enabled","applied_count":0}"#).unwrap();
+    assert!(!minimal_apply.dry_run);
+    assert!(minimal_apply.skipped_missing.is_empty());
+    assert!(minimal_apply.warnings.is_empty());
+
+    let wrap_res = WrapAllSafeResult {
+        dry_run: false,
+        wrapped: vec![("cursor".to_string(), "context7".to_string())],
+        skipped: vec![("antigravity".to_string(), "context7".to_string())],
+        failed: vec![WrapAllSafeFailureDto {
+            client: "codex".to_string(),
+            server_name: "context7".to_string(),
+            error: "ERR_CONFIG_CONFLICT".to_string(),
+        }],
+        candidates: vec![WrapAllSafeCandidateDto {
+            client: "cursor".to_string(),
+            server_name: "context7".to_string(),
+            safety_class: "stateless".to_string(),
+            has_env: true,
+            excluded_reason: None,
+        }],
+        excluded: vec![WrapAllSafeCandidateDto {
+            client: "hermes".to_string(),
+            server_name: "browser".to_string(),
+            safety_class: "browser".to_string(),
+            has_env: false,
+            excluded_reason: Some("NO_WRAP_V2".to_string()),
+        }],
+    };
+    assert_eq!(
+        serde_json::from_str::<WrapAllSafeResult>(&serde_json::to_string(&wrap_res).unwrap())
+            .unwrap(),
+        wrap_res
+    );
+    let empty_wrap: WrapAllSafeResult = serde_json::from_str("{}").unwrap();
+    assert!(!empty_wrap.dry_run);
+    assert!(empty_wrap.wrapped.is_empty());
+    assert!(empty_wrap.failed.is_empty());
+
+    let conflict: mcp_pulse_ipc::ConflictDetail = ConflictDetail {
+        target_client: "vscode".to_string(),
+        target_server_name: "playwright".to_string(),
+        existing_kind: "user_server".to_string(),
+        existing_source_id: None,
+    };
+    let sync_res = SyncServerResult {
+        dry_run: false,
+        source_server_id: "antigravity-playwright".to_string(),
+        safety_class: "browser".to_string(),
+        synced: vec![link.clone()],
+        skipped_conflicts: vec![conflict],
+        warnings: vec!["Single-consumer lock enforced".to_string()],
+    };
+    assert_eq!(
+        serde_json::from_str::<SyncServerResult>(&serde_json::to_string(&sync_res).unwrap())
+            .unwrap(),
+        sync_res
+    );
+
+    // v2.2 McpEntryDto & ProfileDto round-trip with v2.2 fields populated
+    let v2_2_mcp = McpEntryDto {
+        name: "playwright".to_string(),
+        client: "antigravity".to_string(),
+        description_vi: "Trình duyệt tự động".to_string(),
+        status: McpStatusDto::Active,
+        configured_enabled: true,
+        project_scoped: false,
+        project_config_path: None,
+        pid: Some(4200),
+        start_abstime: Some(888_123),
+        self_phys_footprint_mb: 250,
+        tree_upper_bound_mb: 310,
+        fingerprint_prefix: Some("deadbeef".to_string()),
+        child_pids: vec![],
+        protected: false,
+        can_toggle: true,
+        can_kill: true,
+        real_host: "Antigravity".to_string(),
+        logical_fingerprint: "fp-pw".to_string(),
+        logical_duplicate_count: 1,
+        stale_cwd: false,
+        proxy_state: ProxyInstanceStateDto::Active,
+        share_mode: "SINGLE_CONSUMER".to_string(),
+        can_wrap: true,
+        wrap_blocked_reason: None,
+        server_id: Some("antigravity-playwright".to_string()),
+        description_en: "Browser automation".to_string(),
+        is_remote: false,
+        tools_count: Some(25),
+        tools_cached: true,
+        restart_required: false,
+        env_refs: vec!["BROWSER_PROFILE_DIR".to_string()],
+        safety_class: "browser".to_string(),
+        synced_links: vec![link],
+        lock_owner: Some(LockOwnerDto {
+            owner_host_label: "Antigravity".to_string(),
+            owner_stub_pid: 4199,
+            acquired_at_unix_ms: 1_700_000_000_000,
+            last_activity_unix_ms: 1_700_000_001_000,
+            in_flight_calls: 1,
+        }),
+        pending_first_launch: true,
+    };
+    let mcp_json = serde_json::to_string(&v2_2_mcp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<McpEntryDto>(&mcp_json).unwrap(),
+        v2_2_mcp
+    );
+
+    let v2_2_profile = ProfileDto {
+        name: "my-snap".to_string(),
+        display_name_vi: "Ảnh chụp".to_string(),
+        description_vi: "Cấu hình cá nhân".to_string(),
+        display_name_en: "My Snap".to_string(),
+        description_en: "Personal setup".to_string(),
+        builtin: false,
+        active: true,
+        enabled_servers: vec![],
+        disabled_servers: vec![],
+        created_at_unix: Some(1_700_000_000),
+        entry_count: 4,
+        is_user_snapshot: true,
+    };
+    let prof_json = serde_json::to_string(&v2_2_profile).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ProfileDto>(&prof_json).unwrap(),
+        v2_2_profile
+    );
+
+    // v2.1 snapshot JSON without any v2.2 fields must decode cleanly with v2.2 defaults
+    let v2_1_snapshot_json = r#"{
+        "seq": 9,
+        "timestamp_unix_ms": 1700000000000,
+        "system_memory": {
+            "total_bytes": 100, "used_bytes": 50, "wired_bytes": 10, "compressed_bytes": 5,
+            "active_bytes": 20, "inactive_bytes": 15, "free_bytes": 50,
+            "swap_total_bytes": 0, "swap_used_bytes": 0, "pressure": "normal"
+        },
+        "mcps": [{
+            "name": "context7",
+            "client": "cursor",
+            "description_vi": "Tài liệu",
+            "status": "STOPPED",
+            "configured_enabled": true,
+            "project_scoped": false,
+            "self_phys_footprint_mb": 0,
+            "tree_upper_bound_mb": 0,
+            "protected": false,
+            "can_toggle": true,
+            "can_kill": false,
+            "description_en": "Docs",
+            "is_remote": false,
+            "tools_count": 7,
+            "tools_cached": true,
+            "restart_required": false
+        }],
+        "apps": [],
+        "profiles": [{
+            "name": "memory_saver",
+            "display_name_vi": "Tiết kiệm RAM",
+            "description_vi": "Tắt trình duyệt nặng",
+            "display_name_en": "Memory Saver",
+            "description_en": "Disable heavy browser servers",
+            "builtin": true,
+            "active": false
+        }],
+        "auto_reap_settings": {
+            "auto_clean_orphans": false, "auto_idle_enabled": false,
+            "idle_minutes": 15, "protected_apps": []
+        },
+        "daemon_pid": 10,
+        "daemon_self_mb": 4,
+        "foreground_state_unknown": false,
+        "shared_pool": [{
+            "server_id": "cursor-context7",
+            "server_name": "context7",
+            "share_mode": "SHARED_GLOBAL"
+        }],
+        "opencode_detected": true,
+        "daemon_version": "2.1.0"
+    }"#;
+    let decoded_v2_1: FullSnapshotDto = serde_json::from_str(v2_1_snapshot_json).unwrap();
+    assert!(decoded_v2_1.mcps[0].env_refs.is_empty());
+    assert!(decoded_v2_1.mcps[0].safety_class.is_empty());
+    assert!(decoded_v2_1.mcps[0].synced_links.is_empty());
+    assert_eq!(decoded_v2_1.mcps[0].lock_owner, None);
+    assert!(!decoded_v2_1.mcps[0].pending_first_launch);
+    assert_eq!(decoded_v2_1.profiles[0].created_at_unix, None);
+    assert_eq!(decoded_v2_1.profiles[0].entry_count, 0);
+    assert!(!decoded_v2_1.profiles[0].is_user_snapshot);
+    assert!(decoded_v2_1.shared_pool[0].safety_class.is_empty());
+    assert_eq!(decoded_v2_1.shared_pool[0].lock_owner, None);
 }

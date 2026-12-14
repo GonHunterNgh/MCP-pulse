@@ -114,6 +114,7 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
     case errUnsupportedWrap
     case errAlreadyWrapped
     case errNotWrapped
+    case errTxTimeout
     case unknown(String)
 
     public init(wireValue: String) {
@@ -144,6 +145,7 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
         case "ERR_UNSUPPORTED_WRAP": self = .errUnsupportedWrap
         case "ERR_ALREADY_WRAPPED": self = .errAlreadyWrapped
         case "ERR_NOT_WRAPPED": self = .errNotWrapped
+        case "ERR_TX_TIMEOUT": self = .errTxTimeout
         default: self = .unknown(wireValue)
         }
     }
@@ -180,6 +182,7 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
         case .errUnsupportedWrap: return "ERR_UNSUPPORTED_WRAP"
         case .errAlreadyWrapped: return "ERR_ALREADY_WRAPPED"
         case .errNotWrapped: return "ERR_NOT_WRAPPED"
+        case .errTxTimeout: return "ERR_TX_TIMEOUT"
         case .unknown(let raw): return raw
         }
     }
@@ -196,29 +199,59 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
     }
 }
 
+public struct ConflictDetail: Sendable, Codable, Equatable {
+    public let targetClient: String
+    public let targetServerName: String
+    public let existingKind: String
+    public let existingSourceId: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case targetClient = "target_client"
+        case targetServerName = "target_server_name"
+        case existingKind = "existing_kind"
+        case existingSourceId = "existing_source_id"
+    }
+
+    public init(
+        targetClient: String,
+        targetServerName: String,
+        existingKind: String,
+        existingSourceId: String? = nil
+    ) {
+        self.targetClient = targetClient
+        self.targetServerName = targetServerName
+        self.existingKind = existingKind
+        self.existingSourceId = existingSourceId
+    }
+}
+
 public struct ApiError: Error, Sendable, Codable, Equatable {
     public let code: ErrorCode
     public let message: String
     public let hint: String?
     public let supportedVersions: [UInt8]?
+    public let conflict: ConflictDetail?
 
     public enum CodingKeys: String, CodingKey {
         case code
         case message
         case hint
         case supportedVersions = "supported_versions"
+        case conflict
     }
 
     public init(
         code: ErrorCode,
         message: String,
         hint: String? = nil,
-        supportedVersions: [UInt8]? = nil
+        supportedVersions: [UInt8]? = nil,
+        conflict: ConflictDetail? = nil
     ) {
         self.code = code
         self.message = message
         self.hint = hint
         self.supportedVersions = supportedVersions
+        self.conflict = conflict
     }
 }
 
@@ -277,7 +310,7 @@ public enum Command: Sendable, Codable, Equatable {
         protectedApps: [String]
     )
     case wrapMcp(client: String, server: String, shareMode: String?, dryRun: Bool)
-    case unwrapMcp(client: String, server: String, dryRun: Bool)
+    case unwrapMcp(client: String, server: String, dryRun: Bool = false, cascadeLinks: Bool = false)
     case unwrapAll(dryRun: Bool)
     case proxyList
     case proxyWake(serverId: String)
@@ -286,6 +319,24 @@ public enum Command: Sendable, Codable, Equatable {
     case updateOpenCodeAutoSleep(enabled: Bool, dryRun: Bool, idleMinutes: UInt32)
     case updateLazyProxyConfig(idleMinutes: UInt32, killSwitch: Bool)
     case dismissRestartBanner(client: String)
+    case saveCurrentProfile(name: String, description: String = "", overwrite: Bool = false)
+    case deleteProfile(name: String)
+    case wrapAllSafe(dryRun: Bool = false, targets: [[String]]? = nil)
+    case syncServerToClients(
+        sourceClient: String,
+        sourceServer: String,
+        targetClients: [String],
+        conflictPolicy: String = "skip",
+        allowStatefulSync: Bool = false,
+        dryRun: Bool = false
+    )
+    case unsyncServer(
+        sourceServerId: String,
+        targetClient: String,
+        targetServerName: String,
+        dryRun: Bool = false
+    )
+    case breakServerLock(serverId: String)
 
     public var isMutation: Bool {
         switch self {
@@ -294,8 +345,11 @@ public enum Command: Sendable, Codable, Equatable {
              .setMcp(_, _, _, let dryRun),
              .applyProfile(_, let dryRun),
              .wrapMcp(_, _, _, let dryRun),
-             .unwrapMcp(_, _, let dryRun),
-             .unwrapAll(let dryRun):
+             .unwrapMcp(_, _, let dryRun, _),
+             .unwrapAll(let dryRun),
+             .wrapAllSafe(let dryRun, _),
+             .syncServerToClients(_, _, _, _, _, let dryRun),
+             .unsyncServer(_, _, _, let dryRun):
             return !dryRun
         case .updateAutoReap,
              .proxyWake,
@@ -303,7 +357,10 @@ public enum Command: Sendable, Codable, Equatable {
              .proxyRefresh,
              .updateOpenCodeAutoSleep,
              .updateLazyProxyConfig,
-             .dismissRestartBanner:
+             .dismissRestartBanner,
+             .saveCurrentProfile,
+             .deleteProfile,
+             .breakServerLock:
             return true
         case .status,
              .listMcps,
@@ -349,6 +406,18 @@ public enum Command: Sendable, Codable, Equatable {
         case shareMode = "share_mode"
         case serverId = "server_id"
         case killSwitch = "kill_switch"
+        case cascadeLinks = "cascade_links"
+        case description
+        case overwrite
+        case targets
+        case sourceClient = "source_client"
+        case sourceServer = "source_server"
+        case targetClients = "target_clients"
+        case conflictPolicy = "conflict_policy"
+        case allowStatefulSync = "allow_stateful_sync"
+        case sourceServerId = "source_server_id"
+        case targetClient = "target_client"
+        case targetServerName = "target_server_name"
     }
 
     public init(from decoder: Decoder) throws {
@@ -437,7 +506,8 @@ public enum Command: Sendable, Codable, Equatable {
             self = .unwrapMcp(
                 client: try c.decode(String.self, forKey: .client),
                 server: try c.decode(String.self, forKey: .server),
-                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false,
+                cascadeLinks: try c.decodeIfPresent(Bool.self, forKey: .cascadeLinks) ?? false
             )
         case "unwrap_all":
             self = .unwrapAll(
@@ -464,6 +534,37 @@ public enum Command: Sendable, Codable, Equatable {
             )
         case "dismiss_restart_banner":
             self = .dismissRestartBanner(client: try c.decode(String.self, forKey: .client))
+        case "save_current_profile":
+            self = .saveCurrentProfile(
+                name: try c.decode(String.self, forKey: .name),
+                description: try c.decodeIfPresent(String.self, forKey: .description) ?? "",
+                overwrite: try c.decodeIfPresent(Bool.self, forKey: .overwrite) ?? false
+            )
+        case "delete_profile":
+            self = .deleteProfile(name: try c.decode(String.self, forKey: .name))
+        case "wrap_all_safe":
+            self = .wrapAllSafe(
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false,
+                targets: try c.decodeIfPresent([[String]].self, forKey: .targets)
+            )
+        case "sync_server_to_clients":
+            self = .syncServerToClients(
+                sourceClient: try c.decode(String.self, forKey: .sourceClient),
+                sourceServer: try c.decode(String.self, forKey: .sourceServer),
+                targetClients: try c.decode([String].self, forKey: .targetClients),
+                conflictPolicy: try c.decodeIfPresent(String.self, forKey: .conflictPolicy) ?? "skip",
+                allowStatefulSync: try c.decodeIfPresent(Bool.self, forKey: .allowStatefulSync) ?? false,
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+            )
+        case "unsync_server":
+            self = .unsyncServer(
+                sourceServerId: try c.decode(String.self, forKey: .sourceServerId),
+                targetClient: try c.decode(String.self, forKey: .targetClient),
+                targetServerName: try c.decode(String.self, forKey: .targetServerName),
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+            )
+        case "break_server_lock":
+            self = .breakServerLock(serverId: try c.decode(String.self, forKey: .serverId))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -551,11 +652,12 @@ public enum Command: Sendable, Codable, Equatable {
             try c.encode(server, forKey: .server)
             try c.encodeIfPresent(shareMode, forKey: .shareMode)
             try c.encode(dryRun, forKey: .dryRun)
-        case .unwrapMcp(let client, let server, let dryRun):
+        case .unwrapMcp(let client, let server, let dryRun, let cascadeLinks):
             try c.encode("unwrap_mcp", forKey: .type)
             try c.encode(client, forKey: .client)
             try c.encode(server, forKey: .server)
             try c.encode(dryRun, forKey: .dryRun)
+            try c.encode(cascadeLinks, forKey: .cascadeLinks)
         case .unwrapAll(let dryRun):
             try c.encode("unwrap_all", forKey: .type)
             try c.encode(dryRun, forKey: .dryRun)
@@ -583,6 +685,42 @@ public enum Command: Sendable, Codable, Equatable {
         case .dismissRestartBanner(let client):
             try c.encode("dismiss_restart_banner", forKey: .type)
             try c.encode(client, forKey: .client)
+        case .saveCurrentProfile(let name, let description, let overwrite):
+            try c.encode("save_current_profile", forKey: .type)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(overwrite, forKey: .overwrite)
+        case .deleteProfile(let name):
+            try c.encode("delete_profile", forKey: .type)
+            try c.encode(name, forKey: .name)
+        case .wrapAllSafe(let dryRun, let targets):
+            try c.encode("wrap_all_safe", forKey: .type)
+            try c.encode(dryRun, forKey: .dryRun)
+            try c.encodeIfPresent(targets, forKey: .targets)
+        case .syncServerToClients(
+            let sourceClient,
+            let sourceServer,
+            let targetClients,
+            let conflictPolicy,
+            let allowStatefulSync,
+            let dryRun
+        ):
+            try c.encode("sync_server_to_clients", forKey: .type)
+            try c.encode(sourceClient, forKey: .sourceClient)
+            try c.encode(sourceServer, forKey: .sourceServer)
+            try c.encode(targetClients, forKey: .targetClients)
+            try c.encode(conflictPolicy, forKey: .conflictPolicy)
+            try c.encode(allowStatefulSync, forKey: .allowStatefulSync)
+            try c.encode(dryRun, forKey: .dryRun)
+        case .unsyncServer(let sourceServerId, let targetClient, let targetServerName, let dryRun):
+            try c.encode("unsync_server", forKey: .type)
+            try c.encode(sourceServerId, forKey: .sourceServerId)
+            try c.encode(targetClient, forKey: .targetClient)
+            try c.encode(targetServerName, forKey: .targetServerName)
+            try c.encode(dryRun, forKey: .dryRun)
+        case .breakServerLock(let serverId):
+            try c.encode("break_server_lock", forKey: .type)
+            try c.encode(serverId, forKey: .serverId)
         }
     }
 }
@@ -984,6 +1122,378 @@ public enum DaemonEvent: Sendable, Codable, Equatable {
 
 // MARK: - Broker & v2 Snapshot DTOs (crates/ipc/src/broker_protocol.rs)
 
+public struct LockOwnerDto: Sendable, Codable, Equatable {
+    public let ownerHostLabel: String
+    public let ownerStubPid: UInt32
+    public let acquiredAtUnixMs: UInt64
+    public let lastActivityUnixMs: UInt64
+    public let inFlightCalls: Int
+
+    public enum CodingKeys: String, CodingKey {
+        case ownerHostLabel = "owner_host_label"
+        case ownerStubPid = "owner_stub_pid"
+        case acquiredAtUnixMs = "acquired_at_unix_ms"
+        case lastActivityUnixMs = "last_activity_unix_ms"
+        case inFlightCalls = "in_flight_calls"
+    }
+
+    public init(
+        ownerHostLabel: String,
+        ownerStubPid: UInt32,
+        acquiredAtUnixMs: UInt64,
+        lastActivityUnixMs: UInt64,
+        inFlightCalls: Int = 0
+    ) {
+        self.ownerHostLabel = ownerHostLabel
+        self.ownerStubPid = ownerStubPid
+        self.acquiredAtUnixMs = acquiredAtUnixMs
+        self.lastActivityUnixMs = lastActivityUnixMs
+        self.inFlightCalls = inFlightCalls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ownerHostLabel = try c.decode(String.self, forKey: .ownerHostLabel)
+        ownerStubPid = try c.decode(UInt32.self, forKey: .ownerStubPid)
+        acquiredAtUnixMs = try c.decode(UInt64.self, forKey: .acquiredAtUnixMs)
+        lastActivityUnixMs = try c.decode(UInt64.self, forKey: .lastActivityUnixMs)
+        inFlightCalls = try c.decodeIfPresent(Int.self, forKey: .inFlightCalls) ?? 0
+    }
+}
+
+public struct SyncedLinkDto: Sendable, Codable, Equatable, Identifiable {
+    public let linkId: String
+    public let sourceServerId: String
+    public let targetClient: String
+    public let targetServerName: String
+    public let createdAt: Int64
+
+    public var id: String { linkId }
+
+    public enum CodingKeys: String, CodingKey {
+        case linkId = "link_id"
+        case sourceServerId = "source_server_id"
+        case targetClient = "target_client"
+        case targetServerName = "target_server_name"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        linkId: String,
+        sourceServerId: String,
+        targetClient: String,
+        targetServerName: String,
+        createdAt: Int64
+    ) {
+        self.linkId = linkId
+        self.sourceServerId = sourceServerId
+        self.targetClient = targetClient
+        self.targetServerName = targetServerName
+        self.createdAt = createdAt
+    }
+}
+
+public struct ApplyProfileResult: Sendable, Codable, Equatable {
+    public let profile: String
+    public let appliedCount: Int
+    public let dryRun: Bool
+    public let skippedMissing: [[String]]
+    public let warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case profile
+        case appliedCount = "applied_count"
+        case dryRun = "dry_run"
+        case skippedMissing = "skipped_missing"
+        case warnings
+    }
+
+    public init(
+        profile: String,
+        appliedCount: Int,
+        dryRun: Bool = false,
+        skippedMissing: [[String]] = [],
+        warnings: [String] = []
+    ) {
+        self.profile = profile
+        self.appliedCount = appliedCount
+        self.dryRun = dryRun
+        self.skippedMissing = skippedMissing
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profile = try c.decode(String.self, forKey: .profile)
+        appliedCount = try c.decode(Int.self, forKey: .appliedCount)
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        skippedMissing = try c.decodeIfPresent([[String]].self, forKey: .skippedMissing) ?? []
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(profile, forKey: .profile)
+        try c.encode(appliedCount, forKey: .appliedCount)
+        try c.encode(dryRun, forKey: .dryRun)
+        if !skippedMissing.isEmpty {
+            try c.encode(skippedMissing, forKey: .skippedMissing)
+        }
+        if !warnings.isEmpty {
+            try c.encode(warnings, forKey: .warnings)
+        }
+    }
+}
+
+public struct WrapAllSafeCandidateDto: Sendable, Codable, Equatable, Identifiable {
+    public let client: String
+    public let serverName: String
+    public let safetyClass: String
+    public let hasEnv: Bool
+    public let excludedReason: String?
+
+    public var id: String { "\(client)::\(serverName)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case serverName = "server_name"
+        case safetyClass = "safety_class"
+        case hasEnv = "has_env"
+        case excludedReason = "excluded_reason"
+    }
+
+    public init(
+        client: String,
+        serverName: String,
+        safetyClass: String,
+        hasEnv: Bool = false,
+        excludedReason: String? = nil
+    ) {
+        self.client = client
+        self.serverName = serverName
+        self.safetyClass = safetyClass
+        self.hasEnv = hasEnv
+        self.excludedReason = excludedReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        client = try c.decode(String.self, forKey: .client)
+        serverName = try c.decode(String.self, forKey: .serverName)
+        safetyClass = try c.decode(String.self, forKey: .safetyClass)
+        hasEnv = try c.decodeIfPresent(Bool.self, forKey: .hasEnv) ?? false
+        excludedReason = try c.decodeIfPresent(String.self, forKey: .excludedReason)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(client, forKey: .client)
+        try c.encode(serverName, forKey: .serverName)
+        try c.encode(safetyClass, forKey: .safetyClass)
+        try c.encode(hasEnv, forKey: .hasEnv)
+        try c.encodeIfPresent(excludedReason, forKey: .excludedReason)
+    }
+}
+
+public struct WrapAllSafeFailureDto: Sendable, Codable, Equatable, Identifiable {
+    public let client: String
+    public let serverName: String
+    public let error: String
+
+    public var id: String { "\(client)::\(serverName)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case serverName = "server_name"
+        case error
+    }
+
+    public init(client: String, serverName: String, error: String) {
+        self.client = client
+        self.serverName = serverName
+        self.error = error
+    }
+}
+
+public struct WrapAllSafeResult: Sendable, Codable, Equatable {
+    public let dryRun: Bool
+    public let wrapped: [[String]]
+    public let skipped: [[String]]
+    public let failed: [WrapAllSafeFailureDto]
+    public let candidates: [WrapAllSafeCandidateDto]
+    public let excluded: [WrapAllSafeCandidateDto]
+
+    public enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case wrapped
+        case skipped
+        case failed
+        case candidates
+        case excluded
+    }
+
+    public init(
+        dryRun: Bool = false,
+        wrapped: [[String]] = [],
+        skipped: [[String]] = [],
+        failed: [WrapAllSafeFailureDto] = [],
+        candidates: [WrapAllSafeCandidateDto] = [],
+        excluded: [WrapAllSafeCandidateDto] = []
+    ) {
+        self.dryRun = dryRun
+        self.wrapped = wrapped
+        self.skipped = skipped
+        self.failed = failed
+        self.candidates = candidates
+        self.excluded = excluded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        wrapped = try c.decodeIfPresent([[String]].self, forKey: .wrapped) ?? []
+        skipped = try c.decodeIfPresent([[String]].self, forKey: .skipped) ?? []
+        failed = try c.decodeIfPresent([WrapAllSafeFailureDto].self, forKey: .failed) ?? []
+        candidates = try c.decodeIfPresent([WrapAllSafeCandidateDto].self, forKey: .candidates) ?? []
+        excluded = try c.decodeIfPresent([WrapAllSafeCandidateDto].self, forKey: .excluded) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(dryRun, forKey: .dryRun)
+        try c.encode(wrapped, forKey: .wrapped)
+        try c.encode(skipped, forKey: .skipped)
+        try c.encode(failed, forKey: .failed)
+        if !candidates.isEmpty {
+            try c.encode(candidates, forKey: .candidates)
+        }
+        if !excluded.isEmpty {
+            try c.encode(excluded, forKey: .excluded)
+        }
+    }
+}
+
+public struct SyncServerResult: Sendable, Codable, Equatable {
+    public let dryRun: Bool
+    public let sourceServerId: String
+    public let safetyClass: String
+    public let synced: [SyncedLinkDto]
+    public let skippedConflicts: [ConflictDetail]
+    public let warnings: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case sourceServerId = "source_server_id"
+        case safetyClass = "safety_class"
+        case synced
+        case skippedConflicts = "skipped_conflicts"
+        case warnings
+    }
+
+    public init(
+        dryRun: Bool = false,
+        sourceServerId: String,
+        safetyClass: String,
+        synced: [SyncedLinkDto] = [],
+        skippedConflicts: [ConflictDetail] = [],
+        warnings: [String] = []
+    ) {
+        self.dryRun = dryRun
+        self.sourceServerId = sourceServerId
+        self.safetyClass = safetyClass
+        self.synced = synced
+        self.skippedConflicts = skippedConflicts
+        self.warnings = warnings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        sourceServerId = try c.decode(String.self, forKey: .sourceServerId)
+        safetyClass = try c.decode(String.self, forKey: .safetyClass)
+        synced = try c.decodeIfPresent([SyncedLinkDto].self, forKey: .synced) ?? []
+        skippedConflicts = try c.decodeIfPresent([ConflictDetail].self, forKey: .skippedConflicts) ?? []
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(dryRun, forKey: .dryRun)
+        try c.encode(sourceServerId, forKey: .sourceServerId)
+        try c.encode(safetyClass, forKey: .safetyClass)
+        try c.encode(synced, forKey: .synced)
+        if !skippedConflicts.isEmpty {
+            try c.encode(skippedConflicts, forKey: .skippedConflicts)
+        }
+        if !warnings.isEmpty {
+            try c.encode(warnings, forKey: .warnings)
+        }
+    }
+}
+
+public enum SyncClientTarget: Sendable, Equatable {
+    public struct TargetInfo: Sendable, Equatable, Identifiable {
+        public let slug: String
+        public let displayName: String
+        public let proxyClientFlag: String
+
+        public var id: String { slug }
+
+        public init(slug: String, displayName: String, proxyClientFlag: String) {
+            self.slug = slug
+            self.displayName = displayName
+            self.proxyClientFlag = proxyClientFlag
+        }
+    }
+
+    /// All 9 wrappable/syncable config targets matching `crates/core/src/config/mod.rs`.
+    public static let wrappableTargets: [TargetInfo] = [
+        TargetInfo(slug: "antigravity", displayName: "Antigravity", proxyClientFlag: "antigravity"),
+        TargetInfo(slug: "opencode_jsonc", displayName: "OpenCode (JSONC)", proxyClientFlag: "opencode"),
+        TargetInfo(slug: "opencode_json", displayName: "OpenCode (JSON)", proxyClientFlag: "opencode"),
+        TargetInfo(slug: "cursor", displayName: "Cursor", proxyClientFlag: "cursor"),
+        TargetInfo(slug: "windsurf", displayName: "Windsurf", proxyClientFlag: "windsurf"),
+        TargetInfo(slug: "claude_desktop", displayName: "Claude Desktop", proxyClientFlag: "claude_desktop"),
+        TargetInfo(slug: "claude_code", displayName: "Claude Code", proxyClientFlag: "claude_code"),
+        TargetInfo(slug: "vscode", displayName: "VS Code", proxyClientFlag: "vscode"),
+        TargetInfo(slug: "codex", displayName: "Codex", proxyClientFlag: "codex"),
+    ]
+
+    public static func canonicalSlug(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude-desktop", "claude desktop": return "claude_desktop"
+        case "claude-code", "claude code": return "claude_code"
+        case "opencode-jsonc": return "opencode_jsonc"
+        case "opencode-json": return "opencode_json"
+        case "vs-code", "vs code": return "vscode"
+        default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
+    public static func availableTargets(excluding sourceClient: String) -> [TargetInfo] {
+        let normalized = canonicalSlug(sourceClient)
+        return wrappableTargets.filter { target in
+            if normalized == "opencode" {
+                return target.slug != "opencode_jsonc" && target.slug != "opencode_json"
+            }
+            return target.slug != normalized
+        }
+    }
+
+    public static func proxyClientFlag(for client: String) -> String {
+        let normalized = canonicalSlug(client)
+        if normalized == "opencode" { return "opencode" }
+        if let found = wrappableTargets.first(where: { $0.slug == normalized }) {
+            return found.proxyClientFlag
+        }
+        return client
+    }
+
+    public static func suggestedAlias(for baseName: String) -> String {
+        "\(baseName)-shared"
+    }
+}
+
 public enum ProxyInstanceStateDto: String, Sendable, Codable, Equatable {
     case sleeping = "SLEEPING"
     case warming = "WARMING"
@@ -1008,6 +1518,8 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let idleSecondsRemaining: UInt64?
     public let manifestCached: Bool
     public let unhealthyReason: String?
+    public let safetyClass: String
+    public let lockOwner: LockOwnerDto?
 
     public var id: String {
         if let cwd, !cwd.isEmpty {
@@ -1031,6 +1543,8 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         case idleSecondsRemaining = "idle_seconds_remaining"
         case manifestCached = "manifest_cached"
         case unhealthyReason = "unhealthy_reason"
+        case safetyClass = "safety_class"
+        case lockOwner = "lock_owner"
     }
 
     public init(
@@ -1047,7 +1561,9 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         lastCallUnixMs: UInt64? = nil,
         idleSecondsRemaining: UInt64? = nil,
         manifestCached: Bool = false,
-        unhealthyReason: String? = nil
+        unhealthyReason: String? = nil,
+        safetyClass: String = "",
+        lockOwner: LockOwnerDto? = nil
     ) {
         self.serverId = serverId
         self.serverName = serverName
@@ -1063,6 +1579,8 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         self.idleSecondsRemaining = idleSecondsRemaining
         self.manifestCached = manifestCached
         self.unhealthyReason = unhealthyReason
+        self.safetyClass = safetyClass
+        self.lockOwner = lockOwner
     }
 
     public init(from decoder: Decoder) throws {
@@ -1081,6 +1599,8 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         idleSecondsRemaining = try c.decodeIfPresent(UInt64.self, forKey: .idleSecondsRemaining)
         manifestCached = try c.decodeIfPresent(Bool.self, forKey: .manifestCached) ?? false
         unhealthyReason = try c.decodeIfPresent(String.self, forKey: .unhealthyReason)
+        safetyClass = try c.decodeIfPresent(String.self, forKey: .safetyClass) ?? ""
+        lockOwner = try c.decodeIfPresent(LockOwnerDto.self, forKey: .lockOwner)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1101,6 +1621,10 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         try c.encodeIfPresent(idleSecondsRemaining, forKey: .idleSecondsRemaining)
         try c.encode(manifestCached, forKey: .manifestCached)
         try c.encodeIfPresent(unhealthyReason, forKey: .unhealthyReason)
+        if !safetyClass.isEmpty {
+            try c.encode(safetyClass, forKey: .safetyClass)
+        }
+        try c.encodeIfPresent(lockOwner, forKey: .lockOwner)
     }
 }
 
@@ -1419,6 +1943,11 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let toolsCount: UInt32?
     public let toolsCached: Bool
     public let restartRequired: Bool
+    public let envRefs: [String]
+    public let safetyClass: String
+    public let syncedLinks: [SyncedLinkDto]
+    public let lockOwner: LockOwnerDto?
+    public let pendingFirstLaunch: Bool
 
     public var id: String {
         "\(client):\(name):\(serverId ?? ""):\(projectConfigPath ?? ""):\(pid ?? 0):\(startAbstime ?? 0)"
@@ -1455,6 +1984,11 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         case toolsCount = "tools_count"
         case toolsCached = "tools_cached"
         case restartRequired = "restart_required"
+        case envRefs = "env_refs"
+        case safetyClass = "safety_class"
+        case syncedLinks = "synced_links"
+        case lockOwner = "lock_owner"
+        case pendingFirstLaunch = "pending_first_launch"
     }
 
     public init(
@@ -1487,7 +2021,12 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         isRemote: Bool = false,
         toolsCount: UInt32? = nil,
         toolsCached: Bool = false,
-        restartRequired: Bool = false
+        restartRequired: Bool = false,
+        envRefs: [String] = [],
+        safetyClass: String = "",
+        syncedLinks: [SyncedLinkDto] = [],
+        lockOwner: LockOwnerDto? = nil,
+        pendingFirstLaunch: Bool = false
     ) {
         self.name = name
         self.client = client
@@ -1519,6 +2058,11 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         self.toolsCount = toolsCount
         self.toolsCached = toolsCached
         self.restartRequired = restartRequired
+        self.envRefs = envRefs
+        self.safetyClass = safetyClass
+        self.syncedLinks = syncedLinks
+        self.lockOwner = lockOwner
+        self.pendingFirstLaunch = pendingFirstLaunch
     }
 
     public init(from decoder: Decoder) throws {
@@ -1553,6 +2097,11 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         toolsCount = try c.decodeIfPresent(UInt32.self, forKey: .toolsCount)
         toolsCached = try c.decodeIfPresent(Bool.self, forKey: .toolsCached) ?? false
         restartRequired = try c.decodeIfPresent(Bool.self, forKey: .restartRequired) ?? false
+        envRefs = try c.decodeIfPresent([String].self, forKey: .envRefs) ?? []
+        safetyClass = try c.decodeIfPresent(String.self, forKey: .safetyClass) ?? ""
+        syncedLinks = try c.decodeIfPresent([SyncedLinkDto].self, forKey: .syncedLinks) ?? []
+        lockOwner = try c.decodeIfPresent(LockOwnerDto.self, forKey: .lockOwner)
+        pendingFirstLaunch = try c.decodeIfPresent(Bool.self, forKey: .pendingFirstLaunch) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1589,6 +2138,19 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         try c.encodeIfPresent(toolsCount, forKey: .toolsCount)
         try c.encode(toolsCached, forKey: .toolsCached)
         try c.encode(restartRequired, forKey: .restartRequired)
+        if !envRefs.isEmpty {
+            try c.encode(envRefs, forKey: .envRefs)
+        }
+        if !safetyClass.isEmpty {
+            try c.encode(safetyClass, forKey: .safetyClass)
+        }
+        if !syncedLinks.isEmpty {
+            try c.encode(syncedLinks, forKey: .syncedLinks)
+        }
+        try c.encodeIfPresent(lockOwner, forKey: .lockOwner)
+        if pendingFirstLaunch {
+            try c.encode(pendingFirstLaunch, forKey: .pendingFirstLaunch)
+        }
     }
 }
 
@@ -1684,6 +2246,9 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
     public let active: Bool
     public let enabledServers: [String]
     public let disabledServers: [String]
+    public let createdAtUnix: Int64?
+    public let entryCount: Int
+    public let isUserSnapshot: Bool
 
     public var id: String { name }
 
@@ -1697,6 +2262,9 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         case active
         case enabledServers = "enabled_servers"
         case disabledServers = "disabled_servers"
+        case createdAtUnix = "created_at_unix"
+        case entryCount = "entry_count"
+        case isUserSnapshot = "is_user_snapshot"
     }
 
     public init(
@@ -1708,7 +2276,10 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         builtin: Bool,
         active: Bool,
         enabledServers: [String] = [],
-        disabledServers: [String] = []
+        disabledServers: [String] = [],
+        createdAtUnix: Int64? = nil,
+        entryCount: Int = 0,
+        isUserSnapshot: Bool = false
     ) {
         self.name = name
         self.displayNameVi = displayNameVi
@@ -1719,6 +2290,9 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         self.active = active
         self.enabledServers = enabledServers
         self.disabledServers = disabledServers
+        self.createdAtUnix = createdAtUnix
+        self.entryCount = entryCount
+        self.isUserSnapshot = isUserSnapshot
     }
 
     public init(from decoder: Decoder) throws {
@@ -1732,6 +2306,9 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         active = try c.decode(Bool.self, forKey: .active)
         enabledServers = try c.decodeIfPresent([String].self, forKey: .enabledServers) ?? []
         disabledServers = try c.decodeIfPresent([String].self, forKey: .disabledServers) ?? []
+        createdAtUnix = try c.decodeIfPresent(Int64.self, forKey: .createdAtUnix)
+        entryCount = try c.decodeIfPresent(Int.self, forKey: .entryCount) ?? 0
+        isUserSnapshot = try c.decodeIfPresent(Bool.self, forKey: .isUserSnapshot) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1748,6 +2325,11 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         }
         if !disabledServers.isEmpty {
             try c.encode(disabledServers, forKey: .disabledServers)
+        }
+        try c.encodeIfPresent(createdAtUnix, forKey: .createdAtUnix)
+        try c.encode(entryCount, forKey: .entryCount)
+        if isUserSnapshot {
+            try c.encode(isUserSnapshot, forKey: .isUserSnapshot)
         }
     }
 }

@@ -12,12 +12,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
 use mcp_pulse_core::macos::proc_collect::verify_pid_identity;
 use mcp_pulse_core::paths::AppPaths;
+use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
+use mcp_pulse_ipc::framing_v2::{write_chunked_message, FLAG_CONTROL};
 use tokio::net::UnixListener;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
@@ -42,6 +45,7 @@ pub struct BrokerConfig {
     pub circuit_breaker_cooldown: Duration,
     pub soft_stdout_limit: usize,
     pub metrics_push_interval: Duration,
+    pub contended_idle_release: Duration,
 }
 
 impl BrokerConfig {
@@ -60,6 +64,7 @@ impl BrokerConfig {
             circuit_breaker_cooldown: Duration::from_secs(60),
             soft_stdout_limit: mcp_pulse_ipc::DEFAULT_MAX_MESSAGE_SIZE,
             metrics_push_interval: Duration::from_secs(2),
+            contended_idle_release: Duration::from_secs(60),
         }
     }
 
@@ -270,6 +275,22 @@ pub async fn run_broker(
                             let core_conn = Arc::clone(&core_accept);
                             let allowed = allowed_exes.clone();
                             tokio::spawn(async move {
+                                if core_conn.drain_mode.load(Ordering::Acquire) {
+                                    let err = ApiError::new(
+                                        ErrorCode::ErrBrokerUnavailable,
+                                        "Broker is draining for shutdown",
+                                    );
+                                    if let Ok(bytes) = serde_json::to_vec(&err) {
+                                        let _ = write_chunked_message(
+                                            &mut stream,
+                                            0,
+                                            FLAG_CONTROL,
+                                            &bytes,
+                                        )
+                                        .await;
+                                    }
+                                    return;
+                                }
                                 match authenticate_stub_connection(
                                     &mut stream,
                                     &core_conn.budget,
@@ -351,6 +372,18 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
                         let core_conn = Arc::clone(&core_accept);
                         let allowed = allowed_exes.clone();
                         tokio::spawn(async move {
+                            if core_conn.drain_mode.load(Ordering::Acquire) {
+                                let err = ApiError::new(
+                                    ErrorCode::ErrBrokerUnavailable,
+                                    "Broker is draining for shutdown",
+                                );
+                                if let Ok(bytes) = serde_json::to_vec(&err) {
+                                    let _ =
+                                        write_chunked_message(&mut stream, 0, FLAG_CONTROL, &bytes)
+                                            .await;
+                                }
+                                return;
+                            }
                             if let Ok(auth) = authenticate_stub_connection(
                                 &mut stream,
                                 &core_conn.budget,

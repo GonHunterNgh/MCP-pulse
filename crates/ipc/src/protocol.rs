@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::broker_protocol::{ProxyInstanceStateDto, SharedPoolEntryDto};
-use crate::errors::ApiError;
+use crate::broker_protocol::{LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto};
+use crate::errors::{ApiError, ConflictDetail};
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
@@ -26,6 +26,10 @@ fn default_lazy_idle_minutes() -> u32 {
 
 fn default_opencode_idle_minutes() -> u32 {
     15
+}
+
+fn default_conflict_policy() -> String {
+    "skip".to_string()
 }
 
 /// Top-level IPC request envelope. All DTOs in this module are strictly secret-free
@@ -132,6 +136,8 @@ pub enum Command {
         server: String,
         #[serde(default)]
         dry_run: bool,
+        #[serde(default)]
+        cascade_links: bool,
     },
     UnwrapAll {
         #[serde(default)]
@@ -159,6 +165,43 @@ pub enum Command {
     DismissRestartBanner {
         client: String,
     },
+    SaveCurrentProfile {
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    DeleteProfile {
+        name: String,
+    },
+    WrapAllSafe {
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        targets: Option<Vec<(String, String)>>,
+    },
+    SyncServerToClients {
+        source_client: String,
+        source_server: String,
+        target_clients: Vec<String>,
+        #[serde(default = "default_conflict_policy")]
+        conflict_policy: String,
+        #[serde(default)]
+        allow_stateful_sync: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    UnsyncServer {
+        source_server_id: String,
+        target_client: String,
+        target_server_name: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    BreakServerLock {
+        server_id: String,
+    },
 }
 
 impl Command {
@@ -172,14 +215,20 @@ impl Command {
             | Self::ApplyProfile { dry_run, .. }
             | Self::WrapMcp { dry_run, .. }
             | Self::UnwrapMcp { dry_run, .. }
-            | Self::UnwrapAll { dry_run } => !dry_run,
+            | Self::UnwrapAll { dry_run }
+            | Self::WrapAllSafe { dry_run, .. }
+            | Self::SyncServerToClients { dry_run, .. }
+            | Self::UnsyncServer { dry_run, .. } => !dry_run,
             Self::UpdateAutoReap { .. }
             | Self::ProxyWake { .. }
             | Self::ProxySleep { .. }
             | Self::ProxyRefresh { .. }
             | Self::UpdateOpenCodeAutoSleep { .. }
             | Self::UpdateLazyProxyConfig { .. }
-            | Self::DismissRestartBanner { .. } => true,
+            | Self::DismissRestartBanner { .. }
+            | Self::SaveCurrentProfile { .. }
+            | Self::DeleteProfile { .. }
+            | Self::BreakServerLock { .. } => true,
             Self::Status { .. }
             | Self::ListMcps { .. }
             | Self::ListApps { .. }
@@ -485,6 +534,81 @@ pub enum McpStatusDto {
     Stopped,
 }
 
+/// Secret-free cross-app sync link metadata connecting a wrapped source server to a target client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedLinkDto {
+    pub link_id: String,
+    pub source_server_id: String,
+    pub target_client: String,
+    pub target_server_name: String,
+    pub created_at: i64,
+}
+
+/// Result returned by `Command::ApplyProfile`, including missing-server skips and warnings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyProfileResult {
+    pub profile: String,
+    pub applied_count: usize,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_missing: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Candidate or excluded entry returned in `WrapAllSafeResult` previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapAllSafeCandidateDto {
+    pub client: String,
+    pub server_name: String,
+    pub safety_class: String,
+    #[serde(default)]
+    pub has_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
+}
+
+/// Per-target failure reported by `Command::WrapAllSafe` for partial-failure recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapAllSafeFailureDto {
+    pub client: String,
+    pub server_name: String,
+    pub error: String,
+}
+
+/// Result returned by `Command::WrapAllSafe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapAllSafeResult {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub wrapped: Vec<(String, String)>,
+    #[serde(default)]
+    pub skipped: Vec<(String, String)>,
+    #[serde(default)]
+    pub failed: Vec<WrapAllSafeFailureDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<WrapAllSafeCandidateDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<WrapAllSafeCandidateDto>,
+}
+
+/// Result returned by `Command::SyncServerToClients`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncServerResult {
+    #[serde(default)]
+    pub dry_run: bool,
+    pub source_server_id: String,
+    pub safety_class: String,
+    #[serde(default)]
+    pub synced: Vec<SyncedLinkDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_conflicts: Vec<ConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpEntryDto {
     pub name: String,
@@ -536,6 +660,16 @@ pub struct McpEntryDto {
     pub tools_cached: bool,
     #[serde(default)]
     pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub safety_class: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_links: Vec<SyncedLinkDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_owner: Option<LockOwnerDto>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_first_launch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +714,12 @@ pub struct ProfileDto {
     pub enabled_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_unix: Option<i64>,
+    #[serde(default)]
+    pub entry_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_user_snapshot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
