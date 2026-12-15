@@ -332,7 +332,8 @@ final class V2_1Tests: XCTestCase {
                 }
                 return HelperCommandResult(exitCode: 0)
             },
-            probeSocket: { _ in true }
+            probeSocket: { _ in true },
+            verifyCodeSignature: { _, _ in }
         )
         let downgradeRes = await HelperInstaller(environment: downgradeEnv).installHelpers(allowDowngrade: false)
         XCTAssertEqual(downgradeRes, .confirmDowngrade(installed: "2.2.0", bundled: "2.1.0"))
@@ -354,7 +355,8 @@ final class V2_1Tests: XCTestCase {
                 }
                 return HelperCommandResult(exitCode: 0)
             },
-            probeSocket: { _ in true }
+            probeSocket: { _ in true },
+            verifyCodeSignature: { _, _ in }
         )
         let failRes = await HelperInstaller(environment: failInstallEnv).installHelpers(allowDowngrade: true)
         guard case .failed = failRes else {
@@ -380,7 +382,8 @@ final class V2_1Tests: XCTestCase {
                 }
                 return HelperCommandResult(exitCode: 0)
             },
-            probeSocket: { _ in true }
+            probeSocket: { _ in true },
+            verifyCodeSignature: { _, _ in }
         )
         let okRes = await HelperInstaller(environment: successEnv).installHelpers(allowDowngrade: true)
         XCTAssertEqual(okRes, .installed(version: "2.1.0"))
@@ -408,7 +411,8 @@ final class V2_1Tests: XCTestCase {
                 }
                 return HelperCommandResult(exitCode: 0)
             },
-            probeSocket: { _ in false }
+            probeSocket: { _ in false },
+            verifyCodeSignature: { _, _ in }
         )
         let gkRes = await HelperInstaller(environment: gatekeeperEnv).installHelpers(allowDowngrade: false)
         XCTAssertEqual(gkRes, .blockedByGatekeeper(command: HelperInstaller.gatekeeperFixCommand))
@@ -541,6 +545,10 @@ final class V2_1Tests: XCTestCase {
                         let respJson: String
 
                         switch req.command {
+                        case .handshake:
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":3,"daemon_version":"2.3.0","capabilities":[]}}}
+                            """
                         case .getSnapshot:
                             respJson = """
                             {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"seq":1,"timestamp_unix_ms":1700000000000,"system_memory":{"total_bytes":25769803776,"used_bytes":12884901888,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":12884901888,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false,"pending_restarts":[{"client":"cursor","client_display_name":"Cursor","server_count":1,"host_was_running":true,"host_still_running":true,"banner_dismissed":false}],"opencode_detected":false,"daemon_version":"2.1.0"}}}
@@ -595,7 +603,8 @@ final class V2_1Tests: XCTestCase {
         let coordinator = AppCoordinator(
             socketPath: sockPath,
             userDefaults: defaults,
-            initialLanguage: .en
+            initialLanguage: .en,
+            peerVerifier: { _ in }
         )
         coordinator.start()
         defer { coordinator.stop() }

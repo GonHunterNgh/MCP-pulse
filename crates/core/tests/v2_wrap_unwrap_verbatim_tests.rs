@@ -344,11 +344,22 @@ fn test_state_db_readonly_wal_concurrent_lru_manifest_cap_and_disk_manifest_cach
         h.db.upsert_manifest(&ServerManifestRecord {
             server_id: "opencode_jsonc__codegraph".into(),
             protocol_version: (*ver).into(),
-            config_fingerprint: "fp-1".into(),
+            cache_key_hmac: format!("key-hmac-{idx}"),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            config_hmac: "cfg-hmac-1".into(),
+            binary_sha256: "bin-sha-1".into(),
+            client_caps_hash: "caps-hash-1".into(),
+            cwd_hash: "cwd-hash-1".into(),
+            roots_hash: "roots-hash-1".into(),
+            client_info_hash: "cinfo-hash-1".into(),
+            server_info_json: None,
+            instructions: None,
             capabilities_json: "{}".into(),
             tools_json: format!("[{{\"name\":\"tool_{idx}\"}}]"),
             prompts_json: "[]".into(),
             resources_json: "[]".into(),
+            row_hmac: format!("row-hmac-{idx}"),
             captured_at: 1_700_000_000 + (idx as i64) * 100,
         })
         .unwrap();
@@ -388,7 +399,7 @@ fn test_state_db_readonly_wal_concurrent_lru_manifest_cap_and_disk_manifest_cach
     assert!(ro_db.delete_wrapped_server(&w.server_id).is_err());
 
     // 3. ManifestCache atomic 0600 write & validated read (fingerprint + protocol check)
-    let cache_path = h.paths.manifest_cache_path(&w.server_id);
+    let cache_path = h.paths.manifest_cache_path(&w.server_id).unwrap();
     let dm = DiskManifest {
         schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
         server_id: w.server_id.clone(),

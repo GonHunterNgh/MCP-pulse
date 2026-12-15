@@ -32,6 +32,14 @@ pub enum ErrorCode {
     ErrAlreadyWrapped,
     ErrNotWrapped,
     ErrTxTimeout,
+    ErrKillSwitchActive,
+    ErrPlanMismatch,
+    ErrBinaryChanged,
+    ErrConfigDrift,
+    ErrStubClientMismatch,
+    ErrIdempotencyReconcileRequired,
+    ErrTxReconcileRequired,
+    ErrUnsupportedCommand,
 }
 
 /// Structured conflict detail returned on `ERR_CONFIG_CONFLICT` during sync or unwrap.
@@ -56,6 +64,8 @@ pub struct ApiError {
     pub supported_versions: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<ConflictDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_summary: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -66,6 +76,7 @@ impl ApiError {
             hint: None,
             supported_versions: None,
             conflict: None,
+            reconcile_summary: None,
         }
     }
 
@@ -76,6 +87,11 @@ impl ApiError {
 
     pub fn with_conflict(mut self, conflict: ConflictDetail) -> Self {
         self.conflict = Some(conflict);
+        self
+    }
+
+    pub fn with_reconcile_summary(mut self, summary: serde_json::Value) -> Self {
+        self.reconcile_summary = Some(summary);
         self
     }
 }

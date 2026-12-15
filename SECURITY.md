@@ -13,24 +13,42 @@ Do **not** paste raw AI client configuration files or environment blocks (`~/.cu
 
 ---
 
-## Threat Model & Boundaries (Honest Ad-Hoc Model)
+## Threat Model & Boundaries (`adhoc-oss` vs `release-codesign`)
 
 MCP Pulse runs strictly in userland under your normal macOS user account (same UID). It never requires `root`, never disables System Integrity Protection (SIP), and does not use App Sandbox entitlements.
 
-### 1. Ad-Hoc Signing & `UiSession` Boundary
-Community and source-built releases of `MCPPulse.app` and its helpers are **ad-hoc signed** (`codesign --force --sign -`) without an Apple Developer ID Team ID.
+### 1. Ad-Hoc OSS Build (`signing_mode = "adhoc-oss"`, Default Public Build)
+Community and source-built releases of `MCPPulse.app` and its helpers (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`) are **ad-hoc signed** (`codesign --force --sign - --identifier dev.mcppulse.<role>`) without an Apple Developer ID Team ID.
 
-- **What `UiSession` + `ui_confirm_nonce` protects against:** When `MCPPulse.app` connects to `mcp-pulsed` over the Unix socket (`0600` inside a `0700` directory), the daemon checks `getpeereid()`, `LOCAL_PEERTOKEN`, and `SecCodeCopyGuestWithAttributes` for bundle identifier `dev.mcppulse.app`, and gates UI-only overrides (quitting protected AI hosts, profile changes, settings updates, uninstall) with single-use target-bound `ui_confirm_nonce` tokens.
-- **Explicit limitation without a Developer ID Team ID:** Under ad-hoc signing, `UiSession` + `ui_confirm_nonce` is a **UI-convenience and anti-accidental-CLI boundary**, **not** a hostile same-UID security boundary. On macOS, any process running under your same UID can already call `kill(2)` on your processes, read your user files, or attach an ad-hoc signature claiming `dev.mcppulse.app`. Same-UID local spoofing is an accepted risk for unsigned/ad-hoc community builds.
+- **Same-UID local tool model:** In `adhoc-oss` mode, MCP Pulse explicitly operates under a **same-UID trust** model. Unix socket peer checks (`getpeereid()`, `LOCAL_PEERTOKEN` / `audit_token_t`, executable non-symlink inode checks, `UiSession` + `ui_confirm_nonce`, and `0600`/`0700` file permissions) provide defense-in-depth and accidental-overwrite safety, **NOT** a cryptographic security boundary against another malicious process running as the same macOS UID.
+- **Accepted same-UID limitation:** On macOS, any process running under your same UID can already call `kill(2)` on your processes, read or modify user-writable files, or attach an ad-hoc signature claiming `dev.mcppulse.*`.
 
-### 2. Unconditional Guardrails
-Even without Apple Developer ID signing, the following safety rules remain enforced unconditionally in `mcp-pulsed` and `mcp-pulse-broker`:
+### 2. Signed Release Build (`--features release-codesign`, Apple Developer ID)
+When built from source or CI release workflows with Apple Developer ID credentials and `--features release-codesign`:
 
-- **Hard Process Denylist:** `kernel_task`, `launchd`, `WindowServer`, `loginwindow`, `mcp-pulsed`, `MCPPulse`, `opencode-cli serve`, and protected AI host `.app` processes (`Cursor.app`, `Windsurf.app`, `Antigravity`, `OpenCode`, `Claude`, `Codex`) cannot be killed by CLI/agent callers or background reapers.
+- **Compile-time Team ID & `strict_peer_auth`:** `build.rs` requires a valid 10-character alphanumeric `MCPPULSE_APPLE_TEAM_ID`, and `strict_peer_auth` is a **compile-time constant `true`** that cannot be disabled at runtime.
+- **Role-Pinned Designated Requirements:** Every role (`app`, `cli`, `daemon`, `broker`) is pinned to its exact Designated Requirement:
+  `identifier "dev.mcppulse.<role>" and anchor apple generic and certificate leaf[subject.OU] = "<TEAM_ID>"`
+- **Bidirectional Peer Authentication & Self-Check:**
+  - `pulse.sock`, `broker.sock`, and `broker-ctl.sock` verify `euid`, `audit_token_t` (`pid + pidversion`) against the role-specific Designated Requirement, non-symlink peer executable `(st_dev, st_ino)`, and (for `broker-ctl.sock`) supervisor PID, `ri_proc_start_abstime`, and mutual HMAC `ctl_token` passed once over FD `3`.
+  - Daemon and broker compiled with `release-codesign` verify their own code signature on startup and fail closed if ad-hoc or signed by a mismatched Team ID.
+- **Post-Sign Release Gate (`scripts/package-release.sh --signed`):** Strictly after final signing and notarization/stapling, verifies exact Designated Requirements (`codesign --verify --strict --deep -R`), `TeamIdentifier`, hardened runtime (`flags=0x10000(runtime)`), strict entitlements allowlist (forbidding `com.apple.security.get-task-allow`, `com.apple.security.cs.disable-library-validation`, and `com.apple.security.cs.allow-unsigned-executable-memory`), `<bin> --build-info` parity, and `spctl --assess`.
+
+### 3. Residual Trust & Accepted Risks (Both Modes)
+Even when compiled with `--features release-codesign` and Developer ID signing, the following userland boundaries remain by design:
+
+- **User-Writable Data Directory Residual Trust:** Files under user-writable directories (`~/.local/share/mcp-pulse/`, `~/.config/mcp-pulse/`) remain writable by processes running under your same macOS UID. `0700`/`0600` permissions, `O_CREAT | O_EXCL | O_NOFOLLOW` pinned backups, and the `0600` `hmac.key` provide DB separation, collision resistance, and defense against accidental overwrites or non-same-UID symlink races — not cryptographic isolation from same-UID processes.
+- **Runtime-Loaded Scripts & Dynamic Modules Residual Risk:** Before spawning wrapped upstream MCP servers, `mcp-pulse-broker` re-verifies executable metadata + `binary_sha256`, `approved_arg_hashes_json` for local entrypoint scripts, `config_hmac`, and post-spawn `proc_pidpath` / `cdhash`. However, scripts, packages, or shared libraries dynamically loaded *after* upstream startup from user-writable directories remain within the same-UID trust boundary.
+- **Optional Shell `PATH` Probe (`setsid` Escape Residual Risk):** Default `PATH` discovery performs a deterministic base scan with zero shell execution. The optional user-initiated interactive `PATH` probe validates a root-owned POSIX shell listed in `/etc/shells` and runs it non-interactively (`<shell> -l -c 'printf "%s" "$PATH" >&3'`) under `spawn_clean` with a clean allowlisted environment, `setpgid(0, 0)`, and a 3-second PGID + descendant `SIGKILL` timeout. A user shell startup script that explicitly detaches a grandchild via `setsid()` can escape PGID termination; this residual risk is accepted when the user opts into probing their login shell.
+
+### 4. Unconditional Guardrails
+Across both `adhoc-oss` and `release-codesign` builds, `mcp-pulsed` and `mcp-pulse-broker` enforce unconditionally:
+
+- **Hard Process Denylist:** `kernel_task`, `launchd`, `WindowServer`, `loginwindow`, `mcp-pulsed`, `MCPPulse`, `opencode-cli serve`, and protected AI host `.app` processes (`Cursor.app`, `Windsurf.app`, `Antigravity`, `OpenCode`, `Claude`, `Codex`, `Orca`, `ChatGPT`) cannot be killed by CLI/agent callers or background reapers.
 - **Remote MCP Exclusion:** Remote servers (`sse`, `http`, `streamable-http`, `ws`) are never wrapped into the local stdio broker and never auto-reaped.
 - **PID Reuse Protection:** Before sending `SIGTERM` and again before `SIGKILL`, `mcp-pulsed` re-verifies `ri_proc_start_abstime`, executable path, and `args` SHA-256.
-- **Zero-Secret-Read & Redaction Invariant:** `mcp-pulse`, `mcp-pulsed`, and `mcp-pulse-broker` never send plaintext secret `env` or `headers` values over IPC, CLI `--compact` output, `manifest_cache`, `idempotency_cache`, `audit-*.jsonl`, or `broker-stderr.log`. Secret env variables used for duplicate fingerprinting are HMAC-SHA256 hashed with a local per-machine salt (`0600`).
+- **Zero-Secret-Read & Redaction Invariant:** `mcp-pulse`, `mcp-pulsed`, and `mcp-pulse-broker` never send plaintext secret `env` or `headers` values over IPC, CLI `--compact` output, `server_manifests`, `idempotency_cache`, `audit-*.jsonl`, or `broker-stderr.log` (with rolling 4 KiB overlap scrubbing for literal, URL userinfo, Bearer, and encoded secrets).
 
-### 3. Stash, Backups & Plaintext Configs on Disk
-- Config stashes and rolling backups are stored locally under `~/.local/share/mcp-pulse/stash` and `~/.local/share/mcp-pulse/backups` as **`0600` files inside `0700` directories**, outside iCloud Drive, with the macOS Time Machine exclusion extended attribute (`com.apple.metadata:com_apple_backup_excludeItem`) applied to both directories.
-- **Honest disk-storage note:** The underlying AI client configuration files (`~/.cursor/mcp.json`, `~/.claude.json`, etc.) are stored in plaintext on disk by those clients. Stashes and backups keep matching local `0600` permissions + Time Machine exclusion rather than moving secrets into macOS Keychain ACLs (which silently break across ad-hoc rebuilds). Enable FileVault full-disk encryption on macOS for at-rest protection.
+### 5. Stash, Backups & Plaintext Configs on Disk
+- Config stashes and rolling/pinned backups are stored locally under `~/.local/share/mcp-pulse/stash` and `~/.local/share/mcp-pulse/backups` as **`0600` files inside `0700` directories**, outside iCloud Drive, with the macOS Time Machine exclusion extended attribute (`com.apple.metadata:com_apple_backup_excludeItem`) applied to both directories.
+- **Honest disk-storage note:** The underlying AI client configuration files (`~/.cursor/mcp.json`, `~/.claude.json`, etc.) are stored in plaintext on disk by those clients. Stashes and backups keep matching local `0600` permissions + Time Machine exclusion rather than moving secrets into macOS Keychain ACLs (which prompt or silently break across ad-hoc rebuilds and headless LaunchAgents). Enable FileVault full-disk encryption on macOS for at-rest protection.

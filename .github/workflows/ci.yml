@@ -26,6 +26,15 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Assert macOS ARM64 runner architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: $ARCH"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "ERROR: Expected macOS arm64 runner, got ${ARCH}" >&2
+            exit 1
+          fi
+
       - name: Secret scan (gitleaks)
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
@@ -89,10 +98,24 @@ jobs:
       - name: Run Rust workspace tests
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace --locked --all-targets
+        run: |
+          set -euo pipefail
+          mkdir -p test-reports
+          cargo test --workspace --locked --all-targets 2>&1 | tee test-reports/rust-tests.log
 
       - name: Run Swift tests
-        run: swift test --package-path apps/macos-ui -Xswiftc -warnings-as-errors
+        run: |
+          set -euo pipefail
+          mkdir -p test-reports
+          swift test --package-path apps/macos-ui -Xswiftc -warnings-as-errors 2>&1 | tee test-reports/swift-tests.log
+
+      - name: Upload test-list artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcppulse-test-reports-arm64
+          path: test-reports/*.log
+          if-no-files-found: error
 
       - name: Package release archive with ditto & verify bundle
         run: ./scripts/package-release.sh

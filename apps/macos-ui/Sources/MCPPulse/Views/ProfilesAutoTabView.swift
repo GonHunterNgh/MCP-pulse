@@ -15,19 +15,17 @@ public enum ProfileDisplayHelper: Sendable {
 struct ProfilesAutoTabView: View {
     @Bindable var coordinator: AppCoordinator
 
-    @State private var editorState = SettingsEditorState()
     @State private var newProtectedApp: String = ""
     @State private var openCodeDisclosureExpanded = false
     @State private var showKillSwitchConfirm = false
     @State private var showUninstallConfirm = false
-    @State private var hasSyncedInitialSnapshot = false
     @State private var showSaveProfileSheet = false
     @State private var profilePendingDelete: ProfileDto? = nil
 
     private var l10n: L10n { coordinator.l10n }
 
     private var diffItems: [SettingDiffItem] {
-        editorState.draft.diffItems(from: editorState.committed, l10n: l10n)
+        coordinator.settingsEditor.draft.diffItems(from: coordinator.settingsEditor.committed, l10n: l10n)
     }
 
     var body: some View {
@@ -35,14 +33,29 @@ struct ProfilesAutoTabView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     recommendedSetupCard
-                    if editorState.isDirty || editorState.showRecommendedBanner {
+                    if coordinator.settingsEditor.showRecommendedSavedNotice {
+                        recommendedNoticeCard(
+                            text: l10n.useRecommendedSavedNotice,
+                            icon: "checkmark.circle.fill",
+                            color: .green
+                        )
+                    } else if coordinator.settingsEditor.showAlreadyRecommendedNotice {
+                        recommendedNoticeCard(
+                            text: l10n.settingsAlreadyRecommendedNote,
+                            icon: "checkmark.circle.fill",
+                            color: .green
+                        )
+                    }
+                    if coordinator.settingsEditor.isDirty || coordinator.settingsEditor.showRecommendedBanner {
                         pendingDiffCard
                     }
                     profilesSection
+                    autoWrapSafeModeSection
                     startOnDemandSection
                     cleanupSection
                     protectedAppsSection
                     openCodeAutoSleepSection
+                    pathSnapshotSection
                     backgroundHelperSection
                 }
                 .padding(16)
@@ -50,18 +63,6 @@ struct ProfilesAutoTabView: View {
 
             Divider()
             stickyBottomBar
-        }
-        .onAppear {
-            syncInitialIfNeeded()
-        }
-        .onChange(of: coordinator.snapshot) { _, newSnapshot in
-            guard let newSnapshot else { return }
-            if !hasSyncedInitialSnapshot {
-                hasSyncedInitialSnapshot = true
-                editorState.forceResetFromSnapshot(newSnapshot)
-            } else {
-                editorState.syncFromSnapshot(newSnapshot)
-            }
         }
         .confirmationDialog(
             l10n.settingsKillSwitchDialogTitle,
@@ -127,7 +128,7 @@ struct ProfilesAutoTabView: View {
                 Spacer()
 
                 Button {
-                    editorState.applyRecommendedSetup()
+                    coordinator.saveRecommendedSettingsNow()
                 } label: {
                     Label(l10n.settingsUseRecommendedButton, systemImage: "sparkles")
                 }
@@ -138,12 +139,43 @@ struct ProfilesAutoTabView: View {
         }
     }
 
+    private func recommendedNoticeCard(text: String, icon: String, color: Color) -> some View {
+        GroupBox {
+            HStack(spacing: 8) {
+                Label(text, systemImage: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(color)
+                Spacer()
+                Button {
+                    coordinator.settingsEditor.dismissRecommendedNotices()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(6)
+        }
+    }
+
     private var pendingDiffCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Label(l10n.settingsDiffCardTitle, systemImage: "arrow.left.arrow.right.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(diffItems.isEmpty ? .green : .accentColor)
+                HStack {
+                    Label(l10n.settingsDiffCardTitle, systemImage: "arrow.left.arrow.right.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(diffItems.isEmpty ? .green : .accentColor)
+                    Spacer()
+                    if diffItems.isEmpty {
+                        Button {
+                            coordinator.settingsEditor.dismissRecommendedNotices()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 if diffItems.isEmpty {
                     Text(l10n.settingsAlreadyRecommendedNote)
@@ -239,20 +271,19 @@ struct ProfilesAutoTabView: View {
     }
 
     private func profileCard(_ profile: ProfileDto) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let matchBadge = l10n.profileMatchBadge(profile.matchState, active: profile.active)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(l10n.profileDisplayName(profile))
                     .font(.headline)
                 Spacer()
-                if profile.active {
-                    Text(l10n.settingsProfileActiveBadge)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.16))
-                        .foregroundStyle(.green)
-                        .clipShape(Capsule())
-                }
+                Text(matchBadge.label)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background((matchBadge.isMatched ? Color.green : Color.orange).opacity(0.16))
+                    .foregroundStyle(matchBadge.isMatched ? .green : .orange)
+                    .clipShape(Capsule())
             }
 
             let desc = l10n.profileDescription(profile)
@@ -286,11 +317,11 @@ struct ProfilesAutoTabView: View {
             }
 
             HStack(spacing: 8) {
-                Button(profile.active ? l10n.settingsProfileActiveBadge : l10n.settingsProfileApply) {
+                Button(matchBadge.isMatched ? l10n.settingsProfileActiveBadge : l10n.settingsProfileApply) {
                     coordinator.applyProfile(name: profile.name)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!coordinator.isConnected || profile.active || coordinator.isBusyAction)
+                .disabled(!coordinator.isConnected || matchBadge.isMatched || coordinator.isBusyAction)
 
                 if ProfileDisplayHelper.canDelete(profile) {
                     Spacer()
@@ -309,6 +340,98 @@ struct ProfilesAutoTabView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private var autoWrapSafeModeSection: some View {
+        let summary = coordinator.snapshot?.autoWrap
+        GroupBox(l10n.autoWrapSectionTitle) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.autoWrapSectionDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let pausedUntil = summary?.globalPausedUntilWallUnix, summary?.isPaused == true {
+                            Text(l10n.autoWrapPausedUntilLabel(pausedUntil))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+
+                    Spacer()
+
+                    let isPaused = summary?.isPaused ?? false
+                    Button(isPaused ? l10n.autoWrapResumeButton : l10n.autoWrapPause24hButton) {
+                        coordinator.pauseAutoWrap24h(resume: isPaused)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                if let clients = summary?.clients, !clients.isEmpty {
+                    Divider()
+                    ForEach(clients) { policy in
+                        HStack(spacing: 10) {
+                            Toggle(
+                                l10n.clientDisplayName(policy.client),
+                                isOn: Binding(
+                                    get: {
+                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] ?? policy.enabled
+                                    },
+                                    set: { newValue in
+                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] = newValue
+                                    }
+                                )
+                            )
+                            Spacer()
+                            if policy.isCircuitBreakerTripped {
+                                Text(l10n.autoWrapCircuitBreakerBadge)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.16))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                                    .help(policy.circuitBrokenReason ?? "")
+
+                                Button(l10n.autoWrapResetBreakerButton) {
+                                    coordinator.resetAutoWrapCircuitBreaker(client: policy.client)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                            }
+                        }
+                    }
+                }
+
+                if let decisions = summary?.rejectedDecisions, !decisions.isEmpty {
+                    Divider()
+                    Text(l10n.autoWrapOptOutSectionTitle)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    ForEach(decisions) { item in
+                        HStack(spacing: 8) {
+                            Text("\(l10n.clientDisplayName(item.client)) · \(item.serverName)")
+                                .font(.caption.monospaced())
+                            Spacer()
+                            Button(l10n.autoWrapUndoOptOutButton) {
+                                coordinator.clearAutoWrapOptOut(
+                                    client: item.client,
+                                    instanceKey: item.instanceKey
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
     }
 
     @ViewBuilder
@@ -392,32 +515,32 @@ struct ProfilesAutoTabView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Label(
-                        editorState.draft.v2KillSwitchActive
+                        coordinator.settingsEditor.draft.v2KillSwitchActive
                             ? l10n.settingsKillSwitchActiveLabel
                             : (coordinator.brokerAlive
                                 ? l10n.settingsStartOnDemandReadyLabel
                                 : l10n.settingsStartOnDemandWaitingLabel),
-                        systemImage: editorState.draft.v2KillSwitchActive
+                        systemImage: coordinator.settingsEditor.draft.v2KillSwitchActive
                             ? "exclamationmark.shield.fill"
                             : "moon.zzz.fill"
                     )
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(
-                        editorState.draft.v2KillSwitchActive
+                        coordinator.settingsEditor.draft.v2KillSwitchActive
                             ? .red
                             : (coordinator.brokerAlive ? .teal : .secondary)
                     )
 
                     Spacer()
 
-                    if editorState.draft.v2KillSwitchActive {
+                    if coordinator.settingsEditor.draft.v2KillSwitchActive {
                         Button(l10n.settingsResumeStartOnDemand) {
-                            editorState.draft.v2KillSwitchActive = false
+                            coordinator.settingsEditor.draft.v2KillSwitchActive = false
                         }
                         .buttonStyle(.bordered)
                     } else {
                         Button(l10n.settingsPauseAllDirect, role: .destructive) {
-                            editorState.draft.v2KillSwitchActive = true
+                            coordinator.settingsEditor.draft.v2KillSwitchActive = true
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
@@ -431,14 +554,14 @@ struct ProfilesAutoTabView: View {
                         Text(l10n.settingsLazyIdleLabel)
                             .font(.subheadline)
                         Spacer()
-                        Text(l10n.minuteCount(editorState.draft.lazyIdleMinutes))
+                        Text(l10n.minuteCount(coordinator.settingsEditor.draft.lazyIdleMinutes))
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                     }
 
                     Slider(
                         value: Binding(
-                            get: { Double(editorState.draft.lazyIdleMinutes) },
-                            set: { editorState.draft.lazyIdleMinutes = Int($0.rounded()) }
+                            get: { Double(coordinator.settingsEditor.draft.lazyIdleMinutes) },
+                            set: { coordinator.settingsEditor.draft.lazyIdleMinutes = Int($0.rounded()) }
                         ),
                         in: 2...60,
                         step: 1
@@ -449,7 +572,7 @@ struct ProfilesAutoTabView: View {
                     } maximumValueLabel: {
                         Text(l10n.shortMinuteCount(60)).font(.caption2)
                     }
-                    .disabled(editorState.draft.v2KillSwitchActive)
+                    .disabled(coordinator.settingsEditor.draft.v2KillSwitchActive)
                 }
 
                 Text(l10n.settingsLazyIdleFootnote)
@@ -465,10 +588,10 @@ struct ProfilesAutoTabView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Label(
-                        !editorState.draft.autoCleanOrphans && !editorState.draft.autoIdleEnabled
+                        !coordinator.settingsEditor.draft.autoCleanOrphans && !coordinator.settingsEditor.draft.autoIdleEnabled
                             ? l10n.settingsSafeModeLabel
                             : l10n.settingsAutoModeLabel,
-                        systemImage: !editorState.draft.autoCleanOrphans && !editorState.draft.autoIdleEnabled
+                        systemImage: !coordinator.settingsEditor.draft.autoCleanOrphans && !coordinator.settingsEditor.draft.autoIdleEnabled
                             ? "shield.checkered"
                             : "bolt.badge.clock"
                     )
@@ -477,26 +600,26 @@ struct ProfilesAutoTabView: View {
                     Spacer()
 
                     Button(l10n.settingsUseSafeModeButton) {
-                        editorState.draft.autoCleanOrphans = false
-                        editorState.draft.autoIdleEnabled = false
+                        coordinator.settingsEditor.draft.autoCleanOrphans = false
+                        coordinator.settingsEditor.draft.autoIdleEnabled = false
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!editorState.draft.autoCleanOrphans && !editorState.draft.autoIdleEnabled)
+                    .disabled(!coordinator.settingsEditor.draft.autoCleanOrphans && !coordinator.settingsEditor.draft.autoIdleEnabled)
                 }
 
                 Divider()
 
-                Toggle(l10n.settingsCleanOrphansToggle, isOn: $editorState.draft.autoCleanOrphans)
+                Toggle(l10n.settingsCleanOrphansToggle, isOn: $coordinator.settingsEditor.draft.autoCleanOrphans)
 
-                Toggle(l10n.settingsStopDirectIdleToggle, isOn: $editorState.draft.autoIdleEnabled)
+                Toggle(l10n.settingsStopDirectIdleToggle, isOn: $coordinator.settingsEditor.draft.autoIdleEnabled)
 
                 Stepper(
-                    l10n.settingsAutoIdleStepper(editorState.draft.autoIdleMinutes),
-                    value: $editorState.draft.autoIdleMinutes,
+                    l10n.settingsAutoIdleStepper(coordinator.settingsEditor.draft.autoIdleMinutes),
+                    value: $coordinator.settingsEditor.draft.autoIdleMinutes,
                     in: 5...120,
                     step: 5
                 )
-                .disabled(!editorState.draft.autoIdleEnabled)
+                .disabled(!coordinator.settingsEditor.draft.autoIdleEnabled)
             }
             .padding(8)
         }
@@ -511,20 +634,20 @@ struct ProfilesAutoTabView: View {
 
                     Button(l10n.settingsAddButton) {
                         let trimmed = newProtectedApp.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, !editorState.draft.protectedApps.contains(trimmed) else { return }
-                        editorState.draft.protectedApps.append(trimmed)
+                        guard !trimmed.isEmpty, !coordinator.settingsEditor.draft.protectedApps.contains(trimmed) else { return }
+                        coordinator.settingsEditor.draft.protectedApps.append(trimmed)
                         newProtectedApp = ""
                     }
                     .buttonStyle(.bordered)
                     .disabled(newProtectedApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                if editorState.draft.protectedApps.isEmpty {
+                if coordinator.settingsEditor.draft.protectedApps.isEmpty {
                     Text(l10n.settingsProtectedEmpty)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(editorState.draft.protectedApps, id: \.self) { item in
+                    ForEach(coordinator.settingsEditor.draft.protectedApps, id: \.self) { item in
                         HStack {
                             Image(systemName: "lock.fill")
                                 .foregroundStyle(.purple)
@@ -533,7 +656,7 @@ struct ProfilesAutoTabView: View {
                                 .font(.callout.monospaced())
                             Spacer()
                             Button {
-                                editorState.draft.protectedApps.removeAll { $0 == item }
+                                coordinator.settingsEditor.draft.protectedApps.removeAll { $0 == item }
                             } label: {
                                 Image(systemName: "trash")
                                     .foregroundStyle(.red)
@@ -572,18 +695,18 @@ struct ProfilesAutoTabView: View {
 
     private var openCodeControlsBody: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(l10n.settingsOpenCodeEnableToggle, isOn: $editorState.draft.openCodeAutoSleepEnabled)
+            Toggle(l10n.settingsOpenCodeEnableToggle, isOn: $coordinator.settingsEditor.draft.openCodeAutoSleepEnabled)
 
-            Toggle(l10n.settingsOpenCodePreviewOnlyToggle, isOn: $editorState.draft.openCodeAutoSleepDryRun)
-                .disabled(!editorState.draft.openCodeAutoSleepEnabled)
+            Toggle(l10n.settingsOpenCodePreviewOnlyToggle, isOn: $coordinator.settingsEditor.draft.openCodeAutoSleepDryRun)
+                .disabled(!coordinator.settingsEditor.draft.openCodeAutoSleepEnabled)
 
             Stepper(
-                l10n.settingsOpenCodeStepper(editorState.draft.openCodeIdleMinutes),
-                value: $editorState.draft.openCodeIdleMinutes,
+                l10n.settingsOpenCodeStepper(coordinator.settingsEditor.draft.openCodeIdleMinutes),
+                value: $coordinator.settingsEditor.draft.openCodeIdleMinutes,
                 in: 5...120,
                 step: 5
             )
-            .disabled(!editorState.draft.openCodeAutoSleepEnabled)
+            .disabled(!coordinator.settingsEditor.draft.openCodeAutoSleepEnabled)
 
             Text(l10n.settingsOpenCodeFootnote)
                 .font(.caption)
@@ -612,6 +735,49 @@ struct ProfilesAutoTabView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var pathSnapshotSection: some View {
+        GroupBox(l10n.pathSnapshotSectionTitle) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    if let snap = coordinator.snapshot?.pathSnapshot {
+                        Text(l10n.pathSnapshotMetaLabel(source: snap.source, updatedUnix: snap.capturedAt))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(l10n.pathSnapshotEmpty)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button(l10n.detectShellPathButton) {
+                        coordinator.refreshPathSnapshot(probeShell: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                if let entries = coordinator.snapshot?.pathSnapshot?.entries, !entries.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(entries, id: \.self) { entry in
+                            Text(entry)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.background.secondary)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(8)
         }
     }
 
@@ -680,49 +846,41 @@ struct ProfilesAutoTabView: View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(editorState.isDirty ? Color.orange : Color.green)
+                    .fill(coordinator.settingsEditor.isDirty ? Color.orange : Color.green)
                     .frame(width: 8, height: 8)
-                Text(editorState.isDirty ? l10n.settingsUnsavedIndicator : l10n.settingsSavedIndicator)
+                Text(coordinator.settingsEditor.isDirty ? l10n.settingsUnsavedIndicator : l10n.settingsSavedIndicator)
                     .font(.callout)
-                    .foregroundStyle(editorState.isDirty ? .primary : .secondary)
+                    .foregroundStyle(coordinator.settingsEditor.isDirty ? .primary : .secondary)
             }
 
             Spacer()
 
             Button(l10n.settingsDiscardChanges) {
                 newProtectedApp = ""
-                editorState.discard()
+                coordinator.settingsEditor.discard()
             }
             .buttonStyle(.bordered)
-            .disabled(!editorState.isDirty || coordinator.isBusyAction)
+            .disabled(!coordinator.settingsEditor.isDirty || coordinator.isBusyAction)
 
             Button(l10n.settingsSaveChanges) {
-                if editorState.draft.v2KillSwitchActive && !editorState.committed.v2KillSwitchActive {
+                if coordinator.settingsEditor.draft.v2KillSwitchActive && !coordinator.settingsEditor.committed.v2KillSwitchActive {
                     showKillSwitchConfirm = true
                 } else {
                     commitSaveDraft()
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!editorState.isDirty || !coordinator.isConnected || coordinator.isBusyAction)
+            .disabled(!coordinator.settingsEditor.isDirty || !coordinator.isConnected || coordinator.isBusyAction)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.bar)
     }
 
-    private func syncInitialIfNeeded() {
-        guard !hasSyncedInitialSnapshot, let snap = coordinator.snapshot else { return }
-        hasSyncedInitialSnapshot = true
-        editorState.forceResetFromSnapshot(snap)
-    }
-
     private func commitSaveDraft() {
-        let draft = editorState.draft
-        let committed = editorState.committed
-        coordinator.saveSettingsDraft(draft, from: committed) {
-            editorState.didCommitSave()
-        }
+        let draft = coordinator.settingsEditor.draft
+        let committed = coordinator.settingsEditor.committed
+        coordinator.saveSettingsDraft(draft, from: committed)
     }
 }
 

@@ -1,23 +1,24 @@
 use std::collections::HashSet;
-use std::fs;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mcp_pulse_core::config::wrap::check_kill_switch_file;
 use mcp_pulse_core::macos::bundle::{
-    extract_outermost_app_root, identify_bundled_ai_host, resolve_bundle_id, CURSOR_BUNDLE_ID,
-    WINDSURF_BUNDLE_ID,
+    extract_outermost_app_root, identify_bundled_ai_host, map_bundle_id_to_host, resolve_bundle_id,
+    CURSOR_BUNDLE_ID, WINDSURF_BUNDLE_ID,
 };
 use mcp_pulse_core::macos::code_sign::{
-    verify_peer_audit_token, PeerAuditToken, PeerCodeSignStatus,
+    read_proc_start_abstime, static_signing_identifier, verify_peer_audit_token_strict,
+    verify_peer_executable_non_symlink_inode, PeerAuditToken, STRICT_PEER_AUTH_COMPILE_TIME,
 };
 use mcp_pulse_core::macos::proc_collect::{
     collect_process_identity_with_meta, read_process_args_and_env, read_process_cwd,
-    read_process_pidpath, verify_pid_identity, RawProcess,
+    verify_pid_identity, RawProcess,
 };
 use mcp_pulse_core::model::classifier::match_host_signature;
-use mcp_pulse_core::paths::AppPaths;
+use mcp_pulse_core::paths::{validate_server_id, AppPaths};
 use mcp_pulse_ipc::broker_protocol::{
     BrokerChallenge, BrokerHello, BrokerHelloAck, BROKER_CHALLENGE_TTL_MS,
 };
@@ -29,9 +30,12 @@ use mcp_pulse_ipc::framing_v2::{
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
+use crate::constant_time_eq;
+
 const SOL_LOCAL: libc::c_int = 0;
 const LOCAL_PEERPID: libc::c_int = 0x002;
 const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+const MAX_PPID_WALK_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -40,6 +44,8 @@ pub struct AuthSession {
     pub client: String,
     pub stub_pid: u32,
     pub stub_start_abstime: u64,
+    pub audit_token: PeerAuditToken,
+    pub strict_peer_auth: bool,
     pub owner_euid: u32,
     pub owner_host_label: String,
     pub kernel_cwd: String,
@@ -65,23 +71,44 @@ impl std::fmt::Display for AuthFailure {
     }
 }
 
-/// Executes Broker -> Stub handshake on `broker.sock`:
-/// 1. Verify `getpeereid()`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `proc_pidpath`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NearestHostVerdict {
+    Matched {
+        host_label: String,
+    },
+    TestHarnessFallback {
+        host_label: String,
+    },
+    BrokenChain {
+        detail: String,
+    },
+    HostMismatch {
+        found_host: String,
+        expected_client: String,
+    },
+    NoAiHostFound,
+}
+
+/// Executes Broker -> Stub handshake on `broker.sock` (`G0-C1`, `NEW-H2`, `W4`):
+/// 1. Verify `getpeereid()`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN` (`verify_peer_audit_token_strict`).
 /// 2. Ensure client sent NO bytes before `BrokerChallenge` (`MSG_PEEK` -> `ERR_PROTOCOL_ORDER`).
 /// 3. Send `BrokerChallenge` FIRST (`FLAG_CONTROL | FLAG_FIN`).
-/// 4. Read `BrokerHello` (`FLAG_CONTROL`), validate single-use nonce within 30s + `KERN_PROCARGS2`
-///    argv (`proxy --server-id <id> --client <client>`).
-/// 5. Read kernel `cwd` directly via `PROC_PIDVNODEPATHINFO(stub_pid)`.
-/// 6. Reply `BrokerHelloAck` and transition to `ACTIVE_STREAM`.
+/// 4. Read `BrokerHello`, validate nonce within 30s, `validate_server_id`, and `disable-v2` kill-switch.
+/// 5. Verify non-symlink executable inode (`verify_peer_executable_non_symlink_inode`) & `KERN_PROCARGS2` argv.
+/// 6. Walk public `libproc` `ppid` chain (`depth <= 16`) with `ri_proc_start_abstime`, enforce Nearest-Host rule,
+///    and post-walk re-verify `audit_token_t` (`pid + pidversion`).
+/// 7. Mint broker-generated UUID `session_id` (ignoring client-supplied `session_id`) and reply `BrokerHelloAck`.
 pub async fn authenticate_stub_connection(
     stream: &mut UnixStream,
     budget: &GlobalByteBudget,
     allowed_stub_exes: &[PathBuf],
     require_proxy_argv: bool,
+    strict_peer_auth: bool,
     broker_epoch: &str,
     paths: &AppPaths,
 ) -> Result<AuthSession, AuthFailure> {
     let fd = stream.as_raw_fd();
+    let effective_strict = STRICT_PEER_AUTH_COMPILE_TIME || strict_peer_auth;
 
     // 1. Verify UID matches current effective UID.
     let mut euid: libc::uid_t = u32::MAX;
@@ -96,44 +123,11 @@ pub async fn authenticate_stub_connection(
         )));
     }
 
-    // 2. Verify LOCAL_PEERPID and LOCAL_PEERTOKEN.
-    let mut peer_pid: libc::pid_t = 0;
-    let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
-            &mut pid_len,
-        )
-    } != 0
-        || peer_pid <= 0
-    {
-        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERPID".into()));
-    }
-    let stub_pid = peer_pid as u32;
-
-    let mut token = PeerAuditToken([0u32; 8]);
-    let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERTOKEN,
-            token.0.as_mut_ptr() as *mut libc::c_void,
-            &mut tok_len,
-        )
-    } != 0
-        || tok_len as usize != size_of::<PeerAuditToken>()
-    {
-        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERTOKEN".into()));
-    }
-    if let PeerCodeSignStatus::InvalidSignature { os_status } =
-        verify_peer_audit_token(token, "dev.mcppulse.cli")
-    {
+    // 2. Verify LOCAL_PEERPID and LOCAL_PEERTOKEN (strict code-sign check in prod / release-codesign).
+    let (stub_pid, initial_token) = read_peer_pid_and_token(fd)?;
+    if let Err(err) = verify_peer_audit_token_strict(initial_token, "cli", effective_strict) {
         return Err(AuthFailure::Unauthorized(format!(
-            "invalid peer code signature (OSStatus {os_status})"
+            "peer audit_token_t rejected: {err}"
         )));
     }
 
@@ -234,29 +228,43 @@ pub async fn authenticate_stub_connection(
         return Err(AuthFailure::ProtocolOrder("challenge_echo mismatch".into()));
     }
 
-    // 6. Verify proc_pidpath + KERN_PROCARGS2(stub_pid).
-    if require_proxy_argv {
-        let Some(peer_exe) = read_process_pidpath(stub_pid) else {
-            let _ = send_control_error(
-                stream,
-                ErrorCode::ErrProtocolOrder,
-                "could not resolve stub proc_pidpath",
-            )
-            .await;
-            return Err(AuthFailure::Unauthorized("missing proc_pidpath".into()));
-        };
-        if !is_allowed_stub_exe(&peer_exe, allowed_stub_exes) {
-            let _ = send_control_error(
-                stream,
-                ErrorCode::ErrProtocolOrder,
-                &format!("stub executable '{peer_exe}' is not allowlisted"),
-            )
-            .await;
-            return Err(AuthFailure::Unauthorized(format!(
-                "disallowed stub exe: {peer_exe}"
-            )));
-        }
+    // 6. Validate `server_id` BEFORE any DB or manifest path lookup (`NEW-H2`).
+    if let Err(err) = validate_server_id(&hello.server_id) {
+        let _ = send_control_error(stream, ErrorCode::ErrProtocolOrder, &err.to_string()).await;
+        return Err(AuthFailure::Unauthorized(err.to_string()));
+    }
 
+    // 7. Enforce runtime kill-switch (`disable-v2`) on stub connect (`G0-C3`).
+    if check_kill_switch_file(paths) {
+        let _ = send_control_error(
+            stream,
+            ErrorCode::ErrKillSwitchActive,
+            "v2 kill-switch (disable-v2) is active; proxy connections refused",
+        )
+        .await;
+        return Err(AuthFailure::Unauthorized(
+            "v2 kill-switch (disable-v2) is active".into(),
+        ));
+    }
+
+    // 8. Verify non-symlink peer executable inode (`G0-C1`) and KERN_PROCARGS2 argv.
+    if effective_strict || require_proxy_argv {
+        let inode_ok =
+            verify_peer_executable_non_symlink_inode(stub_pid, allowed_stub_exes).unwrap_or(false);
+        if !inode_ok {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrProtocolOrder,
+                "stub executable is not a verified non-symlink allowlisted binary",
+            )
+            .await;
+            return Err(AuthFailure::Unauthorized(
+                "stub executable failed non-symlink inode check".into(),
+            ));
+        }
+    }
+
+    if require_proxy_argv {
         let (argv, _) = read_process_args_and_env(stub_pid, false);
         if !argv_matches_proxy_hello(&argv, &hello.server_id, &hello.client) {
             let _ = send_control_error(
@@ -271,11 +279,12 @@ pub async fn authenticate_stub_connection(
         }
     }
 
-    // 7. Read kernel metadata: start_abstime, cwd via PROC_PIDVNODEPATHINFO, and PPID host attribution.
+    // 9. Public `libproc` PPID chain walk (depth <= 16) + Nearest-Host rule (`W4`)
+    //    and kernel metadata (`start_abstime`, `cwd` via `PROC_PIDVNODEPATHINFO`).
     let owner_euid = euid;
     let fallback_cwd = paths.data_dir.display().to_string();
-    let hello_client_for_label = hello.client.clone();
-    let (stub_start_abstime, kernel_cwd, owner_host_label) =
+    let hello_client_for_walk = hello.client.clone();
+    let (stub_start_abstime, kernel_cwd, nearest_verdict) =
         tokio::task::spawn_blocking(move || {
             let stub_start_abstime = verify_pid_identity(stub_pid)
                 .ok()
@@ -285,14 +294,65 @@ pub async fn authenticate_stub_connection(
             let kernel_cwd = read_process_cwd(stub_pid)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(fallback_cwd);
-            let owner_host_label = derive_owner_host_label(stub_pid, &hello_client_for_label);
-            (stub_start_abstime, kernel_cwd, owner_host_label)
+            let (stub_node, ancestors) = collect_ppid_chain(stub_pid);
+            let verdict = evaluate_nearest_host_ancestry(
+                stub_node.as_ref(),
+                &ancestors,
+                &hello_client_for_walk,
+                effective_strict,
+            );
+            (stub_start_abstime, kernel_cwd, verdict)
         })
         .await
         .map_err(|e| AuthFailure::Io(std::io::Error::other(e.to_string())))?;
 
-    let session_id = hello.session_id.unwrap_or_else(Uuid::new_v4);
-    let manifest_path = paths.manifest_cache_path(&hello.server_id);
+    // Post-walk reverify `audit_token_t` (`pid + pidversion`) & `start_abstime` (`W4`).
+    let (post_pid, post_token) = read_peer_pid_and_token(fd)?;
+    if post_pid != stub_pid || post_token != initial_token {
+        return Err(AuthFailure::Unauthorized(
+            "peer audit_token_t changed during ancestry walk".into(),
+        ));
+    }
+    if stub_start_abstime > 0 && read_proc_start_abstime(stub_pid) != Some(stub_start_abstime) {
+        return Err(AuthFailure::Unauthorized(
+            "peer process start_abstime changed (PID reuse detected)".into(),
+        ));
+    }
+    if let Err(err) = verify_peer_audit_token_strict(initial_token, "cli", effective_strict) {
+        return Err(AuthFailure::Unauthorized(format!(
+            "post-walk audit_token_t re-verification failed: {err}"
+        )));
+    }
+
+    let owner_host_label = match nearest_verdict {
+        NearestHostVerdict::Matched { host_label }
+        | NearestHostVerdict::TestHarnessFallback { host_label } => host_label,
+        NearestHostVerdict::BrokenChain { detail } => {
+            let _ = send_control_error(stream, ErrorCode::ErrStubClientMismatch, &detail).await;
+            return Err(AuthFailure::Unauthorized(detail));
+        }
+        NearestHostVerdict::HostMismatch {
+            found_host,
+            expected_client,
+        } => {
+            let msg = format!(
+                "Nearest AI host ancestor '{found_host}' does not match registered client '{expected_client}'"
+            );
+            let _ = send_control_error(stream, ErrorCode::ErrStubClientMismatch, &msg).await;
+            return Err(AuthFailure::Unauthorized(msg));
+        }
+        NearestHostVerdict::NoAiHostFound => {
+            let msg = "No recognized AI host ancestor found in process tree (broken chain or detached launcher)".to_string();
+            let _ = send_control_error(stream, ErrorCode::ErrStubClientMismatch, &msg).await;
+            return Err(AuthFailure::Unauthorized(msg));
+        }
+    };
+
+    // Always mint a fresh broker-generated `session_id`; IGNORE client-supplied `hello.session_id`.
+    let session_id = Uuid::new_v4();
+    let manifest_path = paths
+        .safe_manifest_cache_path(&hello.server_id)
+        .map_err(|e| AuthFailure::Unauthorized(e.to_string()))?;
 
     let ack = BrokerHelloAck {
         session_id,
@@ -311,11 +371,50 @@ pub async fn authenticate_stub_connection(
         client: hello.client,
         stub_pid,
         stub_start_abstime,
+        audit_token: initial_token,
+        strict_peer_auth: effective_strict,
         owner_euid,
         owner_host_label,
         kernel_cwd,
         manifest_path,
     })
+}
+
+fn read_peer_pid_and_token(fd: libc::c_int) -> Result<(u32, PeerAuditToken), AuthFailure> {
+    let mut peer_pid: libc::pid_t = 0;
+    let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
+            &mut pid_len,
+        )
+    } != 0
+        || peer_pid <= 0
+    {
+        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERPID".into()));
+    }
+    let stub_pid = peer_pid as u32;
+
+    let mut token = PeerAuditToken([0u32; 8]);
+    let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token.0.as_mut_ptr() as *mut libc::c_void,
+            &mut tok_len,
+        )
+    } != 0
+        || tok_len as usize != size_of::<PeerAuditToken>()
+    {
+        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERTOKEN".into()));
+    }
+
+    Ok((stub_pid, token))
 }
 
 async fn send_control_error(stream: &mut UnixStream, code: ErrorCode, msg: &str) {
@@ -333,25 +432,6 @@ fn generate_128bit_nonce_hex() -> std::io::Result<String> {
         hex.push_str(&format!("{b:02x}"));
     }
     Ok(hex)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn is_allowed_stub_exe(peer_exe: &str, allowed: &[PathBuf]) -> bool {
-    let peer_canon = fs::canonicalize(peer_exe).unwrap_or_else(|_| PathBuf::from(peer_exe));
-    allowed.iter().any(|cand| {
-        let cand_canon = fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
-        cand_canon == peer_canon || cand == Path::new(peer_exe)
-    })
 }
 
 fn argv_matches_proxy_hello(argv: &[String], server_id: &str, client: &str) -> bool {
@@ -390,7 +470,7 @@ pub struct ProcChainNode {
     pub args: Vec<String>,
 }
 
-pub fn derive_owner_host_label(stub_pid: u32, hello_client: &str) -> String {
+fn collect_ppid_chain(stub_pid: u32) -> (Option<ProcChainNode>, Vec<ProcChainNode>) {
     let stub_node = collect_process_identity_with_meta(stub_pid)
         .ok()
         .flatten()
@@ -410,7 +490,7 @@ pub fn derive_owner_host_label(stub_pid: u32, hello_client: &str) -> String {
     seen.insert(stub_pid);
     let mut cur_pid = stub_node.as_ref().map(|n| n.ppid).unwrap_or(0);
 
-    for _ in 0..32 {
+    for _ in 0..MAX_PPID_WALK_DEPTH {
         if cur_pid <= 1 || !seen.insert(cur_pid) {
             break;
         }
@@ -431,7 +511,65 @@ pub fn derive_owner_host_label(stub_pid: u32, hello_client: &str) -> String {
         cur_pid = next_ppid;
     }
 
+    (stub_node, ancestors)
+}
+
+pub fn derive_owner_host_label(stub_pid: u32, hello_client: &str) -> String {
+    let (stub_node, ancestors) = collect_ppid_chain(stub_pid);
     resolve_owner_host_label_from_chain(stub_node.as_ref(), &ancestors, hello_client)
+}
+
+pub fn evaluate_nearest_host_ancestry(
+    stub: Option<&ProcChainNode>,
+    ancestors: &[ProcChainNode],
+    registered_client: &str,
+    strict_peer_auth: bool,
+) -> NearestHostVerdict {
+    if !strict_peer_auth && stub.is_some_and(is_test_harness_proc) {
+        return NearestHostVerdict::TestHarnessFallback {
+            host_label: sanitize_client_label(registered_client),
+        };
+    }
+
+    for node in ancestors {
+        if !strict_peer_auth && is_test_harness_proc(node) {
+            return NearestHostVerdict::TestHarnessFallback {
+                host_label: sanitize_client_label(registered_client),
+            };
+        }
+        if let Some(breaker) = detect_chain_breaker_proc(node) {
+            return NearestHostVerdict::BrokenChain {
+                detail: format!(
+                    "Stub launched inside '{breaker}', breaking process ancestry to the AI host; launch the AI host directly without '{breaker}'"
+                ),
+            };
+        }
+        if node.uid == 0 || node.pid <= 1 || node.exe_path.starts_with("/System/") {
+            continue;
+        }
+        if is_self_process_node(node) {
+            continue;
+        }
+        if let Some(matched_host) = match_ancestor_ai_host(node) {
+            if host_matches_client_family(&matched_host, registered_client) {
+                return NearestHostVerdict::Matched {
+                    host_label: matched_host,
+                };
+            }
+            return NearestHostVerdict::HostMismatch {
+                found_host: matched_host,
+                expected_client: registered_client.to_string(),
+            };
+        }
+    }
+
+    if strict_peer_auth {
+        NearestHostVerdict::NoAiHostFound
+    } else {
+        NearestHostVerdict::TestHarnessFallback {
+            host_label: sanitize_client_label(registered_client),
+        }
+    }
 }
 
 pub fn resolve_owner_host_label_from_chain(
@@ -453,39 +591,93 @@ pub fn resolve_owner_host_label_from_chain(
         if is_self_process_node(node) {
             continue;
         }
-        if let Some(host) = identify_bundled_ai_host(&node.exe_path) {
-            return host.to_string();
-        }
-        let raw_proc = RawProcess {
-            pid: node.pid,
-            ppid: node.ppid,
-            pgid: node.pgid,
-            uid: node.uid,
-            start_abstime: node.start_abstime,
-            comm: node.comm.clone(),
-            exe_path: node.exe_path.clone(),
-            args: node.args.clone(),
-            cwd: None,
-            env_pairs_redacted_handle: Vec::new(),
-            phys_footprint_bytes: 0,
-            resident_bytes: 0,
-            user_time_ns: 0,
-            sys_time_ns: 0,
-            disk_read_bytes: 0,
-            disk_write_bytes: 0,
-            has_controlling_tty: false,
-        };
-        if let Some(host) = match_host_signature(&raw_proc) {
-            return host.to_string();
-        }
-        if let Some((app_name, bundle_path)) = extract_outermost_app_root(&node.exe_path) {
-            if let Some(bundle_host) = resolve_non_terminal_app_host(&app_name, &bundle_path) {
-                return bundle_host;
-            }
+        if let Some(host) = match_ancestor_ai_host(node) {
+            return host;
         }
     }
 
     sanitize_client_label(hello_client)
+}
+
+fn match_ancestor_ai_host(node: &ProcChainNode) -> Option<String> {
+    if let Some(host) = identify_bundled_ai_host(&node.exe_path) {
+        return Some(host.to_string());
+    }
+    let raw_proc = RawProcess {
+        pid: node.pid,
+        ppid: node.ppid,
+        pgid: node.pgid,
+        uid: node.uid,
+        start_abstime: node.start_abstime,
+        comm: node.comm.clone(),
+        exe_path: node.exe_path.clone(),
+        args: node.args.clone(),
+        cwd: None,
+        env_pairs_redacted_handle: Vec::new(),
+        phys_footprint_bytes: 0,
+        resident_bytes: 0,
+        user_time_ns: 0,
+        sys_time_ns: 0,
+        disk_read_bytes: 0,
+        disk_write_bytes: 0,
+        has_controlling_tty: false,
+    };
+    if let Some(host) = match_host_signature(&raw_proc) {
+        return Some(host.to_string());
+    }
+    if let Some((app_name, bundle_path)) = extract_outermost_app_root(&node.exe_path) {
+        if let Some(bundle_host) = resolve_non_terminal_app_host(&app_name, &bundle_path) {
+            return Some(bundle_host);
+        }
+    }
+    if !node.exe_path.is_empty() {
+        let exe_path = Path::new(&node.exe_path);
+        if exe_path.is_file() {
+            if let Some(signing_id) = static_signing_identifier(exe_path) {
+                if let Some(host) = map_bundle_id_to_host(&signing_id) {
+                    return Some(host.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_chain_breaker_proc(node: &ProcChainNode) -> Option<&'static str> {
+    let base = exe_base_lower(&node.exe_path);
+    let comm = node.comm.to_ascii_lowercase();
+    for (pat, label) in [
+        ("tmux", "tmux"),
+        ("screen", "screen"),
+        ("sshd", "ssh"),
+        ("mosh-server", "mosh"),
+    ] {
+        if base == pat || base.starts_with(&format!("{pat}:")) || comm == pat {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn canonical_host_family(label_or_slug: &str) -> String {
+    let lower = label_or_slug.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "antigravity" | "antigravity ide" => "antigravity".to_string(),
+        "opencode" | "opencode_jsonc" | "opencode_json" | "opencode-cli" => "opencode".to_string(),
+        "cursor" => "cursor".to_string(),
+        "windsurf" => "windsurf".to_string(),
+        "claude" | "claude_desktop" | "claude-desktop" | "claude desktop" | "claude_code"
+        | "claude-code" | "claude code" => "claude".to_string(),
+        "codex" | "chatgpt" => "codex".to_string(),
+        "vscode" | "vs-code" | "vs code" | "visual studio code" => "vscode".to_string(),
+        "hermes" => "hermes".to_string(),
+        "orca" => "orca".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn host_matches_client_family(matched_host: &str, registered_client: &str) -> bool {
+    canonical_host_family(matched_host) == canonical_host_family(registered_client)
 }
 
 pub fn sanitize_client_label(raw: &str) -> String {
@@ -591,6 +783,7 @@ fn is_generic_terminal_name(app_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn node(pid: u32, ppid: u32, exe: &str, comm: &str, args: &[&str]) -> ProcChainNode {
         ProcChainNode {
@@ -674,5 +867,73 @@ mod tests {
             resolve_owner_host_label_from_chain(Some(&stub), &ancestors, "custom"),
             "Cursor"
         );
+    }
+
+    #[test]
+    fn nearest_host_rule_rejects_broken_chains_and_mismatched_ancestors() {
+        let stub = node(
+            80,
+            70,
+            "/Users/example/.local/bin/mcp-pulse",
+            "mcp-pulse",
+            &[],
+        );
+
+        // Matching nearest host succeeds.
+        let cursor_chain = vec![
+            node(70, 60, "/bin/zsh", "zsh", &[]),
+            node(
+                60,
+                1,
+                "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                "Cursor",
+                &[],
+            ),
+        ];
+        assert_eq!(
+            evaluate_nearest_host_ancestry(Some(&stub), &cursor_chain, "cursor", true),
+            NearestHostVerdict::Matched {
+                host_label: "Cursor".to_string()
+            }
+        );
+
+        // Claiming wrong client under Cursor fails closed.
+        assert_eq!(
+            evaluate_nearest_host_ancestry(Some(&stub), &cursor_chain, "codex", true),
+            NearestHostVerdict::HostMismatch {
+                found_host: "Cursor".to_string(),
+                expected_client: "codex".to_string(),
+            }
+        );
+
+        // Nearest-host precedence: Codex spawned inside Cursor must NOT match "cursor".
+        let nested_chain = vec![
+            node(70, 65, "/opt/homebrew/bin/codex", "codex", &[]),
+            node(65, 60, "/bin/zsh", "zsh", &[]),
+            node(
+                60,
+                1,
+                "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                "Cursor",
+                &[],
+            ),
+        ];
+        assert_eq!(
+            evaluate_nearest_host_ancestry(Some(&stub), &nested_chain, "cursor", true),
+            NearestHostVerdict::HostMismatch {
+                found_host: "Codex".to_string(),
+                expected_client: "cursor".to_string(),
+            }
+        );
+
+        // Broken chain via tmux / sshd fails closed with clear explanation.
+        let tmux_chain = vec![
+            node(70, 60, "/bin/zsh", "zsh", &[]),
+            node(60, 1, "/opt/homebrew/bin/tmux", "tmux", &[]),
+        ];
+        assert!(matches!(
+            evaluate_nearest_host_ancestry(Some(&stub), &tmux_chain, "cursor", true),
+            NearestHostVerdict::BrokenChain { .. }
+        ));
     }
 }

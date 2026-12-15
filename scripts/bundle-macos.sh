@@ -7,7 +7,9 @@ DIST_DIR="$REPO_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/MCPPulse.app"
 HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 RUST_RELEASE_DIR="$REPO_ROOT/target/release"
-APP_VERSION="${MCP_PULSE_VERSION:-2.2.0}"
+APP_VERSION="${APP_VERSION:-${MCP_PULSE_VERSION:-2.3.0}}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+TEAM_ID="${MCPPULSE_APPLE_TEAM_ID:-}"
 SKIP_RUST_BUILD=0
 
 while [[ $# -gt 0 ]]; do
@@ -24,8 +26,16 @@ while [[ $# -gt 0 ]]; do
       APP_VERSION="$2"
       shift 2
       ;;
+    --sign-identity)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --sign-identity requires a value" >&2
+        exit 2
+      fi
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--skip-rust-build] [--version <semver>]"
+      echo "Usage: $0 [--skip-rust-build] [--version <semver>] [--sign-identity <identity>]"
       exit 0
       ;;
     *)
@@ -37,7 +47,17 @@ done
 
 if [[ "$SKIP_RUST_BUILD" -eq 0 ]]; then
   echo "==> Building Rust release binaries (mcp-pulsed, mcp-pulse-broker, mcp-pulse)..."
-  RUSTFLAGS="-D warnings" cargo build --release --workspace --locked --manifest-path "$REPO_ROOT/Cargo.toml"
+  if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    if [[ ! "$TEAM_ID" =~ ^[A-Za-z0-9]{10}$ ]]; then
+      echo "ERROR: Non-adhoc SIGN_IDENTITY requires a valid 10-character alphanumeric MCPPULSE_APPLE_TEAM_ID" >&2
+      exit 2
+    fi
+    RUSTFLAGS="-D warnings" cargo build --release --workspace --locked \
+      --features mcp-pulse-core/release-codesign,mcp-pulse-daemon/release-codesign,mcp-pulse-broker/release-codesign,mcp-pulse-cli/release-codesign \
+      --manifest-path "$REPO_ROOT/Cargo.toml"
+  else
+    RUSTFLAGS="-D warnings" cargo build --release --workspace --locked --manifest-path "$REPO_ROOT/Cargo.toml"
+  fi
 else
   echo "==> Skipping Rust release build (--skip-rust-build)..."
 fi
@@ -79,10 +99,26 @@ for bin in "${HELPERS[@]}"; do
   install -m 0755 "$RUST_RELEASE_DIR/$bin" "$HELPERS_DIR/$bin"
 done
 
-echo "==> Inside-out ad-hoc code signing (helpers -> manifest -> main binary -> .app)..."
-codesign --force --sign - "$HELPERS_DIR/mcp-pulsed"
-codesign --force --sign - "$HELPERS_DIR/mcp-pulse-broker"
-codesign --force --sign - "$HELPERS_DIR/mcp-pulse"
+SIGN_BIN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+SIGN_DATA_FLAGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  if [[ ! "$TEAM_ID" =~ ^[A-Za-z0-9]{10}$ ]]; then
+    echo "ERROR: Non-adhoc SIGN_IDENTITY requires a valid 10-character alphanumeric MCPPULSE_APPLE_TEAM_ID" >&2
+    exit 2
+  fi
+  SIGN_BIN_FLAGS+=(--options runtime)
+  if [[ "$SIGN_IDENTITY" == Developer\ ID* || "${MCPPULSE_CODESIGN_TIMESTAMP:-0}" == "1" ]]; then
+    SIGN_BIN_FLAGS+=(--timestamp)
+    SIGN_DATA_FLAGS+=(--timestamp)
+  fi
+  echo "==> Inside-out Developer ID code signing (Team: $TEAM_ID, hardened runtime)..."
+else
+  echo "==> Inside-out ad-hoc code signing (helpers -> manifest -> main binary -> .app)..."
+fi
+
+codesign "${SIGN_BIN_FLAGS[@]}" --identifier "dev.mcppulse.daemon" "$HELPERS_DIR/mcp-pulsed"
+codesign "${SIGN_BIN_FLAGS[@]}" --identifier "dev.mcppulse.broker" "$HELPERS_DIR/mcp-pulse-broker"
+codesign "${SIGN_BIN_FLAGS[@]}" --identifier "dev.mcppulse.cli" "$HELPERS_DIR/mcp-pulse"
 
 SHA_PULSED="$(shasum -a 256 "$HELPERS_DIR/mcp-pulsed" | awk '{print $1}')"
 SHA_BROKER="$(shasum -a 256 "$HELPERS_DIR/mcp-pulse-broker" | awk '{print $1}')"
@@ -102,10 +138,10 @@ cat > "$HELPERS_DIR/helpers-manifest.json" <<EOF
 }
 EOF
 chmod 0644 "$HELPERS_DIR/helpers-manifest.json"
-codesign --force --sign - "$HELPERS_DIR/helpers-manifest.json"
+codesign "${SIGN_DATA_FLAGS[@]}" "$HELPERS_DIR/helpers-manifest.json"
 
-codesign --force --sign - --identifier "dev.mcppulse.app" "$APP_BUNDLE/Contents/MacOS/MCPPulse"
-codesign --force --sign - --identifier "dev.mcppulse.app" "$APP_BUNDLE"
+codesign "${SIGN_BIN_FLAGS[@]}" --identifier "dev.mcppulse.app" "$APP_BUNDLE/Contents/MacOS/MCPPulse"
+codesign "${SIGN_BIN_FLAGS[@]}" --identifier "dev.mcppulse.app" "$APP_BUNDLE"
 
 echo "==> Verifying strict inside-out signatures..."
 codesign --verify --strict --verbose=2 "$HELPERS_DIR/mcp-pulsed"

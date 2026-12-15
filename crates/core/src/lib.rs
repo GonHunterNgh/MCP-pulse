@@ -38,6 +38,10 @@ pub enum CoreError {
     TxInProgress(String),
     #[error("WAL needs manual review for tx {tx_id}: {detail}")]
     NeedsManualReview { tx_id: String, detail: String },
+    #[error("database schema version {found} is newer than supported version {supported}")]
+    SchemaVersionTooNew { found: u32, supported: u32 },
+    #[error("database migration contended after retries: {0}")]
+    MigrationContended(String),
     #[error("stash missing for ({client}, {server})")]
     StashMissing { client: String, server: String },
     #[error("database error: {0}")]

@@ -69,12 +69,12 @@ Locally compiled binaries never receive `com.apple.quarantine`, so macOS Gatekee
 
 ### Path 2: Prebuilt `.zip` (macOS 15+ Gatekeeper Steps)
 
-1. Download `MCPPulse-v2.2.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Download `MCPPulse-v2.3.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Verify download integrity (**note:** `SHA256SUMS.txt` is an integrity checksum, **not** a cryptographic signature or Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Unzip (double-click in Finder or run `ditto -x -k MCPPulse-v2.2.0-macos-arm64.zip .`) and drag `MCPPulse.app` into `/Applications` (or `~/Applications`).
+3. Unzip (double-click in Finder or run `ditto -x -k MCPPulse-v2.3.0-macos-arm64.zip .`) and drag `MCPPulse.app` into `/Applications` (or `~/Applications`).
    - Do **not** launch directly from `~/Downloads` — macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation until moved.
 4. **Before opening `MCPPulse.app` for the first time**, strip the quarantine attribute in Terminal:
    ```bash

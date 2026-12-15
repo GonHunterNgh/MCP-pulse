@@ -69,9 +69,70 @@ public struct IntentIdempotencyTracker: Sendable {
         return created
     }
 
+    /// Returns an existing unsettled key without creating a new one (for diagnostics/tests).
+    public func existingKey(forAction actionId: String) -> String? {
+        activeKeys[actionId]
+    }
+
     /// Clears the intent key once the action has settled (completed or cancelled).
     public mutating func settle(actionId: String) {
         activeKeys.removeValue(forKey: actionId)
+    }
+
+    /// Evicts cached intent keys when a daemon returns a terminal non-retryable error (`F-14`).
+    @discardableResult
+    public mutating func settleIfTerminal(actionId: String, error: Error) -> Bool {
+        guard Self.isTerminalError(error) else {
+            return false
+        }
+        activeKeys.removeValue(forKey: actionId)
+        return true
+    }
+
+    public static func isTerminalError(_ error: Error) -> Bool {
+        guard let apiError = error as? ApiError else {
+            return false
+        }
+        switch apiError.code {
+        case .errCasMismatch,
+             .errConfigConflict,
+             .errConfigParse,
+             .errPlanMismatch,
+             .errKillSwitchActive,
+             .errForbiddenProtectedTarget,
+             .errUnsupportedCommand,
+             .errUnsupportedVersion,
+             .errUnsupportedWrap,
+             .errAlreadyWrapped,
+             .errNotWrapped,
+             .errBinaryChanged,
+             .errConfigDrift,
+             .errStubClientMismatch,
+             .errPidReused,
+             .errNotFound,
+             .errNonceExpired,
+             .errMissingIdempotencyKey,
+             .errNeedsManualReview,
+             .errFrameTooLarge,
+             .errInvalidJson:
+            return true
+        case .errInternal,
+             .errBusy,
+             .errTxInProgress,
+             .errKillInProgress,
+             .errDaemonDown,
+             .errNotInstalled,
+             .errProtocolOrder,
+             .errChallengeExpired,
+             .errBrokerUnavailable,
+             .errBrokerBudgetExceeded,
+             .errStreamTimeout,
+             .errTxTimeout,
+             .errIdempotencyReconcileRequired,
+             .errTxReconcileRequired,
+             .unknown:
+            return false
+        }
     }
 }
 
@@ -155,9 +216,38 @@ public struct KillModalState: Sendable, Identifiable {
 @Observable
 @MainActor
 public final class DashboardViewModel {
+    public static let groupingModeDefaultsKey = "mcp_pulse.tab1.grouping_mode"
+    public static let statusFilterDefaultsKey = "mcp_pulse.tab1.status_filter"
+    public static let clientFilterDefaultsKey = "mcp_pulse.tab1.client_filter"
+
+    private let userDefaults: UserDefaults?
+
     public var selectedTab: DashboardTab = .mcp
-    public var mcpGroupingMode: McpGroupingMode = .byRealHost
-    public var searchText: String = ""
+    public var mcpGroupingMode: McpGroupingMode {
+        didSet {
+            userDefaults?.set(mcpGroupingMode.rawValue, forKey: Self.groupingModeDefaultsKey)
+        }
+    }
+    public var mcpStatusFilter: McpStatusFilter? {
+        didSet {
+            if let value = mcpStatusFilter {
+                userDefaults?.set(value.rawValue, forKey: Self.statusFilterDefaultsKey)
+            } else {
+                userDefaults?.removeObject(forKey: Self.statusFilterDefaultsKey)
+            }
+        }
+    }
+    public var mcpClientFilter: String? {
+        didSet {
+            if let client = mcpClientFilter, !client.isEmpty {
+                userDefaults?.set(client, forKey: Self.clientFilterDefaultsKey)
+            } else {
+                userDefaults?.removeObject(forKey: Self.clientFilterDefaultsKey)
+            }
+        }
+    }
+    public var mcpSearchText: String = ""
+    public var appSearchText: String = ""
     public var showSystemProcesses: Bool = false
     public var auditRecords: [AuditRecordDto] = []
     public var isLoadingAudit: Bool = false
@@ -166,7 +256,24 @@ public final class DashboardViewModel {
 
     private var tasks: [Task<Void, Never>] = []
 
-    public init() {}
+    public init(userDefaults: UserDefaults? = nil) {
+        self.userDefaults = userDefaults
+        if let rawGroup = userDefaults?.string(forKey: Self.groupingModeDefaultsKey),
+           let parsedGroup = McpGroupingMode(rawValue: rawGroup)
+        {
+            self.mcpGroupingMode = parsedGroup
+        } else {
+            self.mcpGroupingMode = .byRealHost
+        }
+        if let rawStatus = userDefaults?.string(forKey: Self.statusFilterDefaultsKey),
+           let parsedStatus = McpStatusFilter(rawValue: rawStatus)
+        {
+            self.mcpStatusFilter = parsedStatus
+        } else {
+            self.mcpStatusFilter = nil
+        }
+        self.mcpClientFilter = userDefaults?.string(forKey: Self.clientFilterDefaultsKey)
+    }
 
     public func trackTask(_ task: Task<Void, Never>) {
         tasks.append(task)
@@ -206,6 +313,33 @@ public struct CascadeUnwrapPrompt: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct ReconcileLegacyPrompt: Sendable, Equatable, Identifiable {
+    public let actionId: String
+    public let legacyKey: String
+    public let expectedStateHash: String?
+    public let opHint: String?
+    public let targetHint: String?
+    public let message: String
+
+    public var id: String { legacyKey }
+
+    public init(
+        actionId: String,
+        legacyKey: String,
+        expectedStateHash: String?,
+        opHint: String?,
+        targetHint: String?,
+        message: String
+    ) {
+        self.actionId = actionId
+        self.legacyKey = legacyKey
+        self.expectedStateHash = expectedStateHash
+        self.opHint = opHint
+        self.targetHint = targetHint
+        self.message = message
+    }
+}
+
 @Observable
 @MainActor
 public final class AppCoordinator {
@@ -221,17 +355,20 @@ public final class AppCoordinator {
     }
     public var showOnboardingSheet: Bool
     public var helperInstallState: HelperInstallUIState = .idle
+    public var daemonStartupError: DaemonStartupError?
+    public var handshakeReply: HandshakeReply?
+    public var handshakeError: String?
+    public var handshakeCompatibilityNotice: String?
     public var lastErrorMessage: String?
     public var warningNotice: String?
     public var bannerNotice: String?
     public var isBusyAction: Bool = false
     public private(set) var dashboardViewModel: DashboardViewModel?
-    public var wrapAllSafePreview: WrapAllSafeResult?
-    public var wrapAllSafeResult: WrapAllSafeResult?
+    public var settingsEditor = SettingsEditorState()
     public var lastApplyProfileResult: ApplyProfileResult?
-    public var lastSyncServerResult: SyncServerResult?
     public var lastSyncConflict: ConflictDetail?
     public var pendingCascadeUnwrap: CascadeUnwrapPrompt?
+    public var pendingReconcilePrompt: ReconcileLegacyPrompt?
 
     public var l10n: L10n {
         L10n(language)
@@ -240,22 +377,26 @@ public final class AppCoordinator {
     private let client: SocketClient
     private let userDefaults: UserDefaults
     private let helperInstaller: HelperInstaller
+    private let homeDirectory: String?
     private var intentTracker = IntentIdempotencyTracker()
     private var heartbeatTask: Task<Void, Never>?
     private var workspaceObserver: NSObjectProtocol?
     private var lastSampleSeq: UInt64 = 0
-    private var inFlightActionCount: Int = 0
+    private var inFlightActions: Set<UUID> = []
     private var started = false
 
     public init(
         socketPath: String = SocketPathResolver.resolveSocketPath(),
         userDefaults: UserDefaults = .standard,
         initialLanguage: AppLanguage? = nil,
-        helperInstaller: HelperInstaller = HelperInstaller()
+        helperInstaller: HelperInstaller = HelperInstaller(),
+        homeDirectory: String? = nil,
+        peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
     ) {
-        self.client = SocketClient(socketPath: socketPath)
+        self.client = SocketClient(socketPath: socketPath, peerVerifier: peerVerifier)
         self.userDefaults = userDefaults
         self.helperInstaller = helperInstaller
+        self.homeDirectory = homeDirectory
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
         self.showOnboardingSheet = !userDefaults.bool(forKey: Self.onboardingCompletedKey)
     }
@@ -263,13 +404,14 @@ public final class AppCoordinator {
     public func start() {
         guard !started else { return }
         started = true
+        refreshStartupError()
 
         Task { [weak self] in
             guard let self else { return }
             await self.client.setHandlers(
                 onStateChange: { [weak self] state in
                     Task { @MainActor [weak self] in
-                        self?.connectionState = state
+                        self?.handleConnectionStateChange(state)
                     }
                 },
                 onSnapshotResync: { [weak self] snap in
@@ -280,6 +422,11 @@ public final class AppCoordinator {
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in
                         self?.handleDaemonEvent(event)
+                    }
+                },
+                onHandshake: { [weak self] reply in
+                    Task { @MainActor [weak self] in
+                        self?.handleHandshakeReply(reply)
                     }
                 }
             )
@@ -308,8 +455,9 @@ public final class AppCoordinator {
 
     public func openDashboard() {
         if dashboardViewModel == nil {
-            dashboardViewModel = DashboardViewModel()
+            dashboardViewModel = DashboardViewModel(userDefaults: userDefaults)
         }
+        refreshStartupError()
         refreshSnapshot()
         refreshAudit()
     }
@@ -347,7 +495,7 @@ public final class AppCoordinator {
     }
 
     public var pressure: MemoryPressureDto {
-        snapshot?.systemMemory.pressure ?? .unknown
+        snapshot?.systemMemory.pressure ?? .unknown("unknown")
     }
 
     public var pressureLabel: String {
@@ -454,9 +602,54 @@ public final class AppCoordinator {
         vm.trackTask(task)
     }
 
+    public func refreshStartupError() {
+        daemonStartupError = DaemonStartupErrorReader.read(homeDirectory: homeDirectory)
+    }
+
+    private func handleConnectionStateChange(_ state: SocketConnectionState) {
+        connectionState = state
+        switch state {
+        case .connected:
+            daemonStartupError = nil
+            handshakeError = nil
+        case .disconnected:
+            refreshStartupError()
+        case .reconnecting(_, let message):
+            refreshStartupError()
+            if message.localizedCaseInsensitiveContains("protocol") || message.localizedCaseInsensitiveContains("handshake") {
+                handshakeError = message
+            }
+        case .connecting:
+            break
+        }
+    }
+
+    private func handleHandshakeReply(_ reply: HandshakeReply) {
+        handshakeReply = reply
+        if reply.daemonMajor != SocketClient.supportedClientMajor {
+            handshakeCompatibilityNotice = nil
+            handshakeError = l10n.handshakeMajorMismatch(
+                daemonMajor: Int(reply.daemonMajor),
+                daemonMinor: Int(reply.daemonMinor)
+            )
+            lastErrorMessage = handshakeError
+        } else {
+            handshakeError = nil
+            if reply.daemonMinor < SocketClient.supportedClientMinor {
+                handshakeCompatibilityNotice = l10n.handshakeMinorCompatibilityNotice(
+                    daemonVersion: reply.daemonVersion
+                )
+            } else {
+                handshakeCompatibilityNotice = nil
+            }
+        }
+    }
+
     private func applySnapshot(_ snap: FullSnapshotDto) {
         self.snapshot = snap
+        self.daemonStartupError = nil
         self.lastErrorMessage = nil
+        self.settingsEditor.syncFromSnapshot(snap)
 
         if snap.seq != lastSampleSeq || ramHistory.isEmpty {
             lastSampleSeq = snap.seq
@@ -501,6 +694,8 @@ public final class AppCoordinator {
             refreshSnapshot()
         case .foregroundStateChanged:
             refreshSnapshot()
+        case .unknown:
+            break
         }
     }
 
@@ -545,101 +740,82 @@ public final class AppCoordinator {
     // MARK: - User Actions with Deterministic Intent UUIDs
 
     public func cleanTrashNow() {
-        let actionId = "clean:orphans=true:idle=false"
-        let key = intentTracker.key(forAction: actionId)
-        isBusyAction = true
+        cleanWithPlan(orphans: true, idle: false)
+    }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isBusyAction = false }
-            do {
-                let result = try await self.client.clean(
-                    orphans: true,
-                    idle: false,
-                    dryRun: false,
-                    idempotencyKey: key
-                )
-                self.intentTracker.settle(actionId: actionId)
-                let freed = result["freed_mb"]?.uint64Value
-                self.bannerNotice = self.l10n.noticeCleanedTrash(freedMb: freed)
-                self.refreshSnapshot()
-                self.refreshAudit()
-            } catch {
-                self.recordError(error)
+    public func cleanWithPlan(orphans: Bool, idle: Bool) {
+        let actionId = "clean:orphans=\(orphans):idle=\(idle)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            let preview = try await sock.clean(
+                orphans: orphans,
+                idle: idle,
+                dryRun: true,
+                apply: false,
+                planHash: nil,
+                idempotencyKey: nil
+            )
+            if preview.pids.isEmpty && preview.count == 0 {
+                return self.l10n.noticeCleanedTrash(freedMb: 0)
             }
+            let applied = try await sock.clean(
+                orphans: orphans,
+                idle: idle,
+                dryRun: false,
+                apply: true,
+                planHash: preview.planHash,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeCleanedTrash(freedMb: applied.freedMb)
         }
     }
 
     public func toggleMcp(client clientName: String, server: String, enabled: Bool) {
         let actionId = "set_mcp:\(clientName):\(server):\(enabled)"
-        let key = intentTracker.key(forAction: actionId)
-        isBusyAction = true
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isBusyAction = false }
-            do {
-                _ = try await self.client.setMcp(
-                    client: clientName,
-                    server: server,
-                    enabled: enabled,
-                    dryRun: false,
-                    idempotencyKey: key
-                )
-                self.intentTracker.settle(actionId: actionId)
-                self.bannerNotice = self.l10n.noticeConfigChanged(
-                    client: clientName,
-                    server: server,
-                    enabled: enabled
-                )
-                self.refreshSnapshot()
-                self.refreshAudit()
-            } catch {
-                self.recordError(error)
-            }
+        runTrackedAction(actionId: actionId) { sock, key in
+            _ = try await sock.setMcp(
+                client: clientName,
+                server: server,
+                enabled: enabled,
+                dryRun: false,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeConfigChanged(
+                client: clientName,
+                server: server,
+                enabled: enabled
+            )
         }
     }
 
     public func applyProfile(name: String) {
         let actionId = "apply_profile:\(name)"
-        let key = intentTracker.key(forAction: actionId)
-        isBusyAction = true
         lastErrorMessage = nil
         warningNotice = nil
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isBusyAction = false }
-            do {
-                let result = try await self.client.applyProfile(
-                    name: name,
-                    dryRun: false,
-                    idempotencyKey: key
+        runTrackedAction(actionId: actionId) { sock, key in
+            let result = try await sock.applyProfile(
+                name: name,
+                dryRun: false,
+                idempotencyKey: key
+            )
+            self.lastApplyProfileResult = result
+            if !result.skippedMissing.isEmpty {
+                self.warningNotice = self.l10n.profileRestoreMissingWarning(
+                    profile: name,
+                    applied: result.appliedCount,
+                    missingCount: result.skippedMissing.count
                 )
-                self.intentTracker.settle(actionId: actionId)
-                self.lastApplyProfileResult = result
-                if !result.skippedMissing.isEmpty {
-                    self.warningNotice = self.l10n.profileRestoreMissingWarning(
-                        profile: name,
-                        applied: result.appliedCount,
-                        missingCount: result.skippedMissing.count
-                    )
-                    self.bannerNotice = nil
-                } else if name == "memory_saver" && result.appliedCount == 0 {
-                    self.bannerNotice = self.l10n.profileMemorySaverNoChanges
-                } else if !result.warnings.isEmpty {
-                    self.warningNotice = result.warnings.joined(separator: " · ")
-                    self.bannerNotice = self.l10n.profileRestoreAppliedSummary(
-                        profile: name,
-                        count: result.appliedCount
-                    )
-                } else {
-                    self.bannerNotice = self.l10n.noticeProfileApplied(name)
-                }
-                self.refreshSnapshot()
-                self.refreshAudit()
-            } catch {
-                self.recordError(error)
+                return nil
+            } else if name == "memory_saver" && result.appliedCount == 0 {
+                return self.l10n.profileMemorySaverNoChanges
+            } else if !result.warnings.isEmpty {
+                self.warningNotice = result.warnings.joined(separator: " · ")
+                return self.l10n.profileRestoreAppliedSummary(
+                    profile: name,
+                    count: result.appliedCount
+                )
+            } else {
+                return self.l10n.noticeProfileApplied(name)
             }
         }
     }
@@ -651,27 +827,16 @@ public final class AppCoordinator {
         protectedApps: [String]
     ) {
         let actionId = "update_auto_reap"
-        let key = intentTracker.key(forAction: actionId)
-        isBusyAction = true
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isBusyAction = false }
-            do {
-                _ = try await self.client.updateAutoReap(
-                    autoCleanOrphans: autoCleanOrphans,
-                    autoIdleEnabled: autoIdleEnabled,
-                    idleMinutes: idleMinutes,
-                    protectedApps: protectedApps,
-                    idempotencyKey: key
-                )
-                self.intentTracker.settle(actionId: actionId)
-                self.bannerNotice = self.l10n.noticeSettingsSaved
-                self.refreshSnapshot()
-                self.refreshAudit()
-            } catch {
-                self.recordError(error)
-            }
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.updateAutoReap(
+                autoCleanOrphans: autoCleanOrphans,
+                autoIdleEnabled: autoIdleEnabled,
+                idleMinutes: idleMinutes,
+                protectedApps: protectedApps,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeSettingsSaved
         }
     }
 
@@ -692,8 +857,21 @@ public final class AppCoordinator {
     }
 
     public func quitUserApp(_ app: AppGroupDto) {
+        guard app.canQuit,
+              let bundleId = app.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleId.isEmpty,
+              app.rootPid > 0,
+              app.rootStartAbstime > 0
+        else {
+            lastErrorMessage = l10n.errorGracefulQuitFailed(app.name)
+            return
+        }
         let pid = pid_t(app.rootPid)
-        let ok = AppTerminator.gracefulQuit(bundleId: app.bundleId ?? "", pid: pid)
+        let ok = AppTerminator.gracefulQuit(
+            bundleId: bundleId,
+            pid: pid,
+            expectedStartAbstime: app.rootStartAbstime
+        )
         if ok {
             bannerNotice = l10n.noticeGracefulQuitSent(app.name)
             refreshSnapshot()
@@ -702,14 +880,45 @@ public final class AppCoordinator {
         }
     }
 
+    public func restartHostApp(for entry: McpEntryDto) {
+        let clientSlug = entry.client
+        let actionKind = entry.restartActionKind
+        let targetBundleId = entry.restartTargetBundleId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await AppTerminator.restartGuiHostApp(
+                clientSlug: clientSlug,
+                restartActionKind: actionKind,
+                targetBundleId: targetBundleId,
+                homeDirectory: self.homeDirectory
+            )
+            switch outcome {
+            case .restarted, .launched:
+                self.bannerNotice = self.l10n.noticeHostRestarted(entry.client)
+                self.refreshSnapshot()
+            case .cliReloadHintNeeded(let client):
+                self.bannerNotice = self.l10n.noticeCliReloadHint(client)
+            case .failed(let err):
+                self.lastErrorMessage = self.l10n.appTerminatorError(err)
+            }
+        }
+    }
+
     public func undoAuditConfig(_ record: AuditRecordDto) {
-        guard record.undoable,
-              let clientName = record.client,
-              let server = record.server else {
+        guard (record.canUndo || record.undoable), !record.txId.isEmpty else {
             return
         }
-        let targetEnabled = record.action.contains("disable")
-        toggleMcp(client: clientName, server: server, enabled: targetEnabled)
+        let actionId = "undo_audit:\(record.txId)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.undoAuditEntry(
+                txId: record.txId,
+                expectedSha256: record.undoTargetSha256,
+                dryRun: false,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeUndoAuditCompleted(record.txId)
+        }
     }
 
     // MARK: - v2.1 Onboarding, Helper Installer & Settings Draft
@@ -753,9 +962,34 @@ public final class AppCoordinator {
         bannerNotice = l10n.copiedNotice
     }
 
-    public func reconnectNow() {
-        Task {
-            await client.reconnectNow()
+    public func kickstartDaemon() {
+        guard helperInstallState != .installing, helperInstallState != .uninstalling else { return }
+        helperInstallState = .installing
+        lastErrorMessage = nil
+
+        let installer = self.helperInstaller
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await installer.kickstartDaemon()
+            self.refreshStartupError()
+            switch result {
+            case .installed(let version), .alreadyUpToDate(let version):
+                self.helperInstallState = .idle
+                self.bannerNotice = self.l10n.helperInstalledNotice(version: version)
+                await self.client.reconnectNow()
+                self.refreshSnapshot()
+            case .blockedByGatekeeper(let command):
+                self.helperInstallState = .blockedByGatekeeper(command: command)
+            case .missingBundledHelpers(let msg), .failed(let msg):
+                self.helperInstallState = .error(msg)
+                self.lastErrorMessage = msg
+            case .translocated(let path):
+                self.helperInstallState = .translocated(bundlePath: path)
+            case .alreadyInProgress:
+                self.helperInstallState = .alreadyInProgress
+            case .confirmDowngrade(let installed, let bundled):
+                self.helperInstallState = .confirmDowngrade(installed: installed, bundled: bundled)
+            }
         }
     }
 
@@ -836,73 +1070,125 @@ public final class AppCoordinator {
     public func saveSettingsDraft(
         _ draft: SettingsDraft,
         from committed: SettingsDraft,
+        recommendedSaved: Bool = false,
         onSuccess: @escaping @MainActor () -> Void = {}
     ) {
-        inFlightActionCount += 1
-        isBusyAction = true
         lastErrorMessage = nil
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                self.inFlightActionCount = max(0, self.inFlightActionCount - 1)
-                self.isBusyAction = self.inFlightActionCount > 0
-            }
-
             do {
-                if draft.lazyConfigChangedFrom(committed) {
-                    let idle = UInt32(max(2, min(60, draft.lazyIdleMinutes)))
-                    let actionId = "save_lazy_proxy:\(idle):\(draft.v2KillSwitchActive)"
-                    let key = self.intentTracker.key(forAction: actionId)
-                    _ = try await self.client.updateLazyProxyConfig(
-                        idleMinutes: idle,
-                        killSwitch: draft.v2KillSwitchActive,
-                        idempotencyKey: key
-                    )
-                    self.intentTracker.settle(actionId: actionId)
-                }
-
-                if draft.autoReapChangedFrom(committed) {
-                    let idle = UInt32(max(1, draft.autoIdleMinutes))
-                    let actionId = "save_auto_reap"
-                    let key = self.intentTracker.key(forAction: actionId)
-                    _ = try await self.client.updateAutoReap(
-                        autoCleanOrphans: draft.autoCleanOrphans,
-                        autoIdleEnabled: draft.autoIdleEnabled,
-                        idleMinutes: idle,
-                        protectedApps: draft.protectedApps,
-                        idempotencyKey: key
-                    )
-                    self.intentTracker.settle(actionId: actionId)
-                }
-
-                if draft.openCodeChangedFrom(committed) {
-                    let idle = UInt32(max(1, draft.openCodeIdleMinutes))
-                    let actionId = "save_opencode_sleep:\(draft.openCodeAutoSleepEnabled):\(draft.openCodeAutoSleepDryRun):\(idle)"
-                    let key = self.intentTracker.key(forAction: actionId)
-                    _ = try await self.client.updateOpenCodeAutoSleep(
-                        enabled: draft.openCodeAutoSleepEnabled,
-                        dryRun: draft.openCodeAutoSleepDryRun,
-                        idleMinutes: idle,
-                        idempotencyKey: key
-                    )
-                    self.intentTracker.settle(actionId: actionId)
-                }
-
+                try await self.executeSaveSettingsDraft(draft, from: committed)
+                self.settingsEditor.draft = draft
+                self.settingsEditor.didCommitSave(recommendedSaved: recommendedSaved)
                 onSuccess()
                 self.bannerNotice = self.l10n.noticeSettingsSaved
                 self.refreshSnapshot()
                 self.refreshAudit()
             } catch {
+                self.settingsEditor.showRecommendedSavedNotice = false
+                self.settingsEditor.showRecommendedBanner = false
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                    self.settingsEditor.forceResetFromSnapshot(fresh)
+                }
                 self.recordError(error)
             }
         }
     }
 
-    public func applyRecommendedSettingsFromOnboarding() {
-        let committed = snapshot.map { SettingsDraft(snapshot: $0) } ?? SettingsDraft()
+    public func saveRecommendedSettingsNow() {
+        let base = settingsEditor.committed
+        let recommended = SettingsDraft.recommended(preserving: base)
+        if !recommended.isDirty(comparedTo: base) {
+            settingsEditor.showAlreadyRecommendedNotice = true
+            settingsEditor.showRecommendedSavedNotice = false
+            return
+        }
+        settingsEditor.showAlreadyRecommendedNotice = false
+        settingsEditor.draft = recommended
+        saveSettingsDraft(recommended, from: base, recommendedSaved: true)
+    }
+
+    @discardableResult
+    public func applyRecommendedSettingsFromOnboarding() async -> Bool {
+        let committed = snapshot.map { SettingsDraft(snapshot: $0) } ?? settingsEditor.committed
         let recommended = SettingsDraft.recommended(preserving: committed)
-        saveSettingsDraft(recommended, from: committed)
+        lastErrorMessage = nil
+        do {
+            try await executeSaveSettingsDraft(recommended, from: committed)
+            settingsEditor.draft = recommended
+            settingsEditor.didCommitSave(recommendedSaved: true)
+            bannerNotice = l10n.noticeSettingsSaved
+            refreshSnapshot()
+            refreshAudit()
+            return true
+        } catch {
+            if let fresh = try? await client.getSnapshot() {
+                applySnapshot(fresh)
+                settingsEditor.forceResetFromSnapshot(fresh)
+            }
+            recordError(error)
+            return false
+        }
+    }
+
+    private func executeSaveSettingsDraft(_ draft: SettingsDraft, from committed: SettingsDraft) async throws {
+        if draft.lazyConfigChangedFrom(committed) {
+            let idle = UInt32(max(2, min(60, draft.lazyIdleMinutes)))
+            let actionId = "save_lazy_proxy:\(idle):\(draft.v2KillSwitchActive)"
+            _ = try await performTrackedAction(actionId: actionId) { sock, key in
+                guard let key else { throw SocketClientError.missingIdempotencyKey }
+                return try await sock.updateLazyProxyConfig(
+                    idleMinutes: idle,
+                    killSwitch: draft.v2KillSwitchActive,
+                    idempotencyKey: key
+                )
+            }
+        }
+
+        if draft.autoReapChangedFrom(committed) {
+            let idle = UInt32(max(5, min(120, draft.autoIdleMinutes)))
+            let actionId = "save_auto_reap"
+            _ = try await performTrackedAction(actionId: actionId) { sock, key in
+                guard let key else { throw SocketClientError.missingIdempotencyKey }
+                return try await sock.updateAutoReap(
+                    autoCleanOrphans: draft.autoCleanOrphans,
+                    autoIdleEnabled: draft.autoIdleEnabled,
+                    idleMinutes: idle,
+                    protectedApps: draft.protectedApps,
+                    idempotencyKey: key
+                )
+            }
+        }
+
+        if draft.openCodeChangedFrom(committed) {
+            let idle = UInt32(max(5, min(120, draft.openCodeIdleMinutes)))
+            let actionId = "save_opencode_sleep:\(draft.openCodeAutoSleepEnabled):\(draft.openCodeAutoSleepDryRun):\(idle)"
+            _ = try await performTrackedAction(actionId: actionId) { sock, key in
+                guard let key else { throw SocketClientError.missingIdempotencyKey }
+                return try await sock.updateOpenCodeAutoSleep(
+                    enabled: draft.openCodeAutoSleepEnabled,
+                    dryRun: draft.openCodeAutoSleepDryRun,
+                    idleMinutes: idle,
+                    idempotencyKey: key
+                )
+            }
+        }
+
+        for change in draft.changedAutoWrapClients(from: committed) {
+            let actionId = "save_auto_wrap:\(change.client):\(change.enabled)"
+            _ = try await performTrackedAction(actionId: actionId) { sock, key in
+                guard let key else { throw SocketClientError.missingIdempotencyKey }
+                return try await sock.updateAutoWrapPolicy(
+                    client: change.client,
+                    enabled: change.enabled,
+                    resetCircuitBreaker: false,
+                    clearOptOutInstanceKey: nil,
+                    idempotencyKey: key
+                )
+            }
+        }
     }
 
     public func dismissRestartBanner(client clientName: String) {
@@ -912,6 +1198,159 @@ public final class AppCoordinator {
             _ = try await sock.dismissRestartBanner(client: clientName, idempotencyKey: key)
             return self.l10n.noticeDismissedRestartBanner(clientName)
         }
+    }
+
+    // MARK: - v2.3 Auto-Wrap, Review Queue, Binary Health, PATH & Reconcile Actions
+
+    public func updateAutoWrapPolicy(
+        client clientName: String,
+        enabled: Bool,
+        resetCircuitBreaker: Bool = false,
+        clearOptOutInstanceKey: String? = nil
+    ) {
+        let actionId = "update_auto_wrap:\(clientName):\(enabled):\(resetCircuitBreaker):\(clearOptOutInstanceKey ?? "")"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.updateAutoWrapPolicy(
+                client: clientName,
+                enabled: enabled,
+                resetCircuitBreaker: resetCircuitBreaker,
+                clearOptOutInstanceKey: clearOptOutInstanceKey,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeAutoWrapUpdated(clientName)
+        }
+    }
+
+    public func resetAutoWrapCircuitBreaker(client clientName: String) {
+        let currentlyEnabled = snapshot?.autoWrap?.clients
+            .first(where: { $0.client == clientName })?.enabled ?? false
+        updateAutoWrapPolicy(
+            client: clientName,
+            enabled: currentlyEnabled,
+            resetCircuitBreaker: true,
+            clearOptOutInstanceKey: nil
+        )
+    }
+
+    public func clearAutoWrapOptOut(client clientName: String, instanceKey: String) {
+        let currentlyEnabled = snapshot?.autoWrap?.clients
+            .first(where: { $0.client == clientName })?.enabled ?? true
+        updateAutoWrapPolicy(
+            client: clientName,
+            enabled: currentlyEnabled,
+            resetCircuitBreaker: false,
+            clearOptOutInstanceKey: instanceKey
+        )
+    }
+
+    public func pauseAutoWrap24h(client clientName: String? = nil, resume: Bool) {
+        let actionId = "pause_auto_wrap_24h:\(clientName ?? "all"):\(resume)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.pauseAutoWrap24h(
+                client: clientName,
+                resume: resume,
+                idempotencyKey: key
+            )
+            return resume ? self.l10n.noticeAutoWrapResumed : self.l10n.noticeAutoWrapPaused24h
+        }
+    }
+
+    public func resolveReviewItem(
+        instanceKey: String,
+        approve: Bool,
+        expectedConfigHmac: String
+    ) {
+        let actionId = "resolve_review:\(instanceKey):\(approve)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.resolveReviewItem(
+                instanceKey: instanceKey,
+                approve: approve,
+                expectedConfigHmac: expectedConfigHmac,
+                idempotencyKey: key
+            )
+            return approve ? self.l10n.noticeReviewApproved(instanceKey) : self.l10n.noticeReviewRejected(instanceKey)
+        }
+    }
+
+    public func reResolveWrappedBinary(client clientName: String, serverName: String) {
+        let actionId = "re_resolve_binary:\(clientName):\(serverName)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.reResolveWrappedBinary(
+                client: clientName,
+                serverName: serverName,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeBinaryReResolved(serverName)
+        }
+    }
+
+    public func setServerAutoSleepEligible(client clientName: String, serverName: String, eligible: Bool) {
+        let actionId = "set_auto_sleep_eligible:\(clientName):\(serverName):\(eligible)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.setServerAutoSleepEligible(
+                client: clientName,
+                serverName: serverName,
+                eligible: eligible,
+                idempotencyKey: key
+            )
+            return self.l10n.noticeAutoSleepEligibilityUpdated(serverName, eligible: eligible)
+        }
+    }
+
+    public func refreshPathSnapshot(probeShell: Bool, confirmEntries: [String]? = nil) {
+        let actionId = "refresh_path_snapshot:\(probeShell)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.refreshPathSnapshot(
+                probeShell: probeShell,
+                confirmEntries: confirmEntries,
+                idempotencyKey: key
+            )
+            return self.l10n.noticePathSnapshotRefreshed
+        }
+    }
+
+    public func confirmReconcileLegacyIdempotency() {
+        guard let prompt = pendingReconcilePrompt else { return }
+        let actionId = "reconcile_legacy:\(prompt.legacyKey)"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            _ = try await sock.reconcileLegacyIdempotency(
+                key: prompt.legacyKey,
+                expectedStateHash: prompt.expectedStateHash,
+                idempotencyKey: key
+            )
+            self.intentTracker.settle(actionId: prompt.actionId)
+            self.pendingReconcilePrompt = nil
+            return self.l10n.noticeReconcileCompleted(prompt.legacyKey)
+        }
+    }
+
+    public func dismissReconcilePrompt() {
+        if let prompt = pendingReconcilePrompt {
+            intentTracker.settle(actionId: prompt.actionId)
+            pendingReconcilePrompt = nil
+        }
+    }
+
+    public func killLegacyDirectProcess(for entry: McpEntryDto) {
+        guard let legacyPid = entry.legacyDirectPid, legacyPid > 0 else { return }
+        guard let startAbstime = AppTerminator.readProcessStartAbstime(pid: pid_t(legacyPid)) else {
+            lastErrorMessage = l10n.errorLegacyProcessGone(pid: legacyPid)
+            return
+        }
+        prepareKillModal(
+            title: "\(entry.name) (\(entry.client))",
+            pid: legacyPid,
+            startAbstime: startAbstime,
+            isProtected: false,
+            force: false
+        )
     }
 
     // MARK: - v2 Lazy Proxy & OpenCode Sidecar Actions
@@ -943,17 +1382,13 @@ public final class AppCoordinator {
         cascadeLinks: Bool = false
     ) {
         let actionId = "unwrap_mcp:\(clientName):\(server):cascade=\(cascadeLinks)"
+        let token = beginTrackedAction()
         let key = dryRun ? nil : intentTracker.key(forAction: actionId)
-        inFlightActionCount += 1
-        isBusyAction = true
         let sock = self.client
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                self.inFlightActionCount = max(0, self.inFlightActionCount - 1)
-                self.isBusyAction = self.inFlightActionCount > 0
-            }
+            defer { self.endTrackedAction(token) }
             do {
                 _ = try await sock.unwrapMcp(
                     client: clientName,
@@ -993,7 +1428,7 @@ public final class AppCoordinator {
                     serverMessage: apiErr.message
                 )
             } catch {
-                self.recordError(error)
+                self.handleTrackedActionError(actionId: actionId, keyUsed: key, error: error)
             }
         }
     }
@@ -1002,17 +1437,9 @@ public final class AppCoordinator {
 
     @discardableResult
     public func previewWrapAllSafe() async throws -> WrapAllSafeResult {
-        inFlightActionCount += 1
-        isBusyAction = true
-        defer {
-            inFlightActionCount = max(0, inFlightActionCount - 1)
-            isBusyAction = inFlightActionCount > 0
+        try await performTrackedAction(actionId: "wrap_all_safe:preview", dryRun: true) { sock, _ in
+            try await sock.wrapAllSafe(dryRun: true, targets: nil, idempotencyKey: nil)
         }
-
-        let result = try await client.wrapAllSafe(dryRun: true, targets: nil, idempotencyKey: nil)
-        wrapAllSafePreview = result
-        wrapAllSafeResult = nil
-        return result
     }
 
     @discardableResult
@@ -1022,21 +1449,13 @@ public final class AppCoordinator {
             .sorted()
             .joined(separator: ",") ?? "all"
         let actionId = "wrap_all_safe:\(targetDesc)"
-        let key = intentTracker.key(forAction: actionId)
-        inFlightActionCount += 1
-        isBusyAction = true
-        defer {
-            inFlightActionCount = max(0, inFlightActionCount - 1)
-            isBusyAction = inFlightActionCount > 0
+        let result = try await performTrackedAction(actionId: actionId) { sock, key in
+            try await sock.wrapAllSafe(
+                dryRun: false,
+                targets: targets,
+                idempotencyKey: key
+            )
         }
-
-        let result = try await client.wrapAllSafe(
-            dryRun: false,
-            targets: targets,
-            idempotencyKey: key
-        )
-        intentTracker.settle(actionId: actionId)
-        wrapAllSafeResult = result
 
         if !result.failed.isEmpty {
             // Partial failure MUST NEVER display global success.
@@ -1069,29 +1488,20 @@ public final class AppCoordinator {
     ) async throws -> SyncServerResult {
         let targetsPart = targetClients.sorted().joined(separator: ",")
         let actionId = "sync_server:\(sourceClient):\(sourceServer):\(targetsPart):\(conflictPolicy):\(allowStatefulSync)"
-        let key = dryRun ? nil : intentTracker.key(forAction: actionId)
-        inFlightActionCount += 1
-        isBusyAction = true
         lastSyncConflict = nil
-        defer {
-            inFlightActionCount = max(0, inFlightActionCount - 1)
-            isBusyAction = inFlightActionCount > 0
-        }
 
         do {
-            let result = try await client.syncServerToClients(
-                sourceClient: sourceClient,
-                sourceServer: sourceServer,
-                targetClients: targetClients,
-                conflictPolicy: conflictPolicy,
-                allowStatefulSync: allowStatefulSync,
-                dryRun: dryRun,
-                idempotencyKey: key
-            )
-            if !dryRun {
-                intentTracker.settle(actionId: actionId)
+            let result = try await performTrackedAction(actionId: actionId, dryRun: dryRun) { sock, key in
+                try await sock.syncServerToClients(
+                    sourceClient: sourceClient,
+                    sourceServer: sourceServer,
+                    targetClients: targetClients,
+                    conflictPolicy: conflictPolicy,
+                    allowStatefulSync: allowStatefulSync,
+                    dryRun: dryRun,
+                    idempotencyKey: key
+                )
             }
-            lastSyncServerResult = result
             if let conflict = result.skippedConflicts.first {
                 lastSyncConflict = conflict
             }
@@ -1111,9 +1521,6 @@ public final class AppCoordinator {
             }
             return result
         } catch let apiErr as ApiError where apiErr.code == .errConfigConflict {
-            if !dryRun {
-                intentTracker.settle(actionId: actionId)
-            }
             lastSyncConflict = apiErr.conflict
             throw apiErr
         }
@@ -1154,29 +1561,18 @@ public final class AppCoordinator {
     ) async throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let actionId = "save_profile:\(trimmed):overwrite=\(overwrite)"
-        let key = intentTracker.key(forAction: actionId)
-        inFlightActionCount += 1
-        isBusyAction = true
-        defer {
-            inFlightActionCount = max(0, inFlightActionCount - 1)
-            isBusyAction = inFlightActionCount > 0
-        }
-
-        do {
-            _ = try await client.saveCurrentProfile(
+        _ = try await performTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            return try await sock.saveCurrentProfile(
                 name: trimmed,
                 description: description,
                 overwrite: overwrite,
                 idempotencyKey: key
             )
-            intentTracker.settle(actionId: actionId)
-            bannerNotice = l10n.noticeProfileSaved(name: trimmed)
-            refreshSnapshot()
-            refreshAudit()
-        } catch let apiErr as ApiError where apiErr.code == .errConfigConflict {
-            intentTracker.settle(actionId: actionId)
-            throw apiErr
         }
+        bannerNotice = l10n.noticeProfileSaved(name: trimmed)
+        refreshSnapshot()
+        refreshAudit()
     }
 
     public func deleteProfile(name: String) {
@@ -1259,33 +1655,98 @@ public final class AppCoordinator {
         }
     }
 
+    private func beginTrackedAction() -> UUID {
+        let token = UUID()
+        inFlightActions.insert(token)
+        isBusyAction = !inFlightActions.isEmpty
+        return token
+    }
+
+    private func endTrackedAction(_ token: UUID) {
+        inFlightActions.remove(token)
+        isBusyAction = !inFlightActions.isEmpty
+    }
+
+    private func performTrackedAction<R>(
+        actionId: String,
+        dryRun: Bool = false,
+        operation: @MainActor (SocketClient, String?) async throws -> R
+    ) async throws -> R {
+        let key = dryRun ? nil : intentTracker.key(forAction: actionId)
+        let token = beginTrackedAction()
+        defer { endTrackedAction(token) }
+
+        do {
+            let result = try await operation(client, key)
+            if !dryRun {
+                intentTracker.settle(actionId: actionId)
+            }
+            return result
+        } catch {
+            handleTrackedActionError(actionId: actionId, keyUsed: key, error: error, recordMessage: false)
+            throw error
+        }
+    }
+
     private func runTrackedAction(
         actionId: String,
         dryRun: Bool = false,
-        operation: @escaping @MainActor (SocketClient, String?) async throws -> String
+        operation: @escaping @MainActor (SocketClient, String?) async throws -> String?
     ) {
         let key = dryRun ? nil : intentTracker.key(forAction: actionId)
-        inFlightActionCount += 1
-        isBusyAction = true
+        let token = beginTrackedAction()
         let sock = self.client
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer {
-                self.inFlightActionCount = max(0, self.inFlightActionCount - 1)
-                self.isBusyAction = self.inFlightActionCount > 0
-            }
+            defer { self.endTrackedAction(token) }
             do {
                 let notice = try await operation(sock, key)
                 if !dryRun {
                     self.intentTracker.settle(actionId: actionId)
                 }
-                self.bannerNotice = notice
+                if let notice {
+                    self.bannerNotice = notice
+                }
                 self.refreshSnapshot()
                 self.refreshAudit()
             } catch {
-                self.recordError(error)
+                self.handleTrackedActionError(actionId: actionId, keyUsed: key, error: error)
             }
+        }
+    }
+
+    private func handleTrackedActionError(
+        actionId: String,
+        keyUsed: String?,
+        error: Error,
+        recordMessage: Bool = true
+    ) {
+        if let apiErr = error as? ApiError,
+           apiErr.code == .errIdempotencyReconcileRequired || apiErr.code == .errTxReconcileRequired
+        {
+            let summary = apiErr.reconcileSummary
+            let legacyKey = summary?["key"]?.stringValue ?? keyUsed ?? actionId
+            let stateHash = summary?["expected_state_hash"]?.stringValue
+                ?? summary?["state_hash"]?.stringValue
+            let opHint = summary?["op_hint"]?.stringValue
+            let targetHint = summary?["target_hint"]?.stringValue
+            pendingReconcilePrompt = ReconcileLegacyPrompt(
+                actionId: actionId,
+                legacyKey: legacyKey,
+                expectedStateHash: stateHash,
+                opHint: opHint,
+                targetHint: targetHint,
+                message: friendlyErrorMessage(apiErr)
+            )
+            if recordMessage {
+                lastErrorMessage = friendlyErrorMessage(apiErr)
+            }
+            return
+        }
+        intentTracker.settleIfTerminal(actionId: actionId, error: error)
+        if recordMessage {
+            recordError(error)
         }
     }
 

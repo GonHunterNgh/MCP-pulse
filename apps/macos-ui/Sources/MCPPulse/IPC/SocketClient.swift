@@ -1,6 +1,8 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
+import Security
 
 // MARK: - Binary Framing (crates/ipc/src/framing.rs)
 
@@ -67,18 +69,324 @@ public enum IPCFrameCodec {
 public enum SocketPathResolver {
     public static let maxSunPathBytes = 103
 
+    public static func homeFallbackHash8(homeDirectory: String) -> String {
+        let normalized: String
+        if homeDirectory.count > 1 && homeDirectory.hasSuffix("/") {
+            normalized = String(homeDirectory.dropLast())
+        } else {
+            normalized = homeDirectory
+        }
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func resolveFallbackDirectory(
+        homeDirectory: String? = nil,
+        uid: uid_t = Darwin.getuid()
+    ) -> String {
+        let home = normalizedHome(homeDirectory)
+        let hash8 = homeFallbackHash8(homeDirectory: home)
+        return "/tmp/mcp-pulse-\(uid)-\(hash8)"
+    }
+
     public static func resolveSocketPath(
         homeDirectory: String? = nil,
         uid: uid_t = Darwin.getuid()
     ) -> String {
-        let home = homeDirectory
-            ?? ProcessInfo.processInfo.environment["HOME"]
-            ?? NSHomeDirectory()
+        let home = normalizedHome(homeDirectory)
         let primary = (home as NSString).appendingPathComponent(".local/share/mcp-pulse/pulse.sock")
         if primary.utf8.count <= maxSunPathBytes {
             return primary
         }
-        return "/tmp/mcp-pulse-\(uid)/pulse.sock"
+        return (resolveFallbackDirectory(homeDirectory: home, uid: uid) as NSString)
+            .appendingPathComponent("pulse.sock")
+    }
+
+    public static func resolveStartupErrorPath(homeDirectory: String? = nil) -> String {
+        let home = normalizedHome(homeDirectory)
+        return (home as NSString).appendingPathComponent(".local/share/mcp-pulse/daemon-startup-error.json")
+    }
+
+    private static func normalizedHome(_ homeDirectory: String?) -> String {
+        let raw = homeDirectory
+            ?? ProcessInfo.processInfo.environment["HOME"]
+            ?? NSHomeDirectory()
+        if raw.count > 1 && raw.hasSuffix("/") {
+            return String(raw.dropLast())
+        }
+        return raw
+    }
+}
+
+// MARK: - Daemon Startup Error & Peer Verification
+
+public enum DaemonStartupErrorReader {
+    public static func read(homeDirectory: String? = nil) -> DaemonStartupError? {
+        let path = SocketPathResolver.resolveStartupErrorPath(homeDirectory: homeDirectory)
+        return read(atPath: path)
+    }
+
+    public static func read(atPath path: String) -> DaemonStartupError? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else {
+            return nil
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(DaemonStartupError.self, from: data)
+    }
+}
+
+public enum DaemonPeerVerifier {
+    public typealias PeerVerifier = @Sendable (Int32) throws -> Void
+
+    private static let solLocal: Int32 = 0
+    private static let localPeerPidOpt: Int32 = 0x002
+    private static let localPeerTokenOpt: Int32 = 0x006
+
+    public static func defaultExpectedDaemonBinaryPaths(
+        homeDirectory: String? = nil,
+        bundle: Bundle = .main
+    ) -> [String] {
+        let home = homeDirectory
+            ?? ProcessInfo.processInfo.environment["HOME"]
+            ?? NSHomeDirectory()
+        var paths: [String] = [
+            (home as NSString).appendingPathComponent(".local/bin/mcp-pulsed")
+        ]
+        let helperInBundle = bundle.bundleURL
+            .appendingPathComponent("Contents/Helpers/mcp-pulsed", isDirectory: false)
+            .path
+        if !paths.contains(helperInBundle) {
+            paths.append(helperInBundle)
+        }
+        return paths
+    }
+
+    public static func currentBundleTeamIdentifier(bundle: Bundle = .main) -> String? {
+        var staticCode: SecStaticCode?
+        let status = SecStaticCodeCreateWithPath(bundle.bundleURL as CFURL, SecCSFlags(), &staticCode)
+        guard status == errSecSuccess, let staticCode else {
+            return nil
+        }
+        var infoRef: CFDictionary?
+        let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, infoFlags, &infoRef) == errSecSuccess,
+              let info = infoRef as? [String: Any]
+        else {
+            return nil
+        }
+        if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+            return team
+        }
+        return nil
+    }
+
+    public static func liveVerifyDaemonPeer(fd: Int32) throws {
+        try verifyDaemonPeer(
+            fd: fd,
+            expectedBinaryPaths: defaultExpectedDaemonBinaryPaths(),
+            expectedSigningId: "dev.mcppulse.daemon",
+            expectedTeamId: currentBundleTeamIdentifier(),
+            strictCodeSign: false
+        )
+    }
+
+    public static func verifyDaemonPeer(
+        fd: Int32,
+        expectedBinaryPaths: [String],
+        expectedSigningId: String = "dev.mcppulse.daemon",
+        expectedTeamId: String? = nil,
+        strictCodeSign: Bool = false
+    ) throws {
+        guard fd >= 0 else {
+            throw SocketClientError.peerVerificationFailed("invalid socket descriptor")
+        }
+
+        // 1. Verify peer EUID matches current process EUID.
+        var euid: uid_t = 0
+        var egid: gid_t = 0
+        guard Darwin.getpeereid(fd, &euid, &egid) == 0 else {
+            let err = errno
+            throw SocketClientError.peerVerificationFailed(
+                "getpeereid failed: \(String(cString: strerror(err)))"
+            )
+        }
+        let selfUid = Darwin.geteuid()
+        guard euid == selfUid else {
+            throw SocketClientError.peerVerificationFailed(
+                "peer UID mismatch (expected \(selfUid), got \(euid))"
+            )
+        }
+
+        // 2. Verify LOCAL_PEERPID and ensure peer executable is NOT a symlink & matches (dev, ino).
+        var peerPid: pid_t = 0
+        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+        guard Darwin.getsockopt(fd, solLocal, localPeerPidOpt, &peerPid, &pidLen) == 0,
+              peerPid > 0
+        else {
+            let err = errno
+            throw SocketClientError.peerVerificationFailed(
+                "LOCAL_PEERPID failed: \(String(cString: strerror(err)))"
+            )
+        }
+
+        guard let peerPath = readProcessExecutablePath(pid: peerPid) else {
+            throw SocketClientError.peerVerificationFailed(
+                "unable to resolve proc_pidpath for daemon pid \(peerPid)"
+            )
+        }
+        try verifyExecutableNotSymlinkAndMatchesInode(
+            peerExecutablePath: peerPath,
+            expectedBinaryPaths: expectedBinaryPaths
+        )
+
+        // 3. Verify LOCAL_PEERTOKEN audit_token_t via SecCodeCopyGuestWithAttributes.
+        var auditToken = audit_token_t()
+        var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard Darwin.getsockopt(fd, solLocal, localPeerTokenOpt, &auditToken, &tokenLen) == 0,
+              tokenLen == socklen_t(MemoryLayout<audit_token_t>.size)
+        else {
+            let err = errno
+            throw SocketClientError.peerVerificationFailed(
+                "LOCAL_PEERTOKEN failed: \(String(cString: strerror(err)))"
+            )
+        }
+
+        try verifyPeerAuditToken(
+            auditToken,
+            expectedSigningId: expectedSigningId,
+            expectedTeamId: expectedTeamId,
+            strict: strictCodeSign || !(expectedTeamId ?? "").isEmpty
+        )
+    }
+
+    public static func readProcessExecutablePath(pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let len = buffer.withUnsafeMutableBufferPointer { ptr -> Int32 in
+            guard let base = ptr.baseAddress else { return 0 }
+            return Darwin.proc_pidpath(pid, base, UInt32(ptr.count))
+        }
+        guard len > 0 else { return nil }
+        let bytes = buffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func verifyExecutableNotSymlinkAndMatchesInode(
+        peerExecutablePath: String,
+        expectedBinaryPaths: [String]
+    ) throws {
+        var peerStat = Darwin.stat()
+        guard Darwin.lstat(peerExecutablePath, &peerStat) == 0 else {
+            let err = errno
+            throw SocketClientError.peerVerificationFailed(
+                "lstat failed on peer binary \(peerExecutablePath): \(String(cString: strerror(err)))"
+            )
+        }
+        guard (peerStat.st_mode & S_IFMT) == S_IFREG else {
+            throw SocketClientError.peerVerificationFailed(
+                "peer binary must be a regular non-symlink file: \(peerExecutablePath)"
+            )
+        }
+
+        for expectedPath in expectedBinaryPaths {
+            var expStat = Darwin.stat()
+            guard Darwin.lstat(expectedPath, &expStat) == 0 else {
+                continue
+            }
+            if (expStat.st_mode & S_IFMT) == S_IFREG
+                && expStat.st_dev == peerStat.st_dev
+                && expStat.st_ino == peerStat.st_ino
+            {
+                return
+            }
+        }
+
+        throw SocketClientError.peerVerificationFailed(
+            "peer executable \(peerExecutablePath) does not match installed mcp-pulsed binary"
+        )
+    }
+
+    private static func verifyPeerAuditToken(
+        _ auditToken: audit_token_t,
+        expectedSigningId: String,
+        expectedTeamId: String?,
+        strict: Bool
+    ) throws {
+        var mutableToken = auditToken
+        let tokenData = withUnsafeBytes(of: &mutableToken) { Data($0) }
+        let attrs: [CFString: Any] = [kSecGuestAttributeAudit: tokenData]
+        var guestCode: SecCode?
+        let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, SecCSFlags(), &guestCode)
+        if copyStatus != errSecSuccess {
+            if !strict && (copyStatus == errSecCSUnsigned || copyStatus == errSecCSNoSuchCode) {
+                return
+            }
+            throw SocketClientError.peerVerificationFailed(
+                "SecCodeCopyGuestWithAttributes failed (OSStatus \(copyStatus))"
+            )
+        }
+        guard let guestCode else {
+            if !strict { return }
+            throw SocketClientError.peerVerificationFailed("missing SecCode for daemon peer")
+        }
+
+        let validStatus = SecCodeCheckValidity(guestCode, SecCSFlags(), nil)
+        if validStatus == errSecCSUnsigned || validStatus == errSecCSNoSuchCode {
+            if !strict { return }
+            throw SocketClientError.peerVerificationFailed(
+                "daemon peer is unsigned under strict verification (OSStatus \(validStatus))"
+            )
+        }
+        guard validStatus == errSecSuccess else {
+            throw SocketClientError.peerVerificationFailed(
+                "daemon peer signature invalid (OSStatus \(validStatus))"
+            )
+        }
+
+        var staticCode: SecStaticCode?
+        let staticStatus = SecCodeCopyStaticCode(guestCode, SecCSFlags(), &staticCode)
+        guard staticStatus == errSecSuccess, let staticCode else {
+            if !strict && (staticStatus == errSecCSUnsigned || staticStatus == errSecCSNoSuchCode) {
+                return
+            }
+            throw SocketClientError.peerVerificationFailed(
+                "SecCodeCopyStaticCode failed (OSStatus \(staticStatus))"
+            )
+        }
+
+        var infoRef: CFDictionary?
+        let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, infoFlags, &infoRef) == errSecSuccess,
+              let info = infoRef as? [String: Any]
+        else {
+            if strict {
+                throw SocketClientError.peerVerificationFailed("unable to inspect daemon signing info")
+            }
+            return
+        }
+
+        let actualId = info[kSecCodeInfoIdentifier as String] as? String
+        if strict || (actualId?.hasPrefix("dev.mcppulse.") == true) {
+            guard actualId == expectedSigningId else {
+                throw SocketClientError.peerVerificationFailed(
+                    "daemon signing identifier mismatch (expected \(expectedSigningId), got \(actualId ?? "nil"))"
+                )
+            }
+        }
+        if let expectedTeamId, !expectedTeamId.isEmpty {
+            let actualTeam = info[kSecCodeInfoTeamIdentifier as String] as? String
+            guard actualTeam == expectedTeamId else {
+                throw SocketClientError.peerVerificationFailed(
+                    "daemon team ID mismatch (expected \(expectedTeamId), got \(actualTeam ?? "nil"))"
+                )
+            }
+        }
     }
 }
 
@@ -90,6 +398,8 @@ public enum SocketClientError: Error, Sendable, Equatable {
     case notConnected
     case missingIdempotencyKey
     case invalidResponse
+    case peerVerificationFailed(String)
+    case handshakeRejected(major: Int, minor: Int, message: String)
 }
 
 /// Non-blocking POSIX `AF_UNIX` stream confined to a private serial `DispatchQueue`.
@@ -126,6 +436,10 @@ public final class POSIXUnixStream: @unchecked Sendable {
 
     private init(connectedFd: Int32) {
         self.fd = connectedFd
+    }
+
+    public var unsafeFileDescriptor: Int32 {
+        ioQueue.sync { isClosed ? -1 : fd }
     }
 
     deinit {
@@ -500,7 +814,12 @@ public enum SocketConnectionState: Sendable, Equatable {
 }
 
 public actor SocketClient {
+    public static let supportedClientMajor: UInt16 = 2
+    public static let supportedClientMinor: UInt16 = 3
+    public static let supportedClientVersion = "2.3.0"
+
     public let socketPath: String
+    private let peerVerifier: DaemonPeerVerifier.PeerVerifier
     private let backoffNanoseconds: [UInt64] = [
         100_000_000,
         200_000_000,
@@ -513,6 +832,8 @@ public actor SocketClient {
     private var eventStream: POSIXUnixStream?
     private var reconnectTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
+    private var eventGeneration: UInt64 = 0
+    private var lastSyncedSeq: UInt64 = 0
     private var isStarted = false
 
     private var rpcBusy = false
@@ -521,22 +842,29 @@ public actor SocketClient {
     private var onStateChange: (@Sendable (SocketConnectionState) -> Void)?
     private var onSnapshotResync: (@Sendable (FullSnapshotDto) -> Void)?
     private var onEvent: (@Sendable (DaemonEvent) -> Void)?
+    private var onHandshake: (@Sendable (HandshakeReply) -> Void)?
 
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(socketPath: String = SocketPathResolver.resolveSocketPath()) {
+    public init(
+        socketPath: String = SocketPathResolver.resolveSocketPath(),
+        peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
+    ) {
         self.socketPath = socketPath
+        self.peerVerifier = peerVerifier
     }
 
     public func setHandlers(
         onStateChange: (@Sendable (SocketConnectionState) -> Void)?,
         onSnapshotResync: (@Sendable (FullSnapshotDto) -> Void)?,
-        onEvent: (@Sendable (DaemonEvent) -> Void)?
+        onEvent: (@Sendable (DaemonEvent) -> Void)?,
+        onHandshake: (@Sendable (HandshakeReply) -> Void)? = nil
     ) {
         self.onStateChange = onStateChange
         self.onSnapshotResync = onSnapshotResync
         self.onEvent = onEvent
+        self.onHandshake = onHandshake
     }
 
     public func start() {
@@ -547,6 +875,7 @@ public actor SocketClient {
 
     public func stop() async {
         isStarted = false
+        eventGeneration &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
         eventTask?.cancel()
@@ -570,6 +899,22 @@ public actor SocketClient {
     }
 
     // MARK: - Typed RPC Methods
+
+    public func handshake(
+        clientMajor: UInt16 = supportedClientMajor,
+        clientMinor: UInt16 = supportedClientMinor,
+        clientVersion: String = supportedClientVersion
+    ) async throws -> HandshakeReply {
+        try await send(
+            .handshake(
+                clientMajor: clientMajor,
+                clientMinor: clientMinor,
+                clientVersion: clientVersion
+            ),
+            idempotencyKey: nil,
+            as: HandshakeReply.self
+        )
+    }
 
     public func getSnapshot() async throws -> FullSnapshotDto {
         try await send(.getSnapshot, idempotencyKey: nil, as: FullSnapshotDto.self)
@@ -627,12 +972,14 @@ public actor SocketClient {
         orphans: Bool,
         idle: Bool,
         dryRun: Bool,
+        apply: Bool = false,
+        planHash: String? = nil,
         idempotencyKey: String?
-    ) async throws -> JSONValue {
+    ) async throws -> CleanPlanDto {
         try await send(
-            .clean(orphans: orphans, idle: idle, dryRun: dryRun),
+            .clean(orphans: orphans, idle: idle, dryRun: dryRun, apply: apply, planHash: planHash),
             idempotencyKey: idempotencyKey,
-            as: JSONValue.self
+            as: CleanPlanDto.self
         )
     }
 
@@ -881,6 +1228,116 @@ public actor SocketClient {
         )
     }
 
+    public func updateAutoWrapPolicy(
+        client: String,
+        enabled: Bool,
+        resetCircuitBreaker: Bool = false,
+        clearOptOutInstanceKey: String? = nil,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .updateAutoWrapPolicy(
+                client: client,
+                enabled: enabled,
+                resetCircuitBreaker: resetCircuitBreaker,
+                clearOptOutInstanceKey: clearOptOutInstanceKey
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func pauseAutoWrap24h(
+        client: String? = nil,
+        resume: Bool = false,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .pauseAutoWrap24h(client: client, resume: resume),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func resolveReviewItem(
+        instanceKey: String,
+        approve: Bool,
+        expectedConfigHmac: String,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .resolveReviewItem(
+                instanceKey: instanceKey,
+                approve: approve,
+                expectedConfigHmac: expectedConfigHmac
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func reResolveWrappedBinary(
+        client: String,
+        serverName: String,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .reResolveWrappedBinary(client: client, serverName: serverName),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func setServerAutoSleepEligible(
+        client: String,
+        serverName: String,
+        eligible: Bool,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .setServerAutoSleepEligible(client: client, serverName: serverName, eligible: eligible),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func refreshPathSnapshot(
+        probeShell: Bool,
+        confirmEntries: [String]? = nil,
+        idempotencyKey: String
+    ) async throws -> PathSnapshotDto {
+        try await send(
+            .refreshPathSnapshot(probeShell: probeShell, confirmEntries: confirmEntries),
+            idempotencyKey: idempotencyKey,
+            as: PathSnapshotDto.self
+        )
+    }
+
+    public func reconcileLegacyIdempotency(
+        key: String,
+        expectedStateHash: String?,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .reconcileLegacyIdempotency(key: key, expectedStateHash: expectedStateHash),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func undoAuditEntry(
+        txId: String,
+        expectedSha256: String?,
+        dryRun: Bool = false,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await send(
+            .undoAuditEntry(txId: txId, expectedSha256: expectedSha256, dryRun: dryRun),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
     // MARK: - Core Framed RPC Execution
 
     public func send<T: Decodable & Sendable>(
@@ -918,6 +1375,27 @@ public actor SocketClient {
             throw SocketClientError.notConnected
         }
 
+        do {
+            return try await performFramedRequest(
+                on: stream,
+                command: command,
+                idempotencyKey: idempotencyKey
+            )
+        } catch {
+            if rpcStream === stream {
+                rpcStream = nil
+                await stream.close()
+            }
+            scheduleReconnect(initialError: describeTransportError(error))
+            throw error
+        }
+    }
+
+    private func performFramedRequest(
+        on stream: POSIXUnixStream,
+        command: Command,
+        idempotencyKey: String?
+    ) async throws -> Data {
         let envelope = RequestEnvelope(
             requestId: UUID(),
             idempotencyKey: idempotencyKey,
@@ -925,19 +1403,29 @@ public actor SocketClient {
         )
         let payload = try encoder.encode(envelope)
         let frame = try IPCFrameCodec.encodeFrame(payload)
+        try await stream.writeAll(frame)
+        return try await IPCFrameCodec.readFrame { count in
+            try await stream.readExact(count)
+        }
+    }
 
-        do {
-            try await stream.writeAll(frame)
-            return try await IPCFrameCodec.readFrame { count in
-                try await stream.readExact(count)
-            }
-        } catch {
-            if let broken = rpcStream {
-                rpcStream = nil
-                await broken.close()
-            }
-            scheduleReconnect(initialError: describeTransportError(error))
-            throw error
+    private func sendDirect<T: Decodable & Sendable>(
+        on stream: POSIXUnixStream,
+        _ command: Command,
+        idempotencyKey: String?,
+        as responseType: T.Type
+    ) async throws -> T {
+        let data = try await performFramedRequest(
+            on: stream,
+            command: command,
+            idempotencyKey: idempotencyKey
+        )
+        let envelope = try decoder.decode(TypedResponseEnvelope<T>.self, from: data)
+        switch envelope.payload {
+        case .ok(let value):
+            return value
+        case .error(let apiError):
+            throw apiError
         }
     }
 
@@ -978,15 +1466,44 @@ public actor SocketClient {
             attempt += 1
             onStateChange?(.reconnecting(attempt: attempt, message: lastError))
 
+            var candidateRpc: POSIXUnixStream?
             do {
                 let newRpc = try await POSIXUnixStream.connect(path: socketPath)
+                candidateRpc = newRpc
+                try peerVerifier(newRpc.unsafeFileDescriptor)
+
+                let handshakeReply = try await performHandshakeOnStream(newRpc)
+                onHandshake?(handshakeReply)
+                if handshakeReply.daemonMajor != Self.supportedClientMajor {
+                    throw SocketClientError.handshakeRejected(
+                        major: Int(handshakeReply.daemonMajor),
+                        minor: Int(handshakeReply.daemonMinor),
+                        message: "Protocol mismatch: daemon v\(handshakeReply.daemonMajor).\(handshakeReply.daemonMinor)"
+                    )
+                }
+
+                // Fetch FullSnapshotDto BEFORE publishing `rpcStream` or starting the event loop
+                // so no RPC caller or stale event observes a pre-resync connection.
+                let snapshot = try await sendDirect(
+                    on: newRpc,
+                    .getSnapshot,
+                    idempotencyKey: nil,
+                    as: FullSnapshotDto.self
+                )
+
+                guard isStarted && !Task.isCancelled else {
+                    await newRpc.close()
+                    reconnectTask = nil
+                    return
+                }
+
                 if let oldRpc = rpcStream {
                     await oldRpc.close()
                 }
                 rpcStream = newRpc
+                candidateRpc = nil
+                lastSyncedSeq = max(lastSyncedSeq, snapshot.seq)
 
-                // Immediately fetch FullSnapshotDto on reconnect to resync `seq` without gaps.
-                let snapshot = try await getSnapshot()
                 onSnapshotResync?(snapshot)
                 onStateChange?(.connected)
 
@@ -994,10 +1511,14 @@ public actor SocketClient {
                 reconnectTask = nil
                 return
             } catch {
+                if let candidate = candidateRpc {
+                    await candidate.close()
+                }
                 lastError = describeTransportError(error)
-                if let failed = rpcStream {
-                    rpcStream = nil
-                    await failed.close()
+                if let sockErr = error as? SocketClientError,
+                   case .handshakeRejected = sockErr
+                {
+                    onStateChange?(.reconnecting(attempt: attempt, message: lastError))
                 }
             }
 
@@ -1008,42 +1529,103 @@ public actor SocketClient {
         reconnectTask = nil
     }
 
-    private func startEventSubscription() {
-        eventTask?.cancel()
-        eventTask = Task { [weak self] in
-            await self?.runEventStreamLoop()
+    private func performHandshakeOnStream(_ stream: POSIXUnixStream) async throws -> HandshakeReply {
+        do {
+            return try await sendDirect(
+                on: stream,
+                .handshake(
+                    clientMajor: Self.supportedClientMajor,
+                    clientMinor: Self.supportedClientMinor,
+                    clientVersion: Self.supportedClientVersion
+                ),
+                idempotencyKey: nil,
+                as: HandshakeReply.self
+            )
+        } catch let apiError as ApiError {
+            if apiError.code == .errUnsupportedVersion {
+                throw SocketClientError.handshakeRejected(
+                    major: 0,
+                    minor: 0,
+                    message: apiError.message
+                )
+            }
+            if apiError.code == .errUnsupportedCommand || apiError.code == .errInvalidJson {
+                return HandshakeReply(
+                    daemonMajor: Self.supportedClientMajor,
+                    daemonMinor: 2,
+                    daemonVersion: "2.2",
+                    capabilities: []
+                )
+            }
+            throw apiError
         }
     }
 
-    private func runEventStreamLoop() async {
+    private func startEventSubscription() {
+        eventGeneration &+= 1
+        let gen = eventGeneration
+        eventTask?.cancel()
+        eventTask = Task { [weak self] in
+            await self?.runEventStreamLoop(generation: gen)
+        }
+    }
+
+    private func runEventStreamLoop(generation: UInt64) async {
+        var stream: POSIXUnixStream?
         do {
-            let stream = try await POSIXUnixStream.connect(path: socketPath)
-            if let old = eventStream {
+            let connected = try await POSIXUnixStream.connect(path: socketPath)
+            stream = connected
+            try peerVerifier(connected.unsafeFileDescriptor)
+
+            guard isStarted && !Task.isCancelled && eventGeneration == generation else {
+                await connected.close()
+                return
+            }
+
+            if let old = eventStream, old !== connected {
                 await old.close()
             }
-            eventStream = stream
+            eventStream = connected
 
             let subscribeEnv = RequestEnvelope(requestId: UUID(), command: .subscribeEvents)
             let frame = try IPCFrameCodec.encodeFrame(encoder.encode(subscribeEnv))
-            try await stream.writeAll(frame)
+            try await connected.writeAll(frame)
 
-            while isStarted && !Task.isCancelled {
+            while isStarted && !Task.isCancelled && eventGeneration == generation {
                 let bytes = try await IPCFrameCodec.readFrame { count in
-                    try await stream.readExact(count)
+                    try await connected.readExact(count)
+                }
+                guard eventGeneration == generation else {
+                    break
                 }
                 if let event = try? decoder.decode(DaemonEvent.self, from: bytes) {
+                    if case .snapshotUpdated(let seq) = event {
+                        if seq <= lastSyncedSeq {
+                            continue
+                        }
+                        lastSyncedSeq = seq
+                    }
                     onEvent?(event)
                 } else if let resp = try? decoder.decode(ResponseEnvelope.self, from: bytes),
                           case .error(let apiError) = resp.payload {
                     throw apiError
                 }
             }
-        } catch {
-            if let old = eventStream {
-                eventStream = nil
-                await old.close()
+
+            if let owned = stream {
+                if eventGeneration == generation && eventStream === owned {
+                    eventStream = nil
+                }
+                await owned.close()
             }
-            if isStarted && !Task.isCancelled {
+        } catch {
+            if let owned = stream {
+                if eventGeneration == generation && eventStream === owned {
+                    eventStream = nil
+                }
+                await owned.close()
+            }
+            if isStarted && !Task.isCancelled && eventGeneration == generation {
                 scheduleReconnect(initialError: describeTransportError(error))
             }
         }
@@ -1062,6 +1644,10 @@ public actor SocketClient {
                 return "Missing idempotency_key"
             case .invalidResponse:
                 return "Invalid IPC response"
+            case .peerVerificationFailed(let reason):
+                return "Daemon peer verification failed: \(reason)"
+            case .handshakeRejected(_, _, let message):
+                return "Daemon protocol rejected: \(message)"
             }
         }
         if let frameErr = error as? FrameError {

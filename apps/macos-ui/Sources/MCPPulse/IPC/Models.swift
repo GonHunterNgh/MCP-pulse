@@ -87,7 +87,7 @@ public enum JSONValue: Sendable, Codable, Equatable {
 
 // MARK: - Error Codes & ApiError (crates/ipc/src/errors.rs)
 
-public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
+public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable {
     case errUnsupportedVersion
     case errFrameTooLarge
     case errInvalidJson
@@ -115,6 +115,14 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
     case errAlreadyWrapped
     case errNotWrapped
     case errTxTimeout
+    case errKillSwitchActive
+    case errPlanMismatch
+    case errBinaryChanged
+    case errConfigDrift
+    case errStubClientMismatch
+    case errIdempotencyReconcileRequired
+    case errTxReconcileRequired
+    case errUnsupportedCommand
     case unknown(String)
 
     public init(wireValue: String) {
@@ -146,6 +154,14 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
         case "ERR_ALREADY_WRAPPED": self = .errAlreadyWrapped
         case "ERR_NOT_WRAPPED": self = .errNotWrapped
         case "ERR_TX_TIMEOUT": self = .errTxTimeout
+        case "ERR_KILL_SWITCH_ACTIVE": self = .errKillSwitchActive
+        case "ERR_PLAN_MISMATCH": self = .errPlanMismatch
+        case "ERR_BINARY_CHANGED": self = .errBinaryChanged
+        case "ERR_CONFIG_DRIFT": self = .errConfigDrift
+        case "ERR_STUB_CLIENT_MISMATCH": self = .errStubClientMismatch
+        case "ERR_IDEMPOTENCY_RECONCILE_REQUIRED": self = .errIdempotencyReconcileRequired
+        case "ERR_TX_RECONCILE_REQUIRED": self = .errTxReconcileRequired
+        case "ERR_UNSUPPORTED_COMMAND": self = .errUnsupportedCommand
         default: self = .unknown(wireValue)
         }
     }
@@ -183,6 +199,14 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable {
         case .errAlreadyWrapped: return "ERR_ALREADY_WRAPPED"
         case .errNotWrapped: return "ERR_NOT_WRAPPED"
         case .errTxTimeout: return "ERR_TX_TIMEOUT"
+        case .errKillSwitchActive: return "ERR_KILL_SWITCH_ACTIVE"
+        case .errPlanMismatch: return "ERR_PLAN_MISMATCH"
+        case .errBinaryChanged: return "ERR_BINARY_CHANGED"
+        case .errConfigDrift: return "ERR_CONFIG_DRIFT"
+        case .errStubClientMismatch: return "ERR_STUB_CLIENT_MISMATCH"
+        case .errIdempotencyReconcileRequired: return "ERR_IDEMPOTENCY_RECONCILE_REQUIRED"
+        case .errTxReconcileRequired: return "ERR_TX_RECONCILE_REQUIRED"
+        case .errUnsupportedCommand: return "ERR_UNSUPPORTED_COMMAND"
         case .unknown(let raw): return raw
         }
     }
@@ -231,6 +255,7 @@ public struct ApiError: Error, Sendable, Codable, Equatable {
     public let hint: String?
     public let supportedVersions: [UInt8]?
     public let conflict: ConflictDetail?
+    public let reconcileSummary: JSONValue?
 
     public enum CodingKeys: String, CodingKey {
         case code
@@ -238,6 +263,7 @@ public struct ApiError: Error, Sendable, Codable, Equatable {
         case hint
         case supportedVersions = "supported_versions"
         case conflict
+        case reconcileSummary = "reconcile_summary"
     }
 
     public init(
@@ -245,13 +271,15 @@ public struct ApiError: Error, Sendable, Codable, Equatable {
         message: String,
         hint: String? = nil,
         supportedVersions: [UInt8]? = nil,
-        conflict: ConflictDetail? = nil
+        conflict: ConflictDetail? = nil,
+        reconcileSummary: JSONValue? = nil
     ) {
         self.code = code
         self.message = message
         self.hint = hint
         self.supportedVersions = supportedVersions
         self.conflict = conflict
+        self.reconcileSummary = reconcileSummary
     }
 }
 
@@ -298,7 +326,13 @@ public enum Command: Sendable, Codable, Equatable {
         confirmNonce: String?
     )
     case jobStatus(jobId: UUID)
-    case clean(orphans: Bool, idle: Bool, dryRun: Bool)
+    case clean(
+        orphans: Bool,
+        idle: Bool,
+        dryRun: Bool,
+        apply: Bool = false,
+        planHash: String? = nil
+    )
     case setMcp(client: String, server: String, enabled: Bool, dryRun: Bool)
     case listProfiles
     case applyProfile(name: String, dryRun: Bool)
@@ -337,11 +371,55 @@ public enum Command: Sendable, Codable, Equatable {
         dryRun: Bool = false
     )
     case breakServerLock(serverId: String)
+    case handshake(clientMajor: UInt16, clientMinor: UInt16, clientVersion: String)
+    case updateAutoWrapPolicy(
+        client: String,
+        enabled: Bool,
+        resetCircuitBreaker: Bool = false,
+        clearOptOutInstanceKey: String? = nil,
+        idempotencyKey: String? = nil
+    )
+    case pauseAutoWrap24h(
+        client: String? = nil,
+        resume: Bool = false,
+        idempotencyKey: String? = nil
+    )
+    case resolveReviewItem(
+        instanceKey: String,
+        approve: Bool,
+        expectedConfigHmac: String,
+        idempotencyKey: String? = nil
+    )
+    case reResolveWrappedBinary(
+        client: String,
+        serverName: String,
+        idempotencyKey: String? = nil
+    )
+    case setServerAutoSleepEligible(
+        client: String,
+        serverName: String,
+        eligible: Bool,
+        idempotencyKey: String? = nil
+    )
+    case refreshPathSnapshot(
+        probeShell: Bool = false,
+        confirmEntries: [String]? = nil,
+        idempotencyKey: String? = nil
+    )
+    case reconcileLegacyIdempotency(
+        key: String,
+        expectedStateHash: String? = nil
+    )
+    case undoAuditEntry(
+        txId: String,
+        expectedSha256: String? = nil,
+        dryRun: Bool = false
+    )
 
     public var isMutation: Bool {
         switch self {
         case .killProcess(_, _, _, let dryRun, _),
-             .clean(_, _, let dryRun),
+             .clean(_, _, let dryRun, _, _),
              .setMcp(_, _, _, let dryRun),
              .applyProfile(_, let dryRun),
              .wrapMcp(_, _, _, let dryRun),
@@ -349,7 +427,8 @@ public enum Command: Sendable, Codable, Equatable {
              .unwrapAll(let dryRun),
              .wrapAllSafe(let dryRun, _),
              .syncServerToClients(_, _, _, _, _, let dryRun),
-             .unsyncServer(_, _, _, let dryRun):
+             .unsyncServer(_, _, _, let dryRun),
+             .undoAuditEntry(_, _, let dryRun):
             return !dryRun
         case .updateAutoReap,
              .proxyWake,
@@ -360,7 +439,14 @@ public enum Command: Sendable, Codable, Equatable {
              .dismissRestartBanner,
              .saveCurrentProfile,
              .deleteProfile,
-             .breakServerLock:
+             .breakServerLock,
+             .updateAutoWrapPolicy,
+             .pauseAutoWrap24h,
+             .resolveReviewItem,
+             .reResolveWrappedBinary,
+             .setServerAutoSleepEligible,
+             .refreshPathSnapshot,
+             .reconcileLegacyIdempotency:
             return true
         case .status,
              .listMcps,
@@ -372,7 +458,8 @@ public enum Command: Sendable, Codable, Equatable {
              .jobStatus,
              .listProfiles,
              .getAudit,
-             .proxyList:
+             .proxyList,
+             .handshake:
             return false
         }
     }
@@ -395,6 +482,8 @@ public enum Command: Sendable, Codable, Equatable {
         case jobId = "job_id"
         case orphans
         case idle
+        case apply
+        case planHash = "plan_hash"
         case client
         case server
         case enabled
@@ -418,6 +507,24 @@ public enum Command: Sendable, Codable, Equatable {
         case sourceServerId = "source_server_id"
         case targetClient = "target_client"
         case targetServerName = "target_server_name"
+        case clientMajor = "client_major"
+        case clientMinor = "client_minor"
+        case clientVersion = "client_version"
+        case resetCircuitBreaker = "reset_circuit_breaker"
+        case clearOptOutInstanceKey = "clear_opt_out_instance_key"
+        case idempotencyKey = "idempotency_key"
+        case resume
+        case instanceKey = "instance_key"
+        case approve
+        case expectedConfigHmac = "expected_config_hmac"
+        case serverName = "server_name"
+        case eligible
+        case probeShell = "probe_shell"
+        case confirmEntries = "confirm_entries"
+        case key
+        case expectedStateHash = "expected_state_hash"
+        case txId = "tx_id"
+        case expectedSha256 = "expected_sha256"
     }
 
     public init(from decoder: Decoder) throws {
@@ -470,7 +577,9 @@ public enum Command: Sendable, Codable, Equatable {
             self = .clean(
                 orphans: try c.decodeIfPresent(Bool.self, forKey: .orphans) ?? false,
                 idle: try c.decodeIfPresent(Bool.self, forKey: .idle) ?? false,
-                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false,
+                apply: try c.decodeIfPresent(Bool.self, forKey: .apply) ?? false,
+                planHash: try c.decodeIfPresent(String.self, forKey: .planHash)
             )
         case "set_mcp":
             self = .setMcp(
@@ -565,6 +674,63 @@ public enum Command: Sendable, Codable, Equatable {
             )
         case "break_server_lock":
             self = .breakServerLock(serverId: try c.decode(String.self, forKey: .serverId))
+        case "handshake":
+            self = .handshake(
+                clientMajor: try c.decode(UInt16.self, forKey: .clientMajor),
+                clientMinor: try c.decode(UInt16.self, forKey: .clientMinor),
+                clientVersion: try c.decode(String.self, forKey: .clientVersion)
+            )
+        case "update_auto_wrap_policy":
+            self = .updateAutoWrapPolicy(
+                client: try c.decode(String.self, forKey: .client),
+                enabled: try c.decode(Bool.self, forKey: .enabled),
+                resetCircuitBreaker: try c.decodeIfPresent(Bool.self, forKey: .resetCircuitBreaker) ?? false,
+                clearOptOutInstanceKey: try c.decodeIfPresent(String.self, forKey: .clearOptOutInstanceKey),
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "pause_auto_wrap24h":
+            self = .pauseAutoWrap24h(
+                client: try c.decodeIfPresent(String.self, forKey: .client),
+                resume: try c.decodeIfPresent(Bool.self, forKey: .resume) ?? false,
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "resolve_review_item":
+            self = .resolveReviewItem(
+                instanceKey: try c.decode(String.self, forKey: .instanceKey),
+                approve: try c.decode(Bool.self, forKey: .approve),
+                expectedConfigHmac: try c.decode(String.self, forKey: .expectedConfigHmac),
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "re_resolve_wrapped_binary":
+            self = .reResolveWrappedBinary(
+                client: try c.decode(String.self, forKey: .client),
+                serverName: try c.decode(String.self, forKey: .serverName),
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "set_server_auto_sleep_eligible":
+            self = .setServerAutoSleepEligible(
+                client: try c.decode(String.self, forKey: .client),
+                serverName: try c.decode(String.self, forKey: .serverName),
+                eligible: try c.decode(Bool.self, forKey: .eligible),
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "refresh_path_snapshot":
+            self = .refreshPathSnapshot(
+                probeShell: try c.decodeIfPresent(Bool.self, forKey: .probeShell) ?? false,
+                confirmEntries: try c.decodeIfPresent([String].self, forKey: .confirmEntries),
+                idempotencyKey: try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
+        case "reconcile_legacy_idempotency":
+            self = .reconcileLegacyIdempotency(
+                key: try c.decode(String.self, forKey: .key),
+                expectedStateHash: try c.decodeIfPresent(String.self, forKey: .expectedStateHash)
+            )
+        case "undo_audit_entry":
+            self = .undoAuditEntry(
+                txId: try c.decode(String.self, forKey: .txId),
+                expectedSha256: try c.decodeIfPresent(String.self, forKey: .expectedSha256),
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -615,11 +781,15 @@ public enum Command: Sendable, Codable, Equatable {
         case .jobStatus(let jobId):
             try c.encode("job_status", forKey: .type)
             try c.encode(jobId.lowercasedWireString, forKey: .jobId)
-        case .clean(let orphans, let idle, let dryRun):
+        case .clean(let orphans, let idle, let dryRun, let apply, let planHash):
             try c.encode("clean", forKey: .type)
             try c.encode(orphans, forKey: .orphans)
             try c.encode(idle, forKey: .idle)
             try c.encode(dryRun, forKey: .dryRun)
+            if apply {
+                try c.encode(apply, forKey: .apply)
+            }
+            try c.encodeIfPresent(planHash, forKey: .planHash)
         case .setMcp(let client, let server, let enabled, let dryRun):
             try c.encode("set_mcp", forKey: .type)
             try c.encode(client, forKey: .client)
@@ -721,6 +891,72 @@ public enum Command: Sendable, Codable, Equatable {
         case .breakServerLock(let serverId):
             try c.encode("break_server_lock", forKey: .type)
             try c.encode(serverId, forKey: .serverId)
+        case .handshake(let clientMajor, let clientMinor, let clientVersion):
+            try c.encode("handshake", forKey: .type)
+            try c.encode(clientMajor, forKey: .clientMajor)
+            try c.encode(clientMinor, forKey: .clientMinor)
+            try c.encode(clientVersion, forKey: .clientVersion)
+        case .updateAutoWrapPolicy(
+            let client,
+            let enabled,
+            let resetCircuitBreaker,
+            let clearOptOutInstanceKey,
+            let idempotencyKey
+        ):
+            try c.encode("update_auto_wrap_policy", forKey: .type)
+            try c.encode(client, forKey: .client)
+            try c.encode(enabled, forKey: .enabled)
+            if resetCircuitBreaker {
+                try c.encode(resetCircuitBreaker, forKey: .resetCircuitBreaker)
+            }
+            try c.encodeIfPresent(clearOptOutInstanceKey, forKey: .clearOptOutInstanceKey)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .pauseAutoWrap24h(let client, let resume, let idempotencyKey):
+            try c.encode("pause_auto_wrap24h", forKey: .type)
+            try c.encodeIfPresent(client, forKey: .client)
+            try c.encode(resume, forKey: .resume)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .resolveReviewItem(
+            let instanceKey,
+            let approve,
+            let expectedConfigHmac,
+            let idempotencyKey
+        ):
+            try c.encode("resolve_review_item", forKey: .type)
+            try c.encode(instanceKey, forKey: .instanceKey)
+            try c.encode(approve, forKey: .approve)
+            try c.encode(expectedConfigHmac, forKey: .expectedConfigHmac)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .reResolveWrappedBinary(let client, let serverName, let idempotencyKey):
+            try c.encode("re_resolve_wrapped_binary", forKey: .type)
+            try c.encode(client, forKey: .client)
+            try c.encode(serverName, forKey: .serverName)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .setServerAutoSleepEligible(
+            let client,
+            let serverName,
+            let eligible,
+            let idempotencyKey
+        ):
+            try c.encode("set_server_auto_sleep_eligible", forKey: .type)
+            try c.encode(client, forKey: .client)
+            try c.encode(serverName, forKey: .serverName)
+            try c.encode(eligible, forKey: .eligible)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .refreshPathSnapshot(let probeShell, let confirmEntries, let idempotencyKey):
+            try c.encode("refresh_path_snapshot", forKey: .type)
+            try c.encode(probeShell, forKey: .probeShell)
+            try c.encodeIfPresent(confirmEntries, forKey: .confirmEntries)
+            try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
+        case .reconcileLegacyIdempotency(let key, let expectedStateHash):
+            try c.encode("reconcile_legacy_idempotency", forKey: .type)
+            try c.encode(key, forKey: .key)
+            try c.encodeIfPresent(expectedStateHash, forKey: .expectedStateHash)
+        case .undoAuditEntry(let txId, let expectedSha256, let dryRun):
+            try c.encode("undo_audit_entry", forKey: .type)
+            try c.encode(txId, forKey: .txId)
+            try c.encodeIfPresent(expectedSha256, forKey: .expectedSha256)
+            try c.encode(dryRun, forKey: .dryRun)
         }
     }
 }
@@ -838,6 +1074,9 @@ public struct CompactStatus: Sendable, Codable, Equatable {
     public let canFreeMb: UInt64
     public let seq: UInt64
     public let summary: String
+    public let sleeping: Int
+    public let savedMb: UInt64
+    public let brokerAlive: Bool
 
     public enum CodingKeys: String, CodingKey {
         case ram
@@ -849,6 +1088,25 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         case canFreeMb = "can_free_mb"
         case seq
         case summary
+        case sleeping
+        case savedMb = "saved_mb"
+        case brokerAlive = "broker_alive"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ram = try c.decode(String.self, forKey: .ram)
+        pressure = try c.decode(String.self, forKey: .pressure)
+        mcpOn = try c.decode(Int.self, forKey: .mcpOn)
+        dup = try c.decode(Int.self, forKey: .dup)
+        dupMb = try c.decode(UInt64.self, forKey: .dupMb)
+        orphan = try c.decode(Int.self, forKey: .orphan)
+        canFreeMb = try c.decode(UInt64.self, forKey: .canFreeMb)
+        seq = try c.decode(UInt64.self, forKey: .seq)
+        summary = try c.decode(String.self, forKey: .summary)
+        sleeping = try c.decodeIfPresent(Int.self, forKey: .sleeping) ?? 0
+        savedMb = try c.decodeIfPresent(UInt64.self, forKey: .savedMb) ?? 0
+        brokerAlive = try c.decodeIfPresent(Bool.self, forKey: .brokerAlive) ?? false
     }
 }
 
@@ -861,6 +1119,12 @@ public struct CompactMcpItem: Sendable, Codable, Equatable {
     public let treeMb: UInt64?
     public let st: String?
     public let vi: String?
+    public let en: String?
+    public let remote: Bool?
+    public let host: String?
+    public let dupGroup: Int?
+    public let staleCwd: Bool?
+    public let proxy: String?
 
     public enum CodingKeys: String, CodingKey {
         case n
@@ -871,6 +1135,12 @@ public struct CompactMcpItem: Sendable, Codable, Equatable {
         case treeMb = "tree_mb"
         case st
         case vi
+        case en
+        case remote
+        case host
+        case dupGroup = "dup_group"
+        case staleCwd = "stale_cwd"
+        case proxy
     }
 }
 
@@ -956,12 +1226,50 @@ public struct KillJobAccepted: Sendable, Codable, Equatable {
     }
 }
 
-public enum KillJobState: String, Sendable, Codable, Equatable {
-    case pending = "PENDING"
-    case running = "RUNNING"
-    case completed = "COMPLETED"
-    case failed = "FAILED"
-    case dryRun = "DRY_RUN"
+public enum KillJobState: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case pending
+    case running
+    case completed
+    case failed
+    case dryRun
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "PENDING": self = .pending
+        case "RUNNING": self = .running
+        case "COMPLETED": self = .completed
+        case "FAILED": self = .failed
+        case "DRY_RUN": self = .dryRun
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "PENDING"
+        case .running: return "RUNNING"
+        case .completed: return "COMPLETED"
+        case .failed: return "FAILED"
+        case .dryRun: return "DRY_RUN"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(wireValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct KillJobResult: Sendable, Codable, Equatable {
@@ -1033,6 +1341,7 @@ public enum DaemonEvent: Sendable, Codable, Equatable {
     case autoReapTriggered(reason: String, pids: [UInt32], freedMb: UInt64)
     case flagIgnored(client: String, server: String, reason: String)
     case foregroundStateChanged(bundleId: String?, unknown: Bool)
+    case unknown(String)
 
     private enum CodingKeys: String, CodingKey {
         case event
@@ -1080,11 +1389,7 @@ public enum DaemonEvent: Sendable, Codable, Equatable {
                 unknown: try c.decode(Bool.self, forKey: .unknown)
             )
         default:
-            throw DecodingError.dataCorruptedError(
-                forKey: .event,
-                in: c,
-                debugDescription: "Unknown DaemonEvent kind: \(kind)"
-            )
+            self = .unknown(kind)
         }
     }
 
@@ -1116,6 +1421,8 @@ public enum DaemonEvent: Sendable, Codable, Equatable {
             try c.encode("foreground_state_changed", forKey: .event)
             try c.encode(bundleId, forKey: .bundleId)
             try c.encode(unknown, forKey: .unknown)
+        case .unknown(let kind):
+            try c.encode(kind, forKey: .event)
         }
     }
 }
@@ -1494,13 +1801,53 @@ public enum SyncClientTarget: Sendable, Equatable {
     }
 }
 
-public enum ProxyInstanceStateDto: String, Sendable, Codable, Equatable {
-    case sleeping = "SLEEPING"
-    case warming = "WARMING"
-    case active = "ACTIVE"
-    case dirtyDraining = "DIRTY_DRAINING"
-    case unhealthy = "UNHEALTHY"
-    case direct = "DIRECT"
+public enum ProxyInstanceStateDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case sleeping
+    case warming
+    case active
+    case dirtyDraining
+    case unhealthy
+    case direct
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "SLEEPING": self = .sleeping
+        case "WARMING": self = .warming
+        case "ACTIVE": self = .active
+        case "DIRTY_DRAINING": self = .dirtyDraining
+        case "UNHEALTHY": self = .unhealthy
+        case "DIRECT": self = .direct
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .sleeping: return "SLEEPING"
+        case .warming: return "WARMING"
+        case .active: return "ACTIVE"
+        case .dirtyDraining: return "DIRTY_DRAINING"
+        case .unhealthy: return "UNHEALTHY"
+        case .direct: return "DIRECT"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(wireValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
@@ -1517,6 +1864,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let lastCallUnixMs: UInt64?
     public let idleSecondsRemaining: UInt64?
     public let manifestCached: Bool
+    public let toolsCount: UInt32?
     public let unhealthyReason: String?
     public let safetyClass: String
     public let lockOwner: LockOwnerDto?
@@ -1542,6 +1890,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         case lastCallUnixMs = "last_call_unix_ms"
         case idleSecondsRemaining = "idle_seconds_remaining"
         case manifestCached = "manifest_cached"
+        case toolsCount = "tools_count"
         case unhealthyReason = "unhealthy_reason"
         case safetyClass = "safety_class"
         case lockOwner = "lock_owner"
@@ -1561,6 +1910,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         lastCallUnixMs: UInt64? = nil,
         idleSecondsRemaining: UInt64? = nil,
         manifestCached: Bool = false,
+        toolsCount: UInt32? = nil,
         unhealthyReason: String? = nil,
         safetyClass: String = "",
         lockOwner: LockOwnerDto? = nil
@@ -1578,6 +1928,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         self.lastCallUnixMs = lastCallUnixMs
         self.idleSecondsRemaining = idleSecondsRemaining
         self.manifestCached = manifestCached
+        self.toolsCount = toolsCount
         self.unhealthyReason = unhealthyReason
         self.safetyClass = safetyClass
         self.lockOwner = lockOwner
@@ -1598,6 +1949,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         lastCallUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .lastCallUnixMs)
         idleSecondsRemaining = try c.decodeIfPresent(UInt64.self, forKey: .idleSecondsRemaining)
         manifestCached = try c.decodeIfPresent(Bool.self, forKey: .manifestCached) ?? false
+        toolsCount = try c.decodeIfPresent(UInt32.self, forKey: .toolsCount)
         unhealthyReason = try c.decodeIfPresent(String.self, forKey: .unhealthyReason)
         safetyClass = try c.decodeIfPresent(String.self, forKey: .safetyClass) ?? ""
         lockOwner = try c.decodeIfPresent(LockOwnerDto.self, forKey: .lockOwner)
@@ -1620,6 +1972,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
         try c.encodeIfPresent(lastCallUnixMs, forKey: .lastCallUnixMs)
         try c.encodeIfPresent(idleSecondsRemaining, forKey: .idleSecondsRemaining)
         try c.encode(manifestCached, forKey: .manifestCached)
+        try c.encodeIfPresent(toolsCount, forKey: .toolsCount)
         try c.encodeIfPresent(unhealthyReason, forKey: .unhealthyReason)
         if !safetyClass.isEmpty {
             try c.encode(safetyClass, forKey: .safetyClass)
@@ -1673,6 +2026,422 @@ public struct OpenCodeAutoSleepConfigDto: Sendable, Codable, Equatable {
         try c.encode(idleMinutes, forKey: .idleMinutes)
         try c.encodeIfPresent(lastDryRunNote, forKey: .lastDryRunNote)
         try c.encodeIfPresent(lastSleepFreedMb, forKey: .lastSleepFreedMb)
+    }
+}
+
+// MARK: - v2.3 Handshake, Auto-Wrap, Review Queue, PATH & Clean DTOs
+
+public struct HandshakeReply: Sendable, Codable, Equatable {
+    public let daemonMajor: UInt16
+    public let daemonMinor: UInt16
+    public let daemonVersion: String
+    public let capabilities: [String]
+
+    public enum CodingKeys: String, CodingKey {
+        case daemonMajor = "daemon_major"
+        case daemonMinor = "daemon_minor"
+        case daemonVersion = "daemon_version"
+        case capabilities
+    }
+
+    public init(
+        daemonMajor: UInt16 = 0,
+        daemonMinor: UInt16 = 0,
+        daemonVersion: String = "",
+        capabilities: [String] = []
+    ) {
+        self.daemonMajor = daemonMajor
+        self.daemonMinor = daemonMinor
+        self.daemonVersion = daemonVersion
+        self.capabilities = capabilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        daemonMajor = try c.decodeIfPresent(UInt16.self, forKey: .daemonMajor) ?? 0
+        daemonMinor = try c.decodeIfPresent(UInt16.self, forKey: .daemonMinor) ?? 0
+        daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion) ?? ""
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+    }
+}
+
+public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
+    public let instanceKey: String
+    public let client: String
+    public let serverName: String
+    public let configPath: String
+    public let configHmac: String
+    public let reasonCodes: [String]
+    public let redactedEnvKeys: [String]
+    public let redactedArgsPreview: [String]
+    public let redactedCommandPreview: String
+    public let createdAt: Int64
+    public let updatedAt: Int64
+
+    public var id: String { instanceKey }
+
+    public enum CodingKeys: String, CodingKey {
+        case instanceKey = "instance_key"
+        case client
+        case serverName = "server_name"
+        case configPath = "config_path"
+        case configHmac = "config_hmac"
+        case reasonCodes = "reason_codes"
+        case redactedEnvKeys = "redacted_env_keys"
+        case redactedArgsPreview = "redacted_args_preview"
+        case redactedCommandPreview = "redacted_command_preview"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        instanceKey: String = "",
+        client: String = "",
+        serverName: String = "",
+        configPath: String = "",
+        configHmac: String = "",
+        reasonCodes: [String] = [],
+        redactedEnvKeys: [String] = [],
+        redactedArgsPreview: [String] = [],
+        redactedCommandPreview: String = "",
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.instanceKey = instanceKey
+        self.client = client
+        self.serverName = serverName
+        self.configPath = configPath
+        self.configHmac = configHmac
+        self.reasonCodes = reasonCodes
+        self.redactedEnvKeys = redactedEnvKeys
+        self.redactedArgsPreview = redactedArgsPreview
+        self.redactedCommandPreview = redactedCommandPreview
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instanceKey = try c.decodeIfPresent(String.self, forKey: .instanceKey) ?? ""
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName) ?? ""
+        configPath = try c.decodeIfPresent(String.self, forKey: .configPath) ?? ""
+        configHmac = try c.decodeIfPresent(String.self, forKey: .configHmac) ?? ""
+        reasonCodes = try c.decodeIfPresent([String].self, forKey: .reasonCodes) ?? []
+        redactedEnvKeys = try c.decodeIfPresent([String].self, forKey: .redactedEnvKeys) ?? []
+        redactedArgsPreview = try c.decodeIfPresent([String].self, forKey: .redactedArgsPreview) ?? []
+        redactedCommandPreview = try c.decodeIfPresent(String.self, forKey: .redactedCommandPreview) ?? ""
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct AutoWrapClientPolicyDto: Sendable, Codable, Equatable, Identifiable {
+    public let client: String
+    public let enabled: Bool
+    public let pausedUntilWallUnix: Int64?
+    public let circuitBrokenReason: String?
+    public let consecutiveFailures: UInt32
+
+    public var id: String { client }
+    public var isCircuitBreakerTripped: Bool {
+        guard let circuitBrokenReason else { return false }
+        return !circuitBrokenReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case enabled
+        case pausedUntilWallUnix = "paused_until_wall_unix"
+        case circuitBrokenReason = "circuit_broken_reason"
+        case consecutiveFailures = "consecutive_failures"
+    }
+
+    public init(
+        client: String = "",
+        enabled: Bool = false,
+        pausedUntilWallUnix: Int64? = nil,
+        circuitBrokenReason: String? = nil,
+        consecutiveFailures: UInt32 = 0
+    ) {
+        self.client = client
+        self.enabled = enabled
+        self.pausedUntilWallUnix = pausedUntilWallUnix
+        self.circuitBrokenReason = circuitBrokenReason
+        self.consecutiveFailures = consecutiveFailures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        pausedUntilWallUnix = try c.decodeIfPresent(Int64.self, forKey: .pausedUntilWallUnix)
+        circuitBrokenReason = try c.decodeIfPresent(String.self, forKey: .circuitBrokenReason)
+        consecutiveFailures = try c.decodeIfPresent(UInt32.self, forKey: .consecutiveFailures) ?? 0
+    }
+}
+
+public struct AutoWrapDecisionDto: Sendable, Codable, Equatable, Identifiable {
+    public let instanceKey: String
+    public let client: String
+    public let serverName: String
+    public let decision: String
+    public let updatedAt: Int64
+
+    public var id: String { instanceKey }
+
+    public enum CodingKeys: String, CodingKey {
+        case instanceKey = "instance_key"
+        case client
+        case serverName = "server_name"
+        case decision
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        instanceKey: String = "",
+        client: String = "",
+        serverName: String = "",
+        decision: String = "",
+        updatedAt: Int64 = 0
+    ) {
+        self.instanceKey = instanceKey
+        self.client = client
+        self.serverName = serverName
+        self.decision = decision
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instanceKey = try c.decodeIfPresent(String.self, forKey: .instanceKey) ?? ""
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName) ?? ""
+        decision = try c.decodeIfPresent(String.self, forKey: .decision) ?? ""
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct AutoWrapSummaryDto: Sendable, Codable, Equatable {
+    public let globalPausedUntilWallUnix: Int64?
+    public let clients: [AutoWrapClientPolicyDto]
+    public let rejectedDecisions: [AutoWrapDecisionDto]
+
+    public var isPaused: Bool {
+        guard let pausedUntil = globalPausedUntilWallUnix else { return false }
+        return pausedUntil > Int64(Date().timeIntervalSince1970)
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case globalPausedUntilWallUnix = "global_paused_until_wall_unix"
+        case clients
+        case rejectedDecisions = "rejected_decisions"
+    }
+
+    public init(
+        globalPausedUntilWallUnix: Int64? = nil,
+        clients: [AutoWrapClientPolicyDto] = [],
+        rejectedDecisions: [AutoWrapDecisionDto] = []
+    ) {
+        self.globalPausedUntilWallUnix = globalPausedUntilWallUnix
+        self.clients = clients
+        self.rejectedDecisions = rejectedDecisions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        globalPausedUntilWallUnix = try c.decodeIfPresent(Int64.self, forKey: .globalPausedUntilWallUnix)
+        clients = try c.decodeIfPresent([AutoWrapClientPolicyDto].self, forKey: .clients) ?? []
+        rejectedDecisions = try c.decodeIfPresent([AutoWrapDecisionDto].self, forKey: .rejectedDecisions) ?? []
+    }
+}
+
+public struct PathSnapshotDto: Sendable, Codable, Equatable {
+    public let entries: [String]
+    public let source: String
+    public let capturedAt: Int64
+    public let pathSha256: String
+
+    public enum CodingKeys: String, CodingKey {
+        case entries
+        case source
+        case capturedAt = "captured_at"
+        case pathSha256 = "path_sha256"
+    }
+
+    public init(
+        entries: [String] = [],
+        source: String = "",
+        capturedAt: Int64 = 0,
+        pathSha256: String = ""
+    ) {
+        self.entries = entries
+        self.source = source
+        self.capturedAt = capturedAt
+        self.pathSha256 = pathSha256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try c.decodeIfPresent([String].self, forKey: .entries) ?? []
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        capturedAt = try c.decodeIfPresent(Int64.self, forKey: .capturedAt) ?? 0
+        pathSha256 = try c.decodeIfPresent(String.self, forKey: .pathSha256) ?? ""
+    }
+}
+
+public struct CleanPlanDto: Sendable, Codable, Equatable {
+    public let dryRun: Bool
+    public let pids: [UInt32]
+    public let freedMb: UInt64
+    public let count: Int
+    public let acceptedJobs: [String]
+    public let planHash: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case pids
+        case freedMb = "freed_mb"
+        case count
+        case acceptedJobs = "accepted_jobs"
+        case planHash = "plan_hash"
+    }
+
+    public init(
+        dryRun: Bool = false,
+        pids: [UInt32] = [],
+        freedMb: UInt64 = 0,
+        count: Int = 0,
+        acceptedJobs: [String] = [],
+        planHash: String? = nil
+    ) {
+        self.dryRun = dryRun
+        self.pids = pids
+        self.freedMb = freedMb
+        self.count = count
+        self.acceptedJobs = acceptedJobs
+        self.planHash = planHash
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        pids = try c.decodeIfPresent([UInt32].self, forKey: .pids) ?? []
+        freedMb = try c.decodeIfPresent(UInt64.self, forKey: .freedMb) ?? 0
+        count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        acceptedJobs = try c.decodeIfPresent([String].self, forKey: .acceptedJobs) ?? []
+        planHash = try c.decodeIfPresent(String.self, forKey: .planHash)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(dryRun, forKey: .dryRun)
+        try c.encode(pids, forKey: .pids)
+        try c.encode(freedMb, forKey: .freedMb)
+        try c.encode(count, forKey: .count)
+        if !acceptedJobs.isEmpty {
+            try c.encode(acceptedJobs, forKey: .acceptedJobs)
+        }
+        try c.encodeIfPresent(planHash, forKey: .planHash)
+    }
+}
+
+public struct PendingUnwrapRestartDto: Sendable, Codable, Equatable, Identifiable {
+    public let client: String
+    public let serverName: String
+    public let unwrappedWallUnix: Int64
+    public let dismissed: Bool
+
+    public var id: String { "\(client)::\(serverName)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case serverName = "server_name"
+        case unwrappedWallUnix = "unwrapped_wall_unix"
+        case dismissed
+    }
+
+    public init(
+        client: String = "",
+        serverName: String = "",
+        unwrappedWallUnix: Int64 = 0,
+        dismissed: Bool = false
+    ) {
+        self.client = client
+        self.serverName = serverName
+        self.unwrappedWallUnix = unwrappedWallUnix
+        self.dismissed = dismissed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName) ?? ""
+        unwrappedWallUnix = try c.decodeIfPresent(Int64.self, forKey: .unwrappedWallUnix) ?? 0
+        dismissed = try c.decodeIfPresent(Bool.self, forKey: .dismissed) ?? false
+    }
+}
+
+public struct DaemonStartupError: Sendable, Codable, Equatable {
+    public let schema: Int
+    public let code: String
+    public let message: String
+    public let quarantinePath: String?
+    public let timestampUnix: Int64?
+    public let timestampUtc: String?
+    public let retryHint: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case schema
+        case code
+        case message
+        case quarantinePath = "quarantine_path"
+        case quarantineFile = "quarantine_file"
+        case timestampUnix = "timestamp_unix"
+        case timestampUtc = "timestamp_utc"
+        case retryHint = "retry_hint"
+    }
+
+    public init(
+        schema: Int = 1,
+        code: String,
+        message: String,
+        quarantinePath: String? = nil,
+        timestampUnix: Int64? = nil,
+        timestampUtc: String? = nil,
+        retryHint: String? = nil
+    ) {
+        self.schema = schema
+        self.code = code
+        self.message = message
+        self.quarantinePath = quarantinePath
+        self.timestampUnix = timestampUnix
+        self.timestampUtc = timestampUtc
+        self.retryHint = retryHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? 1
+        code = try c.decodeIfPresent(String.self, forKey: .code) ?? "STARTUP_QUARANTINE"
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        let qp = try c.decodeIfPresent(String.self, forKey: .quarantinePath)
+        let qf = try c.decodeIfPresent(String.self, forKey: .quarantineFile)
+        quarantinePath = qp ?? qf
+        timestampUnix = try c.decodeIfPresent(Int64.self, forKey: .timestampUnix)
+        timestampUtc = try c.decodeIfPresent(String.self, forKey: .timestampUtc)
+        retryHint = try c.decodeIfPresent(String.self, forKey: .retryHint)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schema, forKey: .schema)
+        try c.encode(code, forKey: .code)
+        try c.encode(message, forKey: .message)
+        try c.encodeIfPresent(quarantinePath, forKey: .quarantinePath)
+        try c.encodeIfPresent(timestampUnix, forKey: .timestampUnix)
+        try c.encodeIfPresent(timestampUtc, forKey: .timestampUtc)
+        try c.encodeIfPresent(retryHint, forKey: .retryHint)
     }
 }
 
@@ -1753,6 +2522,11 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
     public let pendingRestarts: [PendingClientRestartDto]
     public let opencodeDetected: Bool
     public let daemonVersion: String
+    public let reviewQueue: [ReviewQueueItemDto]
+    public let autoWrap: AutoWrapSummaryDto?
+    public let pathSnapshot: PathSnapshotDto?
+    public let postWakeGraceUntilUnixMs: Int64?
+    public let pendingUnwrapRestarts: [PendingUnwrapRestartDto]
 
     public enum CodingKeys: String, CodingKey {
         case seq
@@ -1773,6 +2547,11 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         case pendingRestarts = "pending_restarts"
         case opencodeDetected = "opencode_detected"
         case daemonVersion = "daemon_version"
+        case reviewQueue = "review_queue"
+        case autoWrap = "auto_wrap"
+        case pathSnapshot = "path_snapshot"
+        case postWakeGraceUntilUnixMs = "post_wake_grace_until_unix_ms"
+        case pendingUnwrapRestarts = "pending_unwrap_restarts"
     }
 
     public init(
@@ -1793,7 +2572,12 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         lazyIdleMinutes: UInt32 = 10,
         pendingRestarts: [PendingClientRestartDto] = [],
         opencodeDetected: Bool = false,
-        daemonVersion: String = ""
+        daemonVersion: String = "",
+        reviewQueue: [ReviewQueueItemDto] = [],
+        autoWrap: AutoWrapSummaryDto? = nil,
+        pathSnapshot: PathSnapshotDto? = nil,
+        postWakeGraceUntilUnixMs: Int64? = nil,
+        pendingUnwrapRestarts: [PendingUnwrapRestartDto] = []
     ) {
         self.seq = seq
         self.timestampUnixMs = timestampUnixMs
@@ -1813,6 +2597,11 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         self.pendingRestarts = pendingRestarts
         self.opencodeDetected = opencodeDetected
         self.daemonVersion = daemonVersion
+        self.reviewQueue = reviewQueue
+        self.autoWrap = autoWrap
+        self.pathSnapshot = pathSnapshot
+        self.postWakeGraceUntilUnixMs = postWakeGraceUntilUnixMs
+        self.pendingUnwrapRestarts = pendingUnwrapRestarts
     }
 
     public init(from decoder: Decoder) throws {
@@ -1838,6 +2627,12 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
             try c.decodeIfPresent([PendingClientRestartDto].self, forKey: .pendingRestarts) ?? []
         opencodeDetected = try c.decodeIfPresent(Bool.self, forKey: .opencodeDetected) ?? false
         daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion) ?? ""
+        reviewQueue = try c.decodeIfPresent([ReviewQueueItemDto].self, forKey: .reviewQueue) ?? []
+        autoWrap = try c.decodeIfPresent(AutoWrapSummaryDto.self, forKey: .autoWrap)
+        pathSnapshot = try c.decodeIfPresent(PathSnapshotDto.self, forKey: .pathSnapshot)
+        postWakeGraceUntilUnixMs = try c.decodeIfPresent(Int64.self, forKey: .postWakeGraceUntilUnixMs)
+        pendingUnwrapRestarts =
+            try c.decodeIfPresent([PendingUnwrapRestartDto].self, forKey: .pendingUnwrapRestarts) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1862,14 +2657,52 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         }
         try c.encode(opencodeDetected, forKey: .opencodeDetected)
         try c.encode(daemonVersion, forKey: .daemonVersion)
+        try c.encode(reviewQueue, forKey: .reviewQueue)
+        try c.encodeIfPresent(autoWrap, forKey: .autoWrap)
+        try c.encodeIfPresent(pathSnapshot, forKey: .pathSnapshot)
+        try c.encodeIfPresent(postWakeGraceUntilUnixMs, forKey: .postWakeGraceUntilUnixMs)
+        try c.encode(pendingUnwrapRestarts, forKey: .pendingUnwrapRestarts)
     }
 }
 
-public enum MemoryPressureDto: String, Sendable, Codable, Equatable {
+public enum MemoryPressureDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
     case normal
     case warn
     case critical
-    case unknown
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "normal": self = .normal
+        case "warn": self = .warn
+        case "critical": self = .critical
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .normal: return "normal"
+        case .warn: return "warn"
+        case .critical: return "critical"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(wireValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct SystemMemoryDto: Sendable, Codable, Equatable {
@@ -1900,16 +2733,62 @@ public struct SystemMemoryDto: Sendable, Codable, Equatable {
     }
 }
 
-public enum McpStatusDto: String, Sendable, Codable, Equatable {
-    case active = "ACTIVE"
-    case idle = "IDLE"
-    case duplicate = "DUPLICATE"
-    case orphan = "ORPHAN"
-    case suspectedOrphan = "SUSPECTED_ORPHAN"
-    case indexing = "INDEXING"
-    case protected = "PROTECTED"
-    case hostManaged = "HOST_MANAGED"
-    case stopped = "STOPPED"
+public enum McpStatusDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case active
+    case idle
+    case duplicate
+    case orphan
+    case suspectedOrphan
+    case indexing
+    case protected
+    case hostManaged
+    case stopped
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "ACTIVE": self = .active
+        case "IDLE": self = .idle
+        case "DUPLICATE": self = .duplicate
+        case "ORPHAN": self = .orphan
+        case "SUSPECTED_ORPHAN": self = .suspectedOrphan
+        case "INDEXING": self = .indexing
+        case "PROTECTED": self = .protected
+        case "HOST_MANAGED": self = .hostManaged
+        case "STOPPED": self = .stopped
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .active: return "ACTIVE"
+        case .idle: return "IDLE"
+        case .duplicate: return "DUPLICATE"
+        case .orphan: return "ORPHAN"
+        case .suspectedOrphan: return "SUSPECTED_ORPHAN"
+        case .indexing: return "INDEXING"
+        case .protected: return "PROTECTED"
+        case .hostManaged: return "HOST_MANAGED"
+        case .stopped: return "STOPPED"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(wireValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
@@ -1948,6 +2827,21 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let syncedLinks: [SyncedLinkDto]
     public let lockOwner: LockOwnerDto?
     public let pendingFirstLaunch: Bool
+    public let logicalId: String
+    public let instanceId: String?
+    public let crossClientGroup: String?
+    public let correlationStatus: String
+    public let canLock: Bool
+    public let canQuit: Bool
+    public let restartActionKind: String
+    public let restartTargetBundleId: String?
+    public let blockedReasonCode: String?
+    public let binaryHealth: String
+    public let restartState: String
+    public let activeStubCount: UInt32
+    public let idleSleepDeadlineUnixMs: Int64?
+    public let legacyDirectPid: UInt32?
+    public let autoSleepEligible: Bool?
 
     public var id: String {
         "\(client):\(name):\(serverId ?? ""):\(projectConfigPath ?? ""):\(pid ?? 0):\(startAbstime ?? 0)"
@@ -1989,6 +2883,21 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         case syncedLinks = "synced_links"
         case lockOwner = "lock_owner"
         case pendingFirstLaunch = "pending_first_launch"
+        case logicalId = "logical_id"
+        case instanceId = "instance_id"
+        case crossClientGroup = "cross_client_group"
+        case correlationStatus = "correlation_status"
+        case canLock = "can_lock"
+        case canQuit = "can_quit"
+        case restartActionKind = "restart_action_kind"
+        case restartTargetBundleId = "restart_target_bundle_id"
+        case blockedReasonCode = "blocked_reason_code"
+        case binaryHealth = "binary_health"
+        case restartState = "restart_state"
+        case activeStubCount = "active_stub_count"
+        case idleSleepDeadlineUnixMs = "idle_sleep_deadline_unix_ms"
+        case legacyDirectPid = "legacy_direct_pid"
+        case autoSleepEligible = "auto_sleep_eligible"
     }
 
     public init(
@@ -2026,7 +2935,22 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         safetyClass: String = "",
         syncedLinks: [SyncedLinkDto] = [],
         lockOwner: LockOwnerDto? = nil,
-        pendingFirstLaunch: Bool = false
+        pendingFirstLaunch: Bool = false,
+        logicalId: String = "",
+        instanceId: String? = nil,
+        crossClientGroup: String? = nil,
+        correlationStatus: String = "",
+        canLock: Bool = false,
+        canQuit: Bool = false,
+        restartActionKind: String = "",
+        restartTargetBundleId: String? = nil,
+        blockedReasonCode: String? = nil,
+        binaryHealth: String = "",
+        restartState: String = "",
+        activeStubCount: UInt32 = 0,
+        idleSleepDeadlineUnixMs: Int64? = nil,
+        legacyDirectPid: UInt32? = nil,
+        autoSleepEligible: Bool? = nil
     ) {
         self.name = name
         self.client = client
@@ -2063,6 +2987,21 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         self.syncedLinks = syncedLinks
         self.lockOwner = lockOwner
         self.pendingFirstLaunch = pendingFirstLaunch
+        self.logicalId = logicalId
+        self.instanceId = instanceId
+        self.crossClientGroup = crossClientGroup
+        self.correlationStatus = correlationStatus
+        self.canLock = canLock
+        self.canQuit = canQuit
+        self.restartActionKind = restartActionKind
+        self.restartTargetBundleId = restartTargetBundleId
+        self.blockedReasonCode = blockedReasonCode
+        self.binaryHealth = binaryHealth
+        self.restartState = restartState
+        self.activeStubCount = activeStubCount
+        self.idleSleepDeadlineUnixMs = idleSleepDeadlineUnixMs
+        self.legacyDirectPid = legacyDirectPid
+        self.autoSleepEligible = autoSleepEligible
     }
 
     public init(from decoder: Decoder) throws {
@@ -2102,6 +3041,21 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         syncedLinks = try c.decodeIfPresent([SyncedLinkDto].self, forKey: .syncedLinks) ?? []
         lockOwner = try c.decodeIfPresent(LockOwnerDto.self, forKey: .lockOwner)
         pendingFirstLaunch = try c.decodeIfPresent(Bool.self, forKey: .pendingFirstLaunch) ?? false
+        logicalId = try c.decodeIfPresent(String.self, forKey: .logicalId) ?? ""
+        instanceId = try c.decodeIfPresent(String.self, forKey: .instanceId)
+        crossClientGroup = try c.decodeIfPresent(String.self, forKey: .crossClientGroup)
+        correlationStatus = try c.decodeIfPresent(String.self, forKey: .correlationStatus) ?? ""
+        canLock = try c.decodeIfPresent(Bool.self, forKey: .canLock) ?? false
+        canQuit = try c.decodeIfPresent(Bool.self, forKey: .canQuit) ?? false
+        restartActionKind = try c.decodeIfPresent(String.self, forKey: .restartActionKind) ?? ""
+        restartTargetBundleId = try c.decodeIfPresent(String.self, forKey: .restartTargetBundleId)
+        blockedReasonCode = try c.decodeIfPresent(String.self, forKey: .blockedReasonCode)
+        binaryHealth = try c.decodeIfPresent(String.self, forKey: .binaryHealth) ?? ""
+        restartState = try c.decodeIfPresent(String.self, forKey: .restartState) ?? ""
+        activeStubCount = try c.decodeIfPresent(UInt32.self, forKey: .activeStubCount) ?? 0
+        idleSleepDeadlineUnixMs = try c.decodeIfPresent(Int64.self, forKey: .idleSleepDeadlineUnixMs)
+        legacyDirectPid = try c.decodeIfPresent(UInt32.self, forKey: .legacyDirectPid)
+        autoSleepEligible = try c.decodeIfPresent(Bool.self, forKey: .autoSleepEligible)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2151,6 +3105,21 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         if pendingFirstLaunch {
             try c.encode(pendingFirstLaunch, forKey: .pendingFirstLaunch)
         }
+        try c.encode(logicalId, forKey: .logicalId)
+        try c.encodeIfPresent(instanceId, forKey: .instanceId)
+        try c.encodeIfPresent(crossClientGroup, forKey: .crossClientGroup)
+        try c.encode(correlationStatus, forKey: .correlationStatus)
+        try c.encode(canLock, forKey: .canLock)
+        try c.encode(canQuit, forKey: .canQuit)
+        try c.encode(restartActionKind, forKey: .restartActionKind)
+        try c.encodeIfPresent(restartTargetBundleId, forKey: .restartTargetBundleId)
+        try c.encodeIfPresent(blockedReasonCode, forKey: .blockedReasonCode)
+        try c.encode(binaryHealth, forKey: .binaryHealth)
+        try c.encode(restartState, forKey: .restartState)
+        try c.encode(activeStubCount, forKey: .activeStubCount)
+        try c.encodeIfPresent(idleSleepDeadlineUnixMs, forKey: .idleSleepDeadlineUnixMs)
+        try c.encodeIfPresent(legacyDirectPid, forKey: .legacyDirectPid)
+        try c.encodeIfPresent(autoSleepEligible, forKey: .autoSleepEligible)
     }
 }
 
@@ -2168,6 +3137,18 @@ public struct AppChildProcDto: Sendable, Codable, Equatable, Identifiable {
         case name
         case selfPhysFootprintMb = "self_phys_footprint_mb"
     }
+
+    public init(
+        pid: UInt32,
+        startAbstime: UInt64,
+        name: String,
+        selfPhysFootprintMb: UInt64
+    ) {
+        self.pid = pid
+        self.startAbstime = startAbstime
+        self.name = name
+        self.selfPhysFootprintMb = selfPhysFootprintMb
+    }
 }
 
 public struct AppGroupDto: Sendable, Codable, Equatable, Identifiable {
@@ -2183,6 +3164,9 @@ public struct AppGroupDto: Sendable, Codable, Equatable, Identifiable {
     public let isAiHost: Bool
     public let protected: Bool
     public let children: [AppChildProcDto]
+    public let canLock: Bool
+    public let canQuit: Bool
+    public let systemGroupKind: String?
 
     public var id: String { "\(rootPid):\(rootStartAbstime)" }
 
@@ -2199,6 +3183,43 @@ public struct AppGroupDto: Sendable, Codable, Equatable, Identifiable {
         case isAiHost = "is_ai_host"
         case protected
         case children
+        case canLock = "can_lock"
+        case canQuit = "can_quit"
+        case systemGroupKind = "system_group_kind"
+    }
+
+    public init(
+        name: String,
+        bundleId: String? = nil,
+        bundlePath: String? = nil,
+        rootPid: UInt32,
+        rootStartAbstime: UInt64,
+        processCount: Int = 1,
+        selfPhysFootprintMb: UInt64 = 0,
+        treeUpperBoundMb: UInt64 = 0,
+        isSystem: Bool = false,
+        isAiHost: Bool = false,
+        protected: Bool = false,
+        children: [AppChildProcDto] = [],
+        canLock: Bool = false,
+        canQuit: Bool = false,
+        systemGroupKind: String? = nil
+    ) {
+        self.name = name
+        self.bundleId = bundleId
+        self.bundlePath = bundlePath
+        self.rootPid = rootPid
+        self.rootStartAbstime = rootStartAbstime
+        self.processCount = processCount
+        self.selfPhysFootprintMb = selfPhysFootprintMb
+        self.treeUpperBoundMb = treeUpperBoundMb
+        self.isSystem = isSystem
+        self.isAiHost = isAiHost
+        self.protected = protected
+        self.children = children
+        self.canLock = canLock
+        self.canQuit = canQuit
+        self.systemGroupKind = systemGroupKind
     }
 
     public init(from decoder: Decoder) throws {
@@ -2215,6 +3236,9 @@ public struct AppGroupDto: Sendable, Codable, Equatable, Identifiable {
         isAiHost = try c.decode(Bool.self, forKey: .isAiHost)
         protected = try c.decode(Bool.self, forKey: .protected)
         children = try c.decodeIfPresent([AppChildProcDto].self, forKey: .children) ?? []
+        canLock = try c.decodeIfPresent(Bool.self, forKey: .canLock) ?? false
+        canQuit = try c.decodeIfPresent(Bool.self, forKey: .canQuit) ?? false
+        systemGroupKind = try c.decodeIfPresent(String.self, forKey: .systemGroupKind)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2233,6 +3257,9 @@ public struct AppGroupDto: Sendable, Codable, Equatable, Identifiable {
         if !children.isEmpty {
             try c.encode(children, forKey: .children)
         }
+        try c.encode(canLock, forKey: .canLock)
+        try c.encode(canQuit, forKey: .canQuit)
+        try c.encodeIfPresent(systemGroupKind, forKey: .systemGroupKind)
     }
 }
 
@@ -2249,6 +3276,7 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
     public let createdAtUnix: Int64?
     public let entryCount: Int
     public let isUserSnapshot: Bool
+    public let matchState: String
 
     public var id: String { name }
 
@@ -2265,6 +3293,7 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         case createdAtUnix = "created_at_unix"
         case entryCount = "entry_count"
         case isUserSnapshot = "is_user_snapshot"
+        case matchState = "match_state"
     }
 
     public init(
@@ -2279,7 +3308,8 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         disabledServers: [String] = [],
         createdAtUnix: Int64? = nil,
         entryCount: Int = 0,
-        isUserSnapshot: Bool = false
+        isUserSnapshot: Bool = false,
+        matchState: String = ""
     ) {
         self.name = name
         self.displayNameVi = displayNameVi
@@ -2293,6 +3323,7 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         self.createdAtUnix = createdAtUnix
         self.entryCount = entryCount
         self.isUserSnapshot = isUserSnapshot
+        self.matchState = matchState
     }
 
     public init(from decoder: Decoder) throws {
@@ -2309,6 +3340,7 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         createdAtUnix = try c.decodeIfPresent(Int64.self, forKey: .createdAtUnix)
         entryCount = try c.decodeIfPresent(Int.self, forKey: .entryCount) ?? 0
         isUserSnapshot = try c.decodeIfPresent(Bool.self, forKey: .isUserSnapshot) ?? false
+        matchState = try c.decodeIfPresent(String.self, forKey: .matchState) ?? ""
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2331,6 +3363,7 @@ public struct ProfileDto: Sendable, Codable, Equatable, Identifiable {
         if isUserSnapshot {
             try c.encode(isUserSnapshot, forKey: .isUserSnapshot)
         }
+        try c.encode(matchState, forKey: .matchState)
     }
 }
 
@@ -2373,6 +3406,9 @@ public struct AuditRecordDto: Sendable, Codable, Equatable, Identifiable {
     public let dryRun: Bool
     public let undoable: Bool
     public let summary: String
+    public let callerKind: String
+    public let canUndo: Bool
+    public let undoTargetSha256: String?
 
     public var id: String { txId }
 
@@ -2389,5 +3425,80 @@ public struct AuditRecordDto: Sendable, Codable, Equatable, Identifiable {
         case dryRun = "dry_run"
         case undoable
         case summary
+        case callerKind = "caller_kind"
+        case canUndo = "can_undo"
+        case undoTargetSha256 = "undo_target_sha256"
+    }
+
+    public init(
+        txId: String,
+        timestampUnixMs: UInt64,
+        caller: String = "",
+        callerExe: String? = nil,
+        action: String,
+        target: String,
+        client: String? = nil,
+        server: String? = nil,
+        freedMb: UInt64 = 0,
+        dryRun: Bool = false,
+        undoable: Bool = false,
+        summary: String = "",
+        callerKind: String = "",
+        canUndo: Bool = false,
+        undoTargetSha256: String? = nil
+    ) {
+        self.txId = txId
+        self.timestampUnixMs = timestampUnixMs
+        self.caller = caller
+        self.callerExe = callerExe
+        self.action = action
+        self.target = target
+        self.client = client
+        self.server = server
+        self.freedMb = freedMb
+        self.dryRun = dryRun
+        self.undoable = undoable
+        self.summary = summary
+        self.callerKind = callerKind
+        self.canUndo = canUndo
+        self.undoTargetSha256 = undoTargetSha256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        txId = try c.decode(String.self, forKey: .txId)
+        timestampUnixMs = try c.decode(UInt64.self, forKey: .timestampUnixMs)
+        caller = try c.decodeIfPresent(String.self, forKey: .caller) ?? ""
+        callerExe = try c.decodeIfPresent(String.self, forKey: .callerExe)
+        action = try c.decode(String.self, forKey: .action)
+        target = try c.decode(String.self, forKey: .target)
+        client = try c.decodeIfPresent(String.self, forKey: .client)
+        server = try c.decodeIfPresent(String.self, forKey: .server)
+        freedMb = try c.decodeIfPresent(UInt64.self, forKey: .freedMb) ?? 0
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        undoable = try c.decodeIfPresent(Bool.self, forKey: .undoable) ?? false
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        callerKind = try c.decodeIfPresent(String.self, forKey: .callerKind) ?? ""
+        canUndo = try c.decodeIfPresent(Bool.self, forKey: .canUndo) ?? false
+        undoTargetSha256 = try c.decodeIfPresent(String.self, forKey: .undoTargetSha256)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(txId, forKey: .txId)
+        try c.encode(timestampUnixMs, forKey: .timestampUnixMs)
+        try c.encode(caller, forKey: .caller)
+        try c.encodeIfPresent(callerExe, forKey: .callerExe)
+        try c.encode(action, forKey: .action)
+        try c.encode(target, forKey: .target)
+        try c.encodeIfPresent(client, forKey: .client)
+        try c.encodeIfPresent(server, forKey: .server)
+        try c.encode(freedMb, forKey: .freedMb)
+        try c.encode(dryRun, forKey: .dryRun)
+        try c.encode(undoable, forKey: .undoable)
+        try c.encode(summary, forKey: .summary)
+        try c.encode(callerKind, forKey: .callerKind)
+        try c.encode(canUndo, forKey: .canUndo)
+        try c.encodeIfPresent(undoTargetSha256, forKey: .undoTargetSha256)
     }
 }

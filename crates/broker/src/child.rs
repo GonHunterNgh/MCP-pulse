@@ -1,33 +1,48 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::Child as StdChild;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mcp_pulse_core::config::parse_original_env_json_pairs;
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
+use mcp_pulse_core::macos::code_sign::static_signing_identifier;
 use mcp_pulse_core::macos::proc_collect::{
-    collect_descendant_pids, is_pid_alive_non_zombie, verify_pid_identity,
+    collect_descendant_pids, is_pid_alive_non_zombie, kill_pgid_and_descendants,
+    read_process_pidpath, verify_pid_identity,
 };
+use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::model::fingerprint::{
     compute_logical_fingerprint, compute_secret_scope_digest, redact_log_line,
 };
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::killer::execute_leaf_first_kill;
+use mcp_pulse_core::policy::path_probe::{
+    build_deterministic_macos_path, resolve_executable_and_interpreter, validate_path_entries,
+    ResolvedBinaryInfo,
+};
+use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord};
 use mcp_pulse_ipc::framing_v2::HARD_MAX_MESSAGE_SIZE;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::net::unix::pipe::{Receiver as PipeReceiver, Sender as PipeSender};
 use tokio::sync::mpsc;
 
+use crate::constant_time_eq;
 use crate::epoch::{BrokerEpochFile, ExpectedServerEpoch};
+use crate::sha256_hex;
 
 pub const STDERR_RING_MAX_BYTES: usize = 256 * 1024;
 const STDERR_LINE_CAP: usize = 16 * 1024;
+pub const STDERR_ROLLING_OVERLAP_BYTES: usize = 4096;
 
 static TOTAL_DROPPED_STDERR_LINES: AtomicU64 = AtomicU64::new(0);
 
@@ -69,9 +84,12 @@ pub struct UpstreamLaunchSpec {
     pub record: WrappedServerRecord,
     pub command: String,
     pub exe_realpath: String,
+    pub resolved: ResolvedBinaryInfo,
     pub args: Vec<String>,
     pub env_map: HashMap<String, SecretString>,
+    pub server_only_env_map: HashMap<String, SecretString>,
     pub server_only_env_secrets: Vec<SecretString>,
+    pub effective_path_env: String,
     pub logical_fingerprint: String,
     pub secret_scope_digest: Option<String>,
 }
@@ -82,41 +100,184 @@ impl UpstreamLaunchSpec {
         server_id: &str,
         salt: &[u8; 32],
     ) -> Result<Self, String> {
+        let home = infer_home_from_db_path(db_path);
+        let paths = AppPaths::resolve_with_home(&home).ok();
+        let mut path_entries: Vec<String> = build_deterministic_macos_path(&home).entries;
+        if let Some(env_path) = env::var_os("PATH") {
+            let euid = unsafe { libc::geteuid() };
+            let raw_entries: Vec<String> = env::split_paths(&env_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            for entry in validate_path_entries(&raw_entries, euid) {
+                if !path_entries.contains(&entry) {
+                    path_entries.push(entry);
+                }
+            }
+        }
+        Self::load_from_state_db_with_context(
+            db_path,
+            server_id,
+            salt,
+            paths.as_ref(),
+            &path_entries,
+        )
+    }
+
+    /// Loads wrapped server config from read-only `state.db` and executes full pre-spawn
+    /// revalidation (`SPEC_V2_3.md §4.4`):
+    /// - Revalidates `config_hmac` against `hmac.key` when present
+    /// - Resolves executable & interpreter via `resolve_executable_and_interpreter`
+    /// - Revalidates `binary_sha256` & `resolved_interpreter_path` when present
+    /// - Revalidates every file hash in `approved_arg_hashes_json` when present
+    pub fn load_from_state_db_with_context(
+        db_path: &Path,
+        server_id: &str,
+        salt: &[u8; 32],
+        paths: Option<&AppPaths>,
+        path_entries: &[String],
+    ) -> Result<Self, String> {
         let db = StateDb::open_readonly(db_path).map_err(|e| e.to_string())?;
         let rec = db
             .get_wrapped_server(server_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("server '{server_id}' not found in wrapped_servers"))?;
 
+        if rec.unwrapping_tombstone {
+            return Err(format!("server '{server_id}' is currently unwrapping"));
+        }
+
         let command: String = serde_json::from_str(&rec.original_command_json)
             .map_err(|e| format!("invalid original_command_json: {e}"))?;
         let args: Vec<String> = serde_json::from_str(&rec.original_args_json)
             .map_err(|e| format!("invalid original_args_json: {e}"))?;
-        let raw_env: HashMap<String, Value> =
-            serde_json::from_str(rec.original_env_json.expose_secret())
+        let server_only_env_pairs =
+            parse_original_env_json_pairs(rec.original_env_json.expose_secret())
                 .map_err(|e| format!("invalid original_env_json: {e}"))?;
+        let mut server_only_env: HashMap<String, SecretString> =
+            HashMap::with_capacity(server_only_env_pairs.len());
+        for (k, s) in &server_only_env_pairs {
+            server_only_env.insert(k.clone(), SecretString::from(s.clone()));
+        }
+
+        // 1. Revalidate `config_hmac` when present (`ERR_CONFIG_DRIFT` on mismatch).
+        if let Some(ref expected_config_hmac) = rec.config_hmac {
+            let hmac_key_path = paths
+                .map(|p| p.hmac_key_path.clone())
+                .unwrap_or_else(|| db_path.with_file_name("hmac.key"));
+            if let Ok(Some(epoch_json)) = db.get_daemon_meta("hmac_key_epoch") {
+                if let Ok(active_epoch) = serde_json::from_str::<i64>(&epoch_json) {
+                    if rec.hmac_epoch != Some(active_epoch) {
+                        return Err(format!(
+                            "ERR_CONFIG_DRIFT: hmac_epoch {:?} does not match active {active_epoch}",
+                            rec.hmac_epoch
+                        ));
+                    }
+                }
+            }
+            let key = read_hmac_key_readonly(&hmac_key_path)?;
+            let computed = key
+                .hmac_config(
+                    rec.client.slug(),
+                    &rec.server_name,
+                    Some(&command),
+                    &args,
+                    &server_only_env_pairs,
+                    None,
+                )
+                .map_err(|e| format!("ERR_CONFIG_DRIFT: failed computing config_hmac: {e}"))?;
+            if !constant_time_eq(computed.as_bytes(), expected_config_hmac.as_bytes()) {
+                return Err(format!(
+                    "ERR_CONFIG_DRIFT: config_hmac verification failed for '{server_id}'"
+                ));
+            }
+        }
+
+        // 2. Resolve executable & interpreter using live PATH snapshot merged with deterministic fallback.
+        let mut effective_entries = path_entries.to_vec();
+        let det_home = paths
+            .and_then(|p| p.config_dir.parent())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| infer_home_from_db_path(db_path));
+        for fallback in build_deterministic_macos_path(&det_home).entries {
+            if !effective_entries.contains(&fallback) {
+                effective_entries.push(fallback);
+            }
+        }
+        if effective_entries.is_empty() {
+            effective_entries = vec![
+                "/opt/homebrew/bin".into(),
+                "/usr/local/bin".into(),
+                "/usr/bin".into(),
+                "/bin".into(),
+            ];
+        }
+        let effective_path_env = effective_entries.join(":");
+
+        let needs_strict_hash = rec.binary_sha256.is_some()
+            || rec.resolved_interpreter_path.is_some()
+            || rec.resolved_command_path.is_some()
+            || rec.binary_dev.is_some()
+            || rec.binary_ino.is_some()
+            || rec.approved_arg_hashes_json.is_some()
+            || rec.config_hmac.is_some();
+
+        let resolved = if needs_strict_hash {
+            resolve_executable_and_interpreter(&command, &effective_entries)
+                .map_err(|e| format!("ERR_BINARY_CHANGED: failed resolving '{command}': {e}"))?
+        } else {
+            fast_resolve_executable_for_unpinned(&command, &effective_entries)
+                .map_err(|e| format!("ERR_BINARY_CHANGED: failed resolving '{command}': {e}"))?
+        };
+
+        // 3. Revalidate `binary_sha256` & `resolved_interpreter_path` against approved DB metadata.
+        if let Some(ref approved_sha) = rec.binary_sha256 {
+            if !constant_time_eq(resolved.binary_sha256.as_bytes(), approved_sha.as_bytes()) {
+                return Err(format!(
+                    "ERR_BINARY_CHANGED: executable SHA-256 changed for '{}' (expected {approved_sha}, found {})",
+                    resolved.resolved_canonical_path, resolved.binary_sha256
+                ));
+            }
+        }
+        if let Some(ref approved_interp) = rec.resolved_interpreter_path {
+            let interp_matches =
+                resolved
+                    .resolved_interpreter_path
+                    .as_deref()
+                    .is_some_and(|actual| {
+                        actual == approved_interp
+                            || fs::canonicalize(actual).ok()
+                                == fs::canonicalize(approved_interp).ok()
+                    });
+            if !interp_matches {
+                return Err(format!(
+                    "ERR_BINARY_CHANGED: interpreter changed for '{}' (expected {approved_interp}, found {:?})",
+                    resolved.resolved_canonical_path, resolved.resolved_interpreter_path
+                ));
+            }
+        }
+
+        // 4. Revalidate all approved script/entrypoint file hashes in `approved_arg_hashes_json`.
+        if let Some(ref approved_arg_json) = rec.approved_arg_hashes_json {
+            verify_approved_arg_hashes(approved_arg_json)?;
+        }
 
         let mut env_map: HashMap<String, SecretString> = HashMap::new();
         for (k, v) in env::vars() {
-            if k != "MCP_PULSE_BROKER_EPOCH" {
+            if k != "MCP_PULSE_BROKER_EPOCH" && k != "PATH" {
                 env_map.insert(k, SecretString::from(v));
             }
         }
-        let mut server_only_env: HashMap<String, SecretString> = HashMap::new();
-        for (k, v) in raw_env {
-            let s = match v {
-                Value::String(s) => s,
-                Value::Bool(b) => b.to_string(),
-                Value::Number(n) => n.to_string(),
-                other => other.to_string(),
-            };
-            let secret = SecretString::from(s);
-            server_only_env.insert(k.clone(), secret.clone());
-            env_map.insert(k, secret);
+        env_map.insert(
+            "PATH".to_string(),
+            SecretString::from(effective_path_env.clone()),
+        );
+        for (k, secret) in &server_only_env {
+            env_map.insert(k.clone(), secret.clone());
         }
         let server_only_env_secrets = collect_literal_env_secrets(&server_only_env);
 
-        let resolved_cmd = resolve_executable(&command);
+        let resolved_cmd = resolved.resolved_canonical_path.clone();
         let exe_realpath = fs::canonicalize(&resolved_cmd)
             .unwrap_or_else(|_| PathBuf::from(&resolved_cmd))
             .to_string_lossy()
@@ -138,13 +299,175 @@ impl UpstreamLaunchSpec {
             record: rec,
             command: resolved_cmd,
             exe_realpath,
+            resolved,
             args,
             env_map,
+            server_only_env_map: server_only_env,
             server_only_env_secrets,
+            effective_path_env,
             logical_fingerprint,
             secret_scope_digest,
         })
     }
+}
+
+fn fast_resolve_executable_for_unpinned(
+    cmd: &str,
+    path_entries: &[String],
+) -> Result<ResolvedBinaryInfo, String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("command must not be empty".to_string());
+    }
+    let canon = if trimmed.contains('/') {
+        let p = Path::new(trimmed);
+        let c = fs::canonicalize(p).map_err(|e| format!("canonicalize '{trimmed}': {e}"))?;
+        let m = fs::metadata(&c).map_err(|e| format!("metadata '{trimmed}': {e}"))?;
+        if !m.is_file() || (m.mode() & 0o111) == 0 {
+            return Err(format!("'{trimmed}' is not an executable file"));
+        }
+        c
+    } else {
+        let mut found = None;
+        for dir in path_entries {
+            if dir.trim().is_empty() {
+                continue;
+            }
+            let cand = Path::new(dir).join(trimmed);
+            if let Ok(c) = fs::canonicalize(&cand) {
+                if let Ok(m) = fs::metadata(&c) {
+                    if m.is_file() && (m.mode() & 0o111) != 0 {
+                        found = Some(c);
+                        break;
+                    }
+                }
+            }
+        }
+        found.ok_or_else(|| format!("executable '{trimmed}' not found in PATH"))?
+    };
+
+    let meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 256];
+    let n = OpenOptions::new()
+        .read(true)
+        .open(&canon)
+        .and_then(|mut f| f.read(&mut header))
+        .unwrap_or(0);
+    let head = &header[..n];
+    let is_script = head.starts_with(b"#!");
+    let is_macho = head.len() >= 4
+        && matches!(
+            [head[0], head[1], head[2], head[3]],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        );
+    Ok(ResolvedBinaryInfo {
+        resolved_canonical_path: canon.to_string_lossy().into_owned(),
+        resolved_interpreter_path: None,
+        is_macho,
+        is_script,
+        binary_dev: meta.dev(),
+        binary_ino: meta.ino(),
+        binary_size: meta.size(),
+        binary_mtime_ns: meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec()),
+        binary_sha256: String::new(),
+    })
+}
+
+fn infer_home_from_db_path(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn read_hmac_key_readonly(path: &Path) -> Result<HmacKey, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("ERR_CONFIG_DRIFT: failed opening {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != euid {
+        return Err(format!(
+            "ERR_CONFIG_DRIFT: unsafe hmac.key metadata at {}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(33);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "ERR_CONFIG_DRIFT: invalid hmac.key length {} at {}",
+            bytes.len(),
+            path.display()
+        ));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(HmacKey::from_bytes(key))
+}
+
+fn verify_approved_arg_hashes(raw_json: &str) -> Result<(), String> {
+    let parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("ERR_BINARY_CHANGED: invalid approved_arg_hashes_json: {e}"))?;
+
+    let mut checks: Vec<(String, String)> = Vec::new();
+    match parsed {
+        Value::Object(map) => {
+            for (path, val) in map {
+                let sha = val.as_str().ok_or_else(|| {
+                    format!("ERR_BINARY_CHANGED: non-string arg hash for '{path}'")
+                })?;
+                checks.push((path, sha.to_string()));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let path = item.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    "ERR_BINARY_CHANGED: approved_arg_hashes_json array entry missing 'path'"
+                        .to_string()
+                })?;
+                let sha = item.get("sha256").and_then(|v| v.as_str()).ok_or_else(|| {
+                    "ERR_BINARY_CHANGED: approved_arg_hashes_json array entry missing 'sha256'"
+                        .to_string()
+                })?;
+                checks.push((path.to_string(), sha.to_string()));
+            }
+        }
+        _ => {
+            return Err(
+                "ERR_BINARY_CHANGED: approved_arg_hashes_json must be an object or array"
+                    .to_string(),
+            );
+        }
+    }
+
+    for (file_path, expected_sha) in checks {
+        let bytes = fs::read(&file_path).map_err(|e| {
+            format!("ERR_BINARY_CHANGED: failed reading approved arg file '{file_path}': {e}")
+        })?;
+        let actual_sha = sha256_hex(&bytes);
+        if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+            return Err(format!(
+                "ERR_BINARY_CHANGED: approved arg file '{file_path}' SHA-256 changed (expected {expected_sha}, found {actual_sha})"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -159,10 +482,43 @@ pub struct UpstreamChildHandle {
     pub start_abstime: u64,
     pub stdin_tx: mpsc::UnboundedSender<String>,
     pub stderr_ring: Arc<Mutex<StderrRing>>,
-    child: Arc<tokio::sync::Mutex<Child>>,
+    child: Arc<Mutex<Option<StdChild>>>,
     stdout_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
     stdin_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UpstreamChildHandle {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                if let Ok(None) = c.try_wait() {
+                    // Best-effort non-blocking reap if already dead; do not block drop.
+                }
+            }
+        }
+    }
+}
+
+fn pipe_fd_nonblocking<F: Into<OwnedFd>>(handle: F) -> Result<OwnedFd, String> {
+    let fd: OwnedFd = handle.into();
+    let raw = fd.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL);
+        if flags < 0 {
+            return Err(format!(
+                "fcntl(F_GETFL) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(format!(
+                "fcntl(F_SETFL, O_NONBLOCK) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(fd)
 }
 
 impl UpstreamChildHandle {
@@ -175,9 +531,14 @@ impl UpstreamChildHandle {
             .await
             .unwrap_or_default();
 
+        let self_pgid = unsafe { libc::getpgrp() };
         if let Ok(Some(ident)) = verify_pid_identity(pid) {
             if ident.start_abstime == start_abstime {
-                let _ = unsafe { libc::kill(pid as libc::c_int, libc::SIGTERM) };
+                let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+                if pgid > 1 && pgid != self_pgid {
+                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                }
+                let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
             }
         }
 
@@ -191,7 +552,7 @@ impl UpstreamChildHandle {
         if is_pid_alive_non_zombie(pid) {
             if let Ok(Some(ident)) = verify_pid_identity(pid) {
                 if ident.start_abstime == start_abstime {
-                    let _ = unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
+                    kill_pgid_and_descendants(pid);
                 }
             }
         }
@@ -211,8 +572,18 @@ impl UpstreamChildHandle {
             .await;
         }
 
-        let mut child = self.child.lock().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        let child_arc = Arc::clone(&self.child);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = child_arc.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.wait();
+                    }
+                }
+            }),
+        )
+        .await;
         self.stdin_task.abort();
         self.stdout_task.abort();
         self.stderr_task.abort();
@@ -239,38 +610,73 @@ pub fn spawn_upstream_child(
         })
         .map_err(|e| format!("failed to write epoch file before spawn: {e}"))?;
 
-    let mut cmd = Command::new(&spec.command);
-    cmd.args(&spec.args);
-    cmd.env_clear();
-    for (k, v) in &spec.env_map {
-        cmd.env(k, v.expose_secret());
+    let mut clean_env: Vec<(String, String)> = spec
+        .env_map
+        .iter()
+        .filter(|(k, _)| k.as_str() != "PATH" && k.as_str() != "MCP_PULSE_BROKER_EPOCH")
+        .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
+        .collect();
+    clean_env.push(("MCP_PULSE_BROKER_EPOCH".to_string(), epoch.to_string()));
+
+    let valid_cwd = cwd.map(PathBuf::from).filter(|p| p.is_dir());
+
+    let expected_signing_id =
+        if spec.record.binary_sha256.is_some() || spec.record.resolved_command_path.is_some() {
+            static_signing_identifier(Path::new(&spec.resolved.resolved_canonical_path))
+        } else {
+            None
+        };
+
+    let clean_spec = CleanSpawnSpec {
+        program: PathBuf::from(&spec.command),
+        args: spec.args.clone(),
+        cwd: valid_cwd,
+        env: clean_env,
+        clear_env: true,
+        path_env: Some(spec.effective_path_env.clone()),
+        stdin: CleanStdio::Piped,
+        stdout: CleanStdio::Piped,
+        stderr: CleanStdio::Piped,
+        new_process_group: true,
+    };
+
+    let mut std_child = spawn_clean(&clean_spec, &[]).map_err(|e| {
+        format!(
+            "failed to spawn upstream '{}' via spawn_clean: {e}",
+            spec.command
+        )
+    })?;
+    let pid = std_child.id();
+
+    // Post-spawn integrity verification (`SPEC_V2_3.md §4.4`):
+    // verify disk executable metadata unchanged AND `proc_pidpath` matches expected exe/interpreter.
+    if let Err(err) = verify_post_spawn_integrity(
+        pid,
+        &mut std_child,
+        &spec.resolved,
+        expected_signing_id.as_deref(),
+    ) {
+        kill_pgid_and_descendants(pid);
+        let _ = std_child.wait();
+        return Err(err);
     }
-    cmd.env("MCP_PULSE_BROKER_EPOCH", epoch);
 
-    if let Some(dir) = cwd {
-        if Path::new(dir).is_dir() {
-            cmd.current_dir(dir);
-        }
-    }
-
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn upstream '{}': {e}", spec.command))?;
-    let pid = child.id().unwrap_or(0);
     let start_abstime = verify_pid_identity(pid)
         .ok()
         .flatten()
         .map(|i| i.start_abstime)
         .unwrap_or(0);
 
-    let stdin = child.stdin.take().ok_or("missing child stdin")?;
-    let stdout = child.stdout.take().ok_or("missing child stdout")?;
-    let stderr = child.stderr.take().ok_or("missing child stderr")?;
+    let std_stdin = std_child.stdin.take().ok_or("missing child stdin")?;
+    let std_stdout = std_child.stdout.take().ok_or("missing child stdout")?;
+    let std_stderr = std_child.stderr.take().ok_or("missing child stderr")?;
+
+    let stdin = PipeSender::from_owned_fd(pipe_fd_nonblocking(std_stdin)?)
+        .map_err(|e| format!("failed attaching tokio child stdin: {e}"))?;
+    let stdout = PipeReceiver::from_owned_fd(pipe_fd_nonblocking(std_stdout)?)
+        .map_err(|e| format!("failed attaching tokio child stdout: {e}"))?;
+    let stderr = PipeReceiver::from_owned_fd(pipe_fd_nonblocking(std_stderr)?)
+        .map_err(|e| format!("failed attaching tokio child stderr: {e}"))?;
 
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
     let stdin_task = tokio::spawn(async move {
@@ -332,25 +738,32 @@ pub fn spawn_upstream_child(
     let literal_secrets = spec.server_only_env_secrets.clone();
 
     let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
+        let mut stderr = stderr;
+        let mut scrubber = RollingStderrScrubber::new(&home_dir, &literal_secrets);
+        let mut buf = [0u8; STDERR_ROLLING_OVERLAP_BYTES];
+
         loop {
-            match read_bounded_ndjson_line(&mut reader, STDERR_LINE_CAP).await {
-                Ok(Some(line)) => {
-                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                    let redacted = scrub_stderr_line(trimmed, &home_dir, &literal_secrets);
-                    if let Ok(mut ring) = stderr_ring_clone.lock() {
-                        ring.push_redacted(redacted.clone());
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    for line in scrubber.finish() {
+                        record_scrubbed_stderr_chunk(
+                            &server_label,
+                            line,
+                            &stderr_ring_clone,
+                            &stderr_logger,
+                        );
                     }
-                    let log_entry = format!("[{server_label}] {redacted}\n");
-                    let _ = stderr_logger.write_all_and_flush(log_entry.as_bytes());
+                    break;
                 }
-                Ok(None) | Err(LineReadError::Io) => break,
-                Err(LineReadError::TooLarge(_)) => {
-                    let redacted = format!("[{server_label}] [stderr line truncated > 16KB]\n");
-                    if let Ok(mut ring) = stderr_ring_clone.lock() {
-                        ring.push_redacted(redacted.clone());
+                Ok(n) => {
+                    for line in scrubber.push_chunk(&buf[..n]) {
+                        record_scrubbed_stderr_chunk(
+                            &server_label,
+                            line,
+                            &stderr_ring_clone,
+                            &stderr_logger,
+                        );
                     }
-                    let _ = stderr_logger.write_all_and_flush(redacted.as_bytes());
                 }
             }
         }
@@ -361,11 +774,124 @@ pub fn spawn_upstream_child(
         start_abstime,
         stdin_tx,
         stderr_ring,
-        child: Arc::new(tokio::sync::Mutex::new(child)),
+        child: Arc::new(Mutex::new(Some(std_child))),
         stdout_task,
         stderr_task,
         stdin_task,
     })
+}
+
+fn verify_post_spawn_integrity(
+    pid: u32,
+    std_child: &mut std::process::Child,
+    resolved: &ResolvedBinaryInfo,
+    expected_signing_id: Option<&str>,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::metadata(&resolved.resolved_canonical_path) {
+        let mtime_ns = meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec());
+        if meta.dev() != resolved.binary_dev
+            || meta.ino() != resolved.binary_ino
+            || meta.size() != resolved.binary_size
+            || mtime_ns != resolved.binary_mtime_ns
+        {
+            return Err(format!(
+                "ERR_BINARY_CHANGED: executable metadata changed during spawn for '{}'",
+                resolved.resolved_canonical_path
+            ));
+        }
+    }
+
+    if let Some(actual_pidpath) = read_process_pidpath(pid) {
+        if !pidpath_matches_resolved(&actual_pidpath, resolved, expected_signing_id) {
+            return Err(format!(
+                "ERR_BINARY_CHANGED: post-spawn proc_pidpath '{actual_pidpath}' does not match '{}'",
+                resolved.resolved_canonical_path
+            ));
+        }
+    } else if matches!(std_child.try_wait(), Ok(None)) {
+        // Process is alive yet proc_pidpath could not be queried.
+        return Err(format!(
+            "ERR_BINARY_CHANGED: post-spawn proc_pidpath unavailable for pid {pid}"
+        ));
+    }
+
+    Ok(())
+}
+
+fn pidpath_matches_resolved(
+    actual_pidpath: &str,
+    resolved: &ResolvedBinaryInfo,
+    expected_signing_id: Option<&str>,
+) -> bool {
+    let actual_path = Path::new(actual_pidpath);
+    let mut expected_paths = vec![Path::new(&resolved.resolved_canonical_path)];
+    if let Some(ref interp) = resolved.resolved_interpreter_path {
+        expected_paths.push(Path::new(interp));
+    }
+
+    let actual_meta = fs::metadata(actual_path).ok();
+    let actual_canon = fs::canonicalize(actual_path).ok();
+
+    for exp in &expected_paths {
+        if actual_path == *exp {
+            if let Some(exp_id) = expected_signing_id {
+                if !resolved.is_script {
+                    let actual_id = static_signing_identifier(actual_path);
+                    if actual_id.as_deref() != Some(exp_id) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(ref ac) = actual_canon {
+            if fs::canonicalize(exp).ok().as_ref() == Some(ac) {
+                return true;
+            }
+        }
+        if let (Some(ref am), Ok(em)) = (&actual_meta, fs::metadata(exp)) {
+            if am.dev() == em.dev() && am.ino() == em.ino() {
+                return true;
+            }
+        }
+    }
+
+    // Allow legitimate macOS Xcode select shim / Framework Python re-exec when the
+    // disk executable metadata already passed pre-spawn and post-spawn stat checks.
+    if expected_signing_id == Some("com.apple.dt.xcode_select.tool-shim-public")
+        && (actual_pidpath.contains("/CommandLineTools/") || actual_pidpath.contains("/Xcode.app/"))
+    {
+        return true;
+    }
+    if expected_paths.iter().any(|p| {
+        let s = p.to_string_lossy();
+        (s.contains("/Cellar/python") || s.contains("/Python.framework/"))
+            && actual_pidpath.contains("/Python.framework/")
+    }) {
+        return true;
+    }
+
+    false
+}
+
+fn record_scrubbed_stderr_chunk(
+    server_label: &str,
+    chunk_line: String,
+    stderr_ring: &Arc<Mutex<StderrRing>>,
+    stderr_logger: &RotatingLogWriter,
+) {
+    let trimmed = chunk_line.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut ring) = stderr_ring.lock() {
+        ring.push_redacted(trimmed.to_string());
+    }
+    let log_entry = format!("[{server_label}] {trimmed}\n");
+    let _ = stderr_logger.write_all_and_flush(log_entry.as_bytes());
 }
 
 enum LineReadError {
@@ -389,7 +915,6 @@ async fn read_bounded_ndjson_line<R: AsyncRead + Unpin>(
         return Ok(None);
     }
     if buf.len() > max_bytes {
-        // Drain rest of oversized line in small discarded chunks so stream stays clean or closes.
         let mut discard = Vec::with_capacity(1024);
         loop {
             discard.clear();
@@ -407,22 +932,6 @@ async fn read_bounded_ndjson_line<R: AsyncRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-fn resolve_executable(cmd: &str) -> String {
-    let p = Path::new(cmd);
-    if p.is_absolute() || cmd.contains('/') {
-        return cmd.to_string();
-    }
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let cand = dir.join(cmd);
-            if cand.is_file() {
-                return cand.to_string_lossy().into_owned();
-            }
-        }
-    }
-    cmd.to_string()
-}
-
 pub fn collect_literal_env_secrets(env_map: &HashMap<String, SecretString>) -> Vec<SecretString> {
     let mut unique = HashSet::new();
     for val in env_map.values() {
@@ -436,26 +945,304 @@ pub fn collect_literal_env_secrets(env_map: &HashMap<String, SecretString>) -> V
     sorted.into_iter().map(SecretString::from).collect()
 }
 
+/// 4 KiB rolling-overlap `stderr` secret scrubber (`G0-H6`):
+/// Retains a tail overlap of at least 4 KiB (or max encoded secret length + 128) across chunk
+/// boundaries so split secrets NEVER leak. Scrubs literal env secrets, Base64/URL-encoded forms
+/// of env secrets, URL userinfo (`scheme://user:pass@host`), `Bearer`/`Authorization:`, `sk-*`,
+/// sensitive KV pairs, and `$HOME` normalization.
+pub struct RollingStderrScrubber {
+    home_dir: String,
+    expanded_secrets: Vec<String>,
+    overlap_bytes: usize,
+    pending: Vec<u8>,
+}
+
+impl RollingStderrScrubber {
+    pub fn new(home_dir: &str, literal_secrets: &[SecretString]) -> Self {
+        let expanded_secrets = expand_secret_variants(literal_secrets);
+        let max_secret_len = expanded_secrets.iter().map(String::len).max().unwrap_or(0);
+        let overlap_bytes = STDERR_ROLLING_OVERLAP_BYTES.max(max_secret_len.saturating_add(128));
+        Self {
+            home_dir: home_dir.to_string(),
+            expanded_secrets,
+            overlap_bytes,
+            pending: Vec::with_capacity(overlap_bytes * 2),
+        }
+    }
+
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(chunk);
+        let mut emitted = Vec::new();
+
+        // 1. Emit complete newline-delimited lines when present, scrubbing the full pending window
+        //    so secrets split across chunk boundaries prior to `\n` are reassembled first.
+        if self.pending.contains(&b'\n') {
+            let valid_len = utf8_complete_prefix_len(&self.pending);
+            if valid_len > 0 {
+                let tail_raw = self.pending[valid_len..].to_vec();
+                let window_text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
+                let scrubbed =
+                    scrub_expanded_text(&window_text, &self.home_dir, &self.expanded_secrets);
+                if let Some(last_nl) = scrubbed.rfind('\n') {
+                    let completed = &scrubbed[..last_nl];
+                    for line in completed.split('\n') {
+                        push_bounded_emitted_lines(line, &mut emitted);
+                    }
+                    let rest = &scrubbed[last_nl + 1..];
+                    self.pending.clear();
+                    self.pending.extend_from_slice(rest.as_bytes());
+                    self.pending.extend_from_slice(&tail_raw);
+                    return emitted;
+                }
+            }
+        }
+
+        // 2. When un-newlined output reaches 2 * overlap_bytes, scrub the entire rolling window
+        //    and emit only the prefix, retaining at least `overlap_bytes` tail in `self.pending`.
+        if self.pending.len() >= self.overlap_bytes.saturating_mul(2) {
+            let valid_len = utf8_complete_prefix_len(&self.pending);
+            if valid_len > self.overlap_bytes {
+                let tail_raw = self.pending[valid_len..].to_vec();
+                let window_text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
+                let scrubbed =
+                    scrub_expanded_text(&window_text, &self.home_dir, &self.expanded_secrets);
+                if scrubbed.len() > self.overlap_bytes {
+                    let target_split = scrubbed.len() - self.overlap_bytes;
+                    let emit_end = safe_scrubbed_split_index(&scrubbed, target_split);
+                    if emit_end > 0 {
+                        push_bounded_emitted_lines(&scrubbed[..emit_end], &mut emitted);
+                        let rest = &scrubbed[emit_end..];
+                        self.pending.clear();
+                        self.pending.extend_from_slice(rest.as_bytes());
+                        self.pending.extend_from_slice(&tail_raw);
+                    }
+                }
+            }
+        }
+
+        emitted
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let raw = std::mem::take(&mut self.pending);
+        let text = String::from_utf8_lossy(&raw);
+        let scrubbed = scrub_expanded_text(&text, &self.home_dir, &self.expanded_secrets);
+        let mut out = Vec::new();
+        for line in scrubbed.split('\n') {
+            push_bounded_emitted_lines(line, &mut out);
+        }
+        out
+    }
+}
+
+fn push_bounded_emitted_lines(line: &str, out: &mut Vec<String>) {
+    let trimmed = line.trim_end_matches('\r');
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.len() <= STDERR_LINE_CAP {
+        out.push(trimmed.to_string());
+    } else {
+        let mut end = STDERR_LINE_CAP;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(format!(
+            "{} [stderr chunk truncated > 16KB]",
+            &trimmed[..end]
+        ));
+    }
+}
+
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                // Incomplete multi-byte UTF-8 sequence at end of buffer.
+                err.valid_up_to()
+            } else {
+                // Invalid UTF-8 byte sequence inside buffer; allow lossy conversion of full slice.
+                bytes.len()
+            }
+        }
+    }
+}
+
+fn safe_scrubbed_split_index(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    for marker in ["[REDACTED_ENV]", "[REDACTED]", "$HOME"] {
+        let search_from = idx.saturating_sub(marker.len());
+        if let Some(rel) = s[search_from..].find(marker) {
+            let start = search_from + rel;
+            let end = start + marker.len();
+            if start < idx && idx < end {
+                idx = if start > 0 { start } else { end };
+                break;
+            }
+        }
+    }
+    idx
+}
+
 pub fn scrub_stderr_line(
     trimmed: &str,
     home_dir: &str,
     literal_secrets: &[SecretString],
 ) -> String {
-    let mut ordered: Vec<&str> = literal_secrets
-        .iter()
-        .map(|s| s.expose_secret())
-        .filter(|raw| raw.len() >= 6 && *raw != "[REDACTED]" && *raw != "[REDACTED_ENV]")
-        .collect();
-    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    ordered.dedup();
+    let expanded = expand_secret_variants(literal_secrets);
+    scrub_expanded_text(trimmed, home_dir, &expanded)
+}
 
-    let mut pre_scrubbed = trimmed.to_string();
-    for raw in ordered {
-        if pre_scrubbed.contains(raw) {
-            pre_scrubbed = pre_scrubbed.replace(raw, "[REDACTED_ENV]");
+fn scrub_expanded_text(input: &str, home_dir: &str, expanded_secrets: &[String]) -> String {
+    let mut pre = input.to_string();
+    for secret in expanded_secrets {
+        if pre.contains(secret.as_str()) {
+            pre = pre.replace(secret.as_str(), "[REDACTED_ENV]");
         }
     }
-    redact_log_line(&pre_scrubbed, home_dir)
+    let url_scrubbed = redact_url_userinfo(&pre);
+    redact_log_line(&url_scrubbed, home_dir)
+}
+
+fn expand_secret_variants(literal_secrets: &[SecretString]) -> Vec<String> {
+    let mut set: HashSet<String> = HashSet::new();
+    for s in literal_secrets {
+        let raw = s.expose_secret();
+        if raw.len() < 6 || raw == "[REDACTED]" || raw == "[REDACTED_ENV]" {
+            continue;
+        }
+        set.insert(raw.to_string());
+        let bytes = raw.as_bytes();
+        set.insert(encode_base64(bytes, false, true));
+        set.insert(encode_base64(bytes, false, false));
+        set.insert(encode_base64(bytes, true, true));
+        set.insert(encode_base64(bytes, true, false));
+        set.insert(percent_encode(bytes, true, false));
+        set.insert(percent_encode(bytes, false, false));
+        if raw.contains(' ') {
+            set.insert(percent_encode(bytes, true, true));
+        }
+    }
+    let mut ordered: Vec<String> = set.into_iter().filter(|v| v.len() >= 6).collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered
+}
+
+fn encode_base64(input: &[u8], url_safe: bool, padded: bool) -> String {
+    const STD_ALPHA: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_ALPHA: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let alpha = if url_safe { URL_ALPHA } else { STD_ALPHA };
+
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+
+        out.push(alpha[b0 >> 2] as char);
+        out.push(alpha[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(alpha[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else if padded {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(alpha[b2 & 0x3f] as char);
+        } else if padded {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_encode(input: &[u8], uppercase: bool, space_as_plus: bool) -> String {
+    const HEX_UP: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { HEX_UP } else { HEX_LO };
+
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"://" {
+            // Verify valid URL scheme immediately before `://`
+            let mut s = i;
+            while s > last_copied
+                && (bytes[s - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
+            {
+                s -= 1;
+            }
+            if s < i && bytes[s].is_ascii_alphabetic() {
+                let userinfo_start = i + 3;
+                let mut j = userinfo_start;
+                let mut found_at = None;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'@' {
+                        found_at = Some(j);
+                        break;
+                    }
+                    if matches!(
+                        b,
+                        b'/' | b'?'
+                            | b'#'
+                            | b' '
+                            | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'"'
+                            | b'\''
+                            | b'<'
+                            | b'>'
+                    ) {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(at_pos) = found_at {
+                    if at_pos > userinfo_start {
+                        out.push_str(&input[last_copied..userinfo_start]);
+                        out.push_str("[REDACTED]");
+                        last_copied = at_pos;
+                        i = at_pos + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[last_copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -551,6 +1338,30 @@ mod tests {
             host_main_pid_at_wrap: None,
             host_main_start_abstime_at_wrap: None,
             restart_banner_dismissed: false,
+            resolved_command_path: None,
+            resolved_interpreter_path: None,
+            binary_dev: None,
+            binary_ino: None,
+            binary_size: None,
+            binary_mtime_ns: None,
+            binary_sha256: None,
+            approved_arg_hashes_json: None,
+            was_enabled_before_wrap: Some(true),
+            auto_sleep_eligible: Some(false),
+            shared_eligible: true,
+            config_hmac: None,
+            hmac_epoch: None,
+            restart_state: "none".to_string(),
+            unwrapping_tombstone: false,
+            legacy_direct_pid: None,
+            legacy_direct_start_abstime: None,
+            pending_since_boot_uuid: None,
+            pending_since_uptime_secs: None,
+            pending_since_wall_unix: None,
+            awaiting_since_boot_uuid: None,
+            awaiting_since_uptime_secs: None,
+            awaiting_since_wall_unix: None,
+            host_instances_json: None,
         })
         .unwrap();
 
@@ -574,5 +1385,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_rolling_stderr_scrubber_across_4kib_chunk_boundaries() {
+        let mut server_env = HashMap::new();
+        let raw_secret = "opaque/secret+val=987654";
+        server_env.insert(
+            "API_SECRET".to_string(),
+            SecretString::from(raw_secret.to_string()),
+        );
+        let literal_secrets = collect_literal_env_secrets(&server_env);
+
+        let b64 = encode_base64(raw_secret.as_bytes(), false, true);
+        let pct = percent_encode(raw_secret.as_bytes(), true, false);
+
+        let mut scrubber = RollingStderrScrubber::new("/Users/example", &literal_secrets);
+
+        // Build stream where secrets straddle exact 4096-byte and 8192-byte chunk boundaries without newlines!
+        let mut stream = String::new();
+        stream.push_str(&"A".repeat(4090));
+        stream.push_str(raw_secret); // spans 4090..4114 (crosses 4096!)
+        stream.push_str(&"B".repeat(4070));
+        stream.push_str("https://alice:pass123@db.example.com/v1 "); // spans across 8192!
+        stream.push_str(&"C".repeat(4050));
+        stream.push_str(&format!("Bearer {b64} {pct}"));
+
+        let mut output = Vec::new();
+        for chunk in stream.as_bytes().chunks(4096) {
+            output.extend(scrubber.push_chunk(chunk));
+        }
+        output.extend(scrubber.finish());
+        let joined = output.join("");
+
+        assert!(
+            !joined.contains(raw_secret),
+            "literal secret leaked: {joined}"
+        );
+        assert!(
+            !joined.contains("pass123"),
+            "url userinfo password leaked: {joined}"
+        );
+        assert!(
+            !joined.contains("alice"),
+            "url userinfo username leaked: {joined}"
+        );
+        assert!(!joined.contains(&b64), "base64 secret leaked: {joined}");
+        assert!(
+            !joined.contains(&pct),
+            "percent-encoded secret leaked: {joined}"
+        );
+        assert!(joined.contains("https://[REDACTED]@db.example.com/v1"));
+        assert!(joined.contains("[REDACTED_ENV]"));
+    }
+
+    #[test]
+    fn test_original_env_json_non_string_values_match_config_hmac() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let hmac_key_path = tmp.path().join("hmac.key");
+        let key = mcp_pulse_core::storage::hmac::HmacKey::load_or_create(&hmac_key_path).unwrap();
+        let db = StateDb::open(&db_path).unwrap();
+        db.set_daemon_meta("hmac_key_epoch", "1", 1_700_000_000)
+            .unwrap();
+
+        let env_json = serde_json::json!({ "PORT": 8080, "DEBUG": true }).to_string();
+        let daemon_pairs = parse_original_env_json_pairs(&env_json).unwrap();
+        assert_eq!(
+            daemon_pairs,
+            vec![
+                ("DEBUG".to_string(), "true".to_string()),
+                ("PORT".to_string(), "8080".to_string()),
+            ]
+        );
+        let cfg_hmac = key
+            .hmac_config(
+                "cursor",
+                "num_env_srv",
+                Some("/bin/echo"),
+                &["ok".to_string()],
+                &daemon_pairs,
+                None,
+            )
+            .unwrap();
+
+        let resolved = resolve_executable_and_interpreter(
+            "/bin/echo",
+            &["/bin".to_string(), "/usr/bin".to_string()],
+        )
+        .unwrap();
+        db.upsert_wrapped_server(&WrappedServerRecord {
+            server_id: "cursor__num_env_srv".to_string(),
+            client: ClientId::Cursor,
+            config_source: tmp.path().join("mcp.json").display().to_string(),
+            server_name: "num_env_srv".to_string(),
+            original_raw_node: SecretString::from("{}".to_string()),
+            original_command_json: "\"/bin/echo\"".to_string(),
+            original_args_json: "[\"ok\"]".to_string(),
+            original_env_json: SecretString::from(env_json),
+            share_mode: "ISOLATE_PER_CWD".to_string(),
+            safety_class: "stateless".to_string(),
+            idle_minutes: 10,
+            call_timeout_secs: 120,
+            config_version: 1,
+            wrapped_node_sha256: "deadbeef".to_string(),
+            wrapped_at: 1,
+            wrapped_at_ms: 1,
+            wrapped_config_version: 1,
+            host_was_running_at_wrap: false,
+            host_main_pid_at_wrap: None,
+            host_main_start_abstime_at_wrap: None,
+            restart_banner_dismissed: false,
+            resolved_command_path: Some(resolved.resolved_canonical_path),
+            resolved_interpreter_path: resolved.resolved_interpreter_path,
+            binary_dev: Some(resolved.binary_dev as i64),
+            binary_ino: Some(resolved.binary_ino as i64),
+            binary_size: Some(resolved.binary_size as i64),
+            binary_mtime_ns: Some(resolved.binary_mtime_ns),
+            binary_sha256: Some(resolved.binary_sha256),
+            approved_arg_hashes_json: None,
+            was_enabled_before_wrap: Some(true),
+            auto_sleep_eligible: Some(false),
+            shared_eligible: true,
+            config_hmac: Some(cfg_hmac),
+            hmac_epoch: Some(1),
+            restart_state: "none".to_string(),
+            unwrapping_tombstone: false,
+            legacy_direct_pid: None,
+            legacy_direct_start_abstime: None,
+            pending_since_boot_uuid: None,
+            pending_since_uptime_secs: None,
+            pending_since_wall_unix: None,
+            awaiting_since_boot_uuid: None,
+            awaiting_since_uptime_secs: None,
+            awaiting_since_wall_unix: None,
+            host_instances_json: None,
+        })
+        .unwrap();
+
+        let salt = [7u8; 32];
+        let spec = UpstreamLaunchSpec::load_from_state_db_with_context(
+            &db_path,
+            "cursor__num_env_srv",
+            &salt,
+            None,
+            &["/bin".to_string(), "/usr/bin".to_string()],
+        )
+        .expect("broker config_hmac must match daemon for non-string env JSON values");
+        assert_eq!(
+            spec.env_map.get("PORT").map(ExposeSecret::expose_secret),
+            Some("8080")
+        );
+        assert_eq!(
+            spec.env_map.get("DEBUG").map(ExposeSecret::expose_secret),
+            Some("true")
+        );
     }
 }

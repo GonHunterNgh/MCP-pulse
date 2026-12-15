@@ -9,14 +9,15 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::future::Future;
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
+use mcp_pulse_core::macos::code_sign::{verify_self_code_signature, verify_socket_dir_0700};
 use mcp_pulse_core::macos::proc_collect::verify_pid_identity;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
@@ -26,7 +27,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::auth::authenticate_stub_connection;
-use crate::control::run_control_task;
+use crate::control::{run_control_task, CtlToken};
 use crate::epoch::BrokerEpochFile;
 use crate::router::{handle_stub_connection, run_idle_and_timeout_loop, BrokerCore};
 
@@ -35,9 +36,18 @@ pub struct BrokerConfig {
     pub home: PathBuf,
     pub allowed_stub_exes: Vec<PathBuf>,
     pub require_proxy_argv: bool,
+    pub strict_peer_auth: bool,
+    pub ctl_token: Option<CtlToken>,
+    pub expected_daemon_pid: Option<u32>,
+    pub expected_daemon_start_abstime: Option<u64>,
+    pub path_snapshot: Option<String>,
     pub default_idle_timeout: Duration,
     pub idle_check_interval: Duration,
     pub wake_timeout: Duration,
+    pub client_wake_wait_timeout: Duration,
+    pub upstream_init_hard_timeout: Duration,
+    pub manifest_pagination_timeout: Duration,
+    pub liveness_sweep_interval: Duration,
     pub default_call_timeout: Duration,
     pub progress_extend_step: Duration,
     pub max_progress_timeout: Duration,
@@ -54,9 +64,18 @@ impl BrokerConfig {
             home: home.into(),
             allowed_stub_exes: Vec::new(),
             require_proxy_argv: true,
+            strict_peer_auth: true,
+            ctl_token: None,
+            expected_daemon_pid: None,
+            expected_daemon_start_abstime: None,
+            path_snapshot: None,
             default_idle_timeout: Duration::from_secs(600),
             idle_check_interval: Duration::from_secs(5),
             wake_timeout: Duration::from_secs(30),
+            client_wake_wait_timeout: Duration::from_secs(25),
+            upstream_init_hard_timeout: Duration::from_secs(60),
+            manifest_pagination_timeout: Duration::from_secs(15),
+            liveness_sweep_interval: Duration::from_secs(15),
             default_call_timeout: Duration::from_secs(120),
             progress_extend_step: Duration::from_secs(60),
             max_progress_timeout: Duration::from_secs(600),
@@ -68,6 +87,17 @@ impl BrokerConfig {
         }
     }
 
+    pub fn is_strict_peer_auth(&self) -> bool {
+        #[cfg(feature = "release-codesign")]
+        {
+            true
+        }
+        #[cfg(not(feature = "release-codesign"))]
+        {
+            mcp_pulse_core::macos::code_sign::STRICT_PEER_AUTH_COMPILE_TIME || self.strict_peer_auth
+        }
+    }
+
     pub fn effective_allowed_stub_exes(&self) -> Vec<PathBuf> {
         let mut out = self.allowed_stub_exes.clone();
         out.push(self.home.join(".local/bin/mcp-pulse"));
@@ -76,6 +106,7 @@ impl BrokerConfig {
                 out.push(dir.join("mcp-pulse"));
             }
         }
+        #[cfg(not(feature = "release-codesign"))]
         if let Some(env_val) = std::env::var_os("MCP_PULSE_ALLOW_STUB_EXE") {
             for p in std::env::split_paths(&env_val) {
                 if !p.as_os_str().is_empty() {
@@ -124,6 +155,7 @@ pub struct TestBrokerHandle {
     pub paths: AppPaths,
     pub broker_socket_path: PathBuf,
     pub epoch: String,
+    pub core: Arc<BrokerCore>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
@@ -149,33 +181,173 @@ struct AcquiredBroker {
     stderr_logger: RotatingLogWriter,
 }
 
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+/// Opens `lock_path` with `O_CREAT | O_NOFOLLOW | O_CLOEXEC`, verifies `S_ISREG` and owner UID,
+/// acquires non-blocking `flock(LOCK_EX | LOCK_NB)`, and verifies post-`flock` `fstat == lstat`
+/// (retrying once on inode race).
+fn acquire_lockfile_0600(lock_path: &Path) -> Result<File, BrokerError> {
+    let expected_uid = unsafe { libc::geteuid() };
+    for attempt in 0..2 {
+        let mut lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(lock_path)?;
+
+        let fmeta = lock_file.metadata()?;
+        if !fmeta.is_file() || fmeta.uid() != expected_uid {
+            return Err(BrokerError::Other(format!(
+                "unsafe lockfile type or ownership at {}",
+                lock_path.display()
+            )));
+        }
+        if unsafe { libc::fchmod(lock_file.as_raw_fd(), 0o600) } == -1 {
+            return Err(BrokerError::Io(std::io::Error::last_os_error()));
+        }
+
+        let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Err(BrokerError::AlreadyRunning);
+            }
+            return Err(BrokerError::Io(err));
+        }
+
+        let lmeta = fs::symlink_metadata(lock_path)?;
+        let same_inode = !lmeta.file_type().is_symlink()
+            && lmeta.is_file()
+            && fmeta.dev() == lmeta.dev()
+            && fmeta.ino() == lmeta.ino();
+        if !same_inode {
+            if attempt == 0 {
+                drop(lock_file);
+                continue;
+            }
+            return Err(BrokerError::Other(format!(
+                "lockfile inode mismatch after flock at {}",
+                lock_path.display()
+            )));
+        }
+
+        let _ = lock_file.set_len(0);
+        let _ = writeln!(lock_file, "{}", std::process::id());
+        let _ = lock_file.flush();
+        return Ok(lock_file);
+    }
+
+    Err(BrokerError::Other(format!(
+        "failed to acquire lockfile at {}",
+        lock_path.display()
+    )))
+}
+
 fn acquire_and_bind_broker(config: &BrokerConfig) -> Result<AcquiredBroker, BrokerError> {
+    verify_self_code_signature("broker")?;
     let paths = AppPaths::resolve_with_home(&config.home)?;
 
-    let mut lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&paths.broker_lock_path)?;
-    unsafe {
-        libc::fchmod(lock_file.as_raw_fd(), 0o600);
-    }
+    let socket_dir = paths.broker_socket_path.parent().ok_or_else(|| {
+        BrokerError::Other("broker_socket_path missing parent directory".to_string())
+    })?;
+    verify_socket_dir_0700(socket_dir)?;
 
-    let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if flock_rc == -1 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            return Err(BrokerError::AlreadyRunning);
-        }
-        return Err(BrokerError::Io(err));
-    }
-
-    let _ = lock_file.set_len(0);
-    let _ = writeln!(lock_file, "{}", std::process::id());
-    let _ = lock_file.flush();
+    let lock_file = acquire_lockfile_0600(&paths.broker_lock_path)?;
 
     if paths.broker_socket_path.exists() {
         match StdUnixStream::connect(&paths.broker_socket_path) {
@@ -245,6 +417,7 @@ pub async fn run_broker(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let allowed_exes = config.effective_allowed_stub_exes();
     let require_argv = config.require_proxy_argv;
+    let strict_peer_auth = config.is_strict_peer_auth();
     let sock_path = acquired.paths.broker_socket_path.clone();
 
     let core = Arc::new(BrokerCore::new(
@@ -296,6 +469,7 @@ pub async fn run_broker(
                                     &core_conn.budget,
                                     &allowed,
                                     require_argv,
+                                    strict_peer_auth,
                                     &core_conn.epoch,
                                     &core_conn.paths,
                                 ).await {
@@ -343,6 +517,7 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let allowed_exes = config.effective_allowed_stub_exes();
     let require_argv = config.require_proxy_argv;
+    let strict_peer_auth = config.is_strict_peer_auth();
 
     let core = Arc::new(BrokerCore::new(
         config,
@@ -389,6 +564,7 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
                                 &core_conn.budget,
                                 &allowed,
                                 require_argv,
+                                strict_peer_auth,
                                 &core_conn.epoch,
                                 &core_conn.paths,
                             ).await {
@@ -401,6 +577,7 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
         }
     });
 
+    let core_ret = Arc::clone(&core);
     let join = tokio::spawn(async move {
         let _lock = lock_file;
         tokio::select! {
@@ -419,7 +596,38 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
         paths,
         broker_socket_path: sock_path,
         epoch,
+        core: core_ret,
         shutdown_tx: Some(ext_shutdown_tx),
         join: Some(join),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_hex_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_broker_lockfile_rejects_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("real.txt");
+        fs::write(&target, b"keep").unwrap();
+        let sym_lock = tmp.path().join("broker.lock");
+        std::os::unix::fs::symlink(&target, &sym_lock).unwrap();
+
+        let err = acquire_lockfile_0600(&sym_lock).unwrap_err();
+        assert!(matches!(err, BrokerError::Io(_)));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
 }

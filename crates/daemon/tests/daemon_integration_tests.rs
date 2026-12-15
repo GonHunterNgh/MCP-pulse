@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::Path;
@@ -18,6 +19,12 @@ use mcp_pulse_ipc::protocol::{
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use uuid::Uuid;
+
+fn test_daemon_cfg(home: &Path) -> DaemonConfig {
+    let mut cfg = DaemonConfig::for_home(home);
+    cfg.strict_peer_auth = false;
+    cfg
+}
 
 async fn send_rpc(
     sock_path: &Path,
@@ -84,7 +91,7 @@ async fn test_idempotency_missing_key_and_concurrent_coalescing() {
     )
     .unwrap();
 
-    let daemon = spawn_daemon_for_test(DaemonConfig::for_home(tmp.path()))
+    let daemon = spawn_daemon_for_test(test_daemon_cfg(tmp.path()))
         .await
         .expect("start test daemon");
 
@@ -168,7 +175,7 @@ async fn test_idempotency_missing_key_and_concurrent_coalescing() {
 #[tokio::test]
 async fn test_async_kill_returns_accepted_fast_without_blocking_status_and_emits_event() {
     let tmp = TempDir::new().unwrap();
-    let daemon = spawn_daemon_for_test(DaemonConfig::for_home(tmp.path()))
+    let daemon = spawn_daemon_for_test(test_daemon_cfg(tmp.path()))
         .await
         .expect("start test daemon");
 
@@ -271,7 +278,7 @@ async fn test_async_kill_returns_accepted_fast_without_blocking_status_and_emits
 #[tokio::test]
 async fn test_non_ui_peer_rejected_from_protected_kill_and_nonce_mint_and_framing_errors() {
     let tmp = TempDir::new().unwrap();
-    let daemon = spawn_daemon_for_test(DaemonConfig::for_home(tmp.path()))
+    let daemon = spawn_daemon_for_test(test_daemon_cfg(tmp.path()))
         .await
         .expect("start test daemon");
 
@@ -353,14 +360,78 @@ async fn test_non_ui_peer_rejected_from_protected_kill_and_nonce_mint_and_framin
 }
 
 #[tokio::test]
+#[ignore]
+async fn ui_heartbeat_helper() {
+    let Some(sock_str) = std::env::var_os("MCP_PULSE_TEST_UI_HB_SOCK") else {
+        return;
+    };
+    let ready_file = std::env::var_os("MCP_PULSE_TEST_READY_FILE");
+    let sock_path = Path::new(&sock_str);
+    let mut ev_stream = UnixStream::connect(sock_path).await.unwrap();
+    let sub_req = RequestEnvelope {
+        request_id: Uuid::new_v4(),
+        idempotency_key: None,
+        command: Command::SubscribeEvents,
+    };
+    write_frame(&mut ev_stream, &serde_json::to_vec(&sub_req).unwrap())
+        .await
+        .unwrap();
+
+    let hb_resp = send_rpc(
+        sock_path,
+        None,
+        Command::ForegroundHeartbeat {
+            bundle_id: "com.apple.Terminal".into(),
+            pid: 1234,
+            ts_unix_ms: 1_700_000_000_000,
+        },
+    )
+    .await;
+    assert!(
+        matches!(hb_resp.payload, ResponsePayload::Ok(_)),
+        "signed UI helper heartbeat must succeed, got {:?}",
+        hb_resp.payload
+    );
+
+    if let Some(rf) = ready_file {
+        fs::write(rf, b"READY").unwrap();
+    }
+    tokio::task::spawn_blocking(|| {
+        let mut buf = [0u8; 8];
+        let _ = std::io::stdin().read(&mut buf);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn test_heartbeat_silence_transitions_foreground_unknown_and_pauses_auto_idle() {
     let tmp = TempDir::new().unwrap();
-    let mut cfg = DaemonConfig::for_home(tmp.path());
+    let mut cfg = test_daemon_cfg(tmp.path());
+    cfg.test_disable_native_foreground = true;
     cfg.heartbeat_silence_timeout = Duration::from_millis(250);
     cfg.ui_disconnect_grace = Duration::from_millis(200);
     cfg.telemetry_interval = Duration::from_millis(100);
 
     let daemon = spawn_daemon_for_test(cfg).await.expect("start test daemon");
+
+    // Non-UI caller MUST be rejected from ForegroundHeartbeat even when strict_peer_auth=false (`NEW-H1`).
+    let rejected_hb = send_rpc(
+        &daemon.socket_path,
+        None,
+        Command::ForegroundHeartbeat {
+            bundle_id: "com.apple.Terminal".into(),
+            pid: 1234,
+            ts_unix_ms: 1_700_000_000_000,
+        },
+    )
+    .await;
+    match rejected_hb.payload {
+        ResponsePayload::Error(e) => {
+            assert_eq!(e.code, ErrorCode::ErrForbiddenProtectedTarget);
+        }
+        other => panic!("expected ErrForbiddenProtectedTarget for non-UI heartbeat, got {other:?}"),
+    }
 
     let mut ev_stream = UnixStream::connect(&daemon.socket_path).await.unwrap();
     let sub_req = RequestEnvelope {
@@ -372,25 +443,57 @@ async fn test_heartbeat_silence_transitions_foreground_unknown_and_pauses_auto_i
         .await
         .unwrap();
 
-    // Send foreground heartbeat -> foreground_state_unknown becomes false.
-    let hb_resp = send_rpc(
-        &daemon.socket_path,
-        None,
-        Command::ForegroundHeartbeat {
-            bundle_id: "com.apple.Terminal".into(),
-            pid: 1234,
-            ts_unix_ms: 1_700_000_000_000,
-        },
-    )
-    .await;
-    assert!(matches!(hb_resp.payload, ResponsePayload::Ok(_)));
+    // Sign a copy of this test binary with `dev.mcppulse.app` so it authenticates as UI peer (`NEW-H1`).
+    let signed_ui_bin = tmp.path().join("MCPPulse");
+    fs::copy(std::env::current_exe().unwrap(), &signed_ui_bin).unwrap();
+    let sign_status = StdCommand::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "dev.mcppulse.app"])
+        .arg(&signed_ui_bin)
+        .status()
+        .unwrap();
+    assert!(sign_status.success(), "codesign dev.mcppulse.app failed");
+
+    let t0 = Instant::now();
+    let ready_file = tmp.path().join("ui.ready");
+    let mut ui_child = StdCommand::new(&signed_ui_bin)
+        .env("MCP_PULSE_TEST_UI_HB_SOCK", &daemon.socket_path)
+        .env("MCP_PULSE_TEST_READY_FILE", &ready_file)
+        .args(["--ignored", "--exact", "ui_heartbeat_helper"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ui_stdin = ui_child.stdin.take().unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        if let Some(status) = ui_child.try_wait().unwrap() {
+            let mut out = String::new();
+            let mut err = String::new();
+            let _ = ui_child.stdout.as_mut().map(|s| s.read_to_string(&mut out));
+            let _ = ui_child.stderr.as_mut().map(|s| s.read_to_string(&mut err));
+            panic!("UI helper exited early ({status}): stdout={out:?} stderr={err:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t_ready = t0.elapsed();
+    assert!(ready_file.exists(), "UI helper failed to write ready file");
 
     let snap1_resp = send_rpc(&daemon.socket_path, None, Command::GetSnapshot).await;
+    let t_snap = t0.elapsed();
     let snap1: FullSnapshotDto = match snap1_resp.payload {
         ResponsePayload::Ok(v) => serde_json::from_value(v).unwrap(),
         other => panic!("expected GetSnapshot ok, got {other:?}"),
     };
-    assert!(!snap1.foreground_state_unknown);
+    assert!(
+        !snap1.foreground_state_unknown,
+        "snap1 unknown! t_ready={t_ready:?} t_snap={t_snap:?} fg_bundle={:?}",
+        snap1.foreground_state_unknown
+    );
+
+    // Close UI helper stdin so it exits cleanly and drops its UI SubscribeEvents stream.
+    drop(ui_stdin);
+    let _ = ui_child.wait();
 
     // Wait past heartbeat silence threshold (> 250ms) without heartbeats.
     let mut saw_unknown_event = false;
@@ -428,7 +531,7 @@ async fn test_subtree_kill_blocks_protected_descendant_dry_run_and_real() {
     use std::io::BufRead;
 
     let tmp = TempDir::new().unwrap();
-    let daemon = spawn_daemon_for_test(DaemonConfig::for_home(tmp.path()))
+    let daemon = spawn_daemon_for_test(test_daemon_cfg(tmp.path()))
         .await
         .expect("start test daemon");
 
@@ -511,7 +614,7 @@ async fn test_subtree_kill_blocks_protected_descendant_dry_run_and_real() {
 #[tokio::test]
 async fn test_forbidden_error_not_cached_in_idempotency() {
     let tmp = TempDir::new().unwrap();
-    let daemon = spawn_daemon_for_test(DaemonConfig::for_home(tmp.path()))
+    let daemon = spawn_daemon_for_test(test_daemon_cfg(tmp.path()))
         .await
         .expect("start test daemon");
 
@@ -615,7 +718,7 @@ async fn test_set_mcp_immediately_visible_in_list_mcps_and_apply_profile() {
     .unwrap();
 
     // Long telemetry interval (60s) proves visibility comes immediately from WalFinished reload, not telemetry polling.
-    let mut cfg = DaemonConfig::for_home(tmp.path());
+    let mut cfg = test_daemon_cfg(tmp.path());
     cfg.telemetry_interval = Duration::from_secs(60);
     let daemon = spawn_daemon_for_test(cfg).await.expect("start test daemon");
 

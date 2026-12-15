@@ -2,7 +2,7 @@
 # Use strict POSIX ERE (compatible with macOS BSD grep on macos-15 runners; avoid \b).
 # NEVER add real usernames, student IDs, or local scratch paths here.
 ^crates/core/src/model/classifier\.rs:.*(/Users/<name>|strip_prefix\("/Users/"\))
-^crates/(core|ipc|cli|daemon)/.*/Users/(dev|demo|test|someone|u|example)([^[:alnum:]_]|$)
+^crates/(core|ipc|cli|daemon|broker)/.*/Users/(dev|demo|test|someone|u|example)([^[:alnum:]_]|$)
 ^apps/macos-ui/Tests/.*/Users/(demo|example)([^[:alnum:]_]|$)
 ^apps/macos-ui/Tests/.*"/Users/" \+
 ^docs/.*(/Users/example|/Users/<name>)

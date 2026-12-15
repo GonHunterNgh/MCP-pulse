@@ -4,7 +4,11 @@ import SwiftUI
 struct OnboardingSheetView: View {
     @Bindable var coordinator: AppCoordinator
     @State private var currentStep: Int = 1
+    @State private var isApplyingRecommended = false
     @State private var recommendedApplied = false
+    @State private var wrapPreviewResult: WrapAllSafeResult?
+    @State private var wrapExecutedResult: WrapAllSafeResult?
+    @State private var isWrappingSafe = false
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -77,24 +81,50 @@ struct OnboardingSheetView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                let ready = coordinator.isConnected && coordinator.handshakeError == nil
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(coordinator.isConnected ? Color.green : Color.orange)
+                        .fill(ready ? Color.green : Color.orange)
                         .frame(width: 10, height: 10)
                     Text(
-                        coordinator.isConnected
+                        ready
                             ? l10n.onboardingHelperRunningBadge
                             : l10n.onboardingHelperOfflineBadge
                     )
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(coordinator.isConnected ? .green : .orange)
+                    .foregroundStyle(ready ? .green : .orange)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background((coordinator.isConnected ? Color.green : Color.orange).opacity(0.1))
+                .background((ready ? Color.green : Color.orange).opacity(0.1))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                if !coordinator.isConnected {
+                if let handshakeErr = coordinator.handshakeError {
+                    Text(handshakeErr)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                if let startupErr = coordinator.daemonStartupError, !ready {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(l10n.quarantineTitle, systemImage: "exclamationmark.shield.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Text("[\(startupErr.code)] \(startupErr.message)")
+                            .font(.caption)
+                        Button(l10n.kickstartDaemonButton) {
+                            coordinator.kickstartDaemon()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if !ready {
                     Button {
                         coordinator.installOrStartHelpers()
                     } label: {
@@ -124,19 +154,29 @@ struct OnboardingSheetView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    coordinator.applyRecommendedSettingsFromOnboarding()
-                    recommendedApplied = true
+                    isApplyingRecommended = true
+                    recommendedApplied = false
+                    Task { @MainActor in
+                        let ok = await coordinator.applyRecommendedSettingsFromOnboarding()
+                        isApplyingRecommended = false
+                        recommendedApplied = ok
+                    }
                 } label: {
                     Label(l10n.onboardingApplyRecommendedCTA, systemImage: "checkmark.seal.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction || isApplyingRecommended)
 
                 Button(l10n.onboardingCustomizeSettingsCTA) {
                     coordinator.completeOnboarding()
                     coordinator.dashboardViewModel?.selectedTab = .profiles
                 }
                 .buttonStyle(.bordered)
+
+                if isApplyingRecommended {
+                    ProgressView()
+                        .controlSize(.small)
+                }
             }
 
             if recommendedApplied {
@@ -144,18 +184,104 @@ struct OnboardingSheetView: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.green)
             }
+            if let err = coordinator.lastErrorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
         }
     }
 
     private var step3View: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(l10n.onboardingStep3Title, systemImage: "moon.zzz.fill")
-                .font(.headline)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Label(l10n.onboardingStep3Title, systemImage: "moon.zzz.fill")
+                    .font(.headline)
 
-            Text(l10n.onboardingStep3Body)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(l10n.onboardingStep3Subtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        isWrappingSafe = true
+                        Task { @MainActor in
+                            defer { isWrappingSafe = false }
+                            wrapExecutedResult = try? await coordinator.executeWrapAllSafe()
+                        }
+                    } label: {
+                        Label(l10n.onboardingWrapAllNowButton, systemImage: "bolt.shield.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction || isWrappingSafe)
+
+                    if isWrappingSafe {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                if let execRes = wrapExecutedResult {
+                    Text(
+                        l10n.wrapAllSafeSuccessSummary(
+                            wrapped: execRes.wrapped.count,
+                            skipped: execRes.skipped.count
+                        )
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+                } else if let preview = wrapPreviewResult {
+                    Text(l10n.wrapAllSafePreviewReady(count: preview.candidates.count + preview.wrapped.count))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let policies = coordinator.snapshot?.autoWrap?.clients, !policies.isEmpty {
+                    GroupBox(l10n.autoWrapSectionTitle) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(policies) { policy in
+                                Toggle(
+                                    l10n.clientDisplayName(policy.client),
+                                    isOn: Binding(
+                                        get: { policy.enabled },
+                                        set: { newValue in
+                                            coordinator.updateAutoWrapPolicy(client: policy.client, enabled: newValue)
+                                        }
+                                    )
+                                )
+                                .font(.caption)
+                                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                    }
+                }
+
+                let reviewItems = coordinator.snapshot?.reviewQueue ?? []
+                if !reviewItems.isEmpty {
+                    GroupBox(l10n.reviewQueueSectionTitle) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(l10n.reviewQueueSummary(reviewItems.count))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.orange)
+                            ForEach(reviewItems.prefix(4)) { item in
+                                Text("• \(l10n.clientDisplayName(item.client)) / \(item.serverName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                    }
+                }
+            }
+        }
+        .task(id: currentStep) {
+            if currentStep == 3, coordinator.isConnected, wrapPreviewResult == nil {
+                wrapPreviewResult = try? await coordinator.previewWrapAllSafe()
+            }
         }
     }
 
@@ -183,8 +309,14 @@ struct OnboardingSheetView: View {
                     currentStep += 1
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(currentStep == 1 && (!coordinator.isConnected || coordinator.handshakeError != nil))
             } else {
-                Button(l10n.onboardingDone) {
+                Button(l10n.onboardingStep3SkipButton) {
+                    coordinator.completeOnboarding()
+                }
+                .buttonStyle(.bordered)
+
+                Button(l10n.onboardingStep3DoneButton) {
                     coordinator.completeOnboarding()
                 }
                 .buttonStyle(.borderedProminent)

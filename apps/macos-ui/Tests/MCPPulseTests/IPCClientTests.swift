@@ -454,7 +454,9 @@ final class IPCClientTests: XCTestCase {
 
         let longHome = "/Users/" + String(repeating: "very_long_dir_", count: 8)
         let fallbackPath = SocketPathResolver.resolveSocketPath(homeDirectory: longHome, uid: 501)
-        XCTAssertEqual(fallbackPath, "/tmp/mcp-pulse-501/pulse.sock")
+        let hash8 = SocketPathResolver.homeFallbackHash8(homeDirectory: longHome)
+        XCTAssertEqual(hash8.count, 8)
+        XCTAssertEqual(fallbackPath, "/tmp/mcp-pulse-501-\(hash8)/pulse.sock")
         XCTAssertLessThanOrEqual(fallbackPath.utf8.count, SocketPathResolver.maxSunPathBytes)
     }
 
@@ -541,6 +543,13 @@ final class IPCClientTests: XCTestCase {
                         }
 
                         switch req.command {
+                        case .handshake:
+                            let respJson = """
+                            {"request_id":"\(req.requestId.uuidString.lowercased())","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":3,"daemon_version":"2.3.0","capabilities":[]}}}
+                            """
+                            if let frame = try? IPCFrameCodec.encodeFrame(Data(respJson.utf8)) {
+                                _ = frame.withUnsafeBytes { Darwin.send(connFd, $0.baseAddress, frame.count, 0) }
+                            }
                         case .getSnapshot:
                             let respJson = """
                             {"request_id":"\(req.requestId.uuidString.lowercased())","replayed":false,"payload":{"ok":{"seq":11,"timestamp_unix_ms":1700000000000,"system_memory":{"total_bytes":25769803776,"used_bytes":12884901888,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":12884901888,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false}}}
@@ -568,7 +577,7 @@ final class IPCClientTests: XCTestCase {
         }
 
         let resyncBox = SnapshotSyncBox()
-        let client = SocketClient(socketPath: sockPath)
+        let client = SocketClient(socketPath: sockPath, peerVerifier: { _ in })
         await client.setHandlers(
             onStateChange: nil,
             onSnapshotResync: { snap in
@@ -678,6 +687,13 @@ final class IPCClientTests: XCTestCase {
 
                         let reqId = req.requestId.uuidString.lowercased()
                         switch req.command {
+                        case .handshake:
+                            let respJson = """
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":3,"daemon_version":"2.3.0","capabilities":[]}}}
+                            """
+                            if let frame = try? IPCFrameCodec.encodeFrame(Data(respJson.utf8)) {
+                                _ = frame.withUnsafeBytes { Darwin.send(connFd, $0.baseAddress, frame.count, 0) }
+                            }
                         case .getSnapshot:
                             let respJson = """
                             {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"seq":1,"timestamp_unix_ms":1700000000000,"system_memory":{"total_bytes":25769803776,"used_bytes":12884901888,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":12884901888,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false}}}
@@ -756,7 +772,8 @@ final class IPCClientTests: XCTestCase {
         let coordinator = AppCoordinator(
             socketPath: sockPath,
             userDefaults: defaults,
-            initialLanguage: .en
+            initialLanguage: .en,
+            peerVerifier: { _ in }
         )
         coordinator.start()
         defer { coordinator.stop() }
@@ -1245,6 +1262,10 @@ final class IPCClientTests: XCTestCase {
                         let respJson: String
 
                         switch req.command {
+                        case .handshake:
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":3,"daemon_version":"2.3.0","capabilities":[]}}}
+                            """
                         case .getSnapshot:
                             respJson = """
                             {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"seq":5,"timestamp_unix_ms":1700000000000,"system_memory":{"total_bytes":25769803776,"used_bytes":12884901888,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":12884901888,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[{"name":"codegraph","client":"opencode","description_vi":"Đồ thị","status":"ACTIVE","configured_enabled":true,"project_scoped":false,"self_phys_footprint_mb":0,"tree_upper_bound_mb":0,"protected":false,"can_toggle":true,"can_kill":false,"real_host":"OpenCode","logical_fingerprint":"fp-codegraph","logical_duplicate_count":1,"stale_cwd":false,"proxy_state":"SLEEPING","share_mode":"ISOLATE_PER_CWD","can_wrap":true,"server_id":"opencode-codegraph"}],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false,"shared_pool":[{"server_id":"opencode-codegraph","server_name":"codegraph","share_mode":"ISOLATE_PER_CWD","state":"SLEEPING","attached_clients":["opencode"],"phys_footprint_mb":0,"saved_mb":120,"in_flight_calls":0,"manifest_cached":true}],"opencode_auto_sleep":{"enabled":false,"dry_run":true,"idle_minutes":15},"v2_kill_switch_active":false,"broker_alive":true,"lazy_idle_minutes":10}}}
@@ -1325,7 +1346,8 @@ final class IPCClientTests: XCTestCase {
         let coordinator = AppCoordinator(
             socketPath: sockPath,
             userDefaults: defaults,
-            initialLanguage: .en
+            initialLanguage: .en,
+            peerVerifier: { _ in }
         )
         coordinator.start()
         defer { coordinator.stop() }

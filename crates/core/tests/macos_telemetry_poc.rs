@@ -318,6 +318,7 @@ fn test_app_paths_permissions_xattr_and_socket_fallback() {
     );
     let sock_parent = fallback_paths.socket_path.parent().unwrap();
     assert_eq!(fs::metadata(sock_parent).unwrap().mode() & 0o777, 0o700);
+    let _ = fs::remove_dir(sock_parent);
     if !tmp_sock_dir_preexisted {
         let _ = fs::remove_dir(&tmp_sock_dir);
     }

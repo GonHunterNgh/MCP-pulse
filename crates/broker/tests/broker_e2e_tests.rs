@@ -69,6 +69,30 @@ fn register_wrapped_mock_server(
         host_main_start_abstime_at_wrap: None,
         restart_banner_dismissed: true,
         safety_class: "stateless".to_string(),
+        resolved_command_path: None,
+        resolved_interpreter_path: None,
+        binary_dev: None,
+        binary_ino: None,
+        binary_size: None,
+        binary_mtime_ns: None,
+        binary_sha256: None,
+        approved_arg_hashes_json: None,
+        was_enabled_before_wrap: Some(true),
+        auto_sleep_eligible: Some(false),
+        shared_eligible: true,
+        config_hmac: None,
+        hmac_epoch: None,
+        restart_state: "none".to_string(),
+        unwrapping_tombstone: false,
+        legacy_direct_pid: None,
+        legacy_direct_start_abstime: None,
+        pending_since_boot_uuid: None,
+        pending_since_uptime_secs: None,
+        pending_since_wall_unix: None,
+        awaiting_since_boot_uuid: None,
+        awaiting_since_uptime_secs: None,
+        awaiting_since_wall_unix: None,
+        host_instances_json: None,
     })
     .unwrap();
     server_id
@@ -163,6 +187,7 @@ async fn test_1_handshake_order_and_real_subprocess_argv_kernel_cwd() {
     }
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.allowed_stub_exes = allowed_py;
     cfg.require_proxy_argv = true;
 
@@ -359,7 +384,7 @@ for line in sys.stdin:
     );
 
     // Pre-populate manifest cache for cold-start zero-wake discovery.
-    let cache_path = paths.manifest_cache_path(&server_id);
+    let cache_path = paths.manifest_cache_path(&server_id).unwrap();
     write_manifest_atomic(
         &cache_path,
         &DiskManifest {
@@ -377,6 +402,7 @@ for line in sys.stdin:
     .unwrap();
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     cfg.default_idle_timeout = Duration::from_millis(350);
     cfg.idle_check_interval = Duration::from_millis(80);
@@ -569,6 +595,7 @@ for line in sys.stdin:
     );
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
@@ -677,6 +704,7 @@ for line in sys.stdin:
     );
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
@@ -870,6 +898,7 @@ for line in sys.stdin:
     );
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
@@ -891,7 +920,21 @@ for line in sys.stdin:
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Wait until v1 finishes warming and actually dispatches tools/call in-flight
+    // (avoiding racing InvalidateConfig before warming completes under NEW-04).
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_deadline {
+        if broker
+            .core
+            .pool_stats()
+            .instances
+            .iter()
+            .any(|i| i.server_id == server_id && i.in_flight_calls >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // Update DB to script_v2 and send InvalidateConfig over broker-ctl.sock.
     {
@@ -1022,6 +1065,7 @@ for line in sys.stdin:
     );
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
@@ -1143,7 +1187,7 @@ for line in sys.stdin:
             .wrapped_node_sha256
     };
     write_manifest_atomic(
-        &paths.manifest_cache_path(&srv_prog),
+        &paths.manifest_cache_path(&srv_prog).unwrap(),
         &DiskManifest {
             schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
             server_id: srv_prog.clone(),
@@ -1162,6 +1206,7 @@ for line in sys.stdin:
     .unwrap();
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     cfg.default_call_timeout = Duration::from_millis(500);
     cfg.progress_extend_step = Duration::from_millis(700);
@@ -1322,6 +1367,7 @@ for line in sys.stdin:
     );
 
     let mut cfg = BrokerConfig::for_home(tmp.path());
+    cfg.strict_peer_auth = false;
     cfg.require_proxy_argv = false;
     cfg.circuit_breaker_cooldown = Duration::from_secs(30);
     let broker = spawn_broker_for_test(cfg).await.unwrap();

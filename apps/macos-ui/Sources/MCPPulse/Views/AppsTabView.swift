@@ -10,7 +10,7 @@ struct AppsTabView: View {
     private var visibleApps: [AppGroupDto] {
         let all = coordinator.snapshot?.apps ?? []
         let filtered = vm.showSystemProcesses ? all : all.filter { !$0.isSystem }
-        let query = vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = vm.appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let searched = query.isEmpty ? filtered : filtered.filter {
             $0.name.lowercased().contains(query)
                 || ($0.bundleId?.lowercased().contains(query) ?? false)
@@ -87,7 +87,7 @@ struct AppsTabView: View {
 
     private var toolbar: some View {
         HStack(spacing: 12) {
-            TextField(l10n.appsSearchPlaceholder, text: $vm.searchText)
+            TextField(l10n.appsSearchPlaceholder, text: $vm.appSearchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 180, maxWidth: 260)
 
@@ -147,7 +147,7 @@ private struct AppGroupRow: View {
                             tag(l10n.appsTagProtected, color: .purple)
                         }
                         if app.isSystem {
-                            tag(l10n.appsTagSystem, color: .secondary)
+                            tag(l10n.systemGroupLabel(app.systemGroupKind), color: .secondary)
                         }
                     }
 
@@ -181,13 +181,13 @@ private struct AppGroupRow: View {
                     }
                     .buttonStyle(.bordered)
                     .help(app.protected ? l10n.appsProtectHelpRemove : l10n.appsProtectHelpAdd)
-                    .disabled(!coordinator.isConnected)
+                    .disabled(!coordinator.isConnected || !app.canLock)
 
                     Button(l10n.appsQuitButton) {
                         coordinator.quitUserApp(app)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(app.isSystem || app.bundleId == nil)
+                    .disabled(!app.canQuit || (app.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Button(l10n.appsForceStopButton) {
                         coordinator.prepareKillModal(

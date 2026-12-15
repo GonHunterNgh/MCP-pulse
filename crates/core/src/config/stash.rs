@@ -36,6 +36,10 @@ impl Plaintext0600Stash {
         }
     }
 
+    pub fn stash_dir_path(&self) -> &Path {
+        &self.stash_dir
+    }
+
     pub fn stash_path(&self, client: ClientId, server: &str) -> PathBuf {
         let safe_server = sanitize_server_filename(server);
         self.stash_dir

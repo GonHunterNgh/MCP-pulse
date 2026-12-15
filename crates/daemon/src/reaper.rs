@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
-use mcp_pulse_core::model::orphan::{is_idle_across_samples, ActivitySample, OrphanVerdict};
+use mcp_pulse_core::model::orphan::{OrphanVerdict, UnmanagedIdleVerdict};
 use mcp_pulse_core::model::{ClassifiedSnapshot, McpStatus};
 use mcp_pulse_core::policy::circuit_breaker::CircuitBreaker;
 use mcp_pulse_core::policy::denylist::CallerKind;
@@ -24,28 +24,31 @@ pub struct ReapCandidate {
 }
 
 /// Evaluates eligible Auto-Orphan and Auto-Idle candidates.
-/// - Auto-Orphan strictly requires `OrphanVerdict::VerifiedOrphan` (PoC-gated; `SuspectedOrphan`
-///   is NEVER auto-killed!).
-/// - Auto-Idle is strictly paused when `foreground_state_unknown == true`.
+/// - Auto-Orphan strictly requires `OrphanVerdict::VerifiedOrphan` (provenance-mandatory + closed pipe peer).
+/// - Auto-Idle is strictly paused when `foreground_state_unknown == true` or `post_wake_grace_active == true`,
+///   and uses `UnmanagedIdleTracker` (`5..=120` min continuous idle verdict).
 /// - Respects `is_shared_daemon`, `protected_apps`, `Protected` status, and `CircuitBreaker`.
 pub fn evaluate_reap_candidates(
     snapshot: &ClassifiedSnapshot,
     auto_reap: &AutoReapConfigDto,
     foreground_state_unknown: bool,
+    post_wake_grace_active: bool,
     foreground_bundle_id: Option<&str>,
     breaker: &CircuitBreaker,
-    activity_history: &HashMap<(u32, u64), VecDeque<ActivitySample>>,
+    idle_verdicts: &HashMap<(u32, u64), UnmanagedIdleVerdict>,
 ) -> Vec<ReapCandidate> {
     let mut candidates = Vec::new();
     let mut seen_pids = HashSet::new();
+
+    if post_wake_grace_active {
+        return candidates;
+    }
 
     let protected_set: HashSet<String> = auto_reap
         .protected_apps
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
-
-    let idle_samples_needed = ((auto_reap.idle_minutes.max(1) as usize) * 30).max(5);
 
     for mcp in &snapshot.mcps {
         if mcp.is_shared_daemon || mcp.status == McpStatus::Protected {
@@ -65,7 +68,7 @@ pub fn evaluate_reap_candidates(
 
         let estimated_free_mb = mcp.self_phys_footprint_bytes.saturating_add(524_288) / 1_048_576;
 
-        // 1. Auto-Orphan (PoC-gated: strictly VerifiedOrphan only).
+        // 1. Auto-Orphan (provenance-mandatory VerifiedOrphan only).
         if auto_reap.auto_clean_orphans
             && mcp.orphan_verdict == OrphanVerdict::VerifiedOrphan
             && seen_pids.insert(mcp.root_pid)
@@ -80,7 +83,7 @@ pub fn evaluate_reap_candidates(
             continue;
         }
 
-        // 2. Auto-Idle (heartbeat-gated + per-process activity samples).
+        // 2. Auto-Idle (foreground-gated + continuous 5..=120 min UnmanagedIdleTracker).
         if auto_reap.auto_idle_enabled && !foreground_state_unknown {
             if let Some(fg) = foreground_bundle_id {
                 let fg_lower = fg.to_ascii_lowercase();
@@ -88,19 +91,18 @@ pub fn evaluate_reap_candidates(
                     continue;
                 }
             }
-            if let Some(samples) = activity_history.get(&(mcp.root_pid, mcp.start_abstime)) {
-                let slice: Vec<ActivitySample> = samples.iter().copied().collect();
-                if is_idle_across_samples(&slice, idle_samples_needed)
-                    && seen_pids.insert(mcp.root_pid)
-                {
-                    candidates.push(ReapCandidate {
-                        pid: mcp.root_pid,
-                        start_abstime: mcp.start_abstime,
-                        server_key,
-                        reason: ReapReason::AutoIdle,
-                        estimated_free_mb,
-                    });
-                }
+            if matches!(
+                idle_verdicts.get(&(mcp.root_pid, mcp.start_abstime)),
+                Some(UnmanagedIdleVerdict::IdleReady { .. })
+            ) && seen_pids.insert(mcp.root_pid)
+            {
+                candidates.push(ReapCandidate {
+                    pid: mcp.root_pid,
+                    start_abstime: mcp.start_abstime,
+                    server_key,
+                    reason: ReapReason::AutoIdle,
+                    estimated_free_mb,
+                });
             }
         }
     }

@@ -292,7 +292,8 @@ where
     Ok(SecretString::from(raw))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TransportKind {
     #[default]
     Stdio,
@@ -428,6 +429,45 @@ pub struct ParsedServer {
     pub transport: TransportKind,
     pub wrappable: bool,
     pub warning: Option<String>,
+    pub ambiguous: bool,
+    pub project_scoped: bool,
+    pub blocked_reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeProjectServer {
+    pub project_path: String,
+    pub name: String,
+    pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub has_env: bool,
+    pub env_refs: Vec<String>,
+    pub transport: TransportKind,
+    pub project_scoped: bool,
+    pub wrappable: bool,
+    pub blocked_reason_code: String,
+}
+
+impl ClaudeProjectServer {
+    pub fn to_parsed_server(&self) -> ParsedServer {
+        ParsedServer {
+            name: self.name.clone(),
+            enabled: self.enabled,
+            command: self.command.clone(),
+            args: self.args.clone(),
+            url: self.url.clone(),
+            has_env: self.has_env,
+            env_refs: self.env_refs.clone(),
+            transport: self.transport,
+            wrappable: false,
+            warning: Some(format!("project-scoped in {}", self.project_path)),
+            ambiguous: false,
+            project_scoped: true,
+            blocked_reason_code: Some(self.blocked_reason_code.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +560,77 @@ pub trait ConfigAdapter: Send + Sync {
             detail: "cross-app unsync is not supported for this client".to_string(),
         })
     }
+
+    fn patch_remove_proxy_stub_if_canonical_for(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+        _expected_proxy_bin: &str,
+        _expected_client_flag: &str,
+    ) -> Result<StubRemovalOutcome> {
+        self.patch_remove_proxy_stub_if_canonical(
+            raw,
+            target_server_name,
+            expected_source_server_id,
+        )
+    }
+}
+
+pub fn parse_original_env_json_pairs(
+    raw_json: &str,
+) -> std::result::Result<Vec<(String, String)>, serde_json::Error> {
+    let raw_env: std::collections::HashMap<String, serde_json::Value> =
+        serde_json::from_str(raw_json)?;
+    let mut pairs: Vec<(String, String)> = raw_env
+        .into_iter()
+        .map(|(k, v)| {
+            let s = match v {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            (k, s)
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(pairs)
+}
+
+pub fn is_canonical_installed_mcp_pulse_bin(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut allowed: Vec<&str> = vec![
+        "/opt/homebrew/bin/mcp-pulse",
+        "/usr/local/bin/mcp-pulse",
+        "/Applications/MCP Pulse.app/Contents/MacOS/mcp-pulse",
+        "/Applications/MCP Pulse.app/Contents/Helpers/mcp-pulse",
+    ];
+    let home_bins = std::env::var_os("HOME").map(|h| {
+        let hp = PathBuf::from(h);
+        vec![
+            hp.join(".local/bin/mcp-pulse")
+                .to_string_lossy()
+                .into_owned(),
+            hp.join("Applications/MCP Pulse.app/Contents/MacOS/mcp-pulse")
+                .to_string_lossy()
+                .into_owned(),
+            hp.join("Applications/MCP Pulse.app/Contents/Helpers/mcp-pulse")
+                .to_string_lossy()
+                .into_owned(),
+        ]
+    });
+    if allowed.contains(&trimmed) {
+        return true;
+    }
+    if let Some(ref hb) = home_bins {
+        return hb.iter().any(|p| trimmed == p);
+    }
+    let _ = &mut allowed;
+    false
 }
 
 pub(crate) fn is_mcp_pulse_bin(cmd: &str) -> bool {
@@ -559,12 +670,59 @@ pub(crate) fn extract_pulse_proxy_server_id(
         .map(|w| w[1].clone())
 }
 
-pub(crate) fn matches_canonical_proxy_stub(
+pub fn matches_canonical_proxy_stub_exact(
+    command: Option<&str>,
+    args: &[String],
+    expected_proxy_bin: &str,
+    expected_source_server_id: &str,
+    expected_client_flag: &str,
+) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    if cmd != expected_proxy_bin {
+        return false;
+    }
+    args.len() == 5
+        && args[0] == "proxy"
+        && args[1] == "--server-id"
+        && args[2] == expected_source_server_id
+        && args[3] == "--client"
+        && args[4] == expected_client_flag
+}
+
+pub fn matches_canonical_proxy_stub(
     command: Option<&str>,
     args: &[String],
     expected_source_server_id: &str,
 ) -> bool {
-    extract_pulse_proxy_server_id(command, args).is_some_and(|sid| sid == expected_source_server_id)
+    matches_canonical_proxy_stub_with_client(command, args, expected_source_server_id, None)
+}
+
+pub fn matches_canonical_proxy_stub_with_client(
+    command: Option<&str>,
+    args: &[String],
+    expected_source_server_id: &str,
+    expected_client_flag: Option<&str>,
+) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    if !is_canonical_installed_mcp_pulse_bin(cmd) {
+        return false;
+    }
+    if args.len() != 5
+        || args[0] != "proxy"
+        || args[1] != "--server-id"
+        || args[2] != expected_source_server_id
+        || args[3] != "--client"
+    {
+        return false;
+    }
+    match expected_client_flag {
+        Some(slug) => args[4] == slug,
+        None => !args[4].is_empty(),
+    }
 }
 
 pub fn attach_config_path(err: crate::CoreError, path: &Path) -> crate::CoreError {
@@ -678,4 +836,126 @@ fn extract_project_server_names(path: &Path, kind: &str) -> Vec<String> {
         .list_servers(&raw)
         .map(|list| list.into_iter().map(|s| s.name).collect())
         .unwrap_or_default()
+}
+
+pub fn discover_claude_code_project_servers(home: &Path) -> Result<Vec<ClaudeProjectServer>> {
+    let cc_path = ClientId::ClaudeCode.default_config_path(home);
+    if !cc_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&cc_path)?;
+    list_claude_code_project_servers(&raw)
+}
+
+pub fn list_claude_code_project_servers(raw: &str) -> Result<Vec<ClaudeProjectServer>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| CoreError::ConfigParse {
+        client: ClientId::ClaudeCode.slug().to_string(),
+        detail: format!("line {}: {e}", e.line()),
+    })?;
+    let Some(root_obj) = val.as_object() else {
+        return Err(CoreError::ConfigParse {
+            client: ClientId::ClaudeCode.slug().to_string(),
+            detail: "line 1: root value must be a JSON object".to_string(),
+        });
+    };
+    let Some(projects) = root_obj.get("projects").and_then(|v| v.as_object()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    let mut proj_entries: Vec<(&String, &serde_json::Value)> = projects.iter().collect();
+    proj_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (project_path, proj_val) in proj_entries {
+        let Some(proj_obj) = proj_val.as_object() else {
+            continue;
+        };
+        let disabled_set: HashSet<&str> = proj_obj
+            .get("disabledMcpjsonServers")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let Some(mcp_servers) = proj_obj.get("mcpServers").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mut srv_entries: Vec<(&String, &serde_json::Value)> = mcp_servers.iter().collect();
+        srv_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        for (srv_name, srv_val) in srv_entries {
+            let Some(obj) = srv_val.as_object() else {
+                continue;
+            };
+            let classification = classify_json_server_object(obj);
+            if classification.kind == TransportKind::InvalidOrEmpty {
+                continue;
+            }
+            let enabled_val = obj.get("enabled").and_then(|v| v.as_bool());
+            let disabled_val = obj.get("disabled").and_then(|v| v.as_bool());
+            let mut enabled = match (enabled_val, disabled_val) {
+                (Some(e), Some(d)) => e && !d,
+                (Some(e), None) => e,
+                (None, Some(d)) => !d,
+                (None, None) => true,
+            };
+            if disabled_set.contains(srv_name.as_str()) {
+                enabled = false;
+            }
+            let (command, args) = match obj.get("command") {
+                Some(serde_json::Value::String(s)) => {
+                    let a = obj
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (Some(s.clone()), a)
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    let mut items = arr.iter().filter_map(|x| x.as_str().map(str::to_string));
+                    let cmd = items.next();
+                    (cmd, items.collect())
+                }
+                _ => (None, Vec::new()),
+            };
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("serverUrl"))
+                .or_else(|| obj.get("httpUrl"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut env_refs: Vec<String> = obj
+                .get("env")
+                .or_else(|| obj.get("environment"))
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            env_refs.sort();
+            let has_env = !env_refs.is_empty();
+
+            out.push(ClaudeProjectServer {
+                project_path: project_path.clone(),
+                name: srv_name.clone(),
+                enabled,
+                command,
+                args,
+                url,
+                has_env,
+                env_refs,
+                transport: classification.kind,
+                project_scoped: true,
+                wrappable: false,
+                blocked_reason_code: "project_scoped_read_only".to_string(),
+            });
+        }
+    }
+
+    Ok(out)
 }

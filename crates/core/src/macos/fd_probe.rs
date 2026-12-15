@@ -1,6 +1,5 @@
-use std::ffi::CStr;
 use std::mem::{size_of, zeroed};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
@@ -22,6 +21,9 @@ pub const TSI_S_LISTEN: libc::c_int = 1;
 pub const TSI_S_ESTABLISHED: libc::c_int = 4;
 pub const TSI_S_CLOSE_WAIT: libc::c_int = 5;
 pub const TSI_S_TIME_WAIT: libc::c_int = 10;
+
+pub const INI_IPV4: u8 = 0x1;
+pub const INI_IPV6: u8 = 0x2;
 
 pub const SOI_S_ISCONNECTED: libc::c_short = 0x0002;
 pub const SOI_S_CANTRCVMORE: libc::c_short = 0x0020;
@@ -201,16 +203,25 @@ pub struct PipeFdSummary {
     pub is_eof: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdinPipeState {
+    ClosedPeer,
+    OpenPeer,
+    NotAPipeOrError,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SocketFdSummary {
     pub fd: i32,
     pub family: i32,
     pub sock_type: i32,
+    pub protocol: i32,
     pub soi_kind: i32,
     pub soi_state: i16,
     pub tcp_state: Option<i32>,
     pub local_port: Option<u16>,
     pub remote_port: Option<u16>,
+    pub remote_addr: Option<IpAddr>,
     pub unix_path: Option<String>,
     pub is_connected: bool,
     pub is_listening: bool,
@@ -229,6 +240,96 @@ pub struct FdSummary {
     pub sockets: Vec<SocketFdSummary>,
     pub vnodes: Vec<VnodeFdSummary>,
     pub total_fds: usize,
+}
+
+/// Queries fd `0` (`stdin`) via `PROC_PIDFDPIPEINFO`.
+/// Returns `ClosedPeer` iff `pipeinfo.pipe_peerhandle == 0`, `OpenPeer` if non-zero,
+/// or `NotAPipeOrError` on error or non-pipe fd (`SPEC_V2_3.md §6.3`, fail-safe).
+pub fn check_stdin_pipe_peer_closed(pid: u32) -> StdinPipeState {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return StdinPipeState::NotAPipeOrError;
+    }
+    let mut info: PipeFdInfo = unsafe { zeroed() };
+    let ret = unsafe {
+        libc::proc_pidfdinfo(
+            pid as libc::c_int,
+            0,
+            PROC_PIDFDPIPEINFO,
+            (&mut info as *mut PipeFdInfo) as *mut libc::c_void,
+            size_of::<PipeFdInfo>() as libc::c_int,
+        )
+    };
+    if ret != size_of::<PipeFdInfo>() as libc::c_int {
+        return StdinPipeState::NotAPipeOrError;
+    }
+    if info.pfi.fi_type != libc::PROX_FDTYPE_PIPE {
+        return StdinPipeState::NotAPipeOrError;
+    }
+    if info.pipeinfo.pipe_peerhandle == 0 {
+        StdinPipeState::ClosedPeer
+    } else {
+        StdinPipeState::OpenPeer
+    }
+}
+
+/// Returns `true` iff `sock` is an `AF_INET`/`AF_INET6` `IPPROTO_TCP` socket in `TSI_S_ESTABLISHED` (4)
+/// with a non-loopback remote IP address, excluding DNS (`53`) and mDNS (`5353`).
+pub fn is_established_non_loopback_tcp_socket(sock: &SocketFdSummary) -> bool {
+    if sock.family != libc::AF_INET && sock.family != libc::AF_INET6 {
+        return false;
+    }
+    if sock.protocol != libc::IPPROTO_TCP || sock.soi_kind != SOCKINFO_TCP {
+        return false;
+    }
+    if sock.tcp_state != Some(TSI_S_ESTABLISHED) {
+        return false;
+    }
+    if sock.remote_port == Some(53)
+        || sock.remote_port == Some(5353)
+        || sock.local_port == Some(5353)
+    {
+        return false;
+    }
+    sock.remote_addr
+        .is_some_and(|ip| !is_loopback_or_unspecified_ip(ip))
+}
+
+pub fn fd_summary_has_established_non_loopback_tcp(summary: &FdSummary) -> bool {
+    summary
+        .sockets
+        .iter()
+        .any(is_established_non_loopback_tcp_socket)
+}
+
+/// Scans `PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO` across `root_pid` and all `child_pids`.
+/// Returns `true` ONLY when at least one `AF_INET`/`AF_INET6` `IPPROTO_TCP` socket is
+/// `TSI_S_ESTABLISHED` with a non-loopback remote address (ignoring LISTEN, loopback, UDP, DNS 53, mDNS 5353).
+pub fn tree_has_established_non_loopback_tcp(root_pid: u32, child_pids: &[u32]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(child_pids.len() + 1);
+    for pid in std::iter::once(root_pid).chain(child_pids.iter().copied()) {
+        if pid == 0 || !seen.insert(pid) {
+            continue;
+        }
+        if let Ok(summary) = probe_process_fds(pid) {
+            if fd_summary_has_established_non_loopback_tcp(&summary) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
 }
 
 pub fn probe_capabilities() -> FdProbeCapabilities {
@@ -345,6 +446,7 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
     let mut tcp_state = None;
     let mut local_port = None;
     let mut remote_port = None;
+    let mut remote_addr = None;
     let mut unix_path = None;
 
     unsafe {
@@ -354,16 +456,18 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
                 tcp_state = Some(tcp.tcpsi_state);
                 local_port = nz_be_port(tcp.tcpsi_ini.insi_lport);
                 remote_port = nz_be_port(tcp.tcpsi_ini.insi_fport);
+                remote_addr = parse_in_remote_addr(&tcp.tcpsi_ini);
             }
             SOCKINFO_IN => {
                 let ini = psi.soi_proto.pri_in;
                 local_port = nz_be_port(ini.insi_lport);
                 remote_port = nz_be_port(ini.insi_fport);
+                remote_addr = parse_in_remote_addr(&ini);
             }
             SOCKINFO_UN => {
                 let un = psi.soi_proto.pri_un;
-                let path = c_char_buf_to_string(&un.unsi_addr.ua_sun.sun_path);
-                let cpath = c_char_buf_to_string(&un.unsi_caddr.ua_sun.sun_path);
+                let path = crate::macos::c_char_array_to_string(&un.unsi_addr.ua_sun.sun_path);
+                let cpath = crate::macos::c_char_array_to_string(&un.unsi_caddr.ua_sun.sun_path);
                 let chosen = if !path.is_empty() { path } else { cpath };
                 if !chosen.is_empty() {
                     unix_path = Some(chosen);
@@ -383,16 +487,34 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
         fd,
         family: psi.soi_family,
         sock_type: psi.soi_type,
+        protocol: psi.soi_protocol,
         soi_kind: psi.soi_kind,
         soi_state: psi.soi_state,
         tcp_state,
         local_port,
         remote_port,
+        remote_addr,
         unix_path,
         is_connected,
         is_listening,
         peer_closed_read,
     })
+}
+
+unsafe fn parse_in_remote_addr(ini: &InSockInfo) -> Option<IpAddr> {
+    if (ini.insi_vflag & INI_IPV4) != 0 {
+        let addr4 = Ipv4Addr::from(ini.insi_faddr.ina_46.i46a_addr4.s_addr.to_ne_bytes());
+        if !addr4.is_unspecified() {
+            return Some(IpAddr::V4(addr4));
+        }
+    }
+    if (ini.insi_vflag & INI_IPV6) != 0 {
+        let addr6 = Ipv6Addr::from(ini.insi_faddr.ina_6.s6_addr);
+        if !addr6.is_unspecified() {
+            return Some(IpAddr::V6(addr6));
+        }
+    }
+    None
 }
 
 fn query_vnode_fd(pid: libc::c_int, fd: i32) -> Option<VnodeFdSummary> {
@@ -409,7 +531,7 @@ fn query_vnode_fd(pid: libc::c_int, fd: i32) -> Option<VnodeFdSummary> {
     if ret <= 0 {
         return None;
     }
-    let path = c_char_buf_to_string(info.pvip.vip_path.as_flattened());
+    let path = crate::macos::c_char_array_to_string(info.pvip.vip_path.as_flattened());
     if path.is_empty() {
         None
     } else {
@@ -423,17 +545,6 @@ fn nz_be_port(raw_port: libc::c_int) -> Option<u16> {
         None
     } else {
         Some(p)
-    }
-}
-
-fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
-    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-        String::from_utf8_lossy(&bytes[..nul]).into_owned()
-    } else {
-        unsafe { CStr::from_ptr(buf.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
     }
 }
 

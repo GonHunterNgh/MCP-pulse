@@ -1,4 +1,3 @@
-use std::ffi::CStr;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::OnceLock;
@@ -104,7 +103,7 @@ pub fn collect_process_identity_with_meta(
     let Some(rusage) = read_rusage_v4(ipid) else {
         return Ok(None);
     };
-    let comm = c_char_buf_to_string(&bsd.pbi_comm);
+    let comm = crate::macos::c_char_array_to_string(&bsd.pbi_comm);
     let mut exe_path = read_pidpath(ipid);
     let mut buf = vec![0u8; query_argmax()];
     let (args, _) = read_procargs2(ipid, &mut buf, false);
@@ -204,6 +203,115 @@ pub fn read_process_rusage_sample(pid: u32) -> Option<(u64, u64, u64)> {
     Some((r.ri_proc_start_abstime, cpu_ns, disk_bytes))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeRusageTotals {
+    pub total_cpu_ns: u64,
+    pub total_disk_io_bytes: u64,
+    pub sampled_pids: usize,
+    pub missing_pids: usize,
+}
+
+/// Sums `proc_pid_rusage` (`ri_user_time + ri_system_time` and
+/// `ri_diskio_bytesread + ri_diskio_byteswritten`) across `root_pid` and all unique `child_pids`.
+pub fn collect_tree_rusage_totals(root_pid: u32, child_pids: &[u32]) -> TreeRusageTotals {
+    let mut seen = std::collections::HashSet::with_capacity(child_pids.len() + 1);
+    let mut totals = TreeRusageTotals::default();
+
+    for pid in std::iter::once(root_pid).chain(child_pids.iter().copied()) {
+        if pid == 0 || !seen.insert(pid) {
+            continue;
+        }
+        if let Some((_, cpu_ns, disk_bytes)) = read_process_rusage_sample(pid) {
+            totals.total_cpu_ns = totals.total_cpu_ns.saturating_add(cpu_ns);
+            totals.total_disk_io_bytes = totals.total_disk_io_bytes.saturating_add(disk_bytes);
+            totals.sampled_pids += 1;
+        } else {
+            totals.missing_pids += 1;
+        }
+    }
+
+    totals
+}
+
+/// Recursively collects descendant PIDs of `root_pid` via `proc_listchildpids`.
+pub fn collect_descendants_via_proc_listchildpids(root_pid: u32) -> Vec<u32> {
+    extern "C" {
+        fn proc_listchildpids(
+            ppid: libc::pid_t,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    if root_pid == 0 || root_pid > i32::MAX as u32 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    seen.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(cur) = queue.pop_front() {
+        let Ok(iparent) = i32::try_from(cur) else {
+            continue;
+        };
+        let bytes_needed = unsafe { proc_listchildpids(iparent, ptr::null_mut(), 0) };
+        if bytes_needed <= 0 {
+            continue;
+        }
+        let cap = (bytes_needed as usize / size_of::<libc::pid_t>()).saturating_add(16);
+        let mut buf = vec![0 as libc::pid_t; cap];
+        let bytes = unsafe {
+            proc_listchildpids(
+                iparent,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                (buf.len() * size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if bytes <= 0 {
+            continue;
+        }
+        let actual = (bytes as usize) / size_of::<libc::pid_t>();
+        for &child in &buf[..actual] {
+            if child > 1 {
+                let c = child as u32;
+                if seen.insert(c) {
+                    out.push(c);
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Kills the child's process group (`kill(-pgid, SIGKILL)`) when isolated from parent's PGID,
+/// and recursively kills remaining descendants via `proc_listchildpids`.
+pub fn kill_pgid_and_descendants(root_pid: u32) {
+    if root_pid <= 1 || root_pid > i32::MAX as u32 {
+        return;
+    }
+    let initial_desc = collect_descendants_via_proc_listchildpids(root_pid);
+    let ipid = root_pid as libc::pid_t;
+    let pgid = unsafe { libc::getpgid(ipid) };
+    let self_pgid = unsafe { libc::getpgrp() };
+    if pgid > 1 && pgid != self_pgid {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    unsafe { libc::kill(ipid, libc::SIGKILL) };
+    for dpid in initial_desc
+        .into_iter()
+        .chain(collect_descendants_via_proc_listchildpids(root_pid))
+    {
+        if dpid > 1 && dpid != std::process::id() && dpid <= i32::MAX as u32 {
+            unsafe { libc::kill(dpid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Collects all descendant PIDs of `root_pid` using lightweight `proc_bsdinfo` parent-child links.
 pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     let Ok(all_pids) = list_all_pids() else {
@@ -275,7 +383,7 @@ fn collect_one_process(pid: libc::pid_t, procargs_buf: &mut Vec<u8>) -> Option<R
         (0, 0, 0, 0, 0, 0, 0)
     };
 
-    let comm = c_char_buf_to_string(&bsd.pbi_comm);
+    let comm = crate::macos::c_char_array_to_string(&bsd.pbi_comm);
     let mut exe_path = read_pidpath(pid);
     let (args, env_pairs_redacted_handle) = read_procargs2(pid, procargs_buf, true);
     if exe_path.is_empty() {
@@ -393,7 +501,8 @@ fn read_pidpath(pid: libc::c_int) -> String {
         return String::new();
     }
     let len = (ret as usize).min(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
+    let actual = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    String::from_utf8_lossy(&buf[..actual]).into_owned()
 }
 
 fn read_cwd(pid: libc::c_int) -> Option<String> {
@@ -410,7 +519,7 @@ fn read_cwd(pid: libc::c_int) -> Option<String> {
     if ret <= 0 {
         return None;
     }
-    let s = c_char_buf_to_string(info.pvi_cdir.vip_path.as_flattened());
+    let s = crate::macos::c_char_array_to_string(info.pvi_cdir.vip_path.as_flattened());
     if s.is_empty() {
         None
     } else {
@@ -555,14 +664,27 @@ fn mach_ticks_to_ns(ticks: u64) -> u64 {
     ((ticks as u128 * numer as u128) / denom as u128) as u64
 }
 
-fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
-    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-        String::from_utf8_lossy(&bytes[..nul]).into_owned()
-    } else {
-        // Fallback when buffer has no NUL terminator
-        unsafe { CStr::from_ptr(buf.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
+#[cfg(test)]
+mod tests {
+    use crate::macos::c_char_array_to_string;
+
+    #[test]
+    fn test_kernel_cstr_bounded_slice_never_overreads_without_nul() {
+        // Place canary bytes 'Z' immediately after an 8-byte slice that has NO NUL byte.
+        let mut backing = [b'Z' as libc::c_char; 16];
+        for slot in &mut backing[..8] {
+            *slot = b'A' as libc::c_char;
+        }
+        let s = c_char_array_to_string(&backing[..8]);
+        assert_eq!(s, "AAAAAAAA");
+        assert!(!s.contains('Z'));
+
+        // Empty slice and leading NUL and embedded NUL cases
+        assert_eq!(c_char_array_to_string(&[]), "");
+        let mut nul_mid = [b'B' as libc::c_char; 8];
+        nul_mid[3] = 0;
+        assert_eq!(c_char_array_to_string(&nul_mid), "BBB");
+        let nul_first = [0 as libc::c_char, b'C' as libc::c_char];
+        assert_eq!(c_char_array_to_string(&nul_first), "");
     }
 }

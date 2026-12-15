@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,29 +17,44 @@ use mcp_pulse_core::config::wrap::{
     SyncConflictInfo, SyncLinkOutcome, UnsyncOutcome, UnwrapOutcome, WrapEngine, WrapOutcome,
 };
 use mcp_pulse_core::config::{
-    adapter_for, detect_project_level_configs, discover_client_configs, resolve_opencode_target,
-    ClientId, DisableStrategy, LiveMcpHint, ParsedServer, ProjectLevelConfigHint, TransportKind,
+    adapter_for, detect_project_level_configs, discover_client_configs,
+    parse_original_env_json_pairs, resolve_opencode_target, ClientId, DisableStrategy, LiveMcpHint,
+    ParsedServer, ProjectLevelConfigHint, TransportKind,
 };
 use mcp_pulse_core::fs_sync::atomic_write_0600;
 use mcp_pulse_core::macos::bundle::{identify_bundled_ai_host, resolve_bundle_executable};
+use mcp_pulse_core::macos::code_sign::{
+    clock_uptime_raw_secs, read_boot_session_uuid, STRICT_PEER_AUTH_COMPILE_TIME,
+};
 use mcp_pulse_core::macos::fd_probe::{
-    probe_capabilities, probe_process_fds, FdProbeCapabilities, FdSummary,
+    check_stdin_pipe_peer_closed, probe_capabilities, probe_process_fds,
+    tree_has_established_non_loopback_tcp, FdProbeCapabilities, FdSummary, StdinPipeState,
 };
+use mcp_pulse_core::macos::foreground::{query_frontmost_foreground_app, ForegroundResult};
 use mcp_pulse_core::macos::proc_collect::{
-    collect_all_processes, collect_process_identity_with_meta, hash_args,
-    read_process_footprint_bytes, ProcessIdentity, RawProcess,
+    collect_all_processes, collect_descendant_pids, collect_process_identity_with_meta,
+    collect_tree_rusage_totals, hash_args, read_process_footprint_bytes, verify_pid_identity,
+    ProcessIdentity, RawProcess, TreeRusageTotals,
 };
+use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::macos::sys_memory::{read_system_memory, MemoryPressure, SystemMemory};
 use mcp_pulse_core::model::catalog_vi::{describe_server, describe_server_en};
 use mcp_pulse_core::model::classifier::{
-    attach_orphan_verdict, classify_safety_class, classify_snapshot_with_options,
-    extract_outermost_app_bundle, match_host_signature, SafetyClass,
+    classify_safety_class, classify_snapshot_with_options, extract_outermost_app_bundle,
+    match_host_signature, score_process_to_config, CorrelationConfigCandidate, CorrelationStatus,
+    ProcessCorrelationInput, SafetyClass,
 };
 use mcp_pulse_core::model::fingerprint::{
-    compute_fingerprint, compute_logical_fingerprint, load_or_create_salt,
+    compute_fingerprint, compute_logical_fingerprint, load_or_create_salt, CwdState,
 };
-use mcp_pulse_core::model::orphan::{ActivitySample, LineageTracker};
-use mcp_pulse_core::model::{ClassifiedSnapshot, ClassifyOptions, ConfiguredServer, McpStatus};
+use mcp_pulse_core::model::orphan::{
+    evaluate_orphan_with_provenance, ActivitySample, LineageTracker, OrphanObservationTracker,
+    OrphanVerdict, ProvenanceOrphanInput, UnmanagedIdleSampleInput, UnmanagedIdleTracker,
+    UnmanagedIdleVerdict,
+};
+use mcp_pulse_core::model::{
+    ClassifiedSnapshot, ClassifyOptions, ConfiguredServer, McpStatus, McpTransport,
+};
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::circuit_breaker::{BreakerState, CircuitBreaker};
 use mcp_pulse_core::policy::denylist::{CallerKind, KillTarget, PolicyEngine, TargetProtection};
@@ -49,12 +63,19 @@ use mcp_pulse_core::policy::opencode_sleep::{
     execute_opencode_sleep, OpenCodeSleepConfig, OpenCodeSleepDecision, OpenCodeSleepGuard,
     SleepReport,
 };
+use mcp_pulse_core::policy::path_probe::{
+    build_deterministic_macos_path, probe_interactive_posix_shell_path,
+    resolve_executable_and_interpreter, validate_path_entries,
+};
 use mcp_pulse_core::policy::profiles::{
     ProfileStore, UserProfileConfig, UserProfileEntry, UserProfileStore,
 };
 use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
+use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::{
-    ServerManifestRecord, StateDb, SyncedLinkRecord, WrappedServerRecord,
+    compute_canonical_logical_db_sha256, compute_manifest_row_hmac, AutoWrapDecisionRecord,
+    AutoWrapPolicyRecord, IdempotencyLookup, PendingUnwrapRestartRecord, ServerManifestRecord,
+    StateDb, SyncedLinkRecord, WrappedServerRecord,
 };
 use mcp_pulse_core::CoreError;
 use mcp_pulse_ipc::broker_protocol::{
@@ -63,14 +84,18 @@ use mcp_pulse_ipc::broker_protocol::{
 };
 use mcp_pulse_ipc::errors::{ApiError, ConflictDetail, ErrorCode};
 use mcp_pulse_ipc::protocol::{
-    AppChildProcDto, AppGroupDto, ApplyProfileResult, AuditRecordDto, AutoReapConfigDto, Command,
-    CompactAppItem, CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto, KillJobAccepted,
-    KillJobResult, KillJobState, McpEntryDto, McpStatusDto, MemoryPressureDto,
-    OpenCodeAutoSleepConfigDto, PendingClientRestartDto, ProfileDto, RequestEnvelope,
+    AppChildProcDto, AppGroupDto, ApplyProfileResult, AuditRecordDto, AutoReapConfigDto,
+    CleanPlanDto, Command, CompactAppItem, CompactMcpItem, CompactStatus, DaemonEvent,
+    FullSnapshotDto, HandshakeReply, KillJobAccepted, KillJobResult, KillJobState, McpEntryDto,
+    McpStatusDto, MemoryPressureDto, OpenCodeAutoSleepConfigDto, PathSnapshotDto,
+    PendingClientRestartDto, PendingUnwrapRestartDto, ProfileDto, RequestEnvelope,
     ResponseEnvelope, ResponsePayload, SyncServerResult, SyncedLinkDto, SystemMemoryDto,
     UiConfirmNonceDto, WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult,
+    IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
 };
+use secrecy::ExposeSecret;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 use uuid::Uuid;
@@ -78,6 +103,7 @@ use uuid::Uuid;
 use std::fs::File;
 
 use crate::broker_supervisor::{resolve_binary_for_daemon, BrokerSupervisorHandle};
+use crate::engine_v2_3::*;
 use crate::reaper::{evaluate_reap_candidates, submit_reap_candidates, ReapReason};
 use crate::watcher::{ExternalConfigChange, RecentWrites};
 use mcp_pulse_core::config::wal::RecoveryReport;
@@ -85,12 +111,13 @@ use mcp_pulse_core::config::wal::RecoveryReport;
 pub const CONTROL_CHANNEL_CAP: usize = 256;
 pub const HEARTBEAT_CHANNEL_CAP: usize = 16;
 pub const KILL_CONCURRENCY_LIMIT: usize = 8;
-const MAX_ACTIVITY_HISTORY_SAMPLES: usize = 450;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub home: PathBuf,
     pub expected_ui_bundle_id: String,
+    pub strict_peer_auth: bool,
+    pub allowed_cli_exes: Vec<PathBuf>,
     pub telemetry_interval: Duration,
     pub ui_disconnect_grace: Duration,
     pub heartbeat_silence_timeout: Duration,
@@ -99,6 +126,12 @@ pub struct DaemonConfig {
     pub test_tx_delay: Option<Duration>,
     #[doc(hidden)]
     pub test_tx_ignore_cancel: bool,
+    #[doc(hidden)]
+    pub test_disable_native_foreground: bool,
+    #[doc(hidden)]
+    pub test_native_foreground_override: Option<ForegroundResult>,
+    #[doc(hidden)]
+    pub test_auto_wrap_debounce: Duration,
     pub enable_watcher: bool,
     pub enable_broker: bool,
     pub broker_bin: Option<PathBuf>,
@@ -110,17 +143,54 @@ impl DaemonConfig {
         Self {
             home: home.into(),
             expected_ui_bundle_id: "dev.mcppulse.app".to_string(),
+            strict_peer_auth: true,
+            allowed_cli_exes: Vec::new(),
             telemetry_interval: Duration::from_secs(2),
             ui_disconnect_grace: Duration::from_secs(15),
             heartbeat_silence_timeout: Duration::from_secs(20),
             tx_watchdog_timeout: Duration::from_secs(30),
             test_tx_delay: None,
             test_tx_ignore_cancel: false,
+            test_disable_native_foreground: false,
+            test_native_foreground_override: None,
+            test_auto_wrap_debounce: Duration::from_secs(10),
             enable_watcher: true,
             enable_broker: true,
             broker_bin: None,
             proxy_bin: None,
         }
+    }
+
+    pub fn is_strict_peer_auth(&self) -> bool {
+        #[cfg(feature = "release-codesign")]
+        {
+            true
+        }
+        #[cfg(not(feature = "release-codesign"))]
+        {
+            STRICT_PEER_AUTH_COMPILE_TIME || self.strict_peer_auth
+        }
+    }
+
+    pub fn effective_allowed_cli_exes(&self) -> Vec<PathBuf> {
+        let mut out = self.allowed_cli_exes.clone();
+        if let Some(ref pb) = self.proxy_bin {
+            out.push(pb.clone());
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                out.push(dir.join("mcp-pulse"));
+            }
+        }
+        out.push(self.home.join(".local/bin/mcp-pulse"));
+        out.push(PathBuf::from(
+            "/Applications/MCPPulse.app/Contents/Helpers/mcp-pulse",
+        ));
+        out.push(
+            self.home
+                .join("Applications/MCPPulse.app/Contents/Helpers/mcp-pulse"),
+        );
+        out
     }
 }
 
@@ -130,8 +200,10 @@ pub struct PeerContext {
     pub peer_pid: u32,
     pub peer_exe: Option<String>,
     pub is_ui: bool,
+    pub caller_kind: String,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ActorReply {
     Immediate(ResponseEnvelope),
     Coalesced {
@@ -150,6 +222,29 @@ pub struct ControlEnvelope {
 pub struct HeartbeatEnvelope {
     pub request: RequestEnvelope,
     pub reply_tx: oneshot::Sender<ResponseEnvelope>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdemBinding {
+    pub(crate) caller_identity: String,
+    pub(crate) caller_kind: String,
+    pub(crate) command_name: String,
+    pub(crate) payload_sha256: String,
+    pub(crate) summary_json: String,
+}
+
+fn normalize_audit_caller_kind(raw: &str) -> &str {
+    if raw == "ui" || raw.starts_with("ui:") {
+        "ui"
+    } else if raw == "auto_wrap" {
+        "auto_wrap"
+    } else if raw == "auto_reaper" {
+        "auto_reaper"
+    } else if raw == "broker" {
+        "broker"
+    } else {
+        "cli"
+    }
 }
 
 pub enum InternalMsg {
@@ -172,12 +267,16 @@ pub enum InternalMsg {
     },
     ProxyControlFinished {
         idempotency_key: Option<String>,
+        idem_binding: Option<IdemBinding>,
         request_id: Uuid,
         reply_tx: Option<oneshot::Sender<ActorReply>>,
         coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
         payload: ResponsePayload,
         stats_update: Option<BrokerPoolStatsDto>,
         break_lock_audit: Option<String>,
+    },
+    PathSnapshotRefreshed {
+        dto: PathSnapshotDto,
     },
     OpenCodeSleepFinished {
         report: SleepReport,
@@ -273,10 +372,22 @@ pub enum WalWorkResult {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct ProcessTreeProbe {
+    pub tree_totals: TreeRusageTotals,
+    pub child_pids: Vec<u32>,
+    pub has_non_loopback_tcp: bool,
+    pub stdin_pipe_state: StdinPipeState,
+}
+
 pub struct TelemetrySample {
     pub sys_mem: SystemMemory,
     pub procs: Vec<RawProcess>,
     pub fds_by_pid: HashMap<u32, FdSummary>,
+    pub tree_probes: HashMap<(u32, u64), ProcessTreeProbe>,
+    pub native_foreground: ForegroundResult,
+    pub preclassified: Option<ClassifiedSnapshot>,
+    pub lineage: Option<LineageTracker>,
     pub collected_at: Instant,
 }
 
@@ -361,9 +472,15 @@ struct ActiveTx {
     blocking_in_flight: Arc<AtomicBool>,
     timed_out_waiting_for_worker: bool,
     idempotency_key: Option<String>,
+    idem_binding: Option<IdemBinding>,
     request_id: Uuid,
     reply_tx: Option<oneshot::Sender<ActorReply>>,
     coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
+}
+
+struct PendingAutoWrapBatch {
+    due_at: Instant,
+    parse_retries: u8,
 }
 
 struct ConfiguredCache {
@@ -381,6 +498,8 @@ struct ManagerState {
     stash: Plaintext0600Stash,
     recent_writes: RecentWrites,
     salt: [u8; 32],
+    hmac_key: HmacKey,
+    hmac_epoch: i64,
     policy: PolicyEngine,
     breaker: CircuitBreaker,
     profiles: ProfileStore,
@@ -388,6 +507,24 @@ struct ManagerState {
     active_profile_name: String,
     flag_verifier: FlagVerifier,
     lineage: LineageTracker,
+    idle_tracker: UnmanagedIdleTracker,
+    latest_idle_verdicts: HashMap<(u32, u64), UnmanagedIdleVerdict>,
+    orphan_tracker: OrphanObservationTracker,
+    persisted_orphan_uptimes: HashMap<(u32, u64), u64>,
+    sleep_wake: SleepWakeTracker,
+    cached_path_snapshot: PathSnapshotDto,
+    pending_auto_wrap: HashMap<ClientId, PendingAutoWrapBatch>,
+    #[allow(clippy::type_complexity)]
+    latest_correlation_cache: HashMap<
+        (u32, u64),
+        (
+            CorrelationStatus,
+            Option<u8>,
+            Option<ClientId>,
+            Option<String>,
+            Vec<String>,
+        ),
+    >,
     fd_caps: FdProbeCapabilities,
     auto_reap: AutoReapConfigDto,
     active_tx: Option<ActiveTx>,
@@ -403,7 +540,8 @@ struct ManagerState {
     prev_raw_procs: HashMap<(u32, u64), RawProcess>,
     prev_collected_at: Option<Instant>,
     latest_raw_procs: Vec<RawProcess>,
-    activity_history: HashMap<(u32, u64), VecDeque<ActivitySample>>,
+    latest_activity: HashMap<(u32, u64), ActivitySample>,
+    latest_tree_probes: HashMap<(u32, u64), ProcessTreeProbe>,
     latest_snapshot: ClassifiedSnapshot,
     latest_sys_mem: SystemMemory,
     latest_configured: Vec<ConfiguredServer>,
@@ -415,6 +553,7 @@ struct ManagerState {
     last_flag_rearm_at: Option<Instant>,
     last_heartbeat_at: Option<Instant>,
     foreground_bundle_id: Option<String>,
+    foreground_pid: Option<u32>,
     ui_event_connected_count: usize,
     ui_disconnected_since: Option<Instant>,
     foreground_state_unknown: bool,
@@ -459,6 +598,45 @@ pub fn spawn_actor(
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(256);
 
     let salt = load_or_create_salt(&init.paths.salt_path).unwrap_or([0u8; 32]);
+    let hmac_key = HmacKey::load_or_create(&init.paths.hmac_key_path)
+        .unwrap_or_else(|_| HmacKey::from_bytes(salt));
+    let hmac_epoch = init
+        .db
+        .get_daemon_meta("hmac_key_epoch")
+        .ok()
+        .flatten()
+        .or_else(|| init.db.get_daemon_meta("hmac_epoch").ok().flatten())
+        .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+        .unwrap_or(1);
+    let sleep_wake = SleepWakeTracker::load(&init.db);
+    let mut orphan_tracker = OrphanObservationTracker::new();
+    let mut persisted_orphan_uptimes = HashMap::new();
+    if let Ok(rows) = init.db.list_orphan_observations() {
+        for r in rows {
+            persisted_orphan_uptimes.insert((r.pid, r.start_abstime), r.last_seen_uptime_secs);
+            orphan_tracker.observe_process(
+                r.pid,
+                r.start_abstime,
+                Some((r.known_host_pid, r.known_host_start_abstime)),
+                &r.first_seen_boot_uuid,
+                r.first_seen_uptime_secs,
+            );
+            let mut t = r.first_seen_uptime_secs;
+            while t < r.last_seen_uptime_secs {
+                t = (t + 10).min(r.last_seen_uptime_secs);
+                orphan_tracker.observe_process(
+                    r.pid,
+                    r.start_abstime,
+                    None,
+                    &r.last_seen_boot_uuid,
+                    t,
+                );
+            }
+        }
+    }
+    let cached_path_snapshot = load_or_default_path_snapshot(&config.home, &init.db);
+    let _ = persist_path_snapshot(&init.db, &cached_path_snapshot, now_epoch_secs());
+
     let loaded_settings = load_or_default_settings(&init.paths.settings_path);
     let auto_reap = loaded_settings.auto_reap;
     let lazy_idle_minutes = loaded_settings.lazy_idle_minutes;
@@ -502,6 +680,8 @@ pub fn spawn_actor(
         stash: init.stash,
         recent_writes,
         salt,
+        hmac_key,
+        hmac_epoch,
         policy,
         breaker: CircuitBreaker::new(),
         profiles: ProfileStore::defaults(),
@@ -509,6 +689,14 @@ pub fn spawn_actor(
         active_profile_name: "all_enabled".to_string(),
         flag_verifier: FlagVerifier::new(),
         lineage: LineageTracker::new(),
+        idle_tracker: UnmanagedIdleTracker::new(),
+        latest_idle_verdicts: HashMap::new(),
+        orphan_tracker,
+        persisted_orphan_uptimes,
+        sleep_wake,
+        cached_path_snapshot: cached_path_snapshot.clone(),
+        pending_auto_wrap: HashMap::new(),
+        latest_correlation_cache: HashMap::new(),
         fd_caps,
         auto_reap,
         active_tx: None,
@@ -524,7 +712,8 @@ pub fn spawn_actor(
         prev_raw_procs: HashMap::new(),
         prev_collected_at: None,
         latest_raw_procs: Vec::new(),
-        activity_history: HashMap::new(),
+        latest_activity: HashMap::new(),
+        latest_tree_probes: HashMap::new(),
         latest_snapshot: empty_snap,
         latest_sys_mem: sys_mem,
         latest_configured: Vec::new(),
@@ -561,11 +750,17 @@ pub fn spawn_actor(
             pending_restarts: Vec::new(),
             opencode_detected: false,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            review_queue: Vec::new(),
+            auto_wrap: None,
+            path_snapshot: Some(cached_path_snapshot),
+            post_wake_grace_until_unix_ms: None,
+            pending_unwrap_restarts: Vec::new(),
         },
         bundle_id_cache: HashMap::new(),
         last_flag_rearm_at: None,
         last_heartbeat_at: None,
         foreground_bundle_id: None,
+        foreground_pid: None,
         ui_event_connected_count: 0,
         ui_disconnected_since: None,
         foreground_state_unknown: true,
@@ -616,7 +811,13 @@ pub fn spawn_actor(
     }
 
     // Initial synchronous snapshot build from configs so initial queries immediately work.
-    state.refresh_snapshot_from_raw(Vec::new(), &HashMap::new(), sys_mem, Instant::now());
+    state.refresh_snapshot_from_raw(
+        Vec::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+        sys_mem,
+        Instant::now(),
+    );
 
     let handle = ActorHandle {
         control_tx: control_tx.clone(),
@@ -636,6 +837,7 @@ pub fn spawn_actor(
             .min(Duration::from_millis(250))
             .max(Duration::from_millis(25));
         let mut tx_watchdog_tick = tokio::time::interval(watchdog_period);
+        let mut auto_wrap_tick = tokio::time::interval(Duration::from_millis(100));
 
         loop {
             tokio::select! {
@@ -660,6 +862,9 @@ pub fn spawn_actor(
                 _ = heartbeat_guard_tick.tick() => {
                     state.check_foreground_heartbeat_guard();
                 }
+                _ = auto_wrap_tick.tick(), if !state.pending_auto_wrap.is_empty() => {
+                    state.process_due_auto_wrap_batches();
+                }
                 _ = telemetry_tick.tick() => {
                     state.trigger_telemetry_poll();
                 }
@@ -671,28 +876,138 @@ pub fn spawn_actor(
 }
 
 impl ManagerState {
+    fn observe_sleep_wake_at_tick_start(&mut self) {
+        if let Some(until_uptime) =
+            self.sleep_wake
+                .observe_tick(&self.db, now_epoch_secs(), now_unix_ms())
+        {
+            tracing::info!(
+                until_uptime,
+                "sleep-wake clock jump >30s detected; armed 120s post-wake grace"
+            );
+            self.latest_full_dto.post_wake_grace_until_unix_ms =
+                self.sleep_wake.post_wake_grace_until_unix_ms;
+            if let Some(ref sup) = self.broker_supervisor {
+                let sup_clone = sup.clone();
+                tokio::spawn(async move {
+                    let _ = sup_clone
+                        .send_control(BrokerControlCommand::SetPostWakeGrace {
+                            grace_until_uptime_secs: until_uptime,
+                        })
+                        .await;
+                });
+            }
+        } else {
+            self.latest_full_dto.post_wake_grace_until_unix_ms =
+                self.sleep_wake.post_wake_grace_until_unix_ms;
+        }
+    }
+
+    fn apply_native_foreground_result(&mut self, res: ForegroundResult) {
+        let prev_unknown = self.foreground_state_unknown;
+        let prev_bundle = self.foreground_bundle_id.clone();
+
+        match res {
+            ForegroundResult::Active { bundle_id, pid } => {
+                self.foreground_state_unknown = false;
+                self.foreground_bundle_id = bundle_id;
+                self.foreground_pid = pid;
+            }
+            ForegroundResult::LockedOrOffConsole => {
+                self.foreground_state_unknown = false;
+                self.foreground_bundle_id = None;
+                self.foreground_pid = None;
+            }
+            ForegroundResult::Unknown => {
+                self.foreground_state_unknown = true;
+                self.foreground_bundle_id = None;
+                self.foreground_pid = None;
+            }
+        }
+
+        self.latest_full_dto.foreground_state_unknown = self.foreground_state_unknown;
+        if prev_unknown != self.foreground_state_unknown || prev_bundle != self.foreground_bundle_id
+        {
+            let _ = self.event_tx.send(DaemonEvent::ForegroundStateChanged {
+                bundle_id: self.foreground_bundle_id.clone(),
+                unknown: self.foreground_state_unknown,
+            });
+        }
+    }
+
+    fn has_fresh_ui_heartbeat(&self) -> bool {
+        let Some(last_hb) = self.last_heartbeat_at else {
+            return false;
+        };
+        let now = Instant::now();
+        let ui_disconnected_too_long = self.ui_event_connected_count == 0
+            && self
+                .ui_disconnected_since
+                .is_some_and(|t| now.duration_since(t) > self.config.ui_disconnect_grace);
+        let heartbeat_silent_too_long =
+            now.duration_since(last_hb) > self.config.heartbeat_silence_timeout;
+        !ui_disconnected_too_long && !heartbeat_silent_too_long
+    }
+
     fn trigger_telemetry_poll(&mut self) {
+        self.observe_sleep_wake_at_tick_start();
         if self.telemetry_in_flight {
             return;
         }
         self.telemetry_in_flight = true;
         let tx = self.internal_tx.clone();
-        let mcp_pids: Vec<u32> = self
-            .latest_snapshot
-            .mcps
-            .iter()
-            .map(|m| m.root_pid)
-            .collect();
+        let configured = self.latest_configured.clone();
+        let mut lineage = std::mem::take(&mut self.lineage);
+        let fd_caps = self.fd_caps;
+        let salt = self.salt;
+        let need_native_fg = !self.has_fresh_ui_heartbeat();
+        let disable_native_fg = self.config.test_disable_native_foreground;
+        let native_override = self.config.test_native_foreground_override.clone();
 
         tokio::task::spawn_blocking(move || {
+            let native_foreground = if !need_native_fg || disable_native_fg {
+                ForegroundResult::Unknown
+            } else if let Some(ov) = native_override {
+                ov
+            } else {
+                query_frontmost_foreground_app()
+            };
+
             let sys_mem = read_system_memory();
             let procs = collect_all_processes();
             if let (Ok(sys_mem), Ok(procs)) = (sys_mem, procs) {
+                let snap = classify_snapshot_with_options(
+                    &procs,
+                    &configured,
+                    &mut lineage,
+                    fd_caps,
+                    ClassifyOptions {
+                        salt,
+                        include_system: true,
+                    },
+                );
                 let mut fds_by_pid = HashMap::new();
-                for pid in mcp_pids {
+                let mut tree_probes = HashMap::new();
+                for mcp in &snap.mcps {
+                    let pid = mcp.root_pid;
+                    let start_abstime = mcp.start_abstime;
                     if let Ok(fd_summary) = probe_process_fds(pid) {
                         fds_by_pid.insert(pid, fd_summary);
                     }
+                    let child_pids = collect_descendant_pids(pid);
+                    let tree_totals = collect_tree_rusage_totals(pid, &child_pids);
+                    let has_non_loopback_tcp =
+                        tree_has_established_non_loopback_tcp(pid, &child_pids);
+                    let stdin_pipe_state = check_stdin_pipe_peer_closed(pid);
+                    tree_probes.insert(
+                        (pid, start_abstime),
+                        ProcessTreeProbe {
+                            tree_totals,
+                            child_pids,
+                            has_non_loopback_tcp,
+                            stdin_pipe_state,
+                        },
+                    );
                 }
                 if let Some(serve_pid) = find_opencode_serve_pid(&procs) {
                     if let std::collections::hash_map::Entry::Vacant(e) =
@@ -707,10 +1022,13 @@ impl ManagerState {
                     sys_mem,
                     procs,
                     fds_by_pid,
+                    tree_probes,
+                    native_foreground,
+                    preclassified: Some(snap),
+                    lineage: Some(lineage),
                     collected_at: Instant::now(),
                 }));
             } else {
-                // Still clear in-flight flag on next empty tick via empty error recovery if needed.
                 let _ = tx.send(InternalMsg::TelemetryCollected(TelemetrySample {
                     sys_mem: read_system_memory().unwrap_or(SystemMemory {
                         total_bytes: 0,
@@ -726,6 +1044,10 @@ impl ManagerState {
                     }),
                     procs: Vec::new(),
                     fds_by_pid: HashMap::new(),
+                    tree_probes: HashMap::new(),
+                    native_foreground,
+                    preclassified: None,
+                    lineage: Some(lineage),
                     collected_at: Instant::now(),
                 }));
             }
@@ -735,7 +1057,7 @@ impl ManagerState {
     fn handle_heartbeat(&mut self, req: RequestEnvelope) -> ResponseEnvelope {
         let Command::ForegroundHeartbeat {
             bundle_id,
-            pid: _,
+            pid,
             ts_unix_ms,
         } = req.command
         else {
@@ -748,6 +1070,7 @@ impl ManagerState {
 
         self.last_heartbeat_at = Some(Instant::now());
         self.foreground_bundle_id = Some(bundle_id.clone());
+        self.foreground_pid = Some(pid);
         let was_unknown = self.foreground_state_unknown;
         self.foreground_state_unknown = false;
         self.latest_full_dto.foreground_state_unknown = false;
@@ -774,82 +1097,94 @@ impl ManagerState {
     }
 
     fn check_foreground_heartbeat_guard(&mut self) {
-        if self.foreground_state_unknown {
+        if self.has_fresh_ui_heartbeat() {
             return;
         }
-        let now = Instant::now();
-        let ui_disconnected_too_long = self.ui_event_connected_count == 0
-            && self
-                .ui_disconnected_since
-                .is_some_and(|t| now.duration_since(t) > self.config.ui_disconnect_grace);
-        let heartbeat_silent_too_long = self
-            .last_heartbeat_at
-            .is_some_and(|t| now.duration_since(t) > self.config.heartbeat_silence_timeout);
-
-        if ui_disconnected_too_long || heartbeat_silent_too_long {
-            self.foreground_state_unknown = true;
-            self.latest_full_dto.foreground_state_unknown = true;
-            let _ = self.event_tx.send(DaemonEvent::ForegroundStateChanged {
-                bundle_id: None,
-                unknown: true,
-            });
+        if self.config.test_disable_native_foreground {
+            if !self.foreground_state_unknown {
+                self.foreground_state_unknown = true;
+                self.latest_full_dto.foreground_state_unknown = true;
+                let _ = self.event_tx.send(DaemonEvent::ForegroundStateChanged {
+                    bundle_id: None,
+                    unknown: true,
+                });
+            }
+            return;
+        }
+        // When heartbeat goes silent while native foreground has already been cleared,
+        // wait for next telemetry native foreground poll if unknown wasn't already set.
+        if self.last_heartbeat_at.is_some() && !self.foreground_state_unknown {
+            let res = if let Some(ref ov) = self.config.test_native_foreground_override {
+                ov.clone()
+            } else {
+                query_frontmost_foreground_app()
+            };
+            self.last_heartbeat_at = None;
+            self.apply_native_foreground_result(res);
         }
     }
 
     fn check_active_tx_watchdog(&mut self) {
         let now = Instant::now();
-        let Some(active) = self.active_tx.as_mut() else {
-            return;
+        let (idem_key_clear, blocking_still_running) = {
+            let Some(active) = self.active_tx.as_mut() else {
+                return;
+            };
+            if now < active.deadline {
+                return;
+            }
+
+            let mut clear_key = None;
+            if !active.timed_out_waiting_for_worker {
+                active.timed_out_waiting_for_worker = true;
+                active.cancel_flag.store(true, Ordering::SeqCst);
+                active.handle.abort();
+
+                let elapsed_ms = active.started_at.elapsed().as_millis();
+                let now_secs = now_epoch_secs();
+                let _ = self.audit.append_redacted(&AuditEntry {
+                    tx_id: active.tx_id.clone(),
+                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                    epoch_secs: now_secs,
+                    action: AuditAction::TxTimeout,
+                    client: None,
+                    server_name: None,
+                    caller_exe: "mcp-pulsed".to_string(),
+                    pid: Some(std::process::id()),
+                    freed_bytes: None,
+                    outcome: "TIMEOUT_ROLLED_BACK".to_string(),
+                    detail: Some(format!(
+                        "Transaction '{}' exceeded {}ms watchdog and was rolled back",
+                        active.tx_id, elapsed_ms
+                    )),
+                });
+
+                let payload = ResponsePayload::Error(ApiError::new(
+                    ErrorCode::ErrTxTimeout,
+                    "Config transaction timed out and was rolled back",
+                ));
+
+                clear_key = active.idempotency_key.clone();
+                if let Some(tx) = active.coalesce_tx.take() {
+                    let _ = tx.send(payload.clone());
+                }
+                if let Some(tx) = active.reply_tx.take() {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                        request_id: active.request_id,
+                        replayed: false,
+                        payload,
+                    }));
+                }
+            }
+            (clear_key, active.blocking_in_flight.load(Ordering::Acquire))
         };
-        if now < active.deadline {
-            return;
+
+        if let Some(ref key) = idem_key_clear {
+            self.clear_in_progress_idempotency(key);
+            self.in_flight_idempotency.remove(key);
         }
 
-        if !active.timed_out_waiting_for_worker {
-            active.timed_out_waiting_for_worker = true;
-            active.cancel_flag.store(true, Ordering::SeqCst);
-            active.handle.abort();
-
-            let elapsed_ms = active.started_at.elapsed().as_millis();
-            let now_secs = now_epoch_secs();
-            let _ = self.audit.append_redacted(&AuditEntry {
-                tx_id: active.tx_id.clone(),
-                timestamp_utc: AuditEntry::format_utc(now_secs),
-                epoch_secs: now_secs,
-                action: AuditAction::TxTimeout,
-                client: None,
-                server_name: None,
-                caller_exe: "mcp-pulsed".to_string(),
-                pid: Some(std::process::id()),
-                freed_bytes: None,
-                outcome: "TIMEOUT_ROLLED_BACK".to_string(),
-                detail: Some(format!(
-                    "Transaction '{}' exceeded {}ms watchdog and was rolled back",
-                    active.tx_id, elapsed_ms
-                )),
-            });
-
-            let payload = ResponsePayload::Error(ApiError::new(
-                ErrorCode::ErrTxTimeout,
-                "Config transaction timed out and was rolled back",
-            ));
-
-            if let Some(ref key) = active.idempotency_key {
-                self.in_flight_idempotency.remove(key);
-            }
-            if let Some(tx) = active.coalesce_tx.take() {
-                let _ = tx.send(payload.clone());
-            }
-            if let Some(tx) = active.reply_tx.take() {
-                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
-                    request_id: active.request_id,
-                    replayed: false,
-                    payload,
-                }));
-            }
-        }
-
-        if !active.blocking_in_flight.load(Ordering::Acquire) {
+        if !blocking_still_running {
             if let Some(active) = self.active_tx.take() {
                 self.complete_timed_out_tx_cleanup(active);
             }
@@ -884,13 +1219,22 @@ impl ManagerState {
         match msg {
             InternalMsg::TelemetryCollected(sample) => {
                 self.telemetry_in_flight = false;
+                if let Some(lineage) = sample.lineage {
+                    self.lineage = lineage;
+                }
+                self.observe_sleep_wake_at_tick_start();
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+                if !self.has_fresh_ui_heartbeat() && !self.config.test_disable_native_foreground {
+                    self.apply_native_foreground_result(sample.native_foreground);
+                }
                 if !sample.procs.is_empty() {
-                    self.refresh_snapshot_from_raw(
+                    self.refresh_snapshot_with_preclassified(
                         sample.procs,
                         &sample.fds_by_pid,
+                        &sample.tree_probes,
                         sample.sys_mem,
                         sample.collected_at,
+                        sample.preclassified,
                     );
                     let serve_fds = find_opencode_serve_pid(&self.latest_raw_procs)
                         .and_then(|pid| sample.fds_by_pid.get(&pid));
@@ -912,9 +1256,10 @@ impl ManagerState {
                     &self.latest_snapshot,
                     &self.auto_reap,
                     self.foreground_state_unknown,
+                    self.sleep_wake.is_post_wake_grace_active(),
                     self.foreground_bundle_id.as_deref(),
                     &self.breaker,
-                    &self.activity_history,
+                    &self.latest_idle_verdicts,
                 );
                 if !candidates.is_empty() {
                     let seq = self.seq;
@@ -929,6 +1274,7 @@ impl ManagerState {
                                 peer_pid: std::process::id(),
                                 peer_exe: Some("mcp-pulsed".to_string()),
                                 is_ui: false,
+                                caller_kind: "auto_reaper".to_string(),
                             },
                             reap_reason: Some(reason),
                             reply_tx: None,
@@ -1061,6 +1407,7 @@ impl ManagerState {
                 }
                 let ActiveTx {
                     idempotency_key,
+                    idem_binding,
                     request_id,
                     reply_tx,
                     coalesce_tx,
@@ -1098,6 +1445,18 @@ impl ManagerState {
                                 server: server.clone(),
                                 enabled,
                             });
+
+                            if let Some(ref b) = idem_binding {
+                                let meta_val = json!({
+                                    "sha256_after": tx.sha256_after,
+                                    "caller_kind": b.caller_kind,
+                                });
+                                let _ = self.db.set_daemon_meta(
+                                    &format!("audit_meta:{}", tx.tx_id),
+                                    &meta_val.to_string(),
+                                    now_secs,
+                                );
+                            }
 
                             ResponsePayload::Ok(json!({
                                 "tx_id": tx.tx_id,
@@ -1223,7 +1582,9 @@ impl ManagerState {
                             self.connected_stubs.remove(server_id);
                             let target_path = client.default_config_path(&self.config.home);
                             self.recent_writes.record(&target_path, sha_after.clone());
-                            let _ = fs::remove_file(self.paths.manifest_cache_path(server_id));
+                            if let Ok(cache_path) = self.paths.manifest_cache_path(server_id) {
+                                let _ = fs::remove_file(cache_path);
+                            }
                             if let Some(ref sup) = self.broker_supervisor {
                                 sup.trigger_invalidate(server_id.clone(), 0);
                             }
@@ -1451,10 +1812,79 @@ impl ManagerState {
                                 let target_path = client.default_config_path(&self.config.home);
                                 self.recent_writes
                                     .record(&target_path, out.sha256_after.clone());
-                                let _ =
-                                    fs::remove_file(self.paths.manifest_cache_path(&out.server_id));
+                                if let Ok(cache_path) =
+                                    self.paths.manifest_cache_path(&out.server_id)
+                                {
+                                    let _ = fs::remove_file(cache_path);
+                                }
                                 if let Some(ref sup) = self.broker_supervisor {
                                     sup.trigger_invalidate(out.server_id.clone(), 0);
+                                }
+                                let instance_key = format!("{}:{}", client.slug(), out.server_name);
+                                let prev_dec =
+                                    self.db.get_auto_wrap_decision(&instance_key).ok().flatten();
+                                let auto_wrap_enabled = self
+                                    .db
+                                    .get_auto_wrap_policy(client)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|p| p.enabled);
+                                if prev_dec.as_ref().is_some_and(|d| d.decision == "approved")
+                                    || auto_wrap_enabled
+                                {
+                                    let cfg_hmac = prev_dec
+                                        .as_ref()
+                                        .map(|d| d.config_hmac.clone())
+                                        .unwrap_or_else(|| {
+                                            self.hmac_key
+                                                .hmac_config(
+                                                    client.slug(),
+                                                    &out.server_name,
+                                                    None,
+                                                    &[],
+                                                    &[],
+                                                    None,
+                                                )
+                                                .unwrap_or_default()
+                                        });
+                                    let _ = self.db.upsert_auto_wrap_decision(
+                                        &AutoWrapDecisionRecord {
+                                            instance_key,
+                                            client,
+                                            server_name: out.server_name.clone(),
+                                            decision: "unwrapped_opt_out".to_string(),
+                                            config_hmac: cfg_hmac,
+                                            hmac_epoch: self.hmac_epoch,
+                                            binary_sha256: prev_dec
+                                                .as_ref()
+                                                .and_then(|d| d.binary_sha256.clone()),
+                                            approved_arg_hashes_json: prev_dec
+                                                .as_ref()
+                                                .and_then(|d| d.approved_arg_hashes_json.clone()),
+                                            consecutive_failures: 0,
+                                            next_retry_boot_uuid: None,
+                                            next_retry_uptime_secs: None,
+                                            updated_at: now_secs,
+                                        },
+                                    );
+                                }
+                                let host_instances =
+                                    collect_client_host_instances(client, &self.latest_raw_procs);
+                                if !host_instances.is_empty() {
+                                    let _ = self.db.upsert_pending_unwrap_restart(
+                                        &PendingUnwrapRestartRecord {
+                                            client,
+                                            server_name: out.server_name.clone(),
+                                            unwrapped_boot_uuid: self.sleep_wake.boot_uuid.clone(),
+                                            unwrapped_uptime_secs: clock_uptime_raw_secs(),
+                                            unwrapped_wall_unix: now_secs,
+                                            host_instances_json: serde_json::to_string(
+                                                &host_instances,
+                                            )
+                                            .unwrap_or_else(|_| "[]".to_string()),
+                                            dismissed: false,
+                                        },
+                                    );
                                 }
                                 let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
                                     client: client.slug().to_string(),
@@ -1568,11 +1998,7 @@ impl ManagerState {
                     .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
                 if let Some(ref key) = idempotency_key {
-                    if should_cache_idempotency_payload(&payload) {
-                        if let Ok(json_str) = serde_json::to_string(&payload) {
-                            let _ = self.db.put_idempotency(key, &json_str, now_secs);
-                        }
-                    }
+                    self.finalize_v5_idempotency(key, idem_binding.as_ref(), &payload, now_secs);
                     self.in_flight_idempotency.remove(key);
                 }
 
@@ -1597,6 +2023,7 @@ impl ManagerState {
             }
             InternalMsg::ProxyControlFinished {
                 idempotency_key,
+                idem_binding,
                 request_id,
                 reply_tx,
                 coalesce_tx,
@@ -1629,11 +2056,7 @@ impl ManagerState {
 
                 let now_secs = now_epoch_secs();
                 if let Some(ref key) = idempotency_key {
-                    if should_cache_idempotency_payload(&payload) {
-                        if let Ok(json_str) = serde_json::to_string(&payload) {
-                            let _ = self.db.put_idempotency(key, &json_str, now_secs);
-                        }
-                    }
+                    self.finalize_v5_idempotency(key, idem_binding.as_ref(), &payload, now_secs);
                     self.in_flight_idempotency.remove(key);
                 }
 
@@ -1648,6 +2071,26 @@ impl ManagerState {
                     }));
                 }
             }
+            InternalMsg::PathSnapshotRefreshed { dto } => {
+                self.cached_path_snapshot = dto.clone();
+                let path_joined = dto.entries.join(":");
+                let _ = persist_path_snapshot(&self.db, &dto, now_epoch_secs());
+                if let Some(ref sup) = self.broker_supervisor {
+                    let sup_clone = sup.clone();
+                    tokio::spawn(async move {
+                        let _ = sup_clone
+                            .send_control(BrokerControlCommand::UpdatePathSnapshot {
+                                path_env: path_joined,
+                            })
+                            .await;
+                    });
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+            }
             InternalMsg::OpenCodeSleepFinished {
                 report,
                 time_wait_sockets,
@@ -1656,7 +2099,7 @@ impl ManagerState {
                 if report.serve_killed || !report.planned_pids.is_empty() {
                     self.opencode_last_sleep_freed_mb = Some(report.freed_mb);
                     self.opencode_last_dry_run_note = Some(format!(
-                        "Đã ngủ opencode-cli serve (PID {}, thu hồi ~{} MB, late_children={}, TIME_WAIT={time_wait_sockets})",
+                        "Slept opencode-cli serve (PID {}, freed ~{} MB, late_children={}, TIME_WAIT={time_wait_sockets})",
                         report.serve_pid,
                         report.freed_mb,
                         report.late_children_caught.len(),
@@ -1718,6 +2161,7 @@ impl ManagerState {
                             .on_external_config_reload(&self.db, ev.client, &servers);
                     }
                 }
+                self.schedule_auto_wrap_eval(ev.client);
                 self.reload_configured_servers();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
@@ -1739,10 +2183,146 @@ impl ManagerState {
         }
     }
 
+    fn clear_in_progress_idempotency(&self, key: &str) {
+        let _ = self.db.conn().execute(
+            "DELETE FROM idempotency_cache WHERE key = ?1 AND status = 'in_progress'",
+            [key],
+        );
+    }
+
+    fn finalize_v5_idempotency(
+        &self,
+        key: &str,
+        binding: Option<&IdemBinding>,
+        payload: &ResponsePayload,
+        now_secs: i64,
+    ) {
+        if should_cache_idempotency_payload(payload) {
+            if let Ok(json_str) = serde_json::to_string(payload) {
+                if let Some(b) = binding {
+                    let _ = self.db.complete_idempotency_v5(
+                        key,
+                        &b.caller_identity,
+                        &b.command_name,
+                        &b.payload_sha256,
+                        &json_str,
+                        Some(&b.summary_json),
+                        now_secs,
+                    );
+                } else {
+                    let _ = self.db.put_idempotency(key, &json_str, now_secs);
+                }
+            }
+        } else {
+            self.clear_in_progress_idempotency(key);
+        }
+    }
+
+    fn schedule_auto_wrap_eval(&mut self, client: ClientId) {
+        if client == ClientId::Hermes {
+            return;
+        }
+        let due_at = Instant::now() + self.config.test_auto_wrap_debounce;
+        self.pending_auto_wrap
+            .entry(client)
+            .and_modify(|b| {
+                b.due_at = due_at;
+                b.parse_retries = 0;
+            })
+            .or_insert(PendingAutoWrapBatch {
+                due_at,
+                parse_retries: 0,
+            });
+    }
+
+    fn process_due_auto_wrap_batches(&mut self) {
+        let now_inst = Instant::now();
+        let due_clients: Vec<(ClientId, u8)> = self
+            .pending_auto_wrap
+            .iter()
+            .filter(|(_, b)| now_inst >= b.due_at)
+            .map(|(c, b)| (*c, b.parse_retries))
+            .collect();
+        if due_clients.is_empty() {
+            return;
+        }
+        if self.active_tx.is_some() || self.needs_manual_review.is_some() {
+            return;
+        }
+
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let now_secs = now_epoch_secs();
+        let boot_uuid = self.sleep_wake.boot_uuid.clone();
+        let uptime_secs = clock_uptime_raw_secs();
+        let mut any_changed = false;
+
+        for (client, retries) in due_clients {
+            self.pending_auto_wrap.remove(&client);
+            let tx_prefix = format!("autowrap-{}-{}", client.slug(), Uuid::new_v4());
+            match run_auto_wrap_pass_for_client(
+                &self.config.home,
+                &self.paths,
+                &self.db,
+                &self.audit,
+                &self.stash,
+                &self.hmac_key,
+                &self.recent_writes,
+                client,
+                &self.cached_path_snapshot.entries,
+                &proxy_bin,
+                self.lazy_idle_minutes,
+                &boot_uuid,
+                uptime_secs,
+                now_secs,
+                &tx_prefix,
+            ) {
+                AutoWrapPassOutcome::RetryParseLater => {
+                    // 1s + 3s transient parse retry before counting an Auto-Wrap failure.
+                    let delay = match retries {
+                        0 => Some(Duration::from_secs(1)),
+                        1 => Some(Duration::from_secs(3)),
+                        _ => None,
+                    };
+                    if let Some(d) = delay {
+                        self.pending_auto_wrap.insert(
+                            client,
+                            PendingAutoWrapBatch {
+                                due_at: Instant::now() + d,
+                                parse_retries: retries + 1,
+                            },
+                        );
+                    }
+                }
+                AutoWrapPassOutcome::Processed { wrapped } => {
+                    for out in wrapped {
+                        self.record_wrap_outcome_side_effects(&out);
+                    }
+                    any_changed = true;
+                }
+            }
+        }
+
+        if any_changed {
+            self.reload_configured_servers();
+            self.seq = self.seq.saturating_add(1);
+            self.rebuild_dto_snapshot();
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        }
+    }
+
     fn handle_control(&mut self, ctrl: ControlEnvelope) {
         let req_id = ctrl.request.request_id;
         let is_mutation = ctrl.request.command.is_mutation();
         let now_secs = now_epoch_secs();
+        let mut acquired_idem_key: Option<String> = None;
+        let mut idem_binding: Option<IdemBinding> = None;
 
         if is_mutation {
             let key_opt = ctrl
@@ -1766,17 +2346,147 @@ impl ManagerState {
                 return;
             };
 
-            if let Ok(Some(cached_json)) = self.db.get_idempotency(key, now_secs) {
-                if let Ok(payload) = serde_json::from_str::<ResponsePayload>(&cached_json) {
+            let (cmd_name, payload_sha256) = command_name_and_payload_hash(&ctrl.request.command);
+            let (caller_identity, caller_kind) = if ctrl.peer.caller_kind == "auto_wrap" {
+                ("auto_wrap".to_string(), "auto_wrap".to_string())
+            } else {
+                match &ctrl.peer.caller {
+                    CallerKind::UiSession { bundle_id, .. } => {
+                        (format!("ui:{bundle_id}"), "ui".to_string())
+                    }
+                    CallerKind::CliOrAgent { .. } => ("cli".to_string(), "cli".to_string()),
+                    CallerKind::AutoReaper => {
+                        ("auto_reaper".to_string(), "auto_reaper".to_string())
+                    }
+                }
+            };
+            let summary_json =
+                build_reconcile_summary_json(&cmd_name, &ctrl.request.command, now_secs);
+            let boot_uuid = if self.sleep_wake.boot_uuid.is_empty() {
+                read_boot_session_uuid().unwrap_or_default()
+            } else {
+                self.sleep_wake.boot_uuid.clone()
+            };
+            let uptime_secs = clock_uptime_raw_secs();
+            let _ = self.db.prune_expired_idempotency(now_secs);
+
+            match self.db.lookup_idempotency_v5(
+                key,
+                &caller_identity,
+                &cmd_name,
+                &payload_sha256,
+                Some(&boot_uuid),
+                Some(uptime_secs),
+                now_secs,
+            ) {
+                Ok(IdempotencyLookup::Completed(cached_json)) => {
+                    if let Ok(payload) = serde_json::from_str::<ResponsePayload>(&cached_json) {
+                        if let Some(tx) = ctrl.reply_tx {
+                            let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                                request_id: req_id,
+                                replayed: true,
+                                payload,
+                            }));
+                        }
+                        return;
+                    }
+                }
+                Ok(IdempotencyLookup::LegacyCompleted {
+                    redacted_summary_json,
+                    created_at,
+                }) => {
+                    let summary_val = redacted_summary_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .unwrap_or_else(|| json!({ "key": key, "created_at": created_at }));
+                    let err = ApiError::new(
+                        ErrorCode::ErrIdempotencyReconcileRequired,
+                        format!(
+                            "legacy v4 idempotency entry '{key}' requires reconciliation before replay"
+                        ),
+                    )
+                    .with_reconcile_summary(summary_val);
                     if let Some(tx) = ctrl.reply_tx {
-                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
-                            request_id: req_id,
-                            replayed: true,
-                            payload,
-                        }));
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
                     }
                     return;
                 }
+                Ok(IdempotencyLookup::ExpiredInProgress {
+                    redacted_summary_json,
+                }) => {
+                    let summary_val = redacted_summary_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .unwrap_or_else(|| json!({ "key": key }));
+                    let err = ApiError::new(
+                        ErrorCode::ErrTxReconcileRequired,
+                        format!(
+                            "stale in-progress transaction for key '{key}' requires reconciliation"
+                        ),
+                    )
+                    .with_reconcile_summary(summary_val);
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
+                    }
+                    return;
+                }
+                Ok(IdempotencyLookup::BindingMismatch) => {
+                    let err = ApiError::new(
+                        ErrorCode::ErrConfigConflict,
+                        format!(
+                            "idempotency_key '{key}' is bound to a different caller, command, or payload"
+                        ),
+                    );
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
+                    }
+                    return;
+                }
+                Ok(IdempotencyLookup::Tombstoned) => {
+                    let err = ApiError::new(
+                        ErrorCode::ErrConfigConflict,
+                        format!(
+                            "idempotency_key '{key}' was reconciled/tombstoned; supply a fresh idempotency_key"
+                        ),
+                    );
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
+                    }
+                    return;
+                }
+                Ok(IdempotencyLookup::InProgress { .. }) => {
+                    if let Some(bcast_tx) = self.in_flight_idempotency.get(key) {
+                        let rx = bcast_tx.subscribe();
+                        if let Some(tx) = ctrl.reply_tx {
+                            let _ = tx.send(ActorReply::Coalesced {
+                                request_id: req_id,
+                                rx,
+                            });
+                        }
+                        return;
+                    }
+                    let err = ApiError::new(
+                        ErrorCode::ErrTxReconcileRequired,
+                        format!(
+                            "in-progress lease for key '{key}' has no active worker; reconcile first"
+                        ),
+                    );
+                    if let Some(tx) = ctrl.reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
+                    }
+                    return;
+                }
+                Ok(IdempotencyLookup::Miss) | Err(_) => {}
             }
 
             if let Some(bcast_tx) = self.in_flight_idempotency.get(key) {
@@ -1789,6 +2499,25 @@ impl ManagerState {
                 }
                 return;
             }
+
+            let _ = self.db.acquire_idempotency_lease(
+                key,
+                &caller_identity,
+                &cmd_name,
+                &payload_sha256,
+                &boot_uuid,
+                uptime_secs.saturating_add(120),
+                Some(&summary_json),
+                now_secs,
+            );
+            acquired_idem_key = Some(key.to_string());
+            idem_binding = Some(IdemBinding {
+                caller_identity,
+                caller_kind,
+                command_name: cmd_name,
+                payload_sha256,
+                summary_json,
+            });
         }
 
         // Dispatch async WAL and broker control commands separately so they coalesce cleanly via in_flight_idempotency.
@@ -1817,6 +2546,15 @@ impl ManagerState {
             ProxySleep(String),
             ProxyRefresh(String),
             BreakServerLock(String),
+            RefreshPathSnapshotProbe,
+            ApproveReviewItem {
+                instance_key: String,
+                expected_config_hmac: String,
+            },
+            UndoAuditEntry {
+                tx_id: String,
+                expected_sha256: Option<String>,
+            },
         }
         let async_cmd = match &ctrl.request.command {
             Command::SetMcp {
@@ -1895,6 +2633,28 @@ impl ManagerState {
             Command::BreakServerLock { server_id } => {
                 Some(AsyncControlCmd::BreakServerLock(server_id.clone()))
             }
+            Command::RefreshPathSnapshot {
+                probe_shell: true,
+                confirm_entries: None,
+                ..
+            } => Some(AsyncControlCmd::RefreshPathSnapshotProbe),
+            Command::ResolveReviewItem {
+                instance_key,
+                approve: true,
+                expected_config_hmac,
+                ..
+            } => Some(AsyncControlCmd::ApproveReviewItem {
+                instance_key: instance_key.clone(),
+                expected_config_hmac: expected_config_hmac.clone(),
+            }),
+            Command::UndoAuditEntry {
+                tx_id,
+                expected_sha256,
+                dry_run: false,
+            } => Some(AsyncControlCmd::UndoAuditEntry {
+                tx_id: tx_id.clone(),
+                expected_sha256: expected_sha256.clone(),
+            }),
             _ => None,
         };
         if let Some(cmd) = async_cmd {
@@ -1946,23 +2706,68 @@ impl ManagerState {
                     self.start_async_unwrap_all(ctrl, false, false);
                 }
                 AsyncControlCmd::KillSwitchActivate(idle_minutes) => {
-                    self.start_async_activate_kill_switch(ctrl, idle_minutes);
+                    self.start_async_activate_kill_switch(ctrl, idle_minutes, idem_binding.clone());
+                    return;
                 }
                 AsyncControlCmd::ProxyList => {
                     self.start_async_proxy_list(ctrl);
                 }
                 AsyncControlCmd::ProxyWake(server_id) => {
-                    self.start_async_proxy_server_cmd(ctrl, server_id, ProxyServerAction::Wake);
+                    self.start_async_proxy_server_cmd(
+                        ctrl,
+                        server_id,
+                        ProxyServerAction::Wake,
+                        idem_binding.clone(),
+                    );
+                    return;
                 }
                 AsyncControlCmd::ProxySleep(server_id) => {
-                    self.start_async_proxy_server_cmd(ctrl, server_id, ProxyServerAction::Sleep);
+                    self.start_async_proxy_server_cmd(
+                        ctrl,
+                        server_id,
+                        ProxyServerAction::Sleep,
+                        idem_binding.clone(),
+                    );
+                    return;
                 }
                 AsyncControlCmd::ProxyRefresh(server_id) => {
-                    self.start_async_proxy_server_cmd(ctrl, server_id, ProxyServerAction::Refresh);
+                    self.start_async_proxy_server_cmd(
+                        ctrl,
+                        server_id,
+                        ProxyServerAction::Refresh,
+                        idem_binding.clone(),
+                    );
+                    return;
                 }
                 AsyncControlCmd::BreakServerLock(server_id) => {
-                    self.start_async_break_server_lock(ctrl, server_id);
+                    self.start_async_break_server_lock(ctrl, server_id, idem_binding.clone());
+                    return;
                 }
+                AsyncControlCmd::RefreshPathSnapshotProbe => {
+                    self.start_async_refresh_path_snapshot(ctrl, idem_binding.clone());
+                    return;
+                }
+                AsyncControlCmd::ApproveReviewItem {
+                    instance_key,
+                    expected_config_hmac,
+                } => {
+                    self.start_async_approve_review_item(ctrl, instance_key, expected_config_hmac);
+                }
+                AsyncControlCmd::UndoAuditEntry {
+                    tx_id,
+                    expected_sha256,
+                } => {
+                    self.start_async_undo_audit_entry(ctrl, tx_id, expected_sha256);
+                }
+            }
+            if let Some(ref mut active) = self.active_tx {
+                if active.request_id == req_id {
+                    active.idem_binding = idem_binding;
+                } else if let Some(ref key) = acquired_idem_key {
+                    self.clear_in_progress_idempotency(key);
+                }
+            } else if let Some(ref key) = acquired_idem_key {
+                self.clear_in_progress_idempotency(key);
             }
             return;
         }
@@ -1970,18 +2775,8 @@ impl ManagerState {
         let payload = self.execute_sync_command(&ctrl.request, &ctrl.peer, ctrl.reap_reason);
 
         if is_mutation {
-            if let Some(key) = ctrl
-                .request
-                .idempotency_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-            {
-                if should_cache_idempotency_payload(&payload) {
-                    if let Ok(json_str) = serde_json::to_string(&payload) {
-                        let _ = self.db.put_idempotency(key, &json_str, now_secs);
-                    }
-                }
+            if let Some(key) = acquired_idem_key.as_deref() {
+                self.finalize_v5_idempotency(key, idem_binding.as_ref(), &payload, now_secs);
             }
         }
 
@@ -2057,12 +2852,12 @@ impl ManagerState {
         let target_path = out.client.default_config_path(&self.config.home);
         self.recent_writes
             .record(&target_path, out.sha256_after.clone());
+        let instance_key = format!("{}:{}", out.client.slug(), out.server_name);
+        let _ = self.db.delete_review_queue_item(&instance_key);
         if !out.already_wrapped {
-            let config_version = self
-                .db
-                .get_wrapped_server(&out.server_id)
-                .ok()
-                .flatten()
+            let wrapped_rec = self.db.get_wrapped_server(&out.server_id).ok().flatten();
+            let config_version = wrapped_rec
+                .as_ref()
                 .map(|r| r.config_version as u64)
                 .unwrap_or(1);
             let wrapped_at_ms = now_unix_ms() as i64;
@@ -2079,6 +2874,104 @@ impl ManagerState {
                 main_pid,
                 main_start,
             );
+            let now_secs = now_epoch_secs();
+            let boot_uuid = if self.sleep_wake.boot_uuid.is_empty() {
+                read_boot_session_uuid().unwrap_or_default()
+            } else {
+                self.sleep_wake.boot_uuid.clone()
+            };
+            let uptime_secs = clock_uptime_raw_secs();
+            let host_instances = collect_client_host_instances(out.client, &self.latest_raw_procs);
+            let host_instances_json =
+                serde_json::to_string(&host_instances).unwrap_or_else(|_| "[]".to_string());
+            let initial_state = if host_was_running {
+                "pending_restart"
+            } else {
+                "awaiting_stub"
+            };
+            let (pending_boot, pending_up, pending_wall, await_boot, await_up, await_wall) =
+                if host_was_running {
+                    (
+                        Some(boot_uuid.clone()),
+                        Some(uptime_secs),
+                        Some(now_secs),
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        None,
+                        Some(boot_uuid.clone()),
+                        Some(uptime_secs),
+                        Some(now_secs),
+                    )
+                };
+            if let Ok(Some(mut tracked)) = self.db.get_wrapped_server(&out.server_id) {
+                tracked.restart_state = initial_state.to_string();
+                tracked.host_instances_json = Some(host_instances_json);
+                tracked.pending_since_boot_uuid = pending_boot;
+                tracked.pending_since_uptime_secs = pending_up;
+                tracked.pending_since_wall_unix = pending_wall;
+                tracked.awaiting_since_boot_uuid = await_boot;
+                tracked.awaiting_since_uptime_secs = await_up;
+                tracked.awaiting_since_wall_unix = await_wall;
+                let _ = self.db.upsert_wrapped_server(&tracked);
+            }
+
+            if let Some(ref rec) = wrapped_rec {
+                if rec.binary_sha256.is_none() || rec.config_hmac.is_none() {
+                    let cmd_opt =
+                        serde_json::from_str::<Option<String>>(&rec.original_command_json)
+                            .ok()
+                            .flatten()
+                            .or_else(|| {
+                                (!rec.original_command_json.is_empty())
+                                    .then_some(rec.original_command_json.clone())
+                            });
+                    let args: Vec<String> =
+                        serde_json::from_str(&rec.original_args_json).unwrap_or_default();
+                    let env_pairs =
+                        parse_original_env_json_pairs(rec.original_env_json.expose_secret())
+                            .unwrap_or_default();
+                    let cfg_hmac = self
+                        .hmac_key
+                        .hmac_config(
+                            out.client.slug(),
+                            &out.server_name,
+                            cmd_opt.as_deref(),
+                            &args,
+                            &env_pairs,
+                            None,
+                        )
+                        .unwrap_or_default();
+                    let arg_hashes_json = compute_approved_arg_hashes_json(&args);
+                    let resolved = cmd_opt.as_deref().and_then(|cmd| {
+                        resolve_executable_and_interpreter(cmd, &self.cached_path_snapshot.entries)
+                            .ok()
+                    });
+                    let _ = self.db.update_wrapped_binary_metadata(
+                        &out.server_id,
+                        resolved
+                            .as_ref()
+                            .map(|r| r.resolved_canonical_path.as_str()),
+                        resolved
+                            .as_ref()
+                            .and_then(|r| r.resolved_interpreter_path.as_deref()),
+                        resolved.as_ref().map(|r| r.binary_dev as i64),
+                        resolved.as_ref().map(|r| r.binary_ino as i64),
+                        resolved.as_ref().map(|r| r.binary_size as i64),
+                        resolved.as_ref().map(|r| r.binary_mtime_ns),
+                        resolved.as_ref().map(|r| r.binary_sha256.as_str()),
+                        Some(arg_hashes_json.as_str()),
+                        Some(cfg_hmac.as_str()),
+                        Some(self.hmac_epoch),
+                    );
+                }
+            }
+
             if let Some(ref sup) = self.broker_supervisor {
                 sup.trigger_invalidate(out.server_id.clone(), config_version);
             }
@@ -2144,6 +3037,7 @@ impl ManagerState {
         );
         let handle = tokio::task::spawn_blocking(move || {
             let _blocking_done_guard = blocking_done_guard;
+            #[allow(clippy::result_large_err)]
             let res = (|| -> Result<TxOutcome, ApiError> {
                 if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
                     return Err(ApiError::new(
@@ -2157,23 +3051,25 @@ impl ManagerState {
                     Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
                 let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
                 let out = if enabled {
-                    wal.execute_enable(
+                    wal.execute_enable_cancellable(
                         &tx_id_w,
                         client,
                         &server,
                         &target_path,
                         &caller_exe,
                         now_secs,
+                        Some(&cancel_w),
                     )
                     .map_err(map_core_err)?
                 } else {
-                    wal.execute_disable(
+                    wal.execute_disable_cancellable(
                         &tx_id_w,
                         client,
                         &server,
                         &target_path,
                         &caller_exe,
                         now_secs,
+                        Some(&cancel_w),
                     )
                     .map_err(map_core_err)?
                 };
@@ -2202,6 +3098,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -2272,22 +3169,24 @@ impl ManagerState {
                             let tx_id = format!("{tx_id_w}-{idx}");
                             let target_path = client.default_config_path(&home);
                             let step_res = if enabled {
-                                wal.execute_enable(
+                                wal.execute_enable_cancellable(
                                     &tx_id,
                                     client,
                                     &server,
                                     &target_path,
                                     &caller_exe,
                                     now_secs,
+                                    Some(&cancel_w),
                                 )
                             } else {
-                                wal.execute_disable(
+                                wal.execute_disable_cancellable(
                                     &tx_id,
                                     client,
                                     &server,
                                     &target_path,
                                     &caller_exe,
                                     now_secs,
+                                    Some(&cancel_w),
                                 )
                             };
 
@@ -2337,6 +3236,7 @@ impl ManagerState {
                 blocking_in_flight,
                 timed_out_waiting_for_worker: false,
                 idempotency_key: idem_key,
+                idem_binding: None,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx,
@@ -2441,14 +3341,29 @@ impl ManagerState {
                                 Vec::new()
                             };
                             let live_entry = live_list.iter().find(|s| s.name == entry.server_name);
-                            let sid = canonical_server_id(client, &entry.server_name);
-                            let wrapped_rec = match db.get_wrapped_server(&sid) {
-                                Ok(r) => r,
+                            let wrapped_rec = match db
+                                .get_wrapped_server_by_client_server(client, &entry.server_name)
+                            {
+                                Ok(Some(r)) => Some(r),
+                                Ok(None) => match db.get_wrapped_server(&canonical_server_id(
+                                    client,
+                                    &entry.server_name,
+                                )) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        final_res = Err(map_core_err(e));
+                                        break;
+                                    }
+                                },
                                 Err(e) => {
                                     final_res = Err(map_core_err(e));
                                     break;
                                 }
                             };
+                            let sid = wrapped_rec
+                                .as_ref()
+                                .map(|r| r.server_id.clone())
+                                .unwrap_or_else(|| canonical_server_id(client, &entry.server_name));
                             let is_stashed = stash
                                 .read_stash(client, &entry.server_name)
                                 .ok()
@@ -2484,70 +3399,76 @@ impl ManagerState {
                             }
 
                             let mut cur_enabled = live_entry.is_some_and(|s| s.enabled);
-                            let mut cur_wrapped = wrapped_rec.is_some();
+                            let cur_wrapped = wrapped_rec.is_some();
                             let mut entry_changed = false;
 
                             if !entry.enabled {
                                 if cur_wrapped {
                                     if let Ok(links) = db.list_synced_links_for_source(&sid) {
                                         for (lidx, link) in links.into_iter().enumerate() {
+                                            let _ =
+                                                db.set_synced_link_suspended(&link.link_id, true);
                                             let lp = link.target_client.default_config_path(&home);
-                                            if let Ok(uout) = wrap_engine.unsync_server(
-                                                &format!("{tx_id_w}-unsync-{idx}-{lidx}"),
-                                                &sid,
-                                                link.target_client,
-                                                &link.target_server_name,
-                                                &lp,
-                                                false,
-                                                &caller_exe,
-                                                now_secs,
-                                            ) {
-                                                if uout.removed_from_config {
-                                                    recent_writes.record(&lp, uout.sha256_after);
-                                                }
-                                                unsynced_targets.push((
+                                            if lp.is_file() {
+                                                if let Ok(tout) = wal.execute_disable_cancellable(
+                                                    &format!("{tx_id_w}-susp-{idx}-{lidx}"),
                                                     link.target_client,
-                                                    link.target_server_name,
-                                                ));
+                                                    &link.target_server_name,
+                                                    &lp,
+                                                    &caller_exe,
+                                                    now_secs,
+                                                    Some(&cancel_w),
+                                                ) {
+                                                    recent_writes.record(&lp, tout.sha256_after);
+                                                    unsynced_targets.push((
+                                                        link.target_client,
+                                                        link.target_server_name,
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
-                                    match wrap_engine.unwrap_server_at(
-                                        &format!("{tx_id_w}-unwrap-{idx}"),
-                                        client,
-                                        &entry.server_name,
-                                        &target_path,
-                                        false,
-                                        &caller_exe,
-                                        now_secs,
-                                    ) {
-                                        Ok(uout) => {
-                                            recent_writes
-                                                .record(&target_path, uout.sha256_after.clone());
-                                            unwrapped_ids.push((
-                                                client,
-                                                entry.server_name.clone(),
-                                                uout.server_id,
-                                                uout.sha256_after,
-                                            ));
-                                            cur_enabled = true;
-                                            cur_wrapped = false;
-                                            entry_changed = true;
-                                        }
-                                        Err(e) => {
-                                            final_res = Err(map_wrap_err(e));
-                                            break;
+                                    if !entry.wrapped {
+                                        match wrap_engine.unwrap_server_at_cancellable(
+                                            &format!("{tx_id_w}-unwrap-{idx}"),
+                                            client,
+                                            &entry.server_name,
+                                            &target_path,
+                                            false,
+                                            &caller_exe,
+                                            now_secs,
+                                            Some(&cancel_w),
+                                        ) {
+                                            Ok(uout) => {
+                                                recent_writes.record(
+                                                    &target_path,
+                                                    uout.sha256_after.clone(),
+                                                );
+                                                unwrapped_ids.push((
+                                                    client,
+                                                    entry.server_name.clone(),
+                                                    uout.server_id,
+                                                    uout.sha256_after,
+                                                ));
+                                                cur_enabled = true;
+                                                entry_changed = true;
+                                            }
+                                            Err(e) => {
+                                                final_res = Err(map_wrap_err(e));
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                                 if cur_enabled {
-                                    match wal.execute_disable(
+                                    match wal.execute_disable_cancellable(
                                         &format!("{tx_id_w}-dis-{idx}"),
                                         client,
                                         &entry.server_name,
                                         &target_path,
                                         &caller_exe,
                                         now_secs,
+                                        Some(&cancel_w),
                                     ) {
                                         Ok(tout) => {
                                             recent_writes
@@ -2570,32 +3491,10 @@ impl ManagerState {
                                 // entry.enabled == true
                                 if !entry.wrapped {
                                     if cur_wrapped {
-                                        if let Ok(links) = db.list_synced_links_for_source(&sid) {
-                                            for (lidx, link) in links.into_iter().enumerate() {
-                                                let lp =
-                                                    link.target_client.default_config_path(&home);
-                                                if let Ok(uout) = wrap_engine.unsync_server(
-                                                    &format!("{tx_id_w}-unsync-{idx}-{lidx}"),
-                                                    &sid,
-                                                    link.target_client,
-                                                    &link.target_server_name,
-                                                    &lp,
-                                                    false,
-                                                    &caller_exe,
-                                                    now_secs,
-                                                ) {
-                                                    if uout.removed_from_config {
-                                                        recent_writes
-                                                            .record(&lp, uout.sha256_after);
-                                                    }
-                                                    unsynced_targets.push((
-                                                        link.target_client,
-                                                        link.target_server_name,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        match wrap_engine.unwrap_server_at(
+                                        let links = db
+                                            .list_synced_links_for_source(&sid)
+                                            .unwrap_or_default();
+                                        match wrap_engine.unwrap_server_at_cancellable(
                                             &format!("{tx_id_w}-unwrap-{idx}"),
                                             client,
                                             &entry.server_name,
@@ -2603,6 +3502,7 @@ impl ManagerState {
                                             false,
                                             &caller_exe,
                                             now_secs,
+                                            Some(&cancel_w),
                                         ) {
                                             Ok(uout) => {
                                                 recent_writes.record(
@@ -2615,6 +3515,35 @@ impl ManagerState {
                                                     uout.server_id,
                                                     uout.sha256_after,
                                                 ));
+                                                for (lidx, link) in links.into_iter().enumerate() {
+                                                    let lp = link
+                                                        .target_client
+                                                        .default_config_path(&home);
+                                                    if let Ok(uout_l) = wrap_engine
+                                                        .unsync_server_cancellable(
+                                                            &format!(
+                                                                "{tx_id_w}-unsync-{idx}-{lidx}"
+                                                            ),
+                                                            &sid,
+                                                            link.target_client,
+                                                            &link.target_server_name,
+                                                            &lp,
+                                                            false,
+                                                            &caller_exe,
+                                                            now_secs,
+                                                            Some(&cancel_w),
+                                                        )
+                                                    {
+                                                        if uout_l.removed_from_config {
+                                                            recent_writes
+                                                                .record(&lp, uout_l.sha256_after);
+                                                        }
+                                                        unsynced_targets.push((
+                                                            link.target_client,
+                                                            link.target_server_name,
+                                                        ));
+                                                    }
+                                                }
                                                 cur_enabled = true;
                                                 entry_changed = true;
                                             }
@@ -2625,13 +3554,14 @@ impl ManagerState {
                                         }
                                     }
                                     if !cur_enabled {
-                                        match wal.execute_enable(
+                                        match wal.execute_enable_cancellable(
                                             &format!("{tx_id_w}-en-{idx}"),
                                             client,
                                             &entry.server_name,
                                             &target_path,
                                             &caller_exe,
                                             now_secs,
+                                            Some(&cancel_w),
                                         ) {
                                             Ok(tout) => {
                                                 recent_writes.record(
@@ -2655,13 +3585,14 @@ impl ManagerState {
                                 } else {
                                     // entry.enabled == true && entry.wrapped == true
                                     if !cur_enabled {
-                                        match wal.execute_enable(
+                                        match wal.execute_enable_cancellable(
                                             &format!("{tx_id_w}-en-{idx}"),
                                             client,
                                             &entry.server_name,
                                             &target_path,
                                             &caller_exe,
                                             now_secs,
+                                            Some(&cancel_w),
                                         ) {
                                             Ok(tout) => {
                                                 recent_writes.record(
@@ -2682,14 +3613,52 @@ impl ManagerState {
                                             }
                                         }
                                     }
+                                    if cur_wrapped {
+                                        if let Ok(links) = db.list_synced_links_for_source(&sid) {
+                                            for (lidx, link) in links.into_iter().enumerate() {
+                                                if link.suspended_by_profile {
+                                                    let lp = link
+                                                        .target_client
+                                                        .default_config_path(&home);
+                                                    if lp.is_file() {
+                                                        if let Ok(tout) = wal
+                                                            .execute_enable_cancellable(
+                                                                &format!(
+                                                                    "{tx_id_w}-resusp-{idx}-{lidx}"
+                                                                ),
+                                                                link.target_client,
+                                                                &link.target_server_name,
+                                                                &lp,
+                                                                &caller_exe,
+                                                                now_secs,
+                                                                Some(&cancel_w),
+                                                            )
+                                                        {
+                                                            recent_writes
+                                                                .record(&lp, tout.sha256_after);
+                                                        }
+                                                    }
+                                                    let _ = db.set_synced_link_suspended(
+                                                        &link.link_id,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                     if !cur_wrapped {
                                         if client == ClientId::Hermes {
                                             warnings.push(format!(
                                                 "Skipped wrap for Hermes NO_WRAP_V2 server {}",
                                                 entry.server_name
                                             ));
+                                        } else if check_kill_switch_file(&paths) {
+                                            warnings.push(format!(
+                                                "Skipped wrap for {} because v2 kill-switch is active",
+                                                entry.server_name
+                                            ));
                                         } else {
-                                            match wrap_engine.wrap_server_at(
+                                            match wrap_engine.wrap_server_at_cancellable(
                                                 &format!("{tx_id_w}-wrap-{idx}"),
                                                 client,
                                                 &entry.server_name,
@@ -2699,6 +3668,7 @@ impl ManagerState {
                                                 false,
                                                 &caller_exe,
                                                 now_secs,
+                                                Some(&cancel_w),
                                             ) {
                                                 Ok(wout) => {
                                                     recent_writes.record(
@@ -2753,6 +3723,7 @@ impl ManagerState {
                 blocking_in_flight,
                 timed_out_waiting_for_worker: false,
                 idempotency_key: idem_key,
+                idem_binding: None,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx,
@@ -2863,6 +3834,7 @@ impl ManagerState {
             if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
                 return;
             }
+            #[allow(clippy::result_large_err)]
             let res = (|| -> Result<WrapOutcome, ApiError> {
                 let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
                 let audit = AuditLog::new(paths.audit_dir.clone());
@@ -2870,7 +3842,7 @@ impl ManagerState {
                     Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
                 let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
                 let out = engine
-                    .wrap_server_at(
+                    .wrap_server_at_cancellable(
                         &tx_id_w,
                         client,
                         &server_clone,
@@ -2880,6 +3852,7 @@ impl ManagerState {
                         false,
                         &caller_exe,
                         now_secs,
+                        Some(&cancel_w),
                     )
                     .map_err(map_wrap_err)?;
                 recent_writes.record(&target_path, out.sha256_after.clone());
@@ -2906,6 +3879,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -2995,7 +3969,7 @@ impl ManagerState {
                         }
                         let tx_id = format!("{tx_id_w}-{idx}");
                         let target_path = client.default_config_path(&home);
-                        match engine.wrap_server_at(
+                        match engine.wrap_server_at_cancellable(
                             &tx_id,
                             client,
                             &server_name,
@@ -3005,6 +3979,7 @@ impl ManagerState {
                             false,
                             &caller_exe,
                             now_secs,
+                            Some(&cancel_w),
                         ) {
                             Ok(out) => {
                                 recent_writes.record(&target_path, out.sha256_after.clone());
@@ -3060,6 +4035,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -3166,7 +4142,7 @@ impl ManagerState {
 
                     if !plan.already_wrapped {
                         let src_path = plan.source_client.default_config_path(&home);
-                        match engine.wrap_server_at(
+                        match engine.wrap_server_at_cancellable(
                             &format!("{tx_id_w}-wrap-src"),
                             plan.source_client,
                             &source_server,
@@ -3176,6 +4152,7 @@ impl ManagerState {
                             false,
                             &caller_exe,
                             now_secs,
+                            Some(&cancel_w),
                         ) {
                             Ok(out) => {
                                 recent_writes.record(&src_path, out.sha256_after.clone());
@@ -3194,7 +4171,7 @@ impl ManagerState {
                                 return;
                             }
                             let t_path = t_client.default_config_path(&home);
-                            match engine.sync_server_to_client(
+                            match engine.sync_server_to_client_cancellable(
                                 &format!("{tx_id_w}-{idx}"),
                                 &plan.source_server_id,
                                 &source_server,
@@ -3204,6 +4181,7 @@ impl ManagerState {
                                 false,
                                 &caller_exe,
                                 now_secs,
+                                Some(&cancel_w),
                             ) {
                                 Ok(Ok(s_out)) => {
                                     if !s_out.already_synced {
@@ -3276,6 +4254,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -3366,7 +4345,7 @@ impl ManagerState {
                     Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
                 let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
                 let out = engine
-                    .unsync_server(
+                    .unsync_server_cancellable(
                         &tx_id_w,
                         &source_server_id,
                         target_client,
@@ -3375,6 +4354,7 @@ impl ManagerState {
                         false,
                         &caller_exe,
                         now_secs,
+                        Some(&cancel_w),
                     )
                     .map_err(map_wrap_err)?;
                 if out.removed_from_config {
@@ -3399,6 +4379,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -3443,8 +4424,26 @@ impl ManagerState {
             return;
         }
 
-        let server_id = canonical_server_id(client, &server);
-        let links = match self.db.list_synced_links_for_source(&server_id) {
+        let server_id = match self.db.get_wrapped_server_by_client_server(client, &server) {
+            Ok(Some(r)) => r.server_id,
+            Ok(None) => canonical_server_id(client, &server),
+            Err(e) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        map_core_err(e),
+                    )));
+                }
+                return;
+            }
+        };
+        let broker_sup = if self.broker_alive {
+            self.broker_supervisor.clone()
+        } else {
+            None
+        };
+        let mut live_links = match self.db.list_synced_links_for_source(&server_id) {
             Ok(l) => l,
             Err(e) => {
                 if let Some(tx) = ctrl.reply_tx {
@@ -3457,8 +4456,8 @@ impl ManagerState {
                 return;
             }
         };
-        if !links.is_empty() && !cascade_links {
-            let target_list: Vec<String> = links
+        if !live_links.is_empty() && !cascade_links {
+            let target_list: Vec<String> = live_links
                 .iter()
                 .map(|l| format!("{}:{}", l.target_client.slug(), l.target_server_name))
                 .collect();
@@ -3467,7 +4466,7 @@ impl ManagerState {
                 format!(
                     "Server '{}' is synced to {} other app(s): {}. Pass cascade_links=true to remove synced links first.",
                     server,
-                    links.len(),
+                    live_links.len(),
                     target_list.join(", ")
                 ),
             )
@@ -3481,9 +4480,18 @@ impl ManagerState {
         }
 
         let tx_id = format!("unwrap-{}", Uuid::new_v4());
+        let _ = self.db.set_wrapped_unwrapping_tombstone(&server_id, true);
+        if cascade_links {
+            for link in &live_links {
+                let _ = self.db.tombstone_synced_link(&link.link_id, &tx_id);
+            }
+        } else {
+            live_links.clear();
+        }
+
         let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let blocking_in_flight = Arc::new(AtomicBool::new(false));
         let (test_delay, ignore_cancel) = self.take_test_tx_delay();
 
         let paths = self.paths.clone();
@@ -3508,63 +4516,139 @@ impl ManagerState {
 
         let tx_id_w = tx_id.clone();
         let cancel_w = cancel_flag.clone();
-        let blocking_done_guard = BlockingDoneGuard::new(
-            Arc::clone(&blocking_in_flight),
-            tx_id_w.clone(),
-            internal_tx.clone(),
-        );
-        let handle = tokio::task::spawn_blocking(move || {
-            let _blocking_done_guard = blocking_done_guard;
-            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+        let blocking_in_flight_w = Arc::clone(&blocking_in_flight);
+        let server_id_w = server_id.clone();
+        let handle = tokio::spawn(async move {
+            // NEW-03 Step 1: Drain matching upstream server on broker before modifying source config.
+            if let Some(ref sup) = broker_sup {
+                let _ = sup
+                    .send_control_with_timeout(
+                        BrokerControlCommand::DrainServer {
+                            server_id: server_id_w.clone(),
+                            timeout_secs: 5,
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+            if cancel_w.load(Ordering::SeqCst) {
                 return;
             }
-            let mut unsynced_targets = Vec::new();
-            let res = (|| -> Result<UnwrapOutcome, ApiError> {
-                let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
-                let audit = AuditLog::new(paths.audit_dir.clone());
-                let stash =
-                    Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
-                let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
 
-                if cascade_links {
-                    let live_links = db
-                        .list_synced_links_for_source(&server_id)
-                        .map_err(map_wrap_err)?;
-                    for (idx, link) in live_links.into_iter().enumerate() {
-                        let lp = link.target_client.default_config_path(&home);
-                        let uout = engine
-                            .unsync_server(
-                                &format!("{tx_id_w}-unsync-{idx}"),
-                                &server_id,
+            blocking_in_flight_w.store(true, Ordering::Release);
+            let blocking_done_guard = BlockingDoneGuard::new(
+                Arc::clone(&blocking_in_flight_w),
+                tx_id_w.clone(),
+                internal_tx.clone(),
+            );
+            let cancel_b = cancel_w.clone();
+            let tx_id_b = tx_id_w.clone();
+            let block_res = tokio::task::spawn_blocking(move || {
+                let _blocking_done_guard = blocking_done_guard;
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_b) {
+                    return None;
+                }
+                let mut unsynced_targets = Vec::new();
+                let res = (|| -> Result<UnwrapOutcome, ApiError> {
+                    let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
+                    let audit = AuditLog::new(paths.audit_dir.clone());
+                    let stash =
+                        Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                    let engine =
+                        WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+
+                    // NEW-03 Step 2: Dry-run CAS precheck for source and linked targets.
+                    if let Err(err) = engine.unwrap_server_at_cancellable(
+                        &tx_id_b,
+                        client,
+                        &server_clone,
+                        &target_path,
+                        true,
+                        &caller_exe,
+                        now_secs,
+                        Some(&cancel_b),
+                    ) {
+                        let _ = db.untombstone_synced_links_for_tx(&tx_id_b);
+                        let _ = db.set_wrapped_unwrapping_tombstone(&server_id_w, false);
+                        let _ = db.set_wrapped_restart_state(&server_id_w, "restore_failed");
+                        return Err(map_wrap_err(err));
+                    }
+                    if cascade_links {
+                        for (idx, link) in live_links.iter().enumerate() {
+                            let lp = link.target_client.default_config_path(&home);
+                            if let Err(err) = engine.unsync_server_cancellable(
+                                &format!("{tx_id_b}-precheck-{idx}"),
+                                &server_id_w,
                                 link.target_client,
                                 &link.target_server_name,
                                 &lp,
-                                false,
+                                true,
                                 &caller_exe,
                                 now_secs,
-                            )
-                            .map_err(map_wrap_err)?;
-                        if uout.removed_from_config {
-                            recent_writes.record(&lp, uout.sha256_after);
+                                Some(&cancel_b),
+                            ) {
+                                let _ = db.untombstone_synced_links_for_tx(&tx_id_b);
+                                let _ = db.set_wrapped_unwrapping_tombstone(&server_id_w, false);
+                                return Err(map_wrap_err(err));
+                            }
                         }
-                        unsynced_targets.push((link.target_client, link.target_server_name));
                     }
-                }
 
-                let out = engine
-                    .unwrap_server_at(
-                        &tx_id_w,
+                    // NEW-03 Step 3: CAS restore source config FIRST!
+                    let out = match engine.unwrap_server_at_cancellable(
+                        &tx_id_b,
                         client,
                         &server_clone,
                         &target_path,
                         false,
                         &caller_exe,
                         now_secs,
-                    )
-                    .map_err(map_wrap_err)?;
-                recent_writes.record(&target_path, out.sha256_after.clone());
-                Ok(out)
-            })();
+                        Some(&cancel_b),
+                    ) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            let _ = db.untombstone_synced_links_for_tx(&tx_id_b);
+                            let _ = db.set_wrapped_unwrapping_tombstone(&server_id_w, false);
+                            let _ = db.set_wrapped_restart_state(&server_id_w, "restore_failed");
+                            return Err(map_wrap_err(err));
+                        }
+                    };
+                    recent_writes.record(&target_path, out.sha256_after.clone());
+
+                    // NEW-03 Step 4: ONLY AFTER source restore commits, unsync synced links.
+                    if cascade_links {
+                        for (idx, link) in live_links.into_iter().enumerate() {
+                            let lp = link.target_client.default_config_path(&home);
+                            let uout = engine
+                                .unsync_server_cancellable(
+                                    &format!("{tx_id_b}-unsync-{idx}"),
+                                    &server_id_w,
+                                    link.target_client,
+                                    &link.target_server_name,
+                                    &lp,
+                                    false,
+                                    &caller_exe,
+                                    now_secs,
+                                    Some(&cancel_b),
+                                )
+                                .map_err(map_wrap_err)?;
+                            if uout.removed_from_config {
+                                recent_writes.record(&lp, uout.sha256_after);
+                            }
+                            unsynced_targets.push((link.target_client, link.target_server_name));
+                        }
+                    }
+
+                    Ok(out)
+                })();
+
+                Some((unsynced_targets, res))
+            })
+            .await;
+
+            let Ok(Some((unsynced_targets, res))) = block_res else {
+                return;
+            };
 
             let _ = internal_tx.send(InternalMsg::WalFinished {
                 tx_id: tx_id_w,
@@ -3587,6 +4671,7 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
@@ -3699,7 +4784,7 @@ impl ManagerState {
                                     return None;
                                 }
                                 let lp = link.target_client.default_config_path(&home);
-                                match engine.unsync_server(
+                                match engine.unsync_server_cancellable(
                                     &format!("{tx_id_b}-unsync-{idx}"),
                                     &link.source_server_id,
                                     link.target_client,
@@ -3708,6 +4793,7 @@ impl ManagerState {
                                     false,
                                     &caller_exe,
                                     now_secs,
+                                    Some(&cancel_b),
                                 ) {
                                     Ok(uout) => {
                                         if uout.removed_from_config {
@@ -3744,7 +4830,7 @@ impl ManagerState {
                                         return None;
                                     }
                                     let target_path = rec.client.default_config_path(&home);
-                                    match engine.unwrap_server_at(
+                                    match engine.unwrap_server_at_cancellable(
                                         &format!("{tx_id_b}-unwrap-{idx}"),
                                         rec.client,
                                         &rec.server_name,
@@ -3752,6 +4838,7 @@ impl ManagerState {
                                         false,
                                         &caller_exe,
                                         now_secs,
+                                        Some(&cancel_b),
                                     ) {
                                         Ok(uout) => {
                                             recent_writes
@@ -3861,14 +4948,21 @@ impl ManagerState {
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
             idempotency_key: idem_key,
+            idem_binding: None,
             request_id: req_id,
             reply_tx,
             coalesce_tx,
         });
     }
 
-    fn start_async_activate_kill_switch(&mut self, ctrl: ControlEnvelope, idle_minutes: u32) {
+    fn start_async_activate_kill_switch(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        idle_minutes: u32,
+        idem_binding: Option<IdemBinding>,
+    ) {
         let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
         let clamped = idle_minutes.clamp(2, 60);
         self.lazy_idle_minutes = clamped;
         if let Err(e) = save_settings(
@@ -3877,7 +4971,10 @@ impl ManagerState {
             self.lazy_idle_minutes,
             &self.opencode_sleep_guard.config(),
         ) {
-            if let Some(tx) = ctrl.reply_tx {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
+            if let Some(tx) = ctrl.reply_tx.take() {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
                     false,
@@ -3887,7 +4984,10 @@ impl ManagerState {
             return;
         }
         if let Err(e) = atomic_write_0600(&self.paths.disable_v2_path(), b"1") {
-            if let Some(tx) = ctrl.reply_tx {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
+            if let Some(tx) = ctrl.reply_tx.take() {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
                     false,
@@ -3897,10 +4997,38 @@ impl ManagerState {
             return;
         }
         self.v2_kill_switch_active = true;
+        // NEW-12: If another config tx is busy or manual review is set, succeed immediately
+        // after writing disable-v2 and schedule unwrap reconciliation on completion.
         if self.active_tx.is_some() || self.needs_manual_review.is_some() {
             self.pending_kill_switch_unwrap = true;
+            let payload = ResponsePayload::Ok(json!({
+                "lazy_idle_minutes": self.lazy_idle_minutes,
+                "kill_switch": true,
+                "queued_unwrap": true,
+            }));
+            if let Some(ref key) = idem_key {
+                self.finalize_v5_idempotency(
+                    key,
+                    idem_binding.as_ref(),
+                    &payload,
+                    now_epoch_secs(),
+                );
+            }
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                    request_id: req_id,
+                    replayed: false,
+                    payload,
+                }));
+            }
+            return;
         }
         self.start_async_unwrap_all(ctrl, true, true);
+        if let Some(ref mut active) = self.active_tx {
+            if active.request_id == req_id {
+                active.idem_binding = idem_binding;
+            }
+        }
     }
 
     fn start_async_kill_switch_unwrap(&mut self) {
@@ -3945,6 +5073,7 @@ impl ManagerState {
                 peer_pid: std::process::id(),
                 peer_exe: Some("mcp-pulsed".to_string()),
                 is_ui: false,
+                caller_kind: "auto_reaper".to_string(),
             },
             reap_reason: None,
             reply_tx: None,
@@ -3999,6 +5128,7 @@ impl ManagerState {
                 };
             let _ = internal_tx.send(InternalMsg::ProxyControlFinished {
                 idempotency_key: None,
+                idem_binding: None,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx: None,
@@ -4014,12 +5144,16 @@ impl ManagerState {
         ctrl: ControlEnvelope,
         raw_server_id: String,
         action: ProxyServerAction,
+        idem_binding: Option<IdemBinding>,
     ) {
         let req_id = ctrl.request.request_id;
         let idem_key = ctrl.request.idempotency_key.clone();
         let resolved_id = match resolve_wrapped_server_id(&self.db, &raw_server_id) {
             Ok(id) => id,
             Err(err) => {
+                if let Some(ref key) = idem_key {
+                    self.clear_in_progress_idempotency(key);
+                }
                 if let Some(tx) = ctrl.reply_tx {
                     let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                         req_id, false, err,
@@ -4029,6 +5163,9 @@ impl ManagerState {
             }
         };
         let Some(sup) = self.broker_supervisor.clone() else {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
             if let Some(tx) = ctrl.reply_tx {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
@@ -4042,6 +5179,9 @@ impl ManagerState {
             return;
         };
         if !self.broker_alive {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
             if let Some(tx) = ctrl.reply_tx {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
@@ -4104,6 +5244,7 @@ impl ManagerState {
 
             let _ = internal_tx.send(InternalMsg::ProxyControlFinished {
                 idempotency_key: idem_key,
+                idem_binding,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx,
@@ -4114,12 +5255,20 @@ impl ManagerState {
         });
     }
 
-    fn start_async_break_server_lock(&mut self, ctrl: ControlEnvelope, raw_server_id: String) {
+    fn start_async_break_server_lock(
+        &mut self,
+        ctrl: ControlEnvelope,
+        raw_server_id: String,
+        idem_binding: Option<IdemBinding>,
+    ) {
         let req_id = ctrl.request.request_id;
         let idem_key = ctrl.request.idempotency_key.clone();
         let resolved_id = match resolve_wrapped_server_id(&self.db, &raw_server_id) {
             Ok(id) => id,
             Err(err) => {
+                if let Some(ref key) = idem_key {
+                    self.clear_in_progress_idempotency(key);
+                }
                 if let Some(tx) = ctrl.reply_tx {
                     let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                         req_id, false, err,
@@ -4129,6 +5278,9 @@ impl ManagerState {
             }
         };
         let Some(sup) = self.broker_supervisor.clone() else {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
             if let Some(tx) = ctrl.reply_tx {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
@@ -4142,6 +5294,9 @@ impl ManagerState {
             return;
         };
         if !self.broker_alive {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
             if let Some(tx) = ctrl.reply_tx {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
@@ -4189,6 +5344,7 @@ impl ManagerState {
 
             let _ = internal_tx.send(InternalMsg::ProxyControlFinished {
                 idempotency_key: idem_key,
+                idem_binding,
                 request_id: req_id,
                 reply_tx,
                 coalesce_tx,
@@ -4199,6 +5355,434 @@ impl ManagerState {
         });
     }
 
+    fn start_async_refresh_path_snapshot(
+        &mut self,
+        ctrl: ControlEnvelope,
+        idem_binding: Option<IdemBinding>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+        let home = self.config.home.clone();
+
+        tokio::spawn(async move {
+            let home_w = home.clone();
+            let dto = tokio::task::spawn_blocking(move || {
+                let outcome = probe_interactive_posix_shell_path(&home_w, None);
+                path_snapshot_to_dto(outcome.snapshot())
+            })
+            .await
+            .unwrap_or_else(|_| path_snapshot_to_dto(&build_deterministic_macos_path(&home)));
+
+            let _ = internal_tx.send(InternalMsg::PathSnapshotRefreshed { dto: dto.clone() });
+            let payload =
+                ResponsePayload::Ok(serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+            let _ = internal_tx.send(InternalMsg::ProxyControlFinished {
+                idempotency_key: idem_key,
+                idem_binding,
+                request_id: req_id,
+                reply_tx,
+                coalesce_tx,
+                payload,
+                stats_update: None,
+                break_lock_audit: None,
+            });
+        });
+    }
+
+    fn start_async_approve_review_item(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        instance_key: String,
+        expected_config_hmac: String,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if self.v2_kill_switch_active || check_kill_switch_file(&self.paths) {
+            let err = ApiError::new(
+                ErrorCode::ErrKillSwitchActive,
+                "v2 kill-switch is active; disable kill-switch before approving auto-wrap",
+            );
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id, false, err,
+                )));
+            }
+            return;
+        }
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+
+        let item = match self.db.get_review_queue_item(&instance_key) {
+            Ok(Some(it)) => it,
+            Ok(None) => {
+                if let Some(tx) = ctrl.reply_tx.take() {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!("review queue item '{instance_key}' not found"),
+                        ),
+                    )));
+                }
+                return;
+            }
+            Err(e) => {
+                if let Some(tx) = ctrl.reply_tx.take() {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        map_core_err(e),
+                    )));
+                }
+                return;
+            }
+        };
+
+        if item.config_hmac != expected_config_hmac {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrCasMismatch,
+                        "review queue expected_config_hmac does not match current item",
+                    ),
+                )));
+            }
+            return;
+        }
+
+        let cfg_path = item.client.default_config_path(&self.config.home);
+        let live_parsed = fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|raw| adapter_for(item.client).list_servers(&raw).ok())
+            .and_then(|list| list.into_iter().find(|s| s.name == item.server_name));
+        let Some(parsed) = live_parsed else {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrConfigDrift,
+                        "server entry changed or removed before review approval",
+                    ),
+                )));
+            }
+            return;
+        };
+        let env_pairs = extract_config_env_pairs(&self.config.home, item.client, &item.server_name);
+        let live_hmac = self
+            .hmac_key
+            .hmac_config(
+                item.client.slug(),
+                &item.server_name,
+                parsed.command.as_deref(),
+                &parsed.args,
+                &env_pairs,
+                None,
+            )
+            .unwrap_or_default();
+        if live_hmac != expected_config_hmac {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrConfigDrift,
+                        "server config modified externally after review queue capture",
+                    ),
+                )));
+            }
+            return;
+        }
+
+        let tx_id = format!("wrap-review-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+        let paths = self.paths.clone();
+        let proxy_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.proxy_bin.as_deref(),
+            "mcp-pulse",
+        )
+        .unwrap_or_else(|| self.config.home.join(".local/bin/mcp-pulse"));
+        let recent_writes = self.recent_writes.clone();
+        let idle_mins = self.lazy_idle_minutes;
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+        let client = item.client;
+        let server = item.server_name.clone();
+        let server_clone = server.clone();
+
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
+            #[allow(clippy::result_large_err)]
+            let res = (|| -> Result<WrapOutcome, ApiError> {
+                let db = StateDb::open(&paths.state_db_path).map_err(map_wrap_err)?;
+                let audit = AuditLog::new(paths.audit_dir.clone());
+                let stash =
+                    Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                let engine = WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
+                let out = engine
+                    .wrap_server_at_cancellable(
+                        &tx_id_w,
+                        client,
+                        &server_clone,
+                        &cfg_path,
+                        Some(mcp_pulse_core::policy::auto_wrap::AUTO_WRAP_SHARE_MODE),
+                        Some(idle_mins),
+                        false,
+                        &caller_exe,
+                        now_secs,
+                        Some(&cancel_w),
+                    )
+                    .map_err(map_wrap_err)?;
+                recent_writes.record(&cfg_path, out.sha256_after.clone());
+                let _ = db.delete_review_queue_item(&instance_key);
+                Ok(out)
+            })();
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::WrapMcp {
+                    client,
+                    server,
+                    outcome: res,
+                },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            idem_binding: None,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
+    }
+
+    fn start_async_undo_audit_entry(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        target_tx_id: String,
+        expected_sha256: Option<String>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            return;
+        }
+        let Some(entry) =
+            find_audit_entry_by_tx_id(&self.paths.audit_dir, &self.audit, &target_tx_id)
+        else {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("audit tx_id '{target_tx_id}' not found"),
+                    ),
+                )));
+            }
+            return;
+        };
+        if !matches!(
+            entry.action,
+            AuditAction::McpDisable | AuditAction::McpEnable
+        ) {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrUnsupportedCommand,
+                        "only mcp_disable and mcp_enable audit entries support entry-level undo",
+                    ),
+                )));
+            }
+            return;
+        }
+        let (Some(client), Some(server)) = (entry.client, entry.server_name.clone()) else {
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(ErrorCode::ErrNotFound, "audit entry missing client/server"),
+                )));
+            }
+            return;
+        };
+        let stored_sha = self
+            .db
+            .get_daemon_meta(&format!("audit_meta:{target_tx_id}"))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("sha256_after")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+            })
+            .or_else(|| extract_sha256_after_from_detail(entry.detail.as_deref()));
+
+        let required_sha = expected_sha256.or(stored_sha);
+        let cfg_path = client.default_config_path(&self.config.home);
+        if let Some(ref exp_sha) = required_sha {
+            match compute_file_sha256(&cfg_path) {
+                Ok(live_sha) if &live_sha == exp_sha => {}
+                Ok(live_sha) => {
+                    if let Some(tx) = ctrl.reply_tx.take() {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id,
+                            false,
+                            ApiError::new(
+                                ErrorCode::ErrConfigConflict,
+                                format!(
+                                    "cannot undo '{target_tx_id}': live config hash {live_sha} != expected {exp_sha}"
+                                ),
+                            ),
+                        )));
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if let Some(tx) = ctrl.reply_tx.take() {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                            req_id, false, err,
+                        )));
+                    }
+                    return;
+                }
+            }
+        }
+
+        let undo_enable = entry.action == AuditAction::McpDisable;
+        let tx_id = format!("undo-{}-{}", target_tx_id, Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+        let paths = self.paths.clone();
+        let recent_writes = self.recent_writes.clone();
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
+        );
+        let server_clone = server.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            #[allow(clippy::result_large_err)]
+            let res = (|| -> Result<TxOutcome, ApiError> {
+                if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                    return Err(ApiError::new(
+                        ErrorCode::ErrTxTimeout,
+                        "transaction cancelled by watchdog",
+                    ));
+                }
+                let db = StateDb::open(&paths.state_db_path).map_err(map_core_err)?;
+                let audit = AuditLog::new(paths.audit_dir.clone());
+                let stash =
+                    Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
+                let out = if undo_enable {
+                    wal.execute_enable_cancellable(
+                        &tx_id_w,
+                        client,
+                        &server_clone,
+                        &cfg_path,
+                        &caller_exe,
+                        now_secs,
+                        Some(&cancel_w),
+                    )
+                    .map_err(map_core_err)?
+                } else {
+                    wal.execute_disable_cancellable(
+                        &tx_id_w,
+                        client,
+                        &server_clone,
+                        &cfg_path,
+                        &caller_exe,
+                        now_secs,
+                        Some(&cancel_w),
+                    )
+                    .map_err(map_core_err)?
+                };
+                recent_writes.record(&cfg_path, out.sha256_after.clone());
+                Ok(out)
+            })();
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::SetMcp {
+                    client,
+                    server,
+                    enabled: undo_enable,
+                    outcome: res,
+                },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            idem_binding: None,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
+    }
+
     fn finish_unwrap_outcomes(&mut self, outcomes: &[UnwrapOutcome]) -> Vec<String> {
         let mut server_ids = Vec::with_capacity(outcomes.len());
         for out in outcomes {
@@ -4206,7 +5790,9 @@ impl ManagerState {
             let target_path = out.client.default_config_path(&self.config.home);
             self.recent_writes
                 .record(&target_path, out.sha256_after.clone());
-            let _ = fs::remove_file(self.paths.manifest_cache_path(&out.server_id));
+            if let Ok(cache_path) = self.paths.manifest_cache_path(&out.server_id) {
+                let _ = fs::remove_file(cache_path);
+            }
             if let Some(ref sup) = self.broker_supervisor {
                 sup.trigger_invalidate(out.server_id.clone(), 0);
             }
@@ -4231,20 +5817,52 @@ impl ManagerState {
                 prompts_json,
                 resources_json,
                 captured_at,
+                cache_key_hmac,
+                hmac_epoch,
+                share_profile,
+                binary_sha256,
+                client_caps_hash,
+                cwd_hash,
+                roots_hash,
+                client_info_hash,
+                server_info_json,
+                instructions,
             } => {
                 let parsed_tools_count = serde_json::from_str::<serde_json::Value>(&tools_json)
                     .ok()
                     .and_then(|v| v.as_array().and_then(|a| u32::try_from(a.len()).ok()));
-                let rec = ServerManifestRecord {
+                let effective_share_profile = if share_profile.is_empty() {
+                    "lazy_only".to_string()
+                } else {
+                    share_profile
+                };
+                let effective_hmac_epoch = if hmac_epoch > 0 {
+                    hmac_epoch
+                } else {
+                    self.hmac_epoch
+                };
+                let mut rec = ServerManifestRecord {
                     server_id: server_id.clone(),
                     protocol_version,
-                    config_fingerprint,
+                    cache_key_hmac,
+                    hmac_epoch: effective_hmac_epoch,
+                    share_profile: effective_share_profile,
+                    config_hmac: config_fingerprint,
+                    binary_sha256,
+                    client_caps_hash,
+                    cwd_hash,
+                    roots_hash,
+                    client_info_hash,
+                    server_info_json,
+                    instructions,
                     capabilities_json,
                     tools_json,
                     prompts_json,
                     resources_json,
+                    row_hmac: String::new(),
                     captured_at: captured_at as i64,
                 };
+                rec.row_hmac = compute_manifest_row_hmac(self.hmac_key.as_bytes(), &rec);
                 if let Err(e) = self.db.upsert_manifest(&rec) {
                     tracing::warn!(server_id = %server_id, error = %e, "failed to persist ManifestCaptured");
                 }
@@ -4271,6 +5889,45 @@ impl ManagerState {
                                 .clear_restart_required_for_server(sid)
                                 .unwrap_or(false)
                         {
+                            restart_cleared = true;
+                        }
+                        if stub_ver >= rec.wrapped_config_version
+                            && !matches!(
+                                rec.restart_state.as_str(),
+                                "stub_active" | "duplicate_active" | "restore_failed"
+                            )
+                        {
+                            let next_state = if rec.legacy_direct_pid.is_some()
+                                && rec.legacy_direct_start_abstime.is_some()
+                                && self.latest_raw_procs.iter().any(|p| {
+                                    Some(p.pid) == rec.legacy_direct_pid
+                                        && Some(p.start_abstime) == rec.legacy_direct_start_abstime
+                                }) {
+                                "duplicate_active"
+                            } else {
+                                "stub_active"
+                            };
+                            if self
+                                .db
+                                .set_wrapped_restart_state(sid, next_state)
+                                .unwrap_or(false)
+                            {
+                                restart_cleared = true;
+                            }
+                        }
+                    }
+                }
+                if let Ok(all_wrapped) = self.db.list_wrapped_servers() {
+                    for w in all_wrapped {
+                        let stub_count = stats
+                            .active_stub_config_versions
+                            .get(&w.server_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if w.unwrapping_tombstone && stub_count == 0 {
+                            let _ = self
+                                .db
+                                .set_wrapped_unwrapping_tombstone(&w.server_id, false);
                             restart_cleared = true;
                         }
                     }
@@ -4349,6 +6006,8 @@ impl ManagerState {
                 stub_started_after_wrap,
                 stub_pid,
                 stub_start_abstime,
+                config_hmac,
+                broker_epoch,
             } => {
                 self.broker_alive = true;
                 let prev_ver = self
@@ -4362,6 +6021,7 @@ impl ManagerState {
                         config_version,
                         stub_pid,
                         stub_start_abstime,
+                        broker_epoch = %broker_epoch,
                         "tracked connected proxy stub"
                     );
                     self.connected_stubs.insert(
@@ -4376,6 +6036,16 @@ impl ManagerState {
 
                 let mut state_changed = false;
                 if let Ok(Some(rec)) = self.db.get_wrapped_server(&server_id) {
+                    if let (Some(expected_hmac), Some(got_hmac)) =
+                        (rec.config_hmac.as_deref(), config_hmac.as_deref())
+                    {
+                        if expected_hmac != got_hmac {
+                            tracing::warn!(
+                                server_id = %server_id,
+                                "stub config_hmac mismatch with DB record"
+                            );
+                        }
+                    }
                     if config_version >= rec.wrapped_config_version
                         && (stub_started_after_wrap || rec.wrapped_at_ms <= 0)
                     {
@@ -4389,6 +6059,26 @@ impl ManagerState {
                         {
                             state_changed = true;
                         }
+                        if rec.restart_state != "restore_failed" {
+                            let has_legacy = rec.legacy_direct_pid.is_some()
+                                && rec.legacy_direct_start_abstime.is_some()
+                                && self.latest_raw_procs.iter().any(|p| {
+                                    Some(p.pid) == rec.legacy_direct_pid
+                                        && Some(p.start_abstime) == rec.legacy_direct_start_abstime
+                                });
+                            let next_state = if has_legacy {
+                                "duplicate_active"
+                            } else {
+                                "stub_active"
+                            };
+                            if self
+                                .db
+                                .set_wrapped_restart_state(&server_id, next_state)
+                                .unwrap_or(false)
+                            {
+                                state_changed = true;
+                            }
+                        }
                     }
                 }
                 if state_changed {
@@ -4398,6 +6088,58 @@ impl ManagerState {
                         .event_tx
                         .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
                 }
+            }
+            BrokerReport::SharedIneligibleDetected { server_id, reason } => {
+                tracing::warn!(server_id = %server_id, reason = %reason, "marking server shared_eligible=0");
+                let _ = self.db.set_wrapped_shared_eligible(&server_id, false);
+                if let Ok(Some(mut rec)) = self.db.get_wrapped_server(&server_id) {
+                    if rec.share_mode == "SHARED_GLOBAL" {
+                        rec.share_mode = "ISOLATE_PER_CWD".to_string();
+                        let _ = self.db.upsert_wrapped_server(&rec);
+                    }
+                }
+                let now_secs = now_epoch_secs();
+                let _ = self.audit.append_redacted(&AuditEntry {
+                    tx_id: format!("shared-ineligible-{server_id}-{now_secs}"),
+                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                    epoch_secs: now_secs,
+                    action: AuditAction::FlagIgnoredDetected,
+                    client: None,
+                    server_name: Some(server_id.clone()),
+                    caller_exe: "mcp-pulse-broker".to_string(),
+                    pid: self.broker_pid,
+                    freed_bytes: None,
+                    outcome: "SHARED_INELIGIBLE".to_string(),
+                    detail: Some(reason.clone()),
+                });
+                let _ = self.event_tx.send(DaemonEvent::FlagIgnored {
+                    client: "broker".to_string(),
+                    server: server_id,
+                    reason,
+                });
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+            }
+            BrokerReport::AutoSleepEligibilityProbed {
+                server_id,
+                eligible,
+            } => {
+                tracing::info!(
+                    server_id = %server_id,
+                    eligible,
+                    "persisted auto_sleep_eligible probe result from broker"
+                );
+                let _ = self
+                    .db
+                    .set_wrapped_auto_sleep_eligible(&server_id, Some(eligible));
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
             }
         }
     }
@@ -4415,7 +6157,7 @@ impl ManagerState {
                 let dry_report =
                     execute_opencode_sleep(serve_pid, serve_start_abstime, &pre_children, true);
                 let note = format!(
-                    "Dry-Run: sẵn sàng ngủ opencode-cli serve (PID {serve_pid}, {} tiến trình con, ~{} MB, TIME_WAIT={time_wait_sockets})",
+                    "Dry-Run: ready to sleep opencode-cli serve (PID {serve_pid}, {} child processes, ~{} MB, TIME_WAIT={time_wait_sockets})",
                     child_pids.len(),
                     dry_report.freed_mb
                 );
@@ -4627,7 +6369,16 @@ impl ManagerState {
                 orphans,
                 idle,
                 dry_run,
-            } => self.handle_clean(*orphans, *idle, *dry_run, peer),
+                apply,
+                plan_hash,
+            } => self.handle_clean(
+                *orphans,
+                *idle,
+                *dry_run,
+                *apply,
+                plan_hash.as_deref(),
+                peer,
+            ),
             Command::SetMcp {
                 client,
                 server,
@@ -4812,6 +6563,7 @@ impl ManagerState {
                         e.to_string(),
                     ));
                 }
+                let _ = self.db.dismiss_pending_unwrap_restart(cid);
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -4820,6 +6572,499 @@ impl ManagerState {
                 ResponsePayload::Ok(json!({
                     "dismissed": true,
                     "client": cid.slug(),
+                }))
+            }
+            Command::Handshake {
+                client_major: _,
+                client_minor: _,
+                client_version: _,
+            } => {
+                let mut capabilities = vec![
+                    "auto_wrap_safe_mode".to_string(),
+                    "review_queue".to_string(),
+                    "path_snapshot".to_string(),
+                    "clean_plan_hash_v2".to_string(),
+                    "audit_undo".to_string(),
+                    "v5_idempotency_binding".to_string(),
+                ];
+                capabilities.push(if STRICT_PEER_AUTH_COMPILE_TIME {
+                    "signing_mode:release-codesign".to_string()
+                } else {
+                    "signing_mode:adhoc-oss".to_string()
+                });
+                let reply = HandshakeReply {
+                    daemon_major: IPC_PROTOCOL_MAJOR,
+                    daemon_minor: IPC_PROTOCOL_MINOR,
+                    daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                    capabilities,
+                };
+                ResponsePayload::Ok(serde_json::to_value(reply).unwrap_or(serde_json::Value::Null))
+            }
+            Command::UpdateAutoWrapPolicy {
+                client,
+                enabled,
+                reset_circuit_breaker,
+                clear_opt_out_instance_key,
+                ..
+            } => {
+                let Some(cid) = resolve_client_id(client) else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("unknown client '{client}'"),
+                    ));
+                };
+                if *enabled && cid == ClientId::Hermes {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrUnsupportedWrap,
+                        "Hermes uses YAML NO_WRAP_V2 and cannot enable Auto-Wrap",
+                    ));
+                }
+                let now_secs = now_epoch_secs();
+                let boot_uuid = read_boot_session_uuid().unwrap_or_default();
+                let uptime_secs = clock_uptime_raw_secs();
+                let mut rec = self.db.get_auto_wrap_policy(cid).ok().flatten().unwrap_or(
+                    AutoWrapPolicyRecord {
+                        client: cid,
+                        enabled: false,
+                        pause_boot_uuid: None,
+                        paused_until_uptime_secs: None,
+                        pause_set_wall_unix: None,
+                        paused_until_wall_unix: None,
+                        consecutive_client_failures: 0,
+                        circuit_broken_reason: None,
+                        updated_at: now_secs,
+                    },
+                );
+                rec.enabled = *enabled;
+                if *reset_circuit_breaker {
+                    rec.consecutive_client_failures = 0;
+                    rec.circuit_broken_reason = None;
+                }
+                rec.updated_at = now_secs;
+                if let Err(e) = self.db.upsert_auto_wrap_policy(&rec) {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                if let Some(ref ikey) = clear_opt_out_instance_key {
+                    let _ = self.db.delete_auto_wrap_decision(ikey);
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                let summary =
+                    build_auto_wrap_summary_dto(&self.db, &boot_uuid, uptime_secs, now_secs);
+                ResponsePayload::Ok(
+                    serde_json::to_value(summary).unwrap_or(serde_json::Value::Null),
+                )
+            }
+            Command::PauseAutoWrap24h { client, resume, .. } => {
+                let now_secs = now_epoch_secs();
+                let boot_uuid = read_boot_session_uuid().unwrap_or_default();
+                let uptime_secs = clock_uptime_raw_secs();
+                if let Some(c_str) = client {
+                    let Some(cid) = resolve_client_id(c_str) else {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!("unknown client '{c_str}'"),
+                        ));
+                    };
+                    let mut rec = self.db.get_auto_wrap_policy(cid).ok().flatten().unwrap_or(
+                        AutoWrapPolicyRecord {
+                            client: cid,
+                            enabled: false,
+                            pause_boot_uuid: None,
+                            paused_until_uptime_secs: None,
+                            pause_set_wall_unix: None,
+                            paused_until_wall_unix: None,
+                            consecutive_client_failures: 0,
+                            circuit_broken_reason: None,
+                            updated_at: now_secs,
+                        },
+                    );
+                    if *resume {
+                        rec.pause_boot_uuid = None;
+                        rec.paused_until_uptime_secs = None;
+                        rec.pause_set_wall_unix = None;
+                        rec.paused_until_wall_unix = None;
+                    } else {
+                        rec.pause_boot_uuid = Some(boot_uuid.clone());
+                        rec.paused_until_uptime_secs = Some(uptime_secs.saturating_add(86_400));
+                        rec.pause_set_wall_unix = Some(now_secs);
+                        rec.paused_until_wall_unix = Some(now_secs.saturating_add(86_400));
+                    }
+                    rec.updated_at = now_secs;
+                    if let Err(e) = self.db.upsert_auto_wrap_policy(&rec) {
+                        return ResponsePayload::Error(map_core_err(e));
+                    }
+                } else if *resume {
+                    if let Err(e) = self.db.delete_daemon_meta("auto_wrap_global_pause") {
+                        return ResponsePayload::Error(map_core_err(e));
+                    }
+                } else {
+                    let meta = AutoWrapGlobalPauseMeta {
+                        paused_until_boot_uuid: Some(boot_uuid.clone()),
+                        paused_until_uptime_secs: Some(uptime_secs.saturating_add(86_400)),
+                        paused_until_wall_unix: Some(now_secs.saturating_add(86_400)),
+                    };
+                    let raw = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
+                    if let Err(e) =
+                        self.db
+                            .set_daemon_meta("auto_wrap_global_pause", &raw, now_secs)
+                    {
+                        return ResponsePayload::Error(map_core_err(e));
+                    }
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                let summary =
+                    build_auto_wrap_summary_dto(&self.db, &boot_uuid, uptime_secs, now_secs);
+                ResponsePayload::Ok(
+                    serde_json::to_value(summary).unwrap_or(serde_json::Value::Null),
+                )
+            }
+            Command::ResolveReviewItem {
+                instance_key,
+                approve: false,
+                expected_config_hmac,
+                ..
+            } => {
+                let item = match self.db.get_review_queue_item(instance_key) {
+                    Ok(Some(item)) => item,
+                    Ok(None) => {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!("review queue item '{instance_key}' not found"),
+                        ));
+                    }
+                    Err(e) => return ResponsePayload::Error(map_core_err(e)),
+                };
+                if &item.config_hmac != expected_config_hmac {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrConfigDrift,
+                        "expected_config_hmac mismatch for review queue item",
+                    ));
+                }
+                let now_secs = now_epoch_secs();
+                if let Err(e) = self.db.upsert_auto_wrap_decision(&AutoWrapDecisionRecord {
+                    instance_key: item.instance_key.clone(),
+                    client: item.client,
+                    server_name: item.server_name.clone(),
+                    decision: "rejected".to_string(),
+                    config_hmac: item.config_hmac.clone(),
+                    hmac_epoch: item.hmac_epoch,
+                    binary_sha256: None,
+                    approved_arg_hashes_json: None,
+                    consecutive_failures: 0,
+                    next_retry_boot_uuid: None,
+                    next_retry_uptime_secs: None,
+                    updated_at: now_secs,
+                }) {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                let _ = self.db.delete_review_queue_item(instance_key);
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                ResponsePayload::Ok(json!({
+                    "resolved": true,
+                    "approved": false,
+                    "instance_key": instance_key,
+                    "client": item.client.slug(),
+                    "server": item.server_name,
+                }))
+            }
+            Command::ReResolveWrappedBinary {
+                client,
+                server_name,
+                ..
+            } => {
+                let Some(cid) = resolve_client_id(client) else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("unknown client '{client}'"),
+                    ));
+                };
+                let rec = match self
+                    .db
+                    .get_wrapped_server_by_client_server(cid, server_name)
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotWrapped,
+                            format!("server '{server_name}' on {} is not wrapped", cid.slug()),
+                        ));
+                    }
+                    Err(e) => return ResponsePayload::Error(map_core_err(e)),
+                };
+                let cmd_opt = serde_json::from_str::<Option<String>>(&rec.original_command_json)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        (!rec.original_command_json.is_empty())
+                            .then_some(rec.original_command_json.clone())
+                    });
+                let Some(cmd) = cmd_opt else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrInvalidJson,
+                        "wrapped server missing original command",
+                    ));
+                };
+                let args: Vec<String> =
+                    serde_json::from_str(&rec.original_args_json).unwrap_or_default();
+                let env_pairs =
+                    parse_original_env_json_pairs(rec.original_env_json.expose_secret())
+                        .unwrap_or_default();
+                let resolved = match resolve_executable_and_interpreter(
+                    &cmd,
+                    &self.cached_path_snapshot.entries,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!("failed resolving binary '{cmd}': {e}"),
+                        ));
+                    }
+                };
+                let cfg_hmac = self
+                    .hmac_key
+                    .hmac_config(
+                        rec.client.slug(),
+                        &rec.server_name,
+                        Some(cmd.as_str()),
+                        &args,
+                        &env_pairs,
+                        None,
+                    )
+                    .unwrap_or_default();
+                let arg_hashes_json = compute_approved_arg_hashes_json(&args);
+                if let Err(e) = self.db.update_wrapped_binary_metadata(
+                    &rec.server_id,
+                    Some(resolved.resolved_canonical_path.as_str()),
+                    resolved.resolved_interpreter_path.as_deref(),
+                    Some(resolved.binary_dev as i64),
+                    Some(resolved.binary_ino as i64),
+                    Some(resolved.binary_size as i64),
+                    Some(resolved.binary_mtime_ns),
+                    Some(resolved.binary_sha256.as_str()),
+                    Some(arg_hashes_json.as_str()),
+                    Some(cfg_hmac.as_str()),
+                    Some(self.hmac_epoch),
+                ) {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                if let Some(ref sup) = self.broker_supervisor {
+                    sup.trigger_invalidate(rec.server_id.clone(), rec.wrapped_config_version);
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                ResponsePayload::Ok(json!({
+                    "re_resolved": true,
+                    "server_id": rec.server_id,
+                    "resolved_command_path": resolved.resolved_canonical_path,
+                    "resolved_interpreter_path": resolved.resolved_interpreter_path,
+                    "binary_sha256": resolved.binary_sha256,
+                    "binary_health": "ok",
+                }))
+            }
+            Command::SetServerAutoSleepEligible {
+                client,
+                server_name,
+                eligible,
+                ..
+            } => {
+                let Some(cid) = resolve_client_id(client) else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("unknown client '{client}'"),
+                    ));
+                };
+                let rec = match self
+                    .db
+                    .get_wrapped_server_by_client_server(cid, server_name)
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotWrapped,
+                            format!("server '{server_name}' on {} is not wrapped", cid.slug()),
+                        ));
+                    }
+                    Err(e) => return ResponsePayload::Error(map_core_err(e)),
+                };
+                if let Err(e) = self
+                    .db
+                    .set_wrapped_auto_sleep_eligible(&rec.server_id, Some(*eligible))
+                {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                if let Some(ref sup) = self.broker_supervisor {
+                    sup.trigger_invalidate(rec.server_id.clone(), rec.wrapped_config_version);
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                ResponsePayload::Ok(json!({
+                    "updated": true,
+                    "server_id": rec.server_id,
+                    "auto_sleep_eligible": eligible,
+                }))
+            }
+            Command::RefreshPathSnapshot {
+                confirm_entries: Some(raw_entries),
+                ..
+            } => {
+                let euid = unsafe { libc::geteuid() };
+                let validated = validate_path_entries(raw_entries, euid);
+                let now_secs = now_epoch_secs();
+                let joined = validated.join(":");
+                let sha = hex::encode(Sha256::digest(joined.as_bytes()));
+                let dto = PathSnapshotDto {
+                    entries: validated,
+                    source: "user_confirmed".to_string(),
+                    captured_at: now_secs,
+                    path_sha256: sha,
+                };
+                if let Err(e) = persist_path_snapshot(&self.db, &dto, now_secs) {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                self.cached_path_snapshot = dto.clone();
+                if let Some(ref sup) = self.broker_supervisor {
+                    let sup_c = sup.clone();
+                    let path_env = dto.entries.join(":");
+                    tokio::spawn(async move {
+                        let _ = sup_c
+                            .send_control(BrokerControlCommand::UpdatePathSnapshot { path_env })
+                            .await;
+                    });
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                ResponsePayload::Ok(serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null))
+            }
+            Command::RefreshPathSnapshot {
+                probe_shell: false,
+                confirm_entries: None,
+                ..
+            } => {
+                let snap = build_deterministic_macos_path(&self.config.home);
+                let dto = path_snapshot_to_dto(&snap);
+                let now_secs = now_epoch_secs();
+                if let Err(e) = persist_path_snapshot(&self.db, &dto, now_secs) {
+                    return ResponsePayload::Error(map_core_err(e));
+                }
+                self.cached_path_snapshot = dto.clone();
+                if let Some(ref sup) = self.broker_supervisor {
+                    let sup_c = sup.clone();
+                    let path_env = dto.entries.join(":");
+                    tokio::spawn(async move {
+                        let _ = sup_c
+                            .send_control(BrokerControlCommand::UpdatePathSnapshot { path_env })
+                            .await;
+                    });
+                }
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                ResponsePayload::Ok(serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null))
+            }
+            Command::ReconcileLegacyIdempotency {
+                key,
+                expected_state_hash,
+            } => {
+                if let Some(exp_hash) = expected_state_hash {
+                    match compute_canonical_logical_db_sha256(self.db.conn()) {
+                        Ok(live_hash) if &live_hash == exp_hash => {}
+                        Ok(live_hash) => {
+                            return ResponsePayload::Error(ApiError::new(
+                                ErrorCode::ErrConfigConflict,
+                                format!(
+                                    "state hash mismatch during reconcile: expected {exp_hash}, got {live_hash}"
+                                ),
+                            ));
+                        }
+                        Err(e) => return ResponsePayload::Error(map_core_err(e)),
+                    }
+                }
+                let now_secs = now_epoch_secs();
+                match self.db.reconcile_legacy_idempotency(key, now_secs) {
+                    Ok(true) => ResponsePayload::Ok(json!({
+                        "reconciled": true,
+                        "key": key,
+                    })),
+                    Ok(false) => ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("pending legacy/expired idempotency key '{key}' not found"),
+                    )),
+                    Err(e) => ResponsePayload::Error(map_core_err(e)),
+                }
+            }
+            Command::UndoAuditEntry {
+                tx_id,
+                expected_sha256,
+                dry_run: true,
+            } => {
+                let Some(entry) =
+                    find_audit_entry_by_tx_id(&self.paths.audit_dir, &self.audit, tx_id)
+                else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("audit tx_id '{tx_id}' not found"),
+                    ));
+                };
+                if !matches!(
+                    entry.action,
+                    AuditAction::McpDisable | AuditAction::McpEnable
+                ) {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrUnsupportedCommand,
+                        "only mcp_disable and mcp_enable audit entries support entry-level undo",
+                    ));
+                }
+                let (Some(cid), Some(srv)) = (entry.client, entry.server_name.as_deref()) else {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        "audit entry missing client/server",
+                    ));
+                };
+                let (can_undo, stored_sha) = check_audit_entry_can_undo(&self.config.home, &entry);
+                let req_sha = expected_sha256.clone().or(stored_sha);
+                let cfg_path = cid.default_config_path(&self.config.home);
+                let live_matches = match &req_sha {
+                    Some(exp) => compute_file_sha256(&cfg_path).is_ok_and(|live| &live == exp),
+                    None => can_undo,
+                };
+                if expected_sha256.is_some() && !live_matches {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrConfigConflict,
+                        format!("cannot undo '{tx_id}': live config hash mismatch"),
+                    ));
+                }
+                ResponsePayload::Ok(json!({
+                    "dry_run": true,
+                    "tx_id": tx_id,
+                    "can_undo": live_matches,
+                    "client": cid.slug(),
+                    "server": srv,
+                    "target_enabled": entry.action == AuditAction::McpDisable,
+                    "expected_sha256": req_sha,
                 }))
             }
             Command::SubscribeEvents
@@ -4833,6 +7078,13 @@ impl ManagerState {
             | Command::SyncServerToClients { dry_run: false, .. }
             | Command::UnsyncServer { dry_run: false, .. }
             | Command::BreakServerLock { .. }
+            | Command::ResolveReviewItem { approve: true, .. }
+            | Command::RefreshPathSnapshot {
+                probe_shell: true,
+                confirm_entries: None,
+                ..
+            }
+            | Command::UndoAuditEntry { dry_run: false, .. }
             | Command::ProxyList
             | Command::ProxyWake { .. }
             | Command::ProxySleep { .. }
@@ -4852,24 +7104,89 @@ impl ManagerState {
             .profiles
             .list()
             .iter()
-            .map(|p| ProfileDto {
-                name: p.name.clone(),
-                display_name_vi: p.display_name_vi.clone(),
-                description_vi: p.description_vi.clone(),
-                display_name_en: p.display_name_en.clone(),
-                description_en: p.description_en.clone(),
-                builtin: p.builtin,
-                active: p.name == active,
-                enabled_servers: p.enabled_servers.clone(),
-                disabled_servers: p.disabled_servers.clone(),
-                created_at_unix: None,
-                entry_count: 0,
-                is_user_snapshot: false,
+            .map(|p| {
+                let mut total = 0usize;
+                let mut matched = 0usize;
+                for spec in &p.enabled_servers {
+                    for cfg in &self.latest_configured {
+                        if server_spec_matches(spec, cfg) {
+                            total += 1;
+                            if cfg.enabled {
+                                matched += 1;
+                            }
+                        }
+                    }
+                }
+                for spec in &p.disabled_servers {
+                    for cfg in &self.latest_configured {
+                        if server_spec_matches(spec, cfg) {
+                            total += 1;
+                            if !cfg.enabled {
+                                matched += 1;
+                            }
+                        }
+                    }
+                }
+                let match_state = if total == 0 {
+                    if p.name == active {
+                        "exact"
+                    } else {
+                        "empty"
+                    }
+                } else if matched == total {
+                    "exact"
+                } else if matched > 0 {
+                    "partial"
+                } else {
+                    "mismatch"
+                }
+                .to_string();
+                ProfileDto {
+                    name: p.name.clone(),
+                    display_name_vi: p.display_name_vi.clone(),
+                    description_vi: p.description_vi.clone(),
+                    display_name_en: p.display_name_en.clone(),
+                    description_en: p.description_en.clone(),
+                    builtin: p.builtin,
+                    active: p.name == active,
+                    enabled_servers: p.enabled_servers.clone(),
+                    disabled_servers: p.disabled_servers.clone(),
+                    created_at_unix: None,
+                    entry_count: total,
+                    is_user_snapshot: false,
+                    match_state,
+                }
             })
             .collect();
 
         for up in self.user_profiles.list() {
-            out.push(Self::user_profile_to_dto(up, up.name == active));
+            let mut dto = Self::user_profile_to_dto(up, up.name == active);
+            let mut total = 0usize;
+            let mut matched = 0usize;
+            for entry in &up.entries {
+                if let Some(cid) = resolve_client_id(&entry.client) {
+                    if let Some(cfg) = self
+                        .latest_configured
+                        .iter()
+                        .find(|c| c.client == cid && c.server_name == entry.server_name)
+                    {
+                        total += 1;
+                        if cfg.enabled == entry.enabled {
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            dto.match_state = if total == 0 {
+                "empty".to_string()
+            } else if matched == total {
+                "exact".to_string()
+            } else if matched > 0 {
+                "partial".to_string()
+            } else {
+                "mismatch".to_string()
+            };
+            out.push(dto);
         }
         out
     }
@@ -4898,6 +7215,7 @@ impl ManagerState {
             created_at_unix: Some(up.created_at_unix),
             entry_count: up.entries.len(),
             is_user_snapshot: true,
+            ..Default::default()
         }
     }
 
@@ -5261,6 +7579,9 @@ impl ManagerState {
                 wrappable: meta.is_some_and(|m| m.wrappable)
                     || (cfg.command.is_some() && cfg.url.is_none()),
                 warning: None,
+                ambiguous: false,
+                project_scoped: false,
+                blocked_reason_code: None,
             };
             self.classify_wrap_all_parsed(
                 cfg.client,
@@ -6009,6 +8330,8 @@ impl ManagerState {
         orphans: bool,
         idle: bool,
         dry_run: bool,
+        apply: bool,
+        plan_hash: Option<&str>,
         peer: &PeerContext,
     ) -> ResponsePayload {
         let mut cfg = self.auto_reap.clone();
@@ -6026,9 +8349,10 @@ impl ManagerState {
             &self.latest_snapshot,
             &cfg,
             fg_unknown,
+            self.sleep_wake.is_post_wake_grace_active(),
             self.foreground_bundle_id.as_deref(),
             &self.breaker,
-            &self.activity_history,
+            &self.latest_idle_verdicts,
         );
 
         // Also include Duplicate MCPs when cleaning orphans/trash unless already selected.
@@ -6058,16 +8382,146 @@ impl ManagerState {
             }
         }
 
+        let plan_items: Vec<(u32, u64, &str, &ReapReason)> = candidates
+            .iter()
+            .map(|c| (c.pid, c.start_abstime, c.server_key.as_str(), &c.reason))
+            .collect();
+        let computed_plan_hash = compute_clean_plan_hash_v2(&plan_items);
         let pids: Vec<u32> = candidates.iter().map(|c| c.pid).collect();
         let freed_mb: u64 = candidates.iter().map(|c| c.estimated_free_mb).sum();
 
-        if dry_run {
-            return ResponsePayload::Ok(json!({
-                "dry_run": true,
-                "pids": pids,
-                "freed_mb": freed_mb,
-                "count": pids.len(),
-            }));
+        if dry_run || !apply {
+            let dto = CleanPlanDto {
+                dry_run: true,
+                pids,
+                freed_mb,
+                count: candidates.len(),
+                accepted_jobs: Vec::new(),
+                plan_hash: Some(computed_plan_hash),
+            };
+            return ResponsePayload::Ok(
+                serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
+            );
+        }
+
+        let Some(expected_hash) = plan_hash else {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrPlanMismatch,
+                "clean --apply requires plan_hash from a prior dry-run plan",
+            ));
+        };
+        if expected_hash != computed_plan_hash {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrPlanMismatch,
+                format!(
+                    "clean plan drift detected: expected {expected_hash}, current plan is {computed_plan_hash}"
+                ),
+            ));
+        }
+
+        if self.sleep_wake.is_post_wake_grace_active() {
+            return ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrPlanMismatch,
+                "post-wake grace period active; refusing clean --apply",
+            ));
+        }
+
+        let live_fg_bundle: Option<String> = if !self.config.test_disable_native_foreground {
+            match query_frontmost_foreground_app() {
+                ForegroundResult::Active { bundle_id, .. } => bundle_id,
+                ForegroundResult::Unknown | ForegroundResult::LockedOrOffConsole => {
+                    self.foreground_bundle_id.clone()
+                }
+            }
+        } else {
+            self.foreground_bundle_id.clone()
+        };
+
+        // Revalidate every candidate right before sending any SIGTERM.
+        for c in &candidates {
+            match verify_pid_identity(c.pid) {
+                Ok(Some(id)) if id.start_abstime == c.start_abstime => {}
+                _ => {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrPlanMismatch,
+                        format!(
+                            "candidate PID {} ({}) exited or reused before apply",
+                            c.pid, c.start_abstime
+                        ),
+                    ));
+                }
+            }
+
+            let mcp_opt = self
+                .latest_snapshot
+                .mcps
+                .iter()
+                .find(|m| m.root_pid == c.pid && m.start_abstime == c.start_abstime);
+
+            if let (Some(fg_bid), Some(mcp)) = (live_fg_bundle.as_deref(), mcp_opt) {
+                let matches_fg = compute_restart_action(mcp.client)
+                    .1
+                    .as_deref()
+                    .is_some_and(|hb| hb.eq_ignore_ascii_case(fg_bid));
+                if matches_fg {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrPlanMismatch,
+                        format!(
+                            "candidate PID {} host app '{}' is now foreground active",
+                            c.pid, fg_bid
+                        ),
+                    ));
+                }
+            }
+
+            match c.reason {
+                ReapReason::AutoOrphan => {
+                    if self.fd_caps.pipe_eof_supported
+                        && mcp_opt.is_some_and(|m| m.transport == McpTransport::Stdio)
+                        && check_stdin_pipe_peer_closed(c.pid) == StdinPipeState::OpenPeer
+                    {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrPlanMismatch,
+                            format!(
+                                "candidate PID {} stdin pipe peer reopened before apply",
+                                c.pid
+                            ),
+                        ));
+                    }
+                }
+                ReapReason::AutoIdle => {
+                    let child_pids = self
+                        .latest_tree_probes
+                        .get(&(c.pid, c.start_abstime))
+                        .map(|p| p.child_pids.clone())
+                        .unwrap_or_default();
+                    if tree_has_established_non_loopback_tcp(c.pid, &child_pids) {
+                        return ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrPlanMismatch,
+                            format!(
+                                "candidate PID {} has established non-loopback TCP activity",
+                                c.pid
+                            ),
+                        ));
+                    }
+                    if let Some(prev_probe) = self.latest_tree_probes.get(&(c.pid, c.start_abstime))
+                    {
+                        let live_totals = collect_tree_rusage_totals(c.pid, &child_pids);
+                        let cpu_delta_ns = live_totals
+                            .total_cpu_ns
+                            .saturating_sub(prev_probe.tree_totals.total_cpu_ns);
+                        if cpu_delta_ns > 100_000_000 {
+                            return ResponsePayload::Error(ApiError::new(
+                                ErrorCode::ErrPlanMismatch,
+                                format!(
+                                    "candidate PID {} resumed CPU activity before apply",
+                                    c.pid
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         let mut accepted_jobs = Vec::new();
@@ -6087,12 +8541,15 @@ impl ManagerState {
             }
         }
 
-        ResponsePayload::Ok(json!({
-            "dry_run": false,
-            "accepted_jobs": accepted_jobs,
-            "pids": pids,
-            "freed_mb": freed_mb,
-        }))
+        let dto = CleanPlanDto {
+            dry_run: false,
+            pids,
+            freed_mb,
+            count: accepted_jobs.len(),
+            accepted_jobs,
+            plan_hash: Some(computed_plan_hash),
+        };
+        ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
     }
 
     fn handle_set_mcp_dry_run(
@@ -6101,12 +8558,11 @@ impl ManagerState {
         server: &str,
         enabled: bool,
     ) -> ResponsePayload {
-        let Some(client) = resolve_client_id(client_str) else {
-            return ResponsePayload::Error(ApiError::new(
-                ErrorCode::ErrNotFound,
-                format!("unknown client '{client_str}'"),
-            ));
-        };
+        let (client, warning) =
+            match resolve_target_client(&self.config.home, client_str, Some(server)) {
+                Ok(v) => v,
+                Err(e) => return ResponsePayload::Error(e),
+            };
         let path = client.default_config_path(&self.config.home);
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
@@ -6148,14 +8604,20 @@ impl ManagerState {
         };
 
         match preview_res {
-            Ok(()) => ResponsePayload::Ok(json!({
-                "dry_run": true,
-                "client": client.slug(),
-                "server": server,
-                "enabled": enabled,
-                "strategy": strategy.as_str(),
-                "valid": true,
-            })),
+            Ok(()) => {
+                let mut val = json!({
+                    "dry_run": true,
+                    "client": client.slug(),
+                    "server": server,
+                    "enabled": enabled,
+                    "strategy": strategy.as_str(),
+                    "valid": true,
+                });
+                if let Some(w) = warning {
+                    val["warning"] = json!(w);
+                }
+                ResponsePayload::Ok(val)
+            }
             Err(e) => ResponsePayload::Error(map_core_err(e)),
         }
     }
@@ -6321,8 +8783,28 @@ impl ManagerState {
         &mut self,
         procs: Vec<RawProcess>,
         fds_by_pid: &HashMap<u32, FdSummary>,
+        tree_probes: &HashMap<(u32, u64), ProcessTreeProbe>,
         sys_mem: SystemMemory,
         collected_at: Instant,
+    ) {
+        self.refresh_snapshot_with_preclassified(
+            procs,
+            fds_by_pid,
+            tree_probes,
+            sys_mem,
+            collected_at,
+            None,
+        );
+    }
+
+    fn refresh_snapshot_with_preclassified(
+        &mut self,
+        procs: Vec<RawProcess>,
+        fds_by_pid: &HashMap<u32, FdSummary>,
+        tree_probes: &HashMap<(u32, u64), ProcessTreeProbe>,
+        sys_mem: SystemMemory,
+        collected_at: Instant,
+        preclassified: Option<ClassifiedSnapshot>,
     ) {
         let elapsed_ns = self
             .prev_collected_at
@@ -6333,24 +8815,26 @@ impl ManagerState {
         let mut next_prev_map = HashMap::with_capacity(procs.len());
         let mut live_pids: HashSet<u32> = HashSet::with_capacity(procs.len());
         let mut live_keys: HashSet<(u32, u64)> = HashSet::with_capacity(procs.len());
+        let mut live_key_vec: Vec<(u32, u64)> = Vec::with_capacity(procs.len());
 
+        self.latest_activity.clear();
         for p in &procs {
             let key = (p.pid, p.start_abstime);
             live_pids.insert(p.pid);
             live_keys.insert(key);
+            live_key_vec.push(key);
             if let Some(prev) = self.prev_raw_procs.get(&key) {
                 let sample = ActivitySample::from_process_delta(prev, p, elapsed_ns);
-                let ring = self.activity_history.entry(key).or_default();
-                ring.push_back(sample);
-                while ring.len() > MAX_ACTIVITY_HISTORY_SAMPLES {
-                    ring.pop_front();
-                }
+                self.latest_activity.insert(key, sample);
             }
             next_prev_map.insert(key, p.clone());
         }
-        self.activity_history.retain(|k, _| live_keys.contains(k));
         self.prev_raw_procs = next_prev_map;
         self.prev_collected_at = Some(collected_at);
+        self.idle_tracker.retain_live(&live_key_vec);
+        self.latest_idle_verdicts
+            .retain(|k, _| live_keys.contains(k));
+        self.latest_tree_probes = tree_probes.clone();
 
         let cfg_cache = self.load_configured_servers(&procs);
         for (client, list) in cfg_cache.parsed_by_client {
@@ -6361,21 +8845,76 @@ impl ManagerState {
         self.latest_project_hints = cfg_cache.project_hints;
         let _ = self.reconcile_post_wrap_restarts(&procs);
 
-        let mut snap = classify_snapshot_with_options(
-            &procs,
-            &self.latest_configured,
-            &mut self.lineage,
-            self.fd_caps,
-            ClassifyOptions {
-                salt: self.salt,
-                include_system: true,
-            },
-        );
+        let mut snap = preclassified.unwrap_or_else(|| {
+            classify_snapshot_with_options(
+                &procs,
+                &self.latest_configured,
+                &mut self.lineage,
+                self.fd_caps,
+                ClassifyOptions {
+                    salt: self.salt,
+                    include_system: true,
+                },
+            )
+        });
 
         let proc_by_pid: HashMap<u32, &RawProcess> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut host_pids_map: HashMap<u32, u64> = HashMap::new();
+        let mut host_pids: Vec<u32> = Vec::new();
+        let mut host_bundle_ids: Vec<String> = Vec::new();
+        for host in &snap.ai_hosts {
+            host_pids_map.insert(host.root_pid, host.start_abstime);
+            host_pids.push(host.root_pid);
+            for p in &host.processes {
+                host_pids_map.insert(p.pid, p.start_abstime);
+                if let Some((_, bp)) = extract_outermost_app_bundle(&p.exe_path) {
+                    if let Some(bid) =
+                        resolve_bundle_id_cached(&mut self.bundle_id_cache, Path::new(&bp))
+                    {
+                        if !host_bundle_ids.contains(&bid) {
+                            host_bundle_ids.push(bid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let boot_uuid = self.sleep_wake.boot_uuid.clone();
+        let uptime_secs = clock_uptime_raw_secs();
+        let fg_for_idle = if self.foreground_state_unknown {
+            ForegroundResult::Unknown
+        } else {
+            ForegroundResult::Active {
+                pid: self.foreground_pid,
+                bundle_id: self.foreground_bundle_id.clone(),
+            }
+        };
+
+        let has_unattributed = snap.mcps.iter().any(|m| m.client.is_none());
+        let corr_candidates: Vec<CorrelationConfigCandidate> = if has_unattributed {
+            self.latest_configured
+                .iter()
+                .map(|cfg| {
+                    let mut cand = CorrelationConfigCandidate::from(cfg);
+                    let env_pairs =
+                        extract_config_env_pairs(&self.config.home, cfg.client, &cfg.server_name);
+                    cand.has_non_tier1_env = env_pairs
+                        .iter()
+                        .any(|(k, v)| !mcp_pulse_core::policy::auto_wrap::is_tier1_env_kv(k, v));
+                    cand.env_pairs = env_pairs;
+                    cand
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut next_corr_cache = HashMap::new();
+
         let mut live_obs = Vec::with_capacity(snap.mcps.len());
+        let mut dirty_orphan_upserts = Vec::new();
 
         for mcp in &mut snap.mcps {
+            let key = (mcp.root_pid, mcp.start_abstime);
             if let Some(&raw_proc) = proc_by_pid.get(&mcp.root_pid) {
                 let parent_alive = raw_proc.ppid > 1 && live_pids.contains(&raw_proc.ppid);
                 let fds = fds_by_pid.get(&mcp.root_pid).cloned().unwrap_or(FdSummary {
@@ -6384,20 +8923,143 @@ impl ManagerState {
                     vnodes: Vec::new(),
                     total_fds: 0,
                 });
-                let samples: Vec<ActivitySample> = self
-                    .activity_history
-                    .get(&(mcp.root_pid, mcp.start_abstime))
-                    .map(|q| q.iter().copied().collect())
-                    .unwrap_or_default();
-                attach_orphan_verdict(
-                    mcp,
-                    raw_proc,
-                    &self.lineage,
-                    parent_alive,
-                    &fds,
-                    &samples,
-                    self.fd_caps,
+
+                let (tree_totals, child_pids, has_established_non_loopback_tcp, stdin_pipe_state) =
+                    if let Some(probe) = tree_probes.get(&key) {
+                        (
+                            probe.tree_totals,
+                            probe.child_pids.clone(),
+                            probe.has_non_loopback_tcp,
+                            probe.stdin_pipe_state,
+                        )
+                    } else {
+                        let c_pids: Vec<u32> = procs
+                            .iter()
+                            .filter(|p| p.ppid == mcp.root_pid)
+                            .map(|p| p.pid)
+                            .collect();
+                        let stdin_st = check_stdin_pipe_peer_closed(mcp.root_pid);
+                        (TreeRusageTotals::default(), c_pids, false, stdin_st)
+                    };
+
+                let idle_verdict = self.idle_tracker.observe_tick(
+                    mcp.root_pid,
+                    mcp.start_abstime,
+                    self.auto_reap.idle_minutes,
+                    &UnmanagedIdleSampleInput {
+                        boot_uuid: boot_uuid.clone(),
+                        uptime_secs,
+                        post_wake_grace_until_uptime_secs: self
+                            .sleep_wake
+                            .post_wake_grace_until_uptime_secs,
+                        tree_totals,
+                        child_pids,
+                        has_established_non_loopback_tcp,
+                        foreground: fg_for_idle.clone(),
+                        host_bundle_ids: host_bundle_ids.clone(),
+                        host_pids: host_pids.clone(),
+                    },
                 );
+                self.latest_idle_verdicts.insert(key, idle_verdict);
+
+                let mut live_host = None;
+                let mut cur_pid = raw_proc.pid;
+                for _ in 0..32 {
+                    let Some(rp) = proc_by_pid.get(&cur_pid) else {
+                        break;
+                    };
+                    if rp.ppid <= 1 || rp.ppid == cur_pid {
+                        break;
+                    }
+                    if let Some(&hst) = host_pids_map.get(&rp.ppid) {
+                        live_host = Some((rp.ppid, hst));
+                        break;
+                    }
+                    cur_pid = rp.ppid;
+                }
+
+                let obs_opt = self
+                    .orphan_tracker
+                    .observe_process(
+                        mcp.root_pid,
+                        mcp.start_abstime,
+                        live_host,
+                        &boot_uuid,
+                        uptime_secs,
+                    )
+                    .cloned();
+                if let Some(ref obs_rec) = obs_opt {
+                    let need_persist = match self.persisted_orphan_uptimes.get(&key).copied() {
+                        None => true,
+                        Some(prev_up) => obs_rec.last_seen_uptime_secs.saturating_sub(prev_up) >= 5,
+                    };
+                    if need_persist {
+                        self.persisted_orphan_uptimes
+                            .insert(key, obs_rec.last_seen_uptime_secs);
+                        dirty_orphan_upserts.push(obs_rec.clone());
+                    }
+                }
+                let host_alive = obs_opt
+                    .as_ref()
+                    .map(|obs| {
+                        live_keys.contains(&(obs.known_host_pid, obs.known_host_start_abstime))
+                    })
+                    .unwrap_or_else(|| live_host.is_some());
+
+                let is_idle = self.latest_activity.get(&key).is_none_or(|s| s.is_idle())
+                    && !has_established_non_loopback_tcp;
+
+                let verdict = evaluate_orphan_with_provenance(&ProvenanceOrphanInput {
+                    proc: raw_proc,
+                    transport: mcp.transport,
+                    parent_alive,
+                    host_alive,
+                    stdin_pipe_state,
+                    fds: &fds,
+                    is_idle,
+                    is_shared_daemon: mcp.is_shared_daemon,
+                    caps: self.fd_caps,
+                    observation: obs_opt.as_ref(),
+                    current_boot_uuid: &boot_uuid,
+                });
+                mcp.orphan_verdict = verdict;
+                if !matches!(mcp.status, McpStatus::Protected | McpStatus::HostManaged) {
+                    match verdict {
+                        OrphanVerdict::VerifiedOrphan => mcp.status = McpStatus::Orphan,
+                        OrphanVerdict::SuspectedOrphan => mcp.status = McpStatus::SuspectedOrphan,
+                        OrphanVerdict::NotOrphan => {}
+                    }
+                }
+
+                if mcp.client.is_none() && !corr_candidates.is_empty() {
+                    let framework_interp =
+                        resolve_macos_framework_trampoline_exe(&raw_proc.exe_path);
+                    let decision = score_process_to_config(
+                        &ProcessCorrelationInput {
+                            proc: raw_proc,
+                            real_host: &mcp.real_host,
+                            resolved_exe_path: (!raw_proc.exe_path.is_empty())
+                                .then_some(raw_proc.exe_path.as_str()),
+                            resolved_interpreter_path: framework_interp.as_deref(),
+                            path_entries: &self.cached_path_snapshot.entries,
+                            env_readable: !raw_proc.env_pairs_redacted_handle.is_empty(),
+                            process_fingerprint: None,
+                        },
+                        &corr_candidates,
+                    );
+                    let score = decision.winner.as_ref().map(|w| w.clamped_score);
+                    let w_client = decision.winner.as_ref().map(|w| w.client);
+                    let w_srv = decision.winner.as_ref().map(|w| w.server_name.clone());
+                    let notes: Vec<String> = decision
+                        .scores
+                        .iter()
+                        .take(3)
+                        .map(|s| {
+                            format!("{}:{}:{}", s.client.slug(), s.server_name, s.clamped_score)
+                        })
+                        .collect();
+                    next_corr_cache.insert(key, (decision.status, score, w_client, w_srv, notes));
+                }
             }
 
             let skey = format!(
@@ -6415,6 +9077,30 @@ impl ManagerState {
                 pid: mcp.root_pid,
                 start_abstime: mcp.start_abstime,
             });
+        }
+        self.latest_correlation_cache = next_corr_cache;
+
+        let dead_orphan_keys: Vec<(u32, u64)> = self
+            .persisted_orphan_uptimes
+            .keys()
+            .filter(|k| !live_keys.contains(k))
+            .copied()
+            .collect();
+        for &(pid, st) in &dead_orphan_keys {
+            self.persisted_orphan_uptimes.remove(&(pid, st));
+            self.orphan_tracker.remove(pid, st);
+        }
+        if !dirty_orphan_upserts.is_empty() || !dead_orphan_keys.is_empty() {
+            let in_tx = self.db.conn().execute_batch("BEGIN IMMEDIATE;").is_ok();
+            for rec in &dirty_orphan_upserts {
+                let _ = self.db.upsert_orphan_observation(rec);
+            }
+            for (pid, st) in &dead_orphan_keys {
+                let _ = self.db.delete_orphan_observation(*pid, *st);
+            }
+            if in_tx {
+                let _ = self.db.conn().execute_batch("COMMIT;");
+            }
         }
 
         let now_secs = now_epoch_secs();
@@ -6483,10 +9169,11 @@ impl ManagerState {
 
     fn resolve_tools_count(&self, server_id: Option<&str>) -> Option<u32> {
         let sid = server_id?;
-        let cache_path = self.paths.manifest_cache_path(sid);
-        if let Ok(Some(disk)) = read_manifest_validated(&cache_path, None, None) {
-            if let Some(arr) = disk.tools.as_array() {
-                return Some(arr.len() as u32);
+        if let Ok(cache_path) = self.paths.manifest_cache_path(sid) {
+            if let Ok(Some(disk)) = read_manifest_validated(&cache_path, None, None) {
+                if let Some(arr) = disk.tools.as_array() {
+                    return Some(arr.len() as u32);
+                }
             }
         }
         if let Ok(Some(rec)) = self.db.get_manifest(sid, None) {
@@ -6538,6 +9225,9 @@ impl ManagerState {
                 transport,
                 wrappable,
                 warning: None,
+                ambiguous: false,
+                project_scoped: false,
+                blocked_reason_code: None,
             });
         }
         let client_configs: Vec<(ClientId, Vec<ParsedServer>)> = by_client.into_iter().collect();
@@ -6713,10 +9403,59 @@ impl ManagerState {
                 .push(inst);
         }
 
+        let boot_uuid = self.sleep_wake.boot_uuid.clone();
+        let uptime_secs = clock_uptime_raw_secs();
+        let now_secs = now_epoch_secs();
+        let now_ms = now_unix_ms() as i64;
+
         for m in &self.latest_snapshot.mcps {
             let pool_match = pool_by_pid.get(&m.root_pid).copied();
-            let (effective_client, effective_server_name, effective_real_host) =
+            let (mut effective_client, mut effective_server_name, mut effective_real_host) =
                 Self::resolve_running_attribution(m, pool_match, &wrapped_by_id);
+            let mut correlation_status = if effective_client.is_some() {
+                "exact".to_string()
+            } else {
+                "unmanaged".to_string()
+            };
+            if effective_client.is_none() {
+                if let Some((status, _score, corr_client, corr_srv, _notes)) = self
+                    .latest_correlation_cache
+                    .get(&(m.root_pid, m.start_abstime))
+                {
+                    match status {
+                        CorrelationStatus::Exact => {
+                            correlation_status = "exact".to_string();
+                            if let (Some(c), Some(s)) = (corr_client, corr_srv) {
+                                effective_client = Some(*c);
+                                effective_server_name = s.clone();
+                                if effective_real_host.is_empty()
+                                    || effective_real_host == "Unknown"
+                                {
+                                    effective_real_host = client_real_host_name(*c).to_string();
+                                }
+                            }
+                        }
+                        CorrelationStatus::Strong => {
+                            correlation_status = "strong".to_string();
+                            if let (Some(c), Some(s)) = (corr_client, corr_srv) {
+                                effective_client = Some(*c);
+                                effective_server_name = s.clone();
+                                if effective_real_host.is_empty()
+                                    || effective_real_host == "Unknown"
+                                {
+                                    effective_real_host = client_real_host_name(*c).to_string();
+                                }
+                            }
+                        }
+                        CorrelationStatus::Ambiguous => {
+                            correlation_status = "ambiguous".to_string();
+                        }
+                        CorrelationStatus::Unmatched => {
+                            correlation_status = "unmanaged".to_string();
+                        }
+                    }
+                }
+            }
 
             let client_slug = effective_client
                 .map(|c| c.slug().to_string())
@@ -6765,18 +9504,20 @@ impl ManagerState {
                 self.latest_parsed_meta
                     .get(&(c, effective_server_name.clone()))
             });
-            let is_remote = meta.is_some_and(|m| m.transport == TransportKind::Remote)
+            let is_remote = meta.is_some_and(|mt| mt.transport == TransportKind::Remote)
                 || matched_cfg.is_some_and(|c| c.command.is_none() && c.url.is_some());
             let is_synced_stub = effective_client
                 .is_some_and(|c| synced_targets.contains(&(c, effective_server_name.clone())));
-            let (can_wrap, wrap_blocked_reason) = compute_wrap_eligibility(
-                effective_client,
-                matched_cfg,
-                meta,
-                wrapped_rec.is_some(),
-                is_synced_stub,
-                kill_switch_active,
-            );
+            let (can_wrap, blocked_reason_code, wrap_blocked_reason) =
+                compute_wrap_eligibility_v2_3(
+                    effective_client,
+                    matched_cfg,
+                    is_remote,
+                    meta.is_none_or(|mt| mt.wrappable),
+                    wrapped_rec.is_some(),
+                    is_synced_stub,
+                    kill_switch_active,
+                );
             let desc_en = describe_server_en(
                 &effective_server_name,
                 matched_cfg.and_then(|c| c.command.as_deref()).unwrap_or(""),
@@ -6817,6 +9558,93 @@ impl ManagerState {
                 })
             });
             let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
+
+            let env_pairs = effective_client
+                .map(|c| extract_config_env_pairs(&self.config.home, c, &effective_server_name))
+                .unwrap_or_default();
+            let cwd_state = matched_cfg.map(config_cwd_state).unwrap_or_else(|| {
+                m.cwd
+                    .clone()
+                    .map(CwdState::Known)
+                    .unwrap_or(CwdState::Global)
+            });
+            let (logical_id, cross_client_group) = compute_logical_and_group(
+                &self.hmac_key,
+                effective_client,
+                &effective_server_name,
+                matched_cfg.and_then(|c| c.command.as_deref()),
+                matched_cfg.map(|c| c.args.as_slice()).unwrap_or(&[]),
+                &cwd_state,
+                &env_pairs,
+            );
+            let (restart_action_kind, restart_target_bundle_id) =
+                compute_restart_action(effective_client);
+            let binary_health =
+                compute_binary_health(wrapped_rec, &self.cached_path_snapshot.entries);
+            let active_stub_count: u32 = server_id
+                .as_deref()
+                .map(|sid| {
+                    let from_pool: usize = pool_by_server_id
+                        .get(sid)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|e| e.attached_clients.len().max(usize::from(e.pid.is_some())))
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let from_stubs = usize::from(
+                        self.latest_pool_stats
+                            .active_stub_config_versions
+                            .contains_key(sid)
+                            || self.connected_stubs.contains_key(sid),
+                    );
+                    from_pool.max(from_stubs) as u32
+                })
+                .unwrap_or(0);
+            let legacy_direct_pid = if wrapped_rec.is_some() && pool_match.is_none() {
+                Some(m.root_pid)
+            } else {
+                wrapped_rec.and_then(|w| w.legacy_direct_pid)
+            };
+            let restart_state = wrapped_rec
+                .map(|w| {
+                    compute_effective_restart_state(
+                        w,
+                        configured_enabled,
+                        active_stub_count,
+                        legacy_direct_pid,
+                        &self.latest_raw_procs,
+                        &boot_uuid,
+                        uptime_secs,
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            let idle_sleep_deadline_unix_ms = pool_match
+                .and_then(|pe| pe.idle_seconds_remaining)
+                .map(|rem| now_ms.saturating_add((rem as i64).saturating_mul(1000)))
+                .or_else(|| {
+                    self.latest_idle_verdicts
+                        .get(&(m.root_pid, m.start_abstime))
+                        .and_then(|v| match v {
+                            UnmanagedIdleVerdict::Warming {
+                                idle_elapsed_secs,
+                                required_secs,
+                                ..
+                            } => Some(
+                                now_ms.saturating_add(
+                                    (required_secs.saturating_sub(*idle_elapsed_secs) as i64)
+                                        .saturating_mul(1000),
+                                ),
+                            ),
+                            UnmanagedIdleVerdict::IdleReady { .. } => Some(now_ms),
+                            UnmanagedIdleVerdict::Vetoed { .. } => None,
+                        })
+                });
+            let auto_sleep_eligible = wrapped_rec.and_then(|w| w.auto_sleep_eligible);
+            let can_lock = !protected;
+            let can_quit = !protected && !is_remote && m.root_pid != 0;
+            let instance_id = server_id.clone();
 
             mcps.push(McpEntryDto {
                 name: effective_server_name,
@@ -6865,6 +9693,21 @@ impl ManagerState {
                 synced_links,
                 lock_owner,
                 pending_first_launch,
+                logical_id,
+                instance_id,
+                cross_client_group,
+                correlation_status,
+                can_lock,
+                can_quit,
+                restart_action_kind,
+                restart_target_bundle_id,
+                blocked_reason_code,
+                binary_health,
+                restart_state,
+                active_stub_count,
+                idle_sleep_deadline_unix_ms,
+                legacy_direct_pid,
+                auto_sleep_eligible,
             });
         }
 
@@ -6899,17 +9742,19 @@ impl ManagerState {
             let meta = self
                 .latest_parsed_meta
                 .get(&(cfg.client, cfg.server_name.clone()));
-            let is_remote = meta.is_some_and(|m| m.transport == TransportKind::Remote)
+            let is_remote = meta.is_some_and(|mt| mt.transport == TransportKind::Remote)
                 || (cfg.command.is_none() && cfg.url.is_some());
             let is_synced_stub = synced_targets.contains(&(cfg.client, cfg.server_name.clone()));
-            let (can_wrap, wrap_blocked_reason) = compute_wrap_eligibility(
-                Some(cfg.client),
-                Some(cfg),
-                meta,
-                wrapped_rec.is_some(),
-                is_synced_stub,
-                kill_switch_active,
-            );
+            let (can_wrap, blocked_reason_code, wrap_blocked_reason) =
+                compute_wrap_eligibility_v2_3(
+                    Some(cfg.client),
+                    Some(cfg),
+                    is_remote,
+                    meta.is_none_or(|mt| mt.wrappable),
+                    wrapped_rec.is_some(),
+                    is_synced_stub,
+                    kill_switch_active,
+                );
             let logical_fingerprint = cfg
                 .command
                 .as_deref()
@@ -6945,6 +9790,55 @@ impl ManagerState {
                 .get(sid.as_str())
                 .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()));
             let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
+            let env_pairs =
+                extract_config_env_pairs(&self.config.home, cfg.client, &cfg.server_name);
+            let cwd_state = config_cwd_state(cfg);
+            let (logical_id, cross_client_group) = compute_logical_and_group(
+                &self.hmac_key,
+                Some(cfg.client),
+                &cfg.server_name,
+                cfg.command.as_deref(),
+                &cfg.args,
+                &cwd_state,
+                &env_pairs,
+            );
+            let (restart_action_kind, restart_target_bundle_id) =
+                compute_restart_action(Some(cfg.client));
+            let binary_health =
+                compute_binary_health(wrapped_rec, &self.cached_path_snapshot.entries);
+            let active_stub_count: u32 = {
+                let from_pool: usize = pool_by_server_id
+                    .get(sid.as_str())
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .map(|e| e.attached_clients.len().max(usize::from(e.pid.is_some())))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                let from_stubs = usize::from(
+                    self.latest_pool_stats
+                        .active_stub_config_versions
+                        .contains_key(sid.as_str())
+                        || self.connected_stubs.contains_key(sid.as_str()),
+                );
+                from_pool.max(from_stubs) as u32
+            };
+            let legacy_direct_pid = wrapped_rec.and_then(|w| w.legacy_direct_pid);
+            let restart_state = wrapped_rec
+                .map(|w| {
+                    compute_effective_restart_state(
+                        w,
+                        cfg.enabled,
+                        active_stub_count,
+                        legacy_direct_pid,
+                        &self.latest_raw_procs,
+                        &boot_uuid,
+                        uptime_secs,
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            let auto_sleep_eligible = wrapped_rec.and_then(|w| w.auto_sleep_eligible);
 
             mcps.push(McpEntryDto {
                 name: cfg.server_name.clone(),
@@ -6975,7 +9869,7 @@ impl ManagerState {
                 share_mode,
                 can_wrap: can_wrap && !is_remote,
                 wrap_blocked_reason,
-                server_id: Some(sid),
+                server_id: Some(sid.clone()),
                 is_remote,
                 tools_count,
                 tools_cached,
@@ -6985,6 +9879,21 @@ impl ManagerState {
                 synced_links,
                 lock_owner,
                 pending_first_launch,
+                logical_id,
+                instance_id: Some(sid),
+                cross_client_group,
+                correlation_status: "configured_stopped".to_string(),
+                can_lock: true,
+                can_quit: false,
+                restart_action_kind,
+                restart_target_bundle_id,
+                blocked_reason_code,
+                binary_health,
+                restart_state,
+                active_stub_count,
+                idle_sleep_deadline_unix_ms: None,
+                legacy_direct_pid,
+                auto_sleep_eligible,
             });
         }
 
@@ -7018,7 +9927,7 @@ impl ManagerState {
                     proxy_state: ProxyInstanceStateDto::Direct,
                     share_mode: String::new(),
                     can_wrap: false,
-                    wrap_blocked_reason: Some("Cấu hình theo dự án (chỉ đọc)".to_string()),
+                    wrap_blocked_reason: Some("Project-scoped config (read-only)".to_string()),
                     server_id: None,
                     is_remote: false,
                     tools_count: None,
@@ -7031,6 +9940,21 @@ impl ManagerState {
                     synced_links: Vec::new(),
                     lock_owner: None,
                     pending_first_launch: false,
+                    logical_id: format!("project:{}:{}", hint.kind, sname),
+                    instance_id: None,
+                    cross_client_group: None,
+                    correlation_status: "project_scoped".to_string(),
+                    can_lock: false,
+                    can_quit: false,
+                    restart_action_kind: "cli_reload_hint".to_string(),
+                    restart_target_bundle_id: None,
+                    blocked_reason_code: Some("project_scoped_read_only".to_string()),
+                    binary_health: "ok".to_string(),
+                    restart_state: "none".to_string(),
+                    active_stub_count: 0,
+                    idle_sleep_deadline_unix_ms: None,
+                    legacy_direct_pid: None,
+                    auto_sleep_eligible: None,
                 });
             }
         }
@@ -7070,6 +9994,9 @@ impl ManagerState {
                 is_system: false,
                 is_ai_host: true,
                 protected: host.protected || user_prot,
+                can_lock: true,
+                can_quit: !(host.protected || user_prot),
+                system_group_kind: None,
                 children: host
                     .processes
                     .iter()
@@ -7110,6 +10037,9 @@ impl ManagerState {
                 is_system: false,
                 is_ai_host: false,
                 protected: prot,
+                can_lock: true,
+                can_quit: !prot,
+                system_group_kind: None,
                 children: app
                     .processes
                     .iter()
@@ -7129,7 +10059,7 @@ impl ManagerState {
             });
             let first = &sys_procs[0];
             apps.push(AppGroupDto {
-                name: "Hệ thống macOS".to_string(),
+                name: "macOS System".to_string(),
                 bundle_id: Some("com.apple.system".to_string()),
                 bundle_path: Some("/System".to_string()),
                 root_pid: first.pid,
@@ -7140,6 +10070,9 @@ impl ManagerState {
                 is_system: true,
                 is_ai_host: false,
                 protected: true,
+                can_lock: false,
+                can_quit: false,
+                system_group_kind: Some("macos_system".to_string()),
                 children: sys_procs
                     .iter()
                     .map(|p| AppChildProcDto {
@@ -7211,6 +10144,27 @@ impl ManagerState {
                         && matches!(loc.client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
                 });
 
+        let review_queue = build_review_queue_dtos(&self.db);
+        let auto_wrap = Some(build_auto_wrap_summary_dto(
+            &self.db,
+            &boot_uuid,
+            uptime_secs,
+            now_secs,
+        ));
+        let path_snapshot = Some(self.cached_path_snapshot.clone());
+        let pending_unwrap_restarts = self
+            .db
+            .list_pending_unwrap_restarts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| PendingUnwrapRestartDto {
+                client: r.client.slug().to_string(),
+                server_name: r.server_name,
+                unwrapped_wall_unix: r.unwrapped_wall_unix,
+                dismissed: r.dismissed,
+            })
+            .collect();
+
         let opencode_cfg = self.opencode_sleep_guard.config();
         self.latest_full_dto = FullSnapshotDto {
             seq: self.seq,
@@ -7237,6 +10191,11 @@ impl ManagerState {
             pending_restarts,
             opencode_detected,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            review_queue,
+            auto_wrap,
+            path_snapshot,
+            post_wake_grace_until_unix_ms: self.sleep_wake.post_wake_grace_until_unix_ms,
+            pending_unwrap_restarts,
         };
     }
 
@@ -7275,9 +10234,9 @@ impl ManagerState {
         }
         let can_free_mb = dup_mb.saturating_add(orphan_mb);
         let summary = if dup == 0 && orphan == 0 {
-            format!("{mcp_on} MCP đang chạy, hệ thống ổn định")
+            format!("{mcp_on} MCP running; system healthy")
         } else {
-            format!("{dup} MCP trùng (~{dup_mb}MB), {orphan} mồ côi (~{orphan_mb}MB)")
+            format!("{dup} duplicate MCP (~{dup_mb}MB), {orphan} orphan (~{orphan_mb}MB)")
         };
 
         let pool_server_ids: HashSet<&str> = self
@@ -7470,14 +10429,14 @@ impl ManagerState {
                     (_, _, Some(p)) => format!("pid:{p}"),
                     _ => "system".to_string(),
                 };
-                let summary = match (&e.action, e.detail) {
+                let summary = match (&e.action, e.detail.as_deref()) {
                     (AuditAction::BreakLock, Some(d)) => {
                         format!("Force-released single-consumer lock on {target} ({d})")
                     }
                     (AuditAction::BreakLock, None) => {
                         format!("Force-released single-consumer lock on {target}")
                     }
-                    (AuditAction::TxTimeout, Some(d)) => d,
+                    (AuditAction::TxTimeout, Some(d)) => d.to_string(),
                     (AuditAction::TxTimeout, None) => {
                         format!("Config transaction {} timed out and rolled back", e.tx_id)
                     }
@@ -7500,9 +10459,38 @@ impl ManagerState {
                         format!("Saved profile snapshot '{target}'")
                     }
                     (AuditAction::ProfileDelete, _) => format!("Deleted profile '{target}'"),
-                    (_, Some(d)) => d,
+                    (_, Some(d)) => d.to_string(),
                     (_, None) => e.outcome.clone(),
                 };
+                let (mut can_undo, mut undo_target_sha256) =
+                    check_audit_entry_can_undo(&self.config.home, &e);
+                let meta_json = self
+                    .db
+                    .get_daemon_meta(&format!("audit_meta:{}", e.tx_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let meta_caller_kind = meta_json
+                    .as_ref()
+                    .and_then(|v| v.get("caller_kind"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                if undoable && undo_target_sha256.is_none() {
+                    if let Some(sha) = meta_json
+                        .as_ref()
+                        .and_then(|v| v.get("sha256_after"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Some(c) = e.client {
+                            let cfg_path = c.default_config_path(&self.config.home);
+                            can_undo = compute_file_sha256(&cfg_path).is_ok_and(|live| live == sha);
+                        }
+                        undo_target_sha256 = Some(sha.to_string());
+                    }
+                }
+                let caller_kind = meta_caller_kind
+                    .map(|k| normalize_audit_caller_kind(&k).to_string())
+                    .unwrap_or_else(|| derive_caller_kind_from_exe(&e.caller_exe).to_string());
                 AuditRecordDto {
                     tx_id: e.tx_id,
                     timestamp_unix_ms: (e.epoch_secs.max(0) as u64).saturating_mul(1000),
@@ -7520,6 +10508,9 @@ impl ManagerState {
                     dry_run: false,
                     undoable,
                     summary,
+                    caller_kind,
+                    can_undo,
+                    undo_target_sha256,
                 }
             })
             .collect()
@@ -7877,82 +10868,6 @@ fn sync_conflict_to_detail(info: &SyncConflictInfo) -> ConflictDetail {
     }
 }
 
-fn compute_wrap_eligibility(
-    client: Option<ClientId>,
-    cfg: Option<&ConfiguredServer>,
-    parsed_meta: Option<&ParsedServerMeta>,
-    already_wrapped: bool,
-    is_synced_stub: bool,
-    kill_switch_active: bool,
-) -> (bool, Option<String>) {
-    let Some(c) = client else {
-        return (false, Some("Unknown client config".to_string()));
-    };
-    if c == ClientId::Hermes {
-        return (
-            false,
-            Some("Hermes uses YAML (NO_WRAP_V2 — safe toggle only)".to_string()),
-        );
-    }
-    if is_synced_stub {
-        return (
-            false,
-            Some("Synced proxy stub (cross-app link)".to_string()),
-        );
-    }
-    if let Some(meta) = parsed_meta {
-        if meta.transport == TransportKind::Remote {
-            return (
-                false,
-                Some("Remote HTTP/SSE server — no local process to wrap".to_string()),
-            );
-        }
-        if !meta.wrappable {
-            return (
-                false,
-                Some("Non-standard server entry cannot be wrapped safely".to_string()),
-            );
-        }
-    }
-    if let Some(cfg) = cfg {
-        if !cfg.enabled {
-            return (false, Some("Enable server before wrapping".to_string()));
-        }
-        if cfg.command.is_none() && cfg.url.is_some() {
-            return (
-                false,
-                Some("Remote HTTP/SSE server — no local process to wrap".to_string()),
-            );
-        }
-        if cfg.command.is_some() {
-            let pseudo = ParsedServer {
-                name: cfg.server_name.clone(),
-                enabled: cfg.enabled,
-                command: cfg.command.clone(),
-                args: cfg.args.clone(),
-                url: cfg.url.clone(),
-                has_env: parsed_meta.is_some_and(|m| m.has_env),
-                env_refs: parsed_meta.map(|m| m.env_refs.clone()).unwrap_or_default(),
-                transport: parsed_meta
-                    .map(|m| m.transport)
-                    .unwrap_or(TransportKind::Stdio),
-                wrappable: parsed_meta.is_none_or(|m| m.wrappable),
-                warning: None,
-            };
-            if let Some(reason) = wrap_denylist_reason(&pseudo) {
-                return (false, Some(format!("Skipped by denylist: {reason}")));
-            }
-        }
-    }
-    if kill_switch_active {
-        return (false, Some("Kill-Switch v2 is active".to_string()));
-    }
-    if already_wrapped {
-        return (false, None);
-    }
-    (true, None)
-}
-
 fn proxy_state_label(st: ProxyInstanceStateDto) -> String {
     match st {
         ProxyInstanceStateDto::Sleeping => "SLEEPING",
@@ -8168,6 +11083,20 @@ fn should_cache_idempotency_payload(payload: &ResponsePayload) -> bool {
     }
 }
 
+fn resolve_macos_framework_trampoline_exe(exe_path: &str) -> Option<String> {
+    let (ver_root, _) = exe_path.split_once("/Resources/Python.app/Contents/MacOS/Python")?;
+    for rel in ["bin/python3", "bin/python"] {
+        let cand = Path::new(ver_root).join(rel);
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if canon_str.starts_with(ver_root) {
+                return Some(canon_str);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_bundle_id_cached(
     cache: &mut HashMap<PathBuf, Option<String>>,
     bundle_path: &Path,
@@ -8194,11 +11123,33 @@ pub fn resolve_bundle_id(bundle_or_plist: &Path) -> Option<String> {
 
     let bytes = fs::read(&plist_path).ok()?;
     if bytes.starts_with(b"bplist") {
-        let out = StdCommand::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(&plist_path)
-            .output()
-            .ok()?;
+        if let Some(id) = parse_bundle_id_from_bplist00(&bytes) {
+            return Some(id);
+        }
+        let out = spawn_clean(
+            &CleanSpawnSpec {
+                program: PathBuf::from("/usr/bin/plutil"),
+                args: vec![
+                    "-convert".into(),
+                    "xml1".into(),
+                    "-o".into(),
+                    "-".into(),
+                    plist_path.to_string_lossy().into_owned(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: true,
+                path_env: None,
+                stdin: CleanStdio::Null,
+                stdout: CleanStdio::Piped,
+                stderr: CleanStdio::Null,
+                new_process_group: false,
+            },
+            &[],
+        )
+        .ok()?
+        .wait_with_output()
+        .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -8208,6 +11159,116 @@ pub fn resolve_bundle_id(bundle_or_plist: &Path) -> Option<String> {
 
     let xml = std::str::from_utf8(&bytes).ok()?;
     parse_bundle_id_from_xml_plist(xml)
+}
+
+fn parse_bundle_id_from_bplist00(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist00") {
+        return None;
+    }
+    let trailer = &bytes[bytes.len() - 32..];
+    let offset_int_size = trailer[6] as usize;
+    let object_ref_size = trailer[7] as usize;
+    if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let num_objects = u64::from_be_bytes(trailer[8..16].try_into().ok()?) as usize;
+    let top_object = u64::from_be_bytes(trailer[16..24].try_into().ok()?) as usize;
+    let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().ok()?) as usize;
+    let table_bytes = num_objects.checked_mul(offset_int_size)?;
+    let table_end = offset_table_offset.checked_add(table_bytes)?;
+    if table_end > bytes.len() - 32 || top_object >= num_objects {
+        return None;
+    }
+
+    let read_be_uint = |slice: &[u8], width: usize| -> Option<usize> {
+        if slice.len() < width {
+            return None;
+        }
+        let mut acc = 0usize;
+        for &b in &slice[..width] {
+            acc = (acc << 8) | (b as usize);
+        }
+        Some(acc)
+    };
+
+    let obj_offset = |idx: usize| -> Option<usize> {
+        if idx >= num_objects {
+            return None;
+        }
+        let pos = offset_table_offset + idx * offset_int_size;
+        let off = read_be_uint(&bytes[pos..], offset_int_size)?;
+        (off < offset_table_offset).then_some(off)
+    };
+
+    let read_size = |mut pos: usize, low_nibble: u8| -> Option<(usize, usize)> {
+        if low_nibble < 0x0f {
+            return Some((low_nibble as usize, pos));
+        }
+        let marker = *bytes.get(pos)?;
+        pos += 1;
+        if marker & 0xf0 != 0x10 {
+            return None;
+        }
+        let width = 1usize << (marker & 0x0f);
+        if width > 8 || pos.checked_add(width)? > offset_table_offset {
+            return None;
+        }
+        let val = read_be_uint(&bytes[pos..], width)?;
+        Some((val, pos + width))
+    };
+
+    let read_string = |idx: usize| -> Option<String> {
+        let off = obj_offset(idx)?;
+        let marker = *bytes.get(off)?;
+        let kind = marker & 0xf0;
+        let (len, start) = read_size(off + 1, marker & 0x0f)?;
+        match kind {
+            0x50 => {
+                let end = start.checked_add(len)?;
+                if end > offset_table_offset {
+                    return None;
+                }
+                std::str::from_utf8(&bytes[start..end])
+                    .ok()
+                    .map(String::from)
+            }
+            0x60 => {
+                let byte_len = len.checked_mul(2)?;
+                let end = start.checked_add(byte_len)?;
+                if end > offset_table_offset {
+                    return None;
+                }
+                let (chunks, _) = bytes[start..end].as_chunks::<2>();
+                let units: Vec<u16> = chunks.iter().map(|c| u16::from_be_bytes(*c)).collect();
+                String::from_utf16(&units).ok()
+            }
+            _ => None,
+        }
+    };
+
+    let top_off = obj_offset(top_object)?;
+    let top_marker = *bytes.get(top_off)?;
+    if top_marker & 0xf0 != 0xd0 {
+        return None;
+    }
+    let (count, body_start) = read_size(top_off + 1, top_marker & 0x0f)?;
+    let refs_bytes = count.checked_mul(2)?.checked_mul(object_ref_size)?;
+    if body_start.checked_add(refs_bytes)? > offset_table_offset {
+        return None;
+    }
+    for i in 0..count {
+        let k_pos = body_start + i * object_ref_size;
+        let k_ref = read_be_uint(&bytes[k_pos..], object_ref_size)?;
+        if read_string(k_ref).as_deref() == Some("CFBundleIdentifier") {
+            let v_pos = body_start + (count + i) * object_ref_size;
+            let v_ref = read_be_uint(&bytes[v_pos..], object_ref_size)?;
+            return read_string(v_ref).and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        }
+    }
+    None
 }
 
 fn parse_bundle_id_from_xml_plist(xml: &str) -> Option<String> {
@@ -8252,7 +11313,6 @@ mod tests {
         AiHostGroup, ClassifiedProcess, McpGroup, McpTransport, UserAppGroup,
     };
     use mcp_pulse_core::storage::state_db::FlagPendingRecord;
-    use std::process::Stdio;
     use tempfile::TempDir;
 
     fn make_test_state(home: &Path) -> ManagerState {
@@ -8282,6 +11342,10 @@ mod tests {
             hidden_system_count: 0,
             system_processes: Vec::new(),
         };
+        let salt = [1u8; 32];
+        let hmac_key = HmacKey::from_bytes(salt);
+        let cached_path_snapshot = load_or_default_path_snapshot(home, &db);
+        let sleep_wake = SleepWakeTracker::load(&db);
         ManagerState {
             config: DaemonConfig::for_home(home),
             paths,
@@ -8289,7 +11353,9 @@ mod tests {
             audit,
             stash,
             recent_writes: RecentWrites::new(),
-            salt: [1u8; 32],
+            salt,
+            hmac_key,
+            hmac_epoch: 1,
             policy: PolicyEngine::new(),
             breaker: CircuitBreaker::new(),
             profiles: ProfileStore::defaults(),
@@ -8297,6 +11363,14 @@ mod tests {
             active_profile_name: "all_enabled".to_string(),
             flag_verifier: FlagVerifier::new(),
             lineage: LineageTracker::new(),
+            idle_tracker: UnmanagedIdleTracker::new(),
+            latest_idle_verdicts: HashMap::new(),
+            orphan_tracker: OrphanObservationTracker::new(),
+            persisted_orphan_uptimes: HashMap::new(),
+            sleep_wake,
+            cached_path_snapshot,
+            pending_auto_wrap: HashMap::new(),
+            latest_correlation_cache: HashMap::new(),
             fd_caps: FdProbeCapabilities {
                 pipe_eof_supported: true,
                 socket_state_supported: true,
@@ -8320,7 +11394,8 @@ mod tests {
             prev_raw_procs: HashMap::new(),
             prev_collected_at: None,
             latest_raw_procs: Vec::new(),
-            activity_history: HashMap::new(),
+            latest_activity: HashMap::new(),
+            latest_tree_probes: HashMap::new(),
             latest_snapshot: empty_snap,
             latest_sys_mem: sys_mem,
             latest_configured: Vec::new(),
@@ -8351,11 +11426,17 @@ mod tests {
                 pending_restarts: Vec::new(),
                 opencode_detected: false,
                 daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                review_queue: Vec::new(),
+                auto_wrap: None,
+                path_snapshot: None,
+                post_wake_grace_until_unix_ms: None,
+                pending_unwrap_restarts: Vec::new(),
             },
             bundle_id_cache: HashMap::new(),
             last_flag_rearm_at: None,
             last_heartbeat_at: None,
             foreground_bundle_id: None,
+            foreground_pid: None,
             ui_event_connected_count: 0,
             ui_disconnected_since: None,
             foreground_state_unknown: true,
@@ -8384,12 +11465,22 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut state = make_test_state(tmp.path());
 
-        let mut child = StdCommand::new("/bin/sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_clean(
+            &CleanSpawnSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".into()],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: true,
+                path_env: None,
+                stdin: CleanStdio::Null,
+                stdout: CleanStdio::Null,
+                stderr: CleanStdio::Null,
+                new_process_group: false,
+            },
+            &[],
+        )
+        .unwrap();
         let root_pid = child.id();
         let root_id = verify_pid_identity(root_pid).unwrap().unwrap();
 
@@ -8403,6 +11494,7 @@ mod tests {
             peer_pid: 4242,
             peer_exe: Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
             is_ui: true,
+            caller_kind: "ui".into(),
         };
 
         // Case 1: unprotected MCP root whose cached subtree contains an AbsoluteHardDeny descendant (`mcp-pulsed`).
@@ -8533,12 +11625,22 @@ mod tests {
         let mut state = make_test_state(tmp.path());
         state.policy.set_protected_apps(["sleep"]);
 
-        let mut child = StdCommand::new("/bin/sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_clean(
+            &CleanSpawnSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".into()],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: true,
+                path_env: None,
+                stdin: CleanStdio::Null,
+                stdout: CleanStdio::Null,
+                stderr: CleanStdio::Null,
+                new_process_group: false,
+            },
+            &[],
+        )
+        .unwrap();
         let pid = child.id();
         let ident = verify_pid_identity(pid).unwrap().unwrap();
 
@@ -8551,6 +11653,7 @@ mod tests {
             peer_pid: 5555,
             peer_exe: Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
             is_ui: true,
+            caller_kind: "ui".into(),
         };
 
         // Mint an expired nonce (issued at t=1_000, expired at t=1_060).
@@ -8674,11 +11777,28 @@ mod tests {
         let bin_plist = bin_contents.join("Info.plist");
         fs::copy(&plist_path, &bin_plist).unwrap();
         if Path::new("/usr/bin/plutil").exists() {
-            let status = StdCommand::new("/usr/bin/plutil")
-                .args(["-convert", "binary1"])
-                .arg(&bin_plist)
-                .status()
-                .unwrap();
+            let status = spawn_clean(
+                &CleanSpawnSpec {
+                    program: PathBuf::from("/usr/bin/plutil"),
+                    args: vec![
+                        "-convert".into(),
+                        "binary1".into(),
+                        bin_plist.to_string_lossy().into_owned(),
+                    ],
+                    cwd: None,
+                    env: Vec::new(),
+                    clear_env: true,
+                    path_env: None,
+                    stdin: CleanStdio::Null,
+                    stdout: CleanStdio::Null,
+                    stderr: CleanStdio::Null,
+                    new_process_group: false,
+                },
+                &[],
+            )
+            .unwrap()
+            .wait()
+            .unwrap();
             assert!(status.success());
             assert_eq!(
                 resolve_bundle_id(&bin_app_dir),
@@ -8871,6 +11991,7 @@ mod tests {
         state.refresh_snapshot_from_raw(
             Vec::new(),
             &HashMap::new(),
+            &HashMap::new(),
             state.latest_sys_mem,
             Instant::now(),
         );
@@ -8916,6 +12037,30 @@ mod tests {
                 host_main_start_abstime_at_wrap: None,
                 restart_banner_dismissed: false,
                 safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: true,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
             })
             .unwrap();
 
@@ -9100,6 +12245,30 @@ mod tests {
                 host_main_start_abstime_at_wrap: None,
                 restart_banner_dismissed: false,
                 safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: true,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
             })
             .unwrap();
 
@@ -9113,16 +12282,38 @@ mod tests {
                 prompts_json: "[]".into(),
                 resources_json: "[]".into(),
                 captured_at: 1_700_000_123,
+                cache_key_hmac: "ck-hmac-sup".into(),
+                hmac_epoch: 1,
+                share_profile: "lazy_only".into(),
+                binary_sha256: "bin-sha-sup".into(),
+                client_caps_hash: "caps-h-sup".into(),
+                cwd_hash: "cwd-h-sup".into(),
+                roots_hash: String::new(),
+                client_info_hash: "cinfo-h-sup".into(),
+                server_info_json: Some("{\"name\":\"sup\",\"version\":\"1.0\"}".into()),
+                instructions: Some("sup instructions".into()),
             },
         ));
 
         let manifest = state
             .db
-            .get_manifest("claude_code__sup", None)
+            .get_manifest_v5(
+                "claude_code__sup",
+                "2025-03-26",
+                "ck-hmac-sup",
+                Some(state.hmac_key.as_bytes()),
+            )
             .unwrap()
-            .expect("ManifestCaptured must persist to server_manifests");
+            .expect(
+                "ManifestCaptured must persist to SQLite v5 server_manifests with valid row_hmac",
+            );
         assert_eq!(manifest.protocol_version, "2025-03-26");
-        assert_eq!(manifest.config_fingerprint, "cfg-fp-1");
+        assert_eq!(manifest.config_hmac, "cfg-fp-1");
+        assert_eq!(
+            manifest.server_info_json.as_deref(),
+            Some("{\"name\":\"sup\",\"version\":\"1.0\"}")
+        );
+        assert_eq!(manifest.instructions.as_deref(), Some("sup instructions"));
 
         state.handle_internal(InternalMsg::BrokerReportReceived(
             BrokerReport::DeShareNotice {
@@ -9165,6 +12356,7 @@ mod tests {
             peer_pid: 123,
             peer_exe: Some("mcp-pulse".into()),
             is_ui: false,
+            caller_kind: "cli".into(),
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -9331,6 +12523,30 @@ mod tests {
                     host_main_start_abstime_at_wrap: Some(111_000),
                     restart_banner_dismissed: false,
                     safety_class: "stateless".to_string(),
+                    resolved_command_path: None,
+                    resolved_interpreter_path: None,
+                    binary_dev: None,
+                    binary_ino: None,
+                    binary_size: None,
+                    binary_mtime_ns: None,
+                    binary_sha256: None,
+                    approved_arg_hashes_json: None,
+                    was_enabled_before_wrap: Some(true),
+                    auto_sleep_eligible: Some(false),
+                    shared_eligible: true,
+                    config_hmac: None,
+                    hmac_epoch: None,
+                    restart_state: "none".to_string(),
+                    unwrapping_tombstone: false,
+                    legacy_direct_pid: None,
+                    legacy_direct_start_abstime: None,
+                    pending_since_boot_uuid: None,
+                    pending_since_uptime_secs: None,
+                    pending_since_wall_unix: None,
+                    awaiting_since_boot_uuid: None,
+                    awaiting_since_uptime_secs: None,
+                    awaiting_since_wall_unix: None,
+                    host_instances_json: None,
                 })
                 .unwrap();
         }
@@ -9360,6 +12576,7 @@ mod tests {
                 peer_pid: 9999,
                 peer_exe: Some("MCPPulse".into()),
                 is_ui: true,
+                caller_kind: "ui".into(),
             },
             reap_reason: None,
             reply_tx: Some(tx),
@@ -9379,6 +12596,8 @@ mod tests {
                 stub_started_after_wrap: true,
                 stub_pid: 6001,
                 stub_start_abstime: 222_000,
+                config_hmac: None,
+                broker_epoch: String::new(),
             },
         ));
         assert_eq!(state.latest_full_dto.pending_restarts[0].server_count, 2);
@@ -9392,6 +12611,8 @@ mod tests {
                 stub_started_after_wrap: true,
                 stub_pid: 6002,
                 stub_start_abstime: 222_500,
+                config_hmac: None,
+                broker_epoch: String::new(),
             },
         ));
         assert_eq!(state.latest_full_dto.pending_restarts[0].server_count, 1);
@@ -9417,6 +12638,7 @@ mod tests {
             peer_pid: std::process::id(),
             peer_exe: Some("test-cli".into()),
             is_ui: false,
+            caller_kind: "cli".into(),
         };
 
         // 1. start_async_unwrap_all sets extended deadline (+38s) so 30s drain never trips 30s watchdog.
@@ -9460,6 +12682,7 @@ mod tests {
             blocking_in_flight: Arc::clone(&blocking_flag),
             timed_out_waiting_for_worker: false,
             idempotency_key: Some("race-idem-1".into()),
+            idem_binding: None,
             request_id: Uuid::new_v4(),
             reply_tx: Some(tx_reply),
             coalesce_tx: None,
@@ -9510,5 +12733,198 @@ mod tests {
         });
         assert!(state.active_tx.is_none());
         assert!(!state.pending_kill_switch_unwrap);
+    }
+
+    #[tokio::test]
+    async fn test_ui_audit_meta_caller_kind_normalized_and_collision_server_id_unwrap_checks_links()
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_dir = home.join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        fs::write(
+            cursor_dir.join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "srv": { "command": "/bin/echo", "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut state = make_test_state(home);
+        // 1. Canonical UI `caller_kind` in `audit_meta` (`"ui"`, not `"ui:dev.mcppulse.app"`).
+        let (tx_set, rx_set) = oneshot::channel();
+        let tx_id = "tx-ui-norm-1".to_string();
+        state.active_tx = Some(ActiveTx {
+            tx_id: tx_id.clone(),
+            started_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(10),
+            handle: tokio::spawn(async {}),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            blocking_in_flight: Arc::new(AtomicBool::new(false)),
+            timed_out_waiting_for_worker: false,
+            idempotency_key: Some("ui-set-1".into()),
+            idem_binding: Some(IdemBinding {
+                caller_identity: "ui:dev.mcppulse.app".into(),
+                caller_kind: "ui".into(),
+                command_name: "set_mcp".into(),
+                payload_sha256: "abc".into(),
+                summary_json: "{}".into(),
+            }),
+            request_id: Uuid::new_v4(),
+            reply_tx: Some(tx_set),
+            coalesce_tx: None,
+        });
+        let now_secs = now_epoch_secs();
+        state
+            .audit
+            .append_redacted(&AuditEntry {
+                tx_id: tx_id.clone(),
+                timestamp_utc: AuditEntry::format_utc(now_secs),
+                epoch_secs: now_secs,
+                action: AuditAction::McpDisable,
+                client: Some(ClientId::Cursor),
+                server_name: Some("srv".into()),
+                caller_exe: "mcp-pulse".into(),
+                pid: None,
+                freed_bytes: None,
+                outcome: "COMMITTED".into(),
+                detail: Some("sha256_after=deadbeef".into()),
+            })
+            .unwrap();
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: tx_id.clone(),
+            result: WalWorkResult::SetMcp {
+                client: ClientId::Cursor,
+                server: "srv".into(),
+                enabled: false,
+                outcome: Ok(TxOutcome {
+                    tx_id: tx_id.clone(),
+                    client: ClientId::Cursor,
+                    server_name: "srv".into(),
+                    strategy_used: DisableStrategy::StashAndRemove,
+                    backup_path: home.join("bak"),
+                    sha256_before: "aaa".into(),
+                    sha256_after: "deadbeef".into(),
+                }),
+            },
+        });
+        let _ = rx_set.await.unwrap();
+        let meta_raw = state
+            .db
+            .get_daemon_meta(&format!("audit_meta:{tx_id}"))
+            .unwrap()
+            .expect("audit_meta persisted");
+        let meta_val: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta_val["caller_kind"], "ui");
+        let audits = state.read_recent_audit(10);
+        let ui_entry = audits.iter().find(|a| a.tx_id == tx_id).unwrap();
+        assert_eq!(ui_entry.caller_kind, "ui");
+
+        // 2. Collision-suffixed `wrapped_servers.server_id` resolves by `(client, server_name)` on unwrap!
+        let collided_sid = "cursor__srv_12345678".to_string();
+        state
+            .db
+            .upsert_wrapped_server(&WrappedServerRecord {
+                server_id: collided_sid.clone(),
+                client: ClientId::Cursor,
+                config_source: cursor_dir.join("mcp.json").display().to_string(),
+                server_name: "srv".to_string(),
+                original_raw_node: secrecy::SecretString::from("{}".to_string()),
+                original_command_json: "\"/bin/echo\"".to_string(),
+                original_args_json: "[]".to_string(),
+                original_env_json: secrecy::SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "sha1".to_string(),
+                config_version: 1,
+                share_mode: "LAZY_ONLY_NO_SHARE".to_string(),
+                idle_minutes: 10,
+                call_timeout_secs: 60,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: false,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+        state
+            .db
+            .insert_synced_link(&SyncedLinkRecord {
+                link_id: "lnk-col-1".into(),
+                source_server_id: collided_sid.clone(),
+                target_client: ClientId::ClaudeDesktop,
+                target_server_name: "srv-linked".into(),
+                injected_node_sha256: "sha-link".into(),
+                created_at: 1_700_000_000,
+                suspended_by_profile: false,
+                tombstoned_tx_id: None,
+            })
+            .unwrap();
+
+        let (tx_unw, rx_unw) = oneshot::channel();
+        state.start_async_unwrap_mcp(
+            ControlEnvelope {
+                request: RequestEnvelope {
+                    request_id: Uuid::new_v4(),
+                    idempotency_key: Some("unw-col-1".into()),
+                    command: Command::UnwrapMcp {
+                        client: "cursor".into(),
+                        server: "srv".into(),
+                        dry_run: false,
+                        cascade_links: false,
+                    },
+                },
+                peer: PeerContext {
+                    caller: CallerKind::UiSession {
+                        bundle_id: "dev.mcppulse.app".into(),
+                        session_id: Uuid::new_v4(),
+                    },
+                    peer_pid: std::process::id(),
+                    peer_exe: None,
+                    is_ui: true,
+                    caller_kind: "ui".into(),
+                },
+                reap_reason: None,
+                reply_tx: Some(tx_unw),
+            },
+            "cursor".into(),
+            "srv".into(),
+            false,
+        );
+        let ActorReply::Immediate(unw_resp) = rx_unw.await.unwrap() else {
+            panic!("expected immediate ErrConfigConflict");
+        };
+        assert!(matches!(
+            unw_resp.payload,
+            ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrConfigConflict
+        ));
     }
 }

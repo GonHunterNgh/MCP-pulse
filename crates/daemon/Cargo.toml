@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+release-codesign = ["mcp-pulse-core/release-codesign"]
+
 [lib]
 name = "mcp_pulse_daemon"
 path = "src/lib.rs"

@@ -1,26 +1,35 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::stash::sanitize_server_filename;
-use crate::config::stash::Plaintext0600Stash;
+use crate::config::jsonc_adapter::replace_json_stash_payload_raw_node;
+use crate::config::stash::{sanitize_server_filename, Plaintext0600Stash, StashCodec};
 use crate::config::wal::{
-    atomic_write_target_validated, sha256_hex, WalEngine, WalJournal, WalOpKind, WalState,
-    EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
+    atomic_write_target_raw, atomic_write_target_validated, is_cancelled, sha256_hex, WalEngine,
+    WalJournal, WalOpKind, WalState, EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
 };
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, extract_pulse_proxy_server_id,
-    matches_canonical_proxy_stub, ClientId, ParsedServer, StubRemovalOutcome, TransportKind,
+    matches_canonical_proxy_stub_exact, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
+    TransportKind,
 };
 use crate::model::classifier::classify_safety_class;
-use crate::paths::AppPaths;
+use crate::paths::{validate_server_id, AppPaths, MAX_SERVER_ID_LEN};
 use crate::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
 use crate::storage::state_db::{StateDb, SyncedLinkRecord, WrappedServerRecord};
 use crate::{CoreError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapMutationHookPoint {
+    BeforeRename,
+    AfterRenameBeforeCommit,
+    AfterCommitted,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrapOutcome {
@@ -85,11 +94,57 @@ pub fn check_kill_switch_file(paths: &AppPaths) -> bool {
 }
 
 pub fn canonical_server_id(client: ClientId, server_name: &str) -> String {
-    format!(
+    let base = format!(
         "{}__{}",
         client.slug(),
         sanitize_server_filename(server_name)
-    )
+    );
+    if base.len() <= MAX_SERVER_ID_LEN && validate_server_id(&base).is_ok() {
+        return base;
+    }
+    append_hash8_suffix(&base, client, server_name)
+}
+
+/// Collision-free `server_id` resolution (`G0-H1`):
+/// - Preserves any existing `wrapped_servers` `server_id` for `(client, server_name)`
+/// - Appends deterministic 8-hex SHA-256 suffix of `(client, server_name)` if sanitized slug
+///   collides in DB or with sibling server names in the same config (or exceeds 128 chars).
+pub fn resolve_server_id_collision_free(
+    db: &StateDb,
+    client: ClientId,
+    server_name: &str,
+    sibling_server_names: &[&str],
+) -> Result<String> {
+    if let Some(existing) = db.get_wrapped_server_by_client_server(client, server_name)? {
+        return Ok(existing.server_id);
+    }
+
+    let base_id = canonical_server_id(client, server_name);
+    let db_collides = db
+        .get_wrapped_server(&base_id)?
+        .is_some_and(|other| other.client != client || other.server_name != server_name);
+    let sibling_collides = sibling_server_names
+        .iter()
+        .any(|&other| other != server_name && canonical_server_id(client, other) == base_id);
+
+    let candidate = if db_collides || sibling_collides {
+        append_hash8_suffix(&base_id, client, server_name)
+    } else {
+        base_id
+    };
+    validate_server_id(&candidate)?;
+    Ok(candidate)
+}
+
+fn append_hash8_suffix(base_id: &str, client: ClientId, server_name: &str) -> String {
+    let mut seed = Vec::with_capacity(client.slug().len() + 1 + server_name.len());
+    seed.extend_from_slice(client.slug().as_bytes());
+    seed.push(0);
+    seed.extend_from_slice(server_name.as_bytes());
+    let hash8 = &sha256_hex(&seed)[..8];
+    let max_prefix = MAX_SERVER_ID_LEN.saturating_sub(9);
+    let prefix: String = base_id.chars().take(max_prefix).collect();
+    format!("{prefix}_{hash8}")
 }
 
 pub fn client_cli_flag(client: ClientId) -> Result<&'static str> {
@@ -112,6 +167,12 @@ pub fn client_cli_flag(client: ClientId) -> Result<&'static str> {
 /// Evaluates whether a parsed MCP config entry is disallowed from Lazy Proxy wrapping.
 /// Returns a concise static reason when blocked.
 pub fn wrap_denylist_reason(server: &ParsedServer) -> Option<&'static str> {
+    if server.project_scoped {
+        return Some("project-scoped entry is read-only");
+    }
+    if server.ambiguous {
+        return Some("ambiguous OpenCode entry defined in multiple locations");
+    }
     if server.transport == TransportKind::Remote {
         return Some("remote MCP entries are never wrapped");
     }
@@ -149,6 +210,8 @@ pub struct WrapEngine<'a> {
     db: &'a StateDb,
     audit: &'a AuditLog,
     proxy_bin: PathBuf,
+    disable_v2_path: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
 }
 
 impl<'a> WrapEngine<'a> {
@@ -159,13 +222,46 @@ impl<'a> WrapEngine<'a> {
         audit: &'a AuditLog,
         proxy_bin: PathBuf,
     ) -> Self {
+        let inferred_config_dir = stash
+            .stash_dir_path()
+            .parent()
+            .filter(|_| {
+                stash.stash_dir_path().file_name().and_then(|s| s.to_str()) == Some("stash")
+            })
+            .map(|p| p.to_path_buf());
+        let inferred_disable_v2 = inferred_config_dir.as_ref().map(|c| c.join("disable-v2"));
+        let inferred_home = inferred_config_dir
+            .as_ref()
+            .filter(|c| c.file_name().and_then(|s| s.to_str()) == Some("mcp-pulse"))
+            .and_then(|c| c.parent())
+            .filter(|cfg| cfg.file_name().and_then(|s| s.to_str()) == Some(".config"))
+            .and_then(|cfg| cfg.parent())
+            .map(|h| h.to_path_buf());
+
         Self {
             journal_path,
             stash,
             db,
             audit,
             proxy_bin,
+            disable_v2_path: inferred_disable_v2,
+            home_dir: inferred_home,
         }
+    }
+
+    pub fn with_disable_v2_path(mut self, path: PathBuf) -> Self {
+        self.disable_v2_path = Some(path);
+        self
+    }
+
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.disable_v2_path = Some(home.join(".config").join("mcp-pulse").join("disable-v2"));
+        self.home_dir = Some(home);
+        self
+    }
+
+    fn is_kill_switch_active(&self) -> bool {
+        self.disable_v2_path.as_ref().is_some_and(|p| p.exists())
     }
 
     pub fn wrap_server(
@@ -214,10 +310,80 @@ impl<'a> WrapEngine<'a> {
         caller_exe: &str,
         now_secs: i64,
     ) -> Result<WrapOutcome> {
-        let client_flag = client_cli_flag(client)?;
-        let adapter = adapter_for(client);
-        let server_id = canonical_server_id(client, server_name);
+        self.wrap_server_at_with_hooks(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            share_mode,
+            idle_minutes,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_server_at_cancellable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        share_mode: Option<&str>,
+        idle_minutes: Option<u32>,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<WrapOutcome> {
+        self.wrap_server_at_with_hooks(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            share_mode,
+            idle_minutes,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn wrap_server_at_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        share_mode: Option<&str>,
+        idle_minutes: Option<u32>,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<WrapOutcome>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
+        let client_flag = client_cli_flag(client)?;
+        if !dry_run && self.is_kill_switch_active() {
+            return Err(CoreError::UnsupportedOperation {
+                client: client.slug().to_string(),
+                detail:
+                    "v2 kill-switch (disable-v2) is active; disable kill-switch before wrapping"
+                        .to_string(),
+            });
+        }
+
+        let adapter = adapter_for(client);
         let raw_before_bytes = fs::read(target_path)?;
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
@@ -228,6 +394,11 @@ impl<'a> WrapEngine<'a> {
         let parsed_servers = adapter
             .list_servers(&raw_before)
             .map_err(|e| attach_config_path(e, target_path))?;
+
+        let sibling_names: Vec<&str> = parsed_servers.iter().map(|s| s.name.as_str()).collect();
+        let server_id =
+            resolve_server_id_collision_free(self.db, client, server_name, &sibling_names)?;
+        let proxy_bin_str = self.proxy_bin.to_string_lossy();
 
         // Idempotency check: if already wrapped with matching wrapped_node_sha256, no-op cleanly.
         if let Some(existing) = self.db.get_wrapped_server(&server_id)? {
@@ -249,19 +420,32 @@ impl<'a> WrapEngine<'a> {
                     });
                 }
             }
-            if is_pointing_to_proxy(&parsed_servers, server_name, &server_id) {
+            if is_pointing_to_proxy(
+                &parsed_servers,
+                server_name,
+                &server_id,
+                &proxy_bin_str,
+                client_flag,
+            ) {
                 return Err(CoreError::InvalidState(format!(
                     "server '{server_name}' in {} is already wrapped with proxy; unwrap first before re-wrapping",
                     client.slug()
                 )));
             }
-        } else if is_pointing_to_proxy(&parsed_servers, server_name, &server_id) {
+        } else if is_pointing_to_proxy(
+            &parsed_servers,
+            server_name,
+            &server_id,
+            &proxy_bin_str,
+            client_flag,
+        ) {
             return Err(CoreError::InvalidState(format!(
                 "server '{server_name}' already points to mcp-pulse proxy without a wrapped_servers record"
             )));
         }
 
-        if let Some(parsed) = parsed_servers.iter().find(|s| s.name == server_name) {
+        let matched_parsed = parsed_servers.iter().find(|s| s.name == server_name);
+        if let Some(parsed) = matched_parsed {
             if let Some(reason) = wrap_denylist_reason(parsed) {
                 return Err(CoreError::UnsupportedOperation {
                     client: client.slug().to_string(),
@@ -269,8 +453,8 @@ impl<'a> WrapEngine<'a> {
                 });
             }
         }
+        let was_enabled_before_wrap = matched_parsed.map(|s| s.enabled);
 
-        let proxy_bin_str = self.proxy_bin.to_string_lossy();
         let patch = adapter
             .patch_replace_server_node(
                 &raw_before,
@@ -348,6 +532,7 @@ impl<'a> WrapEngine<'a> {
         );
 
         let resolved_share_mode = normalize_share_mode(server_name, share_mode);
+        let original_raw_node_for_rollback = patch.original_raw_node.clone();
         let rec = WrappedServerRecord {
             server_id: server_id.clone(),
             client,
@@ -370,12 +555,51 @@ impl<'a> WrapEngine<'a> {
             host_main_start_abstime_at_wrap: None,
             restart_banner_dismissed: false,
             safety_class: safety_class.as_str().to_string(),
+            resolved_command_path: None,
+            resolved_interpreter_path: None,
+            binary_dev: None,
+            binary_ino: None,
+            binary_size: None,
+            binary_mtime_ns: None,
+            binary_sha256: None,
+            approved_arg_hashes_json: None,
+            was_enabled_before_wrap,
+            auto_sleep_eligible: None,
+            shared_eligible: true,
+            config_hmac: None,
+            hmac_epoch: None,
+            restart_state: "none".to_string(),
+            unwrapping_tombstone: false,
+            legacy_direct_pid: None,
+            legacy_direct_start_abstime: None,
+            pending_since_boot_uuid: None,
+            pending_since_uptime_secs: None,
+            pending_since_wall_unix: None,
+            awaiting_since_boot_uuid: None,
+            awaiting_since_uptime_secs: None,
+            awaiting_since_wall_unix: None,
+            host_instances_json: None,
         };
         self.db.upsert_wrapped_server(&rec)?;
         journal.state = WalState::StashWritten;
         wal.write_journal_atomic(&journal)?;
 
-        // CAS check before writing target config.
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        // Pre-rename kill-switch, cancel_flag, and CAS check (`G0-C3`, `NEW-H5`).
+        if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
+            let ks = self.is_kill_switch_active();
+            let _ = self.db.delete_wrapped_server(&server_id);
+            let _ = wal.unlink_journal();
+            return Err(if ks {
+                CoreError::UnsupportedOperation {
+                    client: client.slug().to_string(),
+                    detail: "v2 kill-switch (disable-v2) activated before wrap rename".to_string(),
+                }
+            } else {
+                CoreError::InvalidState("wrap cancelled before target rename".into())
+            });
+        }
         let current_hash = sha256_hex(&fs::read(target_path)?);
         if current_hash != sha256_before {
             let _ = self.db.delete_wrapped_server(&server_id);
@@ -395,6 +619,57 @@ impl<'a> WrapEngine<'a> {
         journal.state = WalState::TargetWritten;
         wal.write_journal_atomic(&journal)?;
 
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        // Post-rename kill-switch / cancel_flag race guard (`G0-C3`, `NEW-H5`):
+        // Entry-level CAS rollback verifying live hash == sha256_after; if externally modified -> NeedsManualReview.
+        if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
+            let ks = self.is_kill_switch_active();
+            let live_bytes = fs::read(target_path)?;
+            let live_sha = sha256_hex(&live_bytes);
+            if live_sha != sha256_after {
+                let detail = format!(
+                    "external modification detected during post-rename wrap rollback on {} (live {} != after {})",
+                    target_path.display(),
+                    live_sha,
+                    sha256_after
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
+            let live_str = String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
+                client: client.slug().to_string(),
+                detail: e.to_string(),
+            })?;
+            let rolled_back = adapter.patch_restore_raw_node(
+                &live_str,
+                server_name,
+                &original_raw_node_for_rollback,
+            )?;
+            atomic_write_target_validated(target_path, rolled_back.as_bytes(), adapter.as_ref())?;
+            let _ = self.db.delete_wrapped_server(&server_id);
+            wal.unlink_journal()?;
+            return Err(if ks {
+                CoreError::UnsupportedOperation {
+                    client: client.slug().to_string(),
+                    detail: "v2 kill-switch (disable-v2) raced wrap rename; rolled back cleanly"
+                        .to_string(),
+                }
+            } else {
+                CoreError::InvalidState(
+                    "wrap cancelled post-rename before commit; rolled back cleanly".into(),
+                )
+            });
+        }
+
+        // Persist COMMITTED strictly BEFORE audit (`NEW-02`).
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
+
         self.audit.append_idempotent(
             self.db,
             &AuditEntry {
@@ -411,8 +686,6 @@ impl<'a> WrapEngine<'a> {
                 detail: Some(format!("server_id={server_id}")),
             },
         )?;
-        journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
         wal.unlink_journal()?;
 
         Ok(WrapOutcome {
@@ -458,6 +731,61 @@ impl<'a> WrapEngine<'a> {
         caller_exe: &str,
         now_secs: i64,
     ) -> Result<UnwrapOutcome> {
+        self.unwrap_server_at_with_hooks(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_server_at_cancellable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<UnwrapOutcome> {
+        self.unwrap_server_at_with_hooks(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn unwrap_server_at_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<UnwrapOutcome>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
         if client == ClientId::Hermes {
             return Err(CoreError::UnsupportedOperation {
                 client: ClientId::Hermes.slug().to_string(),
@@ -465,14 +793,22 @@ impl<'a> WrapEngine<'a> {
             });
         }
 
-        let server_id = canonical_server_id(client, server_name);
-        let rec =
-            self.db
-                .get_wrapped_server(&server_id)?
-                .ok_or_else(|| CoreError::StashMissing {
-                    client: client.slug().to_string(),
-                    server: server_name.to_string(),
-                })?;
+        let rec = match self
+            .db
+            .get_wrapped_server_by_client_server(client, server_name)?
+        {
+            Some(r) => r,
+            None => {
+                let fallback_id = canonical_server_id(client, server_name);
+                self.db.get_wrapped_server(&fallback_id)?.ok_or_else(|| {
+                    CoreError::StashMissing {
+                        client: client.slug().to_string(),
+                        server: server_name.to_string(),
+                    }
+                })?
+            }
+        };
+        let server_id = rec.server_id.clone();
 
         let adapter = adapter_for(client);
         let raw_before_bytes = fs::read(target_path)?;
@@ -483,9 +819,94 @@ impl<'a> WrapEngine<'a> {
                 detail: format!("{}: non-UTF-8 config file: {e}", target_path.display()),
             })?;
 
-        let restored_text = adapter
+        // `F-10`: If currently disabled/stashed via StashAndRemove (entry absent from live config
+        // and present in stash file), restore original upstream INSIDE stash and keep server disabled!
+        let stashed_block = self.stash.read_stash(client, server_name)?;
+        let live_entry_opt = adapter
+            .inspect_server_entry(&raw_before, server_name)
+            .map_err(|e| attach_config_path(e, target_path))?;
+
+        if let (Some(mut block), None) = (stashed_block, live_entry_opt) {
+            let updated_payload = match client.format() {
+                ConfigFormat::Json | ConfigFormat::Jsonc => replace_json_stash_payload_raw_node(
+                    block.payload.expose_secret(),
+                    rec.original_raw_node.expose_secret(),
+                )?,
+                ConfigFormat::Toml => rec.original_raw_node.expose_secret().to_string(),
+                ConfigFormat::Yaml => {
+                    return Err(CoreError::UnsupportedOperation {
+                        client: client.slug().to_string(),
+                        detail: "Hermes YAML is NO_WRAP_V2".to_string(),
+                    });
+                }
+            };
+            block.payload = SecretString::from(updated_payload);
+
+            if dry_run {
+                return Ok(UnwrapOutcome {
+                    server_id,
+                    client,
+                    server_name: server_name.to_string(),
+                    dry_run: true,
+                    backup_path: None,
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: sha256_before,
+                });
+            }
+
+            let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
+            wal.ensure_no_active_tx()?;
+            if is_cancelled(cancel_flag) {
+                return Err(CoreError::InvalidState(
+                    "unwrap cancelled before updating stash".into(),
+                ));
+            }
+            self.stash.write_stash(client, server_name, &block)?;
+            self.db.delete_wrapped_server(&server_id)?;
+            self.audit.append_idempotent(
+                self.db,
+                &AuditEntry {
+                    tx_id: tx_id.to_string(),
+                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                    epoch_secs: now_secs,
+                    action: AuditAction::ProfileApply,
+                    client: Some(client),
+                    server_name: Some(server_name.to_string()),
+                    caller_exe: caller_exe.to_string(),
+                    pid: None,
+                    freed_bytes: None,
+                    outcome: "UNWRAPPED_STASHED".to_string(),
+                    detail: Some(format!("server_id={server_id}")),
+                },
+            )?;
+            return Ok(UnwrapOutcome {
+                server_id,
+                client,
+                server_name: server_name.to_string(),
+                dry_run: false,
+                backup_path: None,
+                sha256_before: sha256_before.clone(),
+                sha256_after: sha256_before,
+            });
+        }
+
+        // Check live ToggleFlag disabled state (`F-10`): preserve disabled if wrapped stub was disabled.
+        let currently_enabled_in_cfg = adapter
+            .list_servers(&raw_before)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.name == server_name))
+            .map(|s| s.enabled);
+
+        let mut restored_text = adapter
             .patch_restore_raw_node(&raw_before, server_name, &rec.original_raw_node)
             .map_err(|e| attach_config_path(e, target_path))?;
+        let keep_disabled = currently_enabled_in_cfg == Some(false)
+            || (currently_enabled_in_cfg.is_none() && rec.was_enabled_before_wrap == Some(false));
+        if keep_disabled {
+            restored_text = adapter
+                .patch_toggle_flag(&restored_text, server_name, false)
+                .map_err(|e| attach_config_path(e, target_path))?;
+        }
         adapter
             .validate_syntax(&restored_text)
             .map_err(|e| attach_config_path(e, target_path))?;
@@ -523,13 +944,22 @@ impl<'a> WrapEngine<'a> {
             sha256_before: sha256_before.clone(),
             sha256_after: sha256_after.clone(),
             expected_server_exists_after: true,
-            expected_enabled_after: None,
+            expected_enabled_after: if keep_disabled { Some(false) } else { None },
             caller_exe: caller_exe.to_string(),
             created_at_epoch_secs: now_secs,
             wrap_server_id: Some(server_id.clone()),
             sync_link_id: None,
         };
         wal.write_journal_atomic(&journal)?;
+
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        if is_cancelled(cancel_flag) {
+            let _ = wal.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "unwrap cancelled before target rename".into(),
+            ));
+        }
 
         let current_hash = sha256_hex(&fs::read(target_path)?);
         if current_hash != sha256_before {
@@ -545,7 +975,34 @@ impl<'a> WrapEngine<'a> {
         journal.state = WalState::TargetWritten;
         wal.write_journal_atomic(&journal)?;
 
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        if is_cancelled(cancel_flag) {
+            let live_sha = sha256_hex(&fs::read(target_path)?);
+            if live_sha != sha256_after {
+                let detail = format!(
+                    "external modification detected during post-rename unwrap cancel on {} (live {} != after {})",
+                    target_path.display(),
+                    live_sha,
+                    sha256_after
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
+            atomic_write_target_raw(target_path, &raw_before_bytes)?;
+            wal.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "unwrap cancelled post-rename before commit; rolled back cleanly".into(),
+            ));
+        }
+
         self.db.delete_wrapped_server(&server_id)?;
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
 
         self.audit.append_idempotent(
             self.db,
@@ -563,8 +1020,6 @@ impl<'a> WrapEngine<'a> {
                 detail: Some(format!("server_id={server_id}")),
             },
         )?;
-        journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
         wal.unlink_journal()?;
 
         Ok(UnwrapOutcome {
@@ -578,10 +1033,41 @@ impl<'a> WrapEngine<'a> {
         })
     }
 
+    /// Unsyncs all `synced_links` (`NEW-14`) and unwraps all `wrapped_servers`.
     pub fn unwrap_all(&self, dry_run: bool) -> Result<Vec<UnwrapOutcome>> {
+        let mut first_err: Option<CoreError> = None;
+
+        // `NEW-14`: Clean synced_links first (before deleting wrapped_servers which cascades FK).
+        let links = self.db.list_synced_links()?;
+        for (idx, link) in links.into_iter().enumerate() {
+            if let Some(ref home) = self.home_dir {
+                let target_path = link.target_client.default_config_path(home);
+                let tx_id = format!("unwrap-all-unsync-{}-{}", idx, Uuid::new_v4());
+                if let Err(err) = self.unsync_server(
+                    &tx_id,
+                    &link.source_server_id,
+                    link.target_client,
+                    &link.target_server_name,
+                    &target_path,
+                    dry_run,
+                    "mcp-pulse",
+                    now_epoch_secs(),
+                ) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            } else if !dry_run {
+                if let Err(err) = self.db.delete_synced_link_by_id(&link.link_id) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
         let records = self.db.list_wrapped_servers()?;
         let mut outcomes = Vec::with_capacity(records.len());
-        let mut first_err: Option<CoreError> = None;
         for rec in records {
             let target_path = PathBuf::from(&rec.config_source);
             match self.unwrap_server(rec.client, &rec.server_name, &target_path, dry_run) {
@@ -612,6 +1098,69 @@ impl<'a> WrapEngine<'a> {
         caller_exe: &str,
         now_secs: i64,
     ) -> Result<std::result::Result<SyncLinkOutcome, SyncConflictInfo>> {
+        self.sync_server_to_client_with_hooks(
+            tx_id,
+            source_server_id,
+            source_server_name,
+            target_client,
+            target_path,
+            conflict_policy,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_server_to_client_cancellable(
+        &self,
+        tx_id: &str,
+        source_server_id: &str,
+        source_server_name: &str,
+        target_client: ClientId,
+        target_path: &Path,
+        conflict_policy: &str,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<std::result::Result<SyncLinkOutcome, SyncConflictInfo>> {
+        self.sync_server_to_client_with_hooks(
+            tx_id,
+            source_server_id,
+            source_server_name,
+            target_client,
+            target_path,
+            conflict_policy,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn sync_server_to_client_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        source_server_id: &str,
+        source_server_name: &str,
+        target_client: ClientId,
+        target_path: &Path,
+        conflict_policy: &str,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<std::result::Result<SyncLinkOutcome, SyncConflictInfo>>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
         if target_client == ClientId::Hermes {
             return Err(CoreError::UnsupportedOperation {
                 client: ClientId::Hermes.slug().to_string(),
@@ -624,8 +1173,16 @@ impl<'a> WrapEngine<'a> {
                 "invalid conflict_policy '{conflict_policy}' (expected 'skip' or 'alias')"
             )));
         }
+        if !dry_run && self.is_kill_switch_active() {
+            return Err(CoreError::UnsupportedOperation {
+                client: target_client.slug().to_string(),
+                detail: "v2 kill-switch (disable-v2) is active; disable kill-switch before syncing"
+                    .to_string(),
+            });
+        }
 
         let adapter = adapter_for(target_client);
+        let proxy_bin_str = self.proxy_bin.to_string_lossy();
         let target_existed = target_path.exists();
         let (raw_before_bytes, sha256_before, raw_before) = if target_existed {
             let bytes = fs::read(target_path)?;
@@ -651,7 +1208,13 @@ impl<'a> WrapEngine<'a> {
         let target_server_name = match existing_entry {
             None => source_server_name.to_string(),
             Some((cmd, args)) => {
-                if matches_canonical_proxy_stub(cmd.as_deref(), &args, source_server_id) {
+                if matches_canonical_proxy_stub_exact(
+                    cmd.as_deref(),
+                    &args,
+                    &proxy_bin_str,
+                    source_server_id,
+                    client_flag,
+                ) {
                     return self.finish_idempotent_sync(
                         source_server_id,
                         target_client,
@@ -709,10 +1272,12 @@ impl<'a> WrapEngine<'a> {
                             break;
                         }
                         Some((c_cmd, c_args))
-                            if matches_canonical_proxy_stub(
+                            if matches_canonical_proxy_stub_exact(
                                 c_cmd.as_deref(),
                                 &c_args,
+                                &proxy_bin_str,
                                 source_server_id,
+                                client_flag,
                             ) =>
                         {
                             return self.finish_idempotent_sync(
@@ -742,7 +1307,6 @@ impl<'a> WrapEngine<'a> {
             }
         };
 
-        let proxy_bin_str = self.proxy_bin.to_string_lossy();
         let (patched_text, injected_node_sha256) = adapter
             .patch_inject_proxy_stub(
                 &raw_before,
@@ -765,6 +1329,8 @@ impl<'a> WrapEngine<'a> {
             target_server_name: target_server_name.clone(),
             injected_node_sha256,
             created_at: now_secs,
+            suspended_by_profile: false,
+            tombstoned_tx_id: None,
         };
 
         if dry_run {
@@ -819,6 +1385,22 @@ impl<'a> WrapEngine<'a> {
         };
         wal.write_journal_atomic(&journal)?;
 
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        // Pre-rename kill-switch, cancel_flag, and CAS check (`G0-C3`, `NEW-H5`).
+        if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
+            let ks = self.is_kill_switch_active();
+            let _ = wal.unlink_journal();
+            return Err(if ks {
+                CoreError::UnsupportedOperation {
+                    client: target_client.slug().to_string(),
+                    detail: "v2 kill-switch (disable-v2) activated before sync rename".to_string(),
+                }
+            } else {
+                CoreError::InvalidState("sync cancelled before target rename".into())
+            });
+        }
+
         let current_hash = if target_path.exists() {
             sha256_hex(&fs::read(target_path)?)
         } else {
@@ -839,6 +1421,74 @@ impl<'a> WrapEngine<'a> {
 
         self.db.insert_synced_link(&link)?;
 
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        // Post-rename kill-switch / cancel_flag race guard (`G0-C3`, `NEW-H5`).
+        if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
+            let ks = self.is_kill_switch_active();
+            let live_bytes = fs::read(target_path)?;
+            let live_sha = sha256_hex(&live_bytes);
+            if live_sha != sha256_after {
+                let detail = format!(
+                    "external modification detected during post-rename sync rollback on {} (live {} != after {})",
+                    target_path.display(),
+                    live_sha,
+                    sha256_after
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
+            if !target_existed {
+                if target_path.exists() {
+                    fs::remove_file(target_path)?;
+                }
+            } else {
+                let live_str =
+                    String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
+                        client: target_client.slug().to_string(),
+                        detail: e.to_string(),
+                    })?;
+                if let StubRemovalOutcome::Removed {
+                    patched_text: rolled_back,
+                } = adapter.patch_remove_proxy_stub_if_canonical_for(
+                    &live_str,
+                    &target_server_name,
+                    source_server_id,
+                    &proxy_bin_str,
+                    client_flag,
+                )? {
+                    atomic_write_target_validated(
+                        target_path,
+                        rolled_back.as_bytes(),
+                        adapter.as_ref(),
+                    )?;
+                } else {
+                    atomic_write_target_raw(target_path, &raw_before_bytes)?;
+                }
+            }
+            let _ = self.db.delete_synced_link_by_id(&link_id);
+            wal.unlink_journal()?;
+            return Err(if ks {
+                CoreError::UnsupportedOperation {
+                    client: target_client.slug().to_string(),
+                    detail: "v2 kill-switch (disable-v2) raced sync rename; rolled back cleanly"
+                        .to_string(),
+                }
+            } else {
+                CoreError::InvalidState(
+                    "sync cancelled post-rename before commit; rolled back cleanly".into(),
+                )
+            });
+        }
+
+        // `NEW-02`: Persist `WalState::Committed` STRICTLY BEFORE writing `"SYNCED"` audit!
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
+
         self.audit.append_idempotent(
             self.db,
             &AuditEntry {
@@ -857,8 +1507,6 @@ impl<'a> WrapEngine<'a> {
                 )),
             },
         )?;
-        journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
         wal.unlink_journal()?;
 
         Ok(Ok(SyncLinkOutcome {
@@ -900,6 +1548,8 @@ impl<'a> WrapEngine<'a> {
                 target_server_name: target_server_name.to_string(),
                 injected_node_sha256: node_sha,
                 created_at: now_secs,
+                suspended_by_profile: false,
+                tombstoned_tx_id: None,
             };
             if !dry_run {
                 self.db.insert_synced_link(&rec)?;
@@ -929,12 +1579,72 @@ impl<'a> WrapEngine<'a> {
         caller_exe: &str,
         now_secs: i64,
     ) -> Result<UnsyncOutcome> {
+        self.unsync_server_with_hooks(
+            tx_id,
+            source_server_id,
+            target_client,
+            target_server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unsync_server_cancellable(
+        &self,
+        tx_id: &str,
+        source_server_id: &str,
+        target_client: ClientId,
+        target_server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<UnsyncOutcome> {
+        self.unsync_server_with_hooks(
+            tx_id,
+            source_server_id,
+            target_client,
+            target_server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn unsync_server_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        source_server_id: &str,
+        target_client: ClientId,
+        target_server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<UnsyncOutcome>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
         if target_client == ClientId::Hermes {
             return Err(CoreError::UnsupportedOperation {
                 client: ClientId::Hermes.slug().to_string(),
                 detail: "Hermes YAML is NO_SYNC_V2".to_string(),
             });
         }
+        let client_flag = client_cli_flag(target_client)?;
 
         if !target_path.exists() {
             if !dry_run {
@@ -957,6 +1667,7 @@ impl<'a> WrapEngine<'a> {
         }
 
         let adapter = adapter_for(target_client);
+        let proxy_bin_str = self.proxy_bin.to_string_lossy();
         let raw_before_bytes = fs::read(target_path)?;
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
@@ -966,7 +1677,13 @@ impl<'a> WrapEngine<'a> {
             })?;
 
         let patched_text = match adapter
-            .patch_remove_proxy_stub_if_canonical(&raw_before, target_server_name, source_server_id)
+            .patch_remove_proxy_stub_if_canonical_for(
+                &raw_before,
+                target_server_name,
+                source_server_id,
+                &proxy_bin_str,
+                client_flag,
+            )
             .map_err(|e| attach_config_path(e, target_path))?
         {
             StubRemovalOutcome::NotFound => {
@@ -1085,12 +1802,29 @@ impl<'a> WrapEngine<'a> {
             caller_exe: caller_exe.to_string(),
             created_at_epoch_secs: now_secs,
             wrap_server_id: None,
-            sync_link_id,
+            sync_link_id: sync_link_id.clone(),
         };
         wal.write_journal_atomic(&journal)?;
 
+        // `NEW-02` / `G0-H2`: Tombstone synced_links row BEFORE target rename rather than deleting
+        // prematurely; rollback untombstones it cleanly, commit deletes it permanently.
+        if let Some(ref lid) = sync_link_id {
+            self.db.tombstone_synced_link(lid, tx_id)?;
+        }
+
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        if is_cancelled(cancel_flag) {
+            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
+            let _ = wal.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "unsync cancelled before target rename".into(),
+            ));
+        }
+
         let current_hash = sha256_hex(&fs::read(target_path)?);
         if current_hash != sha256_before {
+            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
             let _ = wal.unlink_journal();
             return Err(CoreError::CasMismatch {
                 path: target_path.display().to_string(),
@@ -1103,6 +1837,37 @@ impl<'a> WrapEngine<'a> {
         journal.state = WalState::TargetRenamed;
         wal.write_journal_atomic(&journal)?;
 
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        if is_cancelled(cancel_flag) {
+            let live_sha = sha256_hex(&fs::read(target_path)?);
+            if live_sha != sha256_after {
+                let detail = format!(
+                    "external modification detected during post-rename unsync cancel on {} (live {} != after {})",
+                    target_path.display(),
+                    live_sha,
+                    sha256_after
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
+            atomic_write_target_raw(target_path, &raw_before_bytes)?;
+            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
+            wal.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "unsync cancelled post-rename before commit; rolled back cleanly".into(),
+            ));
+        }
+
+        // Persist COMMITTED strictly BEFORE permanent delete & audit (`NEW-02` / `G0-H2`).
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
+
+        self.db.delete_tombstoned_synced_links_for_tx(tx_id)?;
         self.db
             .delete_synced_link(source_server_id, target_client, target_server_name)?;
 
@@ -1122,8 +1887,6 @@ impl<'a> WrapEngine<'a> {
                 detail: Some(format!("source_server_id={source_server_id}")),
             },
         )?;
-        journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
         wal.unlink_journal()?;
 
         Ok(UnsyncOutcome {
@@ -1171,14 +1934,18 @@ fn is_pointing_to_proxy(
     servers: &[crate::config::ParsedServer],
     server_name: &str,
     server_id: &str,
+    proxy_bin: &str,
+    client_flag: &str,
 ) -> bool {
     servers.iter().any(|s| {
         s.name == server_name
-            && s.command
-                .as_deref()
-                .is_some_and(|c| c.ends_with("mcp-pulse"))
-            && s.args.iter().any(|a| a == "proxy")
-            && s.args.iter().any(|a| a == server_id)
+            && matches_canonical_proxy_stub_exact(
+                s.command.as_deref(),
+                &s.args,
+                proxy_bin,
+                server_id,
+                client_flag,
+            )
     })
 }
 

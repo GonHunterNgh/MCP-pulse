@@ -67,6 +67,7 @@ impl FrameV2Error {
                 hint: Some(format!("Use protocol version {PROTOCOL_V2_VERSION}")),
                 supported_versions: Some(vec![PROTOCOL_V2_VERSION]),
                 conflict: None,
+                reconcile_summary: None,
             },
             Self::FrameTooLarge(_) | Self::MessageTooLarge { .. } => {
                 ApiError::new(ErrorCode::ErrFrameTooLarge, self.to_string())

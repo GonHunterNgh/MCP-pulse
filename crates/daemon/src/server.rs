@@ -1,11 +1,13 @@
-use std::ffi::CStr;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use mcp_pulse_core::macos::code_sign::{
-    verify_peer_audit_token, PeerAuditToken, PeerCodeSignStatus,
+    verify_peer_audit_token_strict, verify_peer_executable_non_symlink_inode, PeerAuditToken,
+    PeerCodeSignStatus, STRICT_PEER_AUTH_COMPILE_TIME,
 };
+use mcp_pulse_core::macos::proc_collect::read_process_pidpath;
 use mcp_pulse_core::policy::denylist::CallerKind;
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
 use mcp_pulse_ipc::framing::{read_frame, write_frame, FrameError};
@@ -31,6 +33,8 @@ pub async fn run_accept_loop(
     listener: UnixListener,
     actor: ActorHandle,
     expected_ui_bundle_id: String,
+    strict_peer_auth: bool,
+    allowed_cli_exes: Vec<PathBuf>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     loop {
@@ -43,8 +47,9 @@ pub async fn run_accept_loop(
                     Ok((stream, _)) => {
                         let actor = actor.clone();
                         let expected = expected_ui_bundle_id.clone();
+                        let allowed_clis = allowed_cli_exes.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, actor, &expected).await;
+                            handle_connection(stream, actor, &expected, strict_peer_auth, &allowed_clis).await;
                         });
                     }
                     Err(err) => {
@@ -60,8 +65,11 @@ pub async fn run_accept_loop(
 fn capture_peer_context(
     stream: &UnixStream,
     expected_ui_bundle_id: &str,
+    strict_peer_auth: bool,
+    allowed_cli_exes: &[PathBuf],
 ) -> std::io::Result<PeerContext> {
     let fd = stream.as_raw_fd();
+    let effective_strict = STRICT_PEER_AUTH_COMPILE_TIME || strict_peer_auth;
 
     let mut euid: libc::uid_t = u32::MAX;
     let mut egid: libc::gid_t = u32::MAX;
@@ -90,11 +98,16 @@ fn capture_peer_context(
     };
     let peer_pid_u32 = if pid_rc == 0 && peer_pid > 0 {
         peer_pid as u32
+    } else if effective_strict {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing valid LOCAL_PEERPID under strict peer auth",
+        ));
     } else {
         0
     };
     let peer_exe = if peer_pid_u32 > 0 {
-        read_peer_pidpath(peer_pid_u32 as libc::c_int)
+        read_process_pidpath(peer_pid_u32)
     } else {
         None
     };
@@ -110,21 +123,63 @@ fn capture_peer_context(
             &mut tok_len,
         )
     };
+    let has_token = tok_rc == 0 && tok_len as usize == size_of::<PeerAuditToken>();
+    if !has_token && effective_strict {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing valid LOCAL_PEERTOKEN under strict peer auth",
+        ));
+    }
 
     let mut is_ui = false;
-    let caller = if tok_rc == 0 && tok_len as usize == size_of::<PeerAuditToken>() {
-        match verify_peer_audit_token(token, expected_ui_bundle_id) {
-            PeerCodeSignStatus::Valid { identifier, .. } => {
+    let caller = if has_token {
+        // UI privilege (`is_ui = true`) is ALWAYS strictly code-sign verified (`NEW-H1`),
+        // even when non-UI CLI test harnesses disable `strict_peer_auth`.
+        match verify_peer_audit_token_strict(token, expected_ui_bundle_id, true) {
+            Ok(PeerCodeSignStatus::Valid { identifier, .. }) => {
                 is_ui = true;
                 CallerKind::UiSession {
                     session_id: Uuid::new_v4(),
                     bundle_id: identifier,
                 }
             }
-            _ => CallerKind::CliOrAgent {
-                peer_pid: peer_pid_u32,
-                peer_exe: peer_exe.clone(),
-            },
+            _ => {
+                if effective_strict {
+                    verify_peer_audit_token_strict(token, "cli", true).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("peer code signature rejected: {e}"),
+                        )
+                    })?;
+                    if !allowed_cli_exes.is_empty() {
+                        let exe_ok = verify_peer_executable_non_symlink_inode(
+                            peer_pid_u32,
+                            allowed_cli_exes,
+                        )
+                        .unwrap_or(false);
+                        if !exe_ok {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "peer pid {peer_pid_u32} executable is not an allowed non-symlink CLI binary"
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    // Reject forged / tampered signatures even in non-strict test mode.
+                    let _ = verify_peer_audit_token_strict(token, "cli", false).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("peer invalid code signature: {e}"),
+                        )
+                    })?;
+                }
+                CallerKind::CliOrAgent {
+                    peer_pid: peer_pid_u32,
+                    peer_exe: peer_exe.clone(),
+                }
+            }
         }
     } else {
         CallerKind::CliOrAgent {
@@ -133,11 +188,18 @@ fn capture_peer_context(
         }
     };
 
+    let caller_kind = if is_ui {
+        "ui".to_string()
+    } else {
+        "cli".to_string()
+    };
+
     Ok(PeerContext {
         caller,
         peer_pid: peer_pid_u32,
         peer_exe,
         is_ui,
+        caller_kind,
     })
 }
 
@@ -145,8 +207,15 @@ async fn handle_connection(
     mut stream: UnixStream,
     actor: ActorHandle,
     expected_ui_bundle_id: &str,
+    strict_peer_auth: bool,
+    allowed_cli_exes: &[PathBuf],
 ) {
-    let peer = match capture_peer_context(&stream, expected_ui_bundle_id) {
+    let peer = match capture_peer_context(
+        &stream,
+        expected_ui_bundle_id,
+        strict_peer_auth,
+        allowed_cli_exes,
+    ) {
         Ok(p) => p,
         Err(err) => {
             tracing::warn!(error = %err, "rejected unauthorized Unix socket peer");
@@ -209,24 +278,35 @@ async fn handle_connection(
 
         let req_id = req.request_id;
         let response = if matches!(req.command, Command::ForegroundHeartbeat { .. }) {
-            let (tx, rx) = oneshot::channel();
-            match actor.heartbeat_tx.try_send(HeartbeatEnvelope {
-                request: req,
-                reply_tx: tx,
-            }) {
-                Ok(()) => match tokio::time::timeout(FRAME_IO_TIMEOUT, rx).await {
-                    Ok(Ok(r)) => r,
-                    _ => ResponseEnvelope::err(
-                        req_id,
-                        false,
-                        ApiError::new(ErrorCode::ErrInternal, "heartbeat actor timeout"),
-                    ),
-                },
-                Err(_) => ResponseEnvelope::err(
+            if !peer.is_ui {
+                ResponseEnvelope::err(
                     req_id,
                     false,
-                    ApiError::new(ErrorCode::ErrBusy, "heartbeat channel full"),
-                ),
+                    ApiError::new(
+                        ErrorCode::ErrForbiddenProtectedTarget,
+                        "only verified UI session may submit ForegroundHeartbeat",
+                    ),
+                )
+            } else {
+                let (tx, rx) = oneshot::channel();
+                match actor.heartbeat_tx.try_send(HeartbeatEnvelope {
+                    request: req,
+                    reply_tx: tx,
+                }) {
+                    Ok(()) => match tokio::time::timeout(FRAME_IO_TIMEOUT, rx).await {
+                        Ok(Ok(r)) => r,
+                        _ => ResponseEnvelope::err(
+                            req_id,
+                            false,
+                            ApiError::new(ErrorCode::ErrInternal, "heartbeat actor timeout"),
+                        ),
+                    },
+                    Err(_) => ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(ErrorCode::ErrBusy, "heartbeat channel full"),
+                    ),
+                }
             }
         } else {
             let (tx, rx) = oneshot::channel();
@@ -339,23 +419,5 @@ async fn run_event_stream(stream: UnixStream, actor: ActorHandle, peer: PeerCont
                 }
             }
         }
-    }
-}
-
-fn read_peer_pidpath(pid: libc::c_int) -> Option<String> {
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let ret =
-        unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
-    if ret <= 0 {
-        return None;
-    }
-    let len = (ret as usize).min(buf.len());
-    let path = unsafe { CStr::from_ptr(buf[..len].as_ptr() as *const libc::c_char) }
-        .to_string_lossy()
-        .into_owned();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
     }
 }

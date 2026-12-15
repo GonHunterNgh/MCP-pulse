@@ -1,5 +1,6 @@
 pub mod actor;
 pub mod broker_supervisor;
+pub mod engine_v2_3;
 pub mod logging;
 pub mod reaper;
 pub mod server;
@@ -105,10 +106,14 @@ pub async fn run_daemon(
         None
     };
 
+    let strict_peer_auth = config.is_strict_peer_auth();
+    let allowed_cli_exes = config.effective_allowed_cli_exes();
     let accept_join = tokio::spawn(run_accept_loop(
         runtime.listener,
         actor_handle,
         config.expected_ui_bundle_id,
+        strict_peer_auth,
+        allowed_cli_exes,
         accept_shutdown_rx,
     ));
 
@@ -180,10 +185,14 @@ pub async fn spawn_daemon_for_test(
         None
     };
 
+    let strict_peer_auth = config.is_strict_peer_auth();
+    let allowed_cli_exes = config.effective_allowed_cli_exes();
     let accept_join = tokio::spawn(run_accept_loop(
         runtime.listener,
         actor_handle,
         config.expected_ui_bundle_id,
+        strict_peer_auth,
+        allowed_cli_exes,
         accept_shutdown_rx,
     ));
 

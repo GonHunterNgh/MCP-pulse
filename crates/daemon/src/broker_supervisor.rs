@@ -1,19 +1,24 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind};
+use std::fs::{self, File, Permissions};
+use std::io::{self, ErrorKind, Read};
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mcp_pulse_core::config::wrap::check_kill_switch_file;
-use mcp_pulse_core::macos::proc_collect::{
-    collect_all_processes, collect_descendant_pids, verify_pid_identity, RawProcess,
+use mcp_pulse_core::macos::code_sign::{
+    read_proc_start_abstime, verify_peer_audit_token_strict, verify_socket_dir_0700, PeerAuditToken,
 };
+use mcp_pulse_core::macos::proc_collect::{
+    collect_all_processes, collect_descendant_pids, kill_pgid_and_descendants, verify_pid_identity,
+    RawProcess,
+};
+use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::model::classifier::{
     is_mcp_pulse_self, is_persistent_chromium, is_reapable_mcp_fingerprint, is_system_process,
 };
@@ -21,6 +26,9 @@ use mcp_pulse_core::model::fingerprint::{compute_logical_fingerprint, load_or_cr
 use mcp_pulse_core::paths::{AppPaths, MAX_SUN_PATH_BYTES};
 use mcp_pulse_core::policy::denylist::is_protected_ai_host_fields;
 use mcp_pulse_core::policy::killer::execute_leaf_first_kill;
+use mcp_pulse_core::policy::path_probe::build_deterministic_macos_path;
+use mcp_pulse_core::storage::hmac::hmac_domain_parts;
+use mcp_pulse_core::storage::state_db::StateDb;
 use mcp_pulse_ipc::broker_protocol::{
     BrokerControlCommand, BrokerControlReply, BrokerPoolStatsDto, BrokerReport,
 };
@@ -30,16 +38,52 @@ use mcp_pulse_ipc::framing_v2::{
     FLAG_CONTROL, GLOBAL_BROKER_BUDGET_BYTES, STREAM_FIN_TIMEOUT_SECS,
 };
 use secrecy::ExposeSecret;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::{DaemonConfig, InternalMsg};
 
 const SOL_LOCAL: libc::c_int = 0;
 const LOCAL_PEERPID: libc::c_int = 0x002;
+const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+const CTL_DOMAIN_DAEMON: &[u8] = b"mcpp.v5.ctl.daemon\0";
+const CTL_DOMAIN_BROKER: &[u8] = b"mcpp.v5.ctl.broker\0";
+const CTL_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const ZOMBIE_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+const DRAIN_FORCE_KILL_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Clone, PartialEq, Eq)]
+struct CtlToken([u8; 32]);
+
+impl Drop for CtlToken {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CtlAuthInit {
+    broker_nonce: String,
+    broker_pid: u32,
+    #[allow(dead_code)]
+    broker_epoch: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CtlAuthResponse {
+    daemon_nonce: String,
+    daemon_mac: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CtlAuthConfirm {
+    broker_mac: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerEpochRecord {
@@ -148,7 +192,8 @@ impl BrokerSupervisorHandle {
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(SupervisorCmd::Shutdown(tx)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            let _ =
+                tokio::time::timeout(DRAIN_FORCE_KILL_TIMEOUT + Duration::from_secs(2), rx).await;
         }
     }
 }
@@ -211,6 +256,7 @@ pub fn bind_broker_ctl_listener(paths: &AppPaths) -> io::Result<UnixListener> {
     if let Some(parent) = sock.parent() {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+        verify_socket_dir_0700(parent).map_err(|e| io::Error::other(e.to_string()))?;
     }
     if sock.exists() {
         match StdUnixStream::connect(sock) {
@@ -411,11 +457,157 @@ pub fn spawn_broker_supervisor(
 }
 
 struct ActiveControlConn {
+    id: u64,
     tx: mpsc::UnboundedSender<(
         BrokerControlCommand,
         oneshot::Sender<Result<BrokerControlReply, ApiError>>,
     )>,
+    writer_task: tokio::task::JoinHandle<()>,
     reader_task: tokio::task::JoinHandle<()>,
+}
+
+fn generate_random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut f = File::open("/dev/urandom")?;
+    let mut buf = [0u8; N];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn initial_path_snapshot(home: &Path, db_path: &Path) -> String {
+    if let Ok(db) = StateDb::open_readonly(db_path) {
+        if let Ok(Some(raw)) = db.get_daemon_meta("user_path_snapshot") {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+                    let joined: Vec<&str> = entries.iter().filter_map(|e| e.as_str()).collect();
+                    if !joined.is_empty() {
+                        return joined.join(":");
+                    }
+                }
+            }
+        }
+    }
+    build_deterministic_macos_path(home).joined_path()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn spawn_broker_with_ctl_token(
+    bin: &Path,
+    config: &DaemonConfig,
+    proxy_bin: Option<&Path>,
+    path_snapshot: &str,
+) -> io::Result<(Child, CtlToken, u64)> {
+    let token_bytes: [u8; 32] = generate_random_bytes()?;
+    let ctl_token = CtlToken(token_bytes);
+
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        let _ = libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_raw = fds[1];
+
+    let mut written = 0usize;
+    while written < ctl_token.0.len() {
+        let n = unsafe {
+            libc::write(
+                write_raw,
+                ctl_token.0[written..].as_ptr() as *const libc::c_void,
+                ctl_token.0.len() - written,
+            )
+        };
+        if n > 0 {
+            written += n as usize;
+        } else if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe {
+                libc::close(write_raw);
+            }
+            return Err(err);
+        } else {
+            unsafe {
+                libc::close(write_raw);
+            }
+            return Err(io::Error::new(
+                ErrorKind::WriteZero,
+                "failed writing ctl_token to pipe",
+            ));
+        }
+    }
+    unsafe {
+        libc::close(write_raw);
+    }
+
+    let self_pid = std::process::id();
+    let self_abstime = read_proc_start_abstime(self_pid).unwrap_or(0);
+    let home_str = config.home.to_string_lossy().into_owned();
+    let mut args = vec![
+        "--home".to_string(),
+        home_str.clone(),
+        "--ctl-token-fd".to_string(),
+        "3".to_string(),
+        "--daemon-pid".to_string(),
+        self_pid.to_string(),
+        "--daemon-start-abstime".to_string(),
+        self_abstime.to_string(),
+        "--path-snapshot".to_string(),
+        path_snapshot.to_string(),
+    ];
+    if let Some(pbin) = proxy_bin {
+        args.push("--allow-stub-exe".to_string());
+        args.push(pbin.to_string_lossy().into_owned());
+    }
+
+    let mut env = vec![
+        ("HOME".to_string(), home_str.clone()),
+        ("MCP_PULSE_HOME".to_string(), home_str),
+    ];
+    if let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        env.push(("TMPDIR".to_string(), tmpdir.to_string_lossy().into_owned()));
+    }
+    #[cfg(not(feature = "release-codesign"))]
+    if let Some(allow_stubs) =
+        std::env::var_os("MCP_PULSE_ALLOW_STUB_EXE").filter(|v| !v.is_empty())
+    {
+        env.push((
+            "MCP_PULSE_ALLOW_STUB_EXE".to_string(),
+            allow_stubs.to_string_lossy().into_owned(),
+        ));
+    }
+
+    let spec = CleanSpawnSpec {
+        program: bin.to_path_buf(),
+        args,
+        cwd: None,
+        env,
+        clear_env: true,
+        path_env: Some(path_snapshot.to_string()),
+        stdin: CleanStdio::Null,
+        stdout: CleanStdio::Null,
+        stderr: CleanStdio::Null,
+        new_process_group: true,
+    };
+
+    let child = spawn_clean(&spec, &[(read_fd.as_raw_fd(), 3)])?;
+    drop(read_fd);
+    let abstime = read_proc_start_abstime(child.id()).unwrap_or(0);
+    Ok((child, ctl_token, abstime))
 }
 
 async fn supervisor_loop(
@@ -436,9 +628,16 @@ async fn supervisor_loop(
     );
     let proxy_bin =
         resolve_binary_for_daemon(&config.home, config.proxy_bin.as_deref(), "mcp-pulse");
+    let strict_peer_auth = config.is_strict_peer_auth();
 
+    let mut latest_path_snapshot = initial_path_snapshot(&config.home, &paths.state_db_path);
+    let mut post_wake_grace_until_uptime: Option<u64> = None;
     let mut backoff_ms: u64 = 50;
     let mut shutting_down = false;
+    let mut next_conn_id: u64 = 1;
+
+    let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<(UnixStream, CtlAuthInit)>();
+    let (conn_closed_tx, mut conn_closed_rx) = mpsc::unbounded_channel::<u64>();
 
     loop {
         if shutting_down {
@@ -447,6 +646,8 @@ async fn supervisor_loop(
 
         let mut child: Option<Child> = None;
         let mut expected_pid: Option<u32> = None;
+        let mut expected_abstime: Option<u64> = None;
+        let mut current_ctl_token: Option<Arc<CtlToken>> = None;
         let mut active_conn: Option<ActiveControlConn> = None;
 
         if config.enable_broker && !check_kill_switch_file(&paths) {
@@ -464,31 +665,44 @@ async fn supervisor_loop(
                             let _ = done.send(());
                             return;
                         }
-                        SupervisorCmd::SendControl { reply_tx, .. } => {
-                            let _ = reply_tx.send(Err(ApiError::new(
-                                ErrorCode::ErrDaemonDown,
-                                "mcp-pulse-broker is starting",
-                            )));
-                        }
+                        SupervisorCmd::SendControl { cmd, reply_tx } => match cmd {
+                            BrokerControlCommand::UpdatePathSnapshot { path_env } => {
+                                latest_path_snapshot = path_env;
+                                let _ = reply_tx.send(Ok(BrokerControlReply::Ack {
+                                    config_version: None,
+                                }));
+                            }
+                            BrokerControlCommand::SetPostWakeGrace {
+                                grace_until_uptime_secs,
+                            } => {
+                                post_wake_grace_until_uptime = Some(grace_until_uptime_secs);
+                                let _ = reply_tx.send(Ok(BrokerControlReply::Ack {
+                                    config_version: None,
+                                }));
+                            }
+                            _ => {
+                                let _ = reply_tx.send(Err(ApiError::new(
+                                    ErrorCode::ErrDaemonDown,
+                                    "mcp-pulse-broker is starting",
+                                )));
+                            }
+                        },
                         SupervisorCmd::KillSwitchChanged(_) => {}
                     }
                 }
 
-                let mut cmd = Command::new(bin);
-                cmd.arg("--home").arg(&config.home);
-                if let Some(ref pbin) = proxy_bin {
-                    cmd.arg("--allow-stub-exe").arg(pbin);
-                }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-
-                match cmd.spawn() {
-                    Ok(c) => {
-                        expected_pid = c.id();
+                match spawn_broker_with_ctl_token(
+                    bin,
+                    &config,
+                    proxy_bin.as_deref(),
+                    &latest_path_snapshot,
+                ) {
+                    Ok((c, tok, abs)) => {
+                        expected_pid = Some(c.id());
+                        expected_abstime = (abs > 0).then_some(abs);
+                        current_ctl_token = Some(Arc::new(tok));
                         child = Some(c);
-                        tracing::info!(pid = ?expected_pid, "spawned supervised mcp-pulse-broker");
+                        tracing::info!(pid = ?expected_pid, "spawned supervised mcp-pulse-broker via spawn_clean + fd 3 ctl_token");
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "failed to spawn mcp-pulse-broker");
@@ -499,6 +713,8 @@ async fn supervisor_loop(
 
         let spawned_at = Instant::now();
         let mut audit_tick = tokio::time::interval(ZOMBIE_AUDIT_INTERVAL);
+        let mut child_poll = tokio::time::interval(Duration::from_millis(25));
+        child_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut respawn_at: Option<Instant> =
             if config.enable_broker && child.is_none() && !check_kill_switch_file(&paths) {
                 Some(Instant::now() + Duration::from_millis(backoff_ms))
@@ -522,24 +738,61 @@ async fn supervisor_loop(
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _)) => {
-                            if !verify_ctl_peer(&stream, expected_pid) {
-                                tracing::warn!("rejected unauthorized peer on broker-ctl.sock");
+                        Ok((mut stream, _)) => {
+                            let allow_mock_ctl = {
+                                #[cfg(feature = "release-codesign")]
+                                {
+                                    false
+                                }
+                                #[cfg(not(feature = "release-codesign"))]
+                                {
+                                    !config.enable_broker && !strict_peer_auth
+                                }
+                            };
+                            if let Some(ctl_tok) = current_ctl_token.clone() {
+                                let exp_pid = expected_pid;
+                                let exp_abs = expected_abstime;
+                                let tx = auth_tx.clone();
+                                tokio::spawn(async move {
+                                    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+                                    match authenticate_ctl_peer(
+                                        &mut stream,
+                                        &ctl_tok,
+                                        &budget,
+                                        exp_pid,
+                                        exp_abs,
+                                        strict_peer_auth,
+                                    )
+                                    .await
+                                    {
+                                        Ok(init) => {
+                                            let _ = tx.send((stream, init));
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "rejected unauthorized peer on broker-ctl.sock");
+                                        }
+                                    }
+                                });
+                            } else if allow_mock_ctl {
+                                match read_ctl_peer_token_and_pid(&stream) {
+                                    Ok((peer_pid, _)) => {
+                                        let _ = auth_tx.send((
+                                            stream,
+                                            CtlAuthInit {
+                                                broker_nonce: String::new(),
+                                                broker_pid: peer_pid,
+                                                broker_epoch: String::new(),
+                                            },
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "rejected unauthorized mock peer on broker-ctl.sock");
+                                    }
+                                }
+                            } else {
+                                tracing::warn!("rejected broker-ctl.sock peer without active ctl_token");
                                 continue;
                             }
-                            if let Some(prev) = active_conn.take() {
-                                prev.reader_task.abort();
-                            }
-                            active_conn = Some(attach_control_conn(
-                                stream,
-                                expected_pid,
-                                internal_tx.clone(),
-                            ));
-                            let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
-                                alive: true,
-                                pid: expected_pid,
-                                stats: None,
-                            });
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "broker-ctl.sock accept error");
@@ -547,48 +800,121 @@ async fn supervisor_loop(
                         }
                     }
                 }
-                status = async {
-                    match child.as_mut() {
-                        Some(c) => c.wait().await,
-                        None => std::future::pending().await,
+                Some((stream, init)) = auth_rx.recv() => {
+                    if expected_pid.is_some_and(|p| p != init.broker_pid) {
+                        tracing::warn!(
+                            expected_pid = ?expected_pid,
+                            actual_pid = init.broker_pid,
+                            "ignoring stale broker-ctl connection after respawn"
+                        );
+                        continue;
                     }
-                } => {
-                    tracing::warn!(pid = ?expected_pid, status = ?status, "supervised mcp-pulse-broker exited");
-                    child = None;
-                    expected_pid = None;
                     if let Some(prev) = active_conn.take() {
+                        prev.writer_task.abort();
                         prev.reader_task.abort();
                     }
+                    let cid = next_conn_id;
+                    next_conn_id = next_conn_id.saturating_add(1);
+                    let conn = attach_control_conn(
+                        cid,
+                        stream,
+                        expected_pid,
+                        internal_tx.clone(),
+                        conn_closed_tx.clone(),
+                    );
+                    if let Some(grace_until) = post_wake_grace_until_uptime {
+                        let (ack_tx, _ack_rx) = oneshot::channel();
+                        let _ = conn.tx.send((
+                            BrokerControlCommand::SetPostWakeGrace {
+                                grace_until_uptime_secs: grace_until,
+                            },
+                            ack_tx,
+                        ));
+                    }
+                    active_conn = Some(conn);
                     let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
-                        alive: false,
-                        pid: None,
-                        stats: Some(BrokerPoolStatsDto::default()),
+                        alive: true,
+                        pid: expected_pid,
+                        stats: None,
                     });
-                    if spawned_at.elapsed() > Duration::from_secs(5) {
-                        backoff_ms = 50;
-                    } else {
-                        backoff_ms = (backoff_ms * 2).min(2000);
+                }
+                Some(closed_id) = conn_closed_rx.recv() => {
+                    if active_conn.as_ref().is_some_and(|c| c.id == closed_id) {
+                        if let Some(prev) = active_conn.take() {
+                            prev.writer_task.abort();
+                            prev.reader_task.abort();
+                        }
+                        tracing::warn!(conn_id = closed_id, "broker-ctl connection closed; reset active_conn");
+                        let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
+                            alive: false,
+                            pid: expected_pid,
+                            stats: None,
+                        });
                     }
-                    if shutting_down {
-                        return;
-                    }
-                    respawn_at = if !check_kill_switch_file(&paths) {
-                        Some(Instant::now() + Duration::from_millis(backoff_ms))
-                    } else {
-                        None
+                }
+                _ = child_poll.tick(), if child.is_some() => {
+                    let exited = match child.as_mut() {
+                        Some(c) => match c.try_wait() {
+                            Ok(Some(st)) => Some(Ok(st)),
+                            Ok(None) => None,
+                            Err(e) => Some(Err(e)),
+                        },
+                        None => None,
                     };
+                    if let Some(status) = exited {
+                        tracing::warn!(pid = ?expected_pid, status = ?status, "supervised mcp-pulse-broker exited");
+                        child = None;
+                        expected_pid = None;
+                        expected_abstime = None;
+                        current_ctl_token = None;
+                        if let Some(prev) = active_conn.take() {
+                            prev.writer_task.abort();
+                            prev.reader_task.abort();
+                        }
+                        let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
+                            alive: false,
+                            pid: None,
+                            stats: Some(BrokerPoolStatsDto::default()),
+                        });
+                        if spawned_at.elapsed() > Duration::from_secs(5) {
+                            backoff_ms = 50;
+                        } else {
+                            backoff_ms = (backoff_ms * 2).min(2000);
+                        }
+                        if shutting_down {
+                            return;
+                        }
+                        respawn_at = if !check_kill_switch_file(&paths) {
+                            Some(Instant::now() + Duration::from_millis(backoff_ms))
+                        } else {
+                            None
+                        };
+                    }
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         shutting_down = true;
                         if let Some(mut c) = child.take() {
-                            let _ = c.start_kill();
-                            let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                            let pid = c.id();
+                            kill_pgid_and_descendants(pid);
+                            let _ = c.kill();
+                            let _ = c.wait();
                         }
                         break;
                     };
                     match cmd {
                         SupervisorCmd::SendControl { cmd, reply_tx } => {
+                            match &cmd {
+                                BrokerControlCommand::UpdatePathSnapshot { path_env } => {
+                                    latest_path_snapshot = path_env.clone();
+                                }
+                                BrokerControlCommand::SetPostWakeGrace {
+                                    grace_until_uptime_secs,
+                                } => {
+                                    post_wake_grace_until_uptime = Some(*grace_until_uptime_secs);
+                                }
+                                _ => {}
+                            }
                             if let Some(ref conn) = active_conn {
                                 if conn.tx.send((cmd, reply_tx)).is_err() {
                                     // Connection dropped mid-send; race will recover on reconnect.
@@ -601,26 +927,50 @@ async fn supervisor_loop(
                             }
                         }
                         SupervisorCmd::Shutdown(done) => {
-                            let wait_ms = if let Some(ref conn) = active_conn {
+                            let mut drain_timeout = Duration::from_millis(500);
+                            if let Some(ref conn) = active_conn {
+                                let (drain_tx, drain_rx) = oneshot::channel();
+                                let _ = conn.tx.send((
+                                    BrokerControlCommand::EnterDrainMode { timeout_secs: 30 },
+                                    drain_tx,
+                                ));
+                                let _ = tokio::time::timeout(Duration::from_millis(500), drain_rx).await;
                                 let (ack_tx, ack_rx) = oneshot::channel();
                                 let _ = conn.tx.send((BrokerControlCommand::Shutdown, ack_tx));
                                 let _ = tokio::time::timeout(Duration::from_millis(500), ack_rx).await;
-                                1200
-                            } else {
-                                if let Some(pid) = child.as_ref().and_then(|c| c.id()) {
-                                    unsafe {
-                                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                drain_timeout = DRAIN_FORCE_KILL_TIMEOUT;
+                            } else if let Some(pid) = child.as_ref().map(|c| c.id()) {
+                                unsafe {
+                                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                }
+                            }
+
+                            if let Some(mut c) = child.take() {
+                                let pid = c.id();
+                                let deadline = Instant::now() + drain_timeout;
+                                let mut exited = false;
+                                while Instant::now() < deadline {
+                                    match c.try_wait() {
+                                        Ok(Some(_)) => {
+                                            exited = true;
+                                            break;
+                                        }
+                                        Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+                                        Err(_) => break,
                                     }
                                 }
-                                400
-                            };
-                            if let Some(mut c) = child.take() {
-                                if tokio::time::timeout(Duration::from_millis(wait_ms), c.wait()).await.is_err() {
-                                    let _ = c.start_kill();
-                                    let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                                if !exited {
+                                    tracing::warn!(
+                                        pid,
+                                        "broker exceeded 35s drain timeout; force-killing broker PGID"
+                                    );
+                                    kill_pgid_and_descendants(pid);
+                                    let _ = c.kill();
+                                    let _ = c.wait();
                                 }
                             }
                             if let Some(prev) = active_conn.take() {
+                                prev.writer_task.abort();
                                 prev.reader_task.abort();
                             }
                             let _ = fs::remove_file(&paths.broker_ctl_socket_path);
@@ -641,41 +991,152 @@ async fn supervisor_loop(
     }
 }
 
-fn verify_ctl_peer(stream: &UnixStream, expected_pid: Option<u32>) -> bool {
+fn read_ctl_peer_token_and_pid(stream: &UnixStream) -> Result<(u32, PeerAuditToken), String> {
     let fd = stream.as_raw_fd();
     let mut euid: libc::uid_t = u32::MAX;
     let mut egid: libc::gid_t = u32::MAX;
     if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
-        return false;
+        return Err(format!(
+            "getpeereid failed on broker-ctl.sock: {}",
+            io::Error::last_os_error()
+        ));
     }
-    if euid != unsafe { libc::geteuid() } {
-        return false;
+    let self_euid = unsafe { libc::geteuid() };
+    if euid != self_euid {
+        return Err(format!(
+            "broker-ctl peer euid {euid} != daemon euid {self_euid}"
+        ));
     }
+
     let mut peer_pid: libc::pid_t = 0;
-    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
     if unsafe {
         libc::getsockopt(
             fd,
             SOL_LOCAL,
             LOCAL_PEERPID,
             (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
-            &mut len,
+            &mut pid_len,
         )
     } != 0
         || peer_pid <= 0
     {
-        return false;
+        return Err("missing LOCAL_PEERPID on broker-ctl.sock".into());
     }
-    if let Some(exp) = expected_pid {
-        return (peer_pid as u32) == exp;
+
+    let mut token = PeerAuditToken([0u32; 8]);
+    let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token.0.as_mut_ptr() as *mut libc::c_void,
+            &mut tok_len,
+        )
+    } != 0
+        || tok_len as usize != size_of::<PeerAuditToken>()
+    {
+        return Err("missing LOCAL_PEERTOKEN on broker-ctl.sock".into());
     }
-    true
+
+    Ok((peer_pid as u32, token))
+}
+
+async fn authenticate_ctl_peer(
+    stream: &mut UnixStream,
+    ctl_token: &CtlToken,
+    budget: &GlobalByteBudget,
+    expected_pid: Option<u32>,
+    expected_start_abstime: Option<u64>,
+    strict_peer_auth: bool,
+) -> Result<CtlAuthInit, String> {
+    let (peer_pid, initial_token) = read_ctl_peer_token_and_pid(stream)?;
+    if let Some(exp_pid) = expected_pid {
+        if peer_pid != exp_pid {
+            return Err(format!("broker peer pid {peer_pid} != expected {exp_pid}"));
+        }
+    }
+    if let Some(exp_abs) = expected_start_abstime {
+        let actual_abs = read_proc_start_abstime(peer_pid);
+        if actual_abs != Some(exp_abs) {
+            return Err(format!(
+                "broker start_abstime {actual_abs:?} != expected {exp_abs}"
+            ));
+        }
+    }
+    verify_peer_audit_token_strict(initial_token, "broker", strict_peer_auth)
+        .map_err(|e| format!("broker peer code signature rejected: {e}"))?;
+
+    let init_msg = read_chunked_message(stream, budget, DEFAULT_MAX_MESSAGE_SIZE, CTL_AUTH_TIMEOUT)
+        .await
+        .map_err(|e| format!("failed reading CtlAuthInit: {e}"))?;
+    if (init_msg.flags & FLAG_CONTROL) == 0 {
+        return Err("expected FLAG_CONTROL on CtlAuthInit".into());
+    }
+    let init: CtlAuthInit = serde_json::from_slice(&init_msg.payload)
+        .map_err(|e| format!("invalid CtlAuthInit: {e}"))?;
+    if init.broker_nonce.len() < 16 {
+        return Err("broker_nonce too short".into());
+    }
+    if init.broker_pid != peer_pid {
+        return Err(format!(
+            "CtlAuthInit broker_pid {} != LOCAL_PEERPID {peer_pid}",
+            init.broker_pid
+        ));
+    }
+
+    let raw_nonce = generate_random_bytes::<16>().map_err(|e| e.to_string())?;
+    let daemon_nonce = hex::encode(raw_nonce);
+    let daemon_mac = hmac_domain_parts(
+        &ctl_token.0,
+        CTL_DOMAIN_DAEMON,
+        &[init.broker_nonce.as_bytes(), daemon_nonce.as_bytes()],
+    );
+    let resp = CtlAuthResponse {
+        daemon_nonce: daemon_nonce.clone(),
+        daemon_mac,
+    };
+    let resp_bytes = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+    write_chunked_message(stream, 0, FLAG_CONTROL, &resp_bytes)
+        .await
+        .map_err(|e| format!("failed sending CtlAuthResponse: {e}"))?;
+
+    let confirm_msg =
+        read_chunked_message(stream, budget, DEFAULT_MAX_MESSAGE_SIZE, CTL_AUTH_TIMEOUT)
+            .await
+            .map_err(|e| format!("failed reading CtlAuthConfirm: {e}"))?;
+    if (confirm_msg.flags & FLAG_CONTROL) == 0 {
+        return Err("expected FLAG_CONTROL on CtlAuthConfirm".into());
+    }
+    let confirm: CtlAuthConfirm = serde_json::from_slice(&confirm_msg.payload)
+        .map_err(|e| format!("invalid CtlAuthConfirm: {e}"))?;
+    let expected_broker_mac = hmac_domain_parts(
+        &ctl_token.0,
+        CTL_DOMAIN_BROKER,
+        &[daemon_nonce.as_bytes(), init.broker_nonce.as_bytes()],
+    );
+    if !constant_time_eq(
+        confirm.broker_mac.as_bytes(),
+        expected_broker_mac.as_bytes(),
+    ) {
+        return Err("broker mutual HMAC verification failed on broker-ctl.sock".into());
+    }
+
+    let (_, post_token) = read_ctl_peer_token_and_pid(stream)?;
+    if post_token != initial_token {
+        return Err("broker peer audit_token_t changed during handshake".into());
+    }
+
+    Ok(init)
 }
 
 fn attach_control_conn(
+    conn_id: u64,
     stream: UnixStream,
     broker_pid: Option<u32>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    conn_closed_tx: mpsc::UnboundedSender<u64>,
 ) -> ActiveControlConn {
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<(
@@ -686,8 +1147,9 @@ fn attach_control_conn(
         Arc<Mutex<HashMap<u32, oneshot::Sender<Result<BrokerControlReply, ApiError>>>>>;
     let pending: PendingControlMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_writer = Arc::clone(&pending);
+    let closed_writer = conn_closed_tx.clone();
 
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         let mut next_stream_id: u32 = 1;
         while let Some((cmd, reply_tx)) = rx.recv().await {
             let sid = next_stream_id;
@@ -723,8 +1185,22 @@ fn attach_control_conn(
                 break;
             }
         }
+        let leftovers: Vec<_> = pending_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, cb)| cb)
+            .collect();
+        for cb in leftovers {
+            let _ = cb.send(Err(ApiError::new(
+                ErrorCode::ErrDaemonDown,
+                "broker control writer exited",
+            )));
+        }
+        let _ = closed_writer.send(conn_id);
     });
 
+    let closed_reader = conn_closed_tx;
     let reader_task = tokio::spawn(async move {
         let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
         while let Ok(msg) = read_chunked_message(
@@ -768,6 +1244,7 @@ fn attach_control_conn(
                 "broker control connection closed",
             )));
         }
+        let _ = closed_reader.send(conn_id);
         let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
             alive: false,
             pid: broker_pid,
@@ -775,7 +1252,12 @@ fn attach_control_conn(
         });
     });
 
-    ActiveControlConn { tx, reader_task }
+    ActiveControlConn {
+        id: conn_id,
+        tx,
+        writer_task,
+        reader_task,
+    }
 }
 
 fn is_safe_reap_candidate(proc: &RawProcess, self_uid: u32) -> bool {

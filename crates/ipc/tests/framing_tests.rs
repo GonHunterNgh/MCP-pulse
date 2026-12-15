@@ -281,6 +281,8 @@ fn command_is_mutation_truth_table() {
                 orphans: true,
                 idle: false,
                 dry_run: true,
+                apply: false,
+                plan_hash: None,
             },
             false,
         ),
@@ -289,6 +291,8 @@ fn command_is_mutation_truth_table() {
                 orphans: true,
                 idle: true,
                 dry_run: false,
+                apply: false,
+                plan_hash: None,
             },
             true,
         ),
@@ -497,6 +501,7 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
             synced_links: Vec::new(),
             lock_owner: None,
             pending_first_launch: false,
+            ..Default::default()
         }],
         apps: vec![AppGroupDto {
             name: "Google Chrome".to_string(),
@@ -516,6 +521,7 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
                 name: "Google Chrome Helper (Renderer)".to_string(),
                 self_phys_footprint_mb: 350,
             }],
+            ..Default::default()
         }],
         profiles: vec![ProfileDto {
             name: "minimal".to_string(),
@@ -530,6 +536,7 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
             created_at_unix: None,
             entry_count: 2,
             is_user_snapshot: false,
+            ..Default::default()
         }],
         auto_reap_settings: AutoReapConfigDto {
             auto_clean_orphans: false,
@@ -555,6 +562,11 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
         }],
         opencode_detected: true,
         daemon_version: "2.1.0".to_string(),
+        review_queue: Vec::new(),
+        auto_wrap: None,
+        path_snapshot: None,
+        post_wake_grace_until_unix_ms: None,
+        pending_unwrap_restarts: Vec::new(),
     };
     let audit = AuditRecordDto {
         tx_id: "tx-001".to_string(),
@@ -569,6 +581,7 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
         dry_run: false,
         undoable: true,
         summary: "Đã tắt claude-mem trên Antigravity".to_string(),
+        ..Default::default()
     };
 
     let envelope = ResponseEnvelope {

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use mcp_pulse_core::macos::code_sign::clock_uptime_raw_secs;
 use mcp_pulse_core::macos::proc_collect::{collect_descendant_pids, read_process_rusage_sample};
 use mcp_pulse_ipc::broker_protocol::{
     BrokerPoolStatsDto, BrokerReport, LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto,
@@ -14,6 +15,8 @@ use crate::child::UpstreamChildHandle;
 
 pub const MAX_IN_FLIGHT_PER_INSTANCE: usize = 8;
 pub const REPORT_QUEUE_CAP: usize = 100;
+pub const NOTIFICATION_REPLAY_MAX_ENTRIES: usize = 32;
+pub const NOTIFICATION_REPLAY_MAX_BYTES: usize = 64 * 1024;
 const IDLE_CPU_PCT_MAX: f64 = 0.2;
 const IDLE_DISK_BYTES_MAX: u64 = 4096;
 
@@ -40,6 +43,13 @@ impl ShareMode {
             Self::SharedGlobal => "SHARED_GLOBAL",
         }
     }
+
+    pub fn share_profile_str(self) -> &'static str {
+        match self {
+            Self::SharedGlobal => "shared_global",
+            Self::LazyOnlyNoShare | Self::IsolatePerCwd => "lazy_only",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -49,13 +59,74 @@ pub enum PoolKey {
         cwd: String,
     },
     LazyOnly {
-        server_id: String,
+        instance_id: String,
         session_id: Uuid,
     },
     SharedGlobal {
         server_id: String,
-        secret_scope_digest: Option<String>,
+        canonical_config_key: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamInitState {
+    pub protocol_version: String,
+    pub capabilities: Value,
+    pub server_info: Option<Value>,
+    pub instructions: Option<String>,
+}
+
+/// Bounded per-session/per-instance notification replay queue (`X5`):
+/// Capped at 32 entries AND 64 KiB total bytes. On overflow, drops buffered
+/// notifications and sets `needs_roots_refresh = true` + `needs_manifest_invalidate = true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationReplayQueue {
+    entries: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+    pub needs_roots_refresh: bool,
+    pub needs_manifest_invalidate: bool,
+}
+
+impl NotificationReplayQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push(&mut self, payload: Vec<u8>) -> bool {
+        let len = payload.len();
+        if self.entries.len() >= NOTIFICATION_REPLAY_MAX_ENTRIES
+            || self.total_bytes.saturating_add(len) > NOTIFICATION_REPLAY_MAX_BYTES
+        {
+            self.entries.clear();
+            self.total_bytes = 0;
+            self.needs_roots_refresh = true;
+            self.needs_manifest_invalidate = true;
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back(payload);
+        true
+    }
+
+    pub fn drain_with_flags(&mut self) -> (Vec<Vec<u8>>, bool, bool) {
+        let items: Vec<Vec<u8>> = self.entries.drain(..).collect();
+        self.total_bytes = 0;
+        let roots = std::mem::take(&mut self.needs_roots_refresh);
+        let manifest = std::mem::take(&mut self.needs_manifest_invalidate);
+        (items, roots, manifest)
+    }
 }
 
 /// Evaluates the 6 mandatory Share eligibility gates before admitting a server to `SHARED_GLOBAL`.
@@ -133,13 +204,13 @@ pub fn check_6_share_gates(
         }
     }
 
-    // Gate 6 (identical secret_scope_digest) is enforced structurally by `PoolKey::SharedGlobal`.
+    // Gate 6 (identical canonical_config_key / secret_scope_digest) is enforced structurally by `PoolKey::SharedGlobal`.
     Ok(())
 }
 
 /// Bounded ring queue (`cap = 100`) for Broker -> Daemon reports.
-/// `ManifestCaptured`, `DeShareNotice`, and `ServerUnhealthy` have priority over
-/// droppable `PoolMetricsSnapshot`s so JSON-RPC never blocks.
+/// `ManifestCaptured`, `DeShareNotice`, `SharedIneligibleDetected`, and `ServerUnhealthy` have priority
+/// over droppable `PoolMetricsSnapshot`s so JSON-RPC never blocks.
 #[derive(Debug)]
 pub struct ReportQueue {
     inner: std::sync::Mutex<VecDeque<BrokerReport>>,
@@ -244,6 +315,7 @@ pub struct ClientSessionInfo {
     pub kernel_cwd: String,
     pub capabilities: Value,
     pub protocol_version: Option<String>,
+    pub client_info: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +357,7 @@ pub struct PoolInstance {
     pub idle_timeout: Duration,
     pub call_timeout: Duration,
     pub last_rpc_activity: Instant,
+    pub last_activity_uptime_secs: u64,
     pub last_server_notification: Instant,
     pub last_call_unix_ms: Option<u64>,
     pub idle_since: Option<Instant>,
@@ -301,6 +374,9 @@ pub struct PoolInstance {
     pub tools_count: Option<u32>,
     pub cached_protocol_version: Option<String>,
     pub cached_capabilities: Option<Value>,
+    pub upstream_init: Option<UpstreamInitState>,
+    pub auto_sleep_probed: bool,
+    pub replay_queue: NotificationReplayQueue,
 }
 
 impl PoolInstance {
@@ -316,6 +392,7 @@ impl PoolInstance {
         call_timeout: Duration,
     ) -> Self {
         let now = Instant::now();
+        let now_uptime = clock_uptime_raw_secs();
         Self {
             instance_id: Uuid::new_v4(),
             key,
@@ -340,6 +417,7 @@ impl PoolInstance {
             idle_timeout,
             call_timeout,
             last_rpc_activity: now,
+            last_activity_uptime_secs: now_uptime,
             last_server_notification: now,
             last_call_unix_ms: None,
             idle_since: None,
@@ -356,6 +434,9 @@ impl PoolInstance {
             tools_count: None,
             cached_protocol_version: None,
             cached_capabilities: None,
+            upstream_init: None,
+            auto_sleep_probed: false,
+            replay_queue: NotificationReplayQueue::new(),
         }
     }
 
@@ -363,6 +444,13 @@ impl PoolInstance {
         let id = self.next_upstream_id;
         self.next_upstream_id = self.next_upstream_id.wrapping_add(1).max(1);
         id
+    }
+
+    pub fn mark_activity(&mut self, now: Instant, now_uptime_secs: u64, now_unix_ms: u64) {
+        self.last_rpc_activity = now;
+        self.last_activity_uptime_secs = now_uptime_secs;
+        self.last_call_unix_ms = Some(now_unix_ms);
+        self.idle_since = None;
     }
 
     pub fn is_idle_ready_4_signals(&mut self, now: Instant) -> bool {
@@ -385,11 +473,19 @@ impl PoolInstance {
             self.rusage_prev.clear();
             return false;
         }
-        // Signal 3: 0 server notifications within idle window.
+        // Signal 3: 0 RPC activity and 0 server notifications within idle window (CLOCK_UPTIME_RAW).
         if now.duration_since(self.last_rpc_activity) < self.idle_timeout
             || now.duration_since(self.last_server_notification) < self.idle_timeout
         {
             return false;
+        }
+        if self.idle_timeout >= Duration::from_secs(2) {
+            let now_uptime = clock_uptime_raw_secs();
+            if now_uptime.saturating_sub(self.last_activity_uptime_secs)
+                < self.idle_timeout.as_secs().saturating_sub(1)
+            {
+                return false;
+            }
         }
 
         // Signals 2 & 4: upstream AND all descendant workers have cpu_pct <= 0.2% and disk_io < 4096B.
@@ -427,6 +523,7 @@ impl PoolInstance {
         if active_detected {
             self.idle_since = None;
             self.last_rpc_activity = now;
+            self.last_activity_uptime_secs = clock_uptime_raw_secs();
             return false;
         }
 

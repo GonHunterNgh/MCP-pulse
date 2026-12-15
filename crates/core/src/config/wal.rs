@@ -3,7 +3,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -154,6 +154,29 @@ impl<'a> WalEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn execute_disable_cancellable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<TxOutcome> {
+        self.execute_disable_with_hook_and_cancel(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            cancel_flag,
+            |_, _| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_disable_with_hook<F>(
         &self,
         tx_id: &str,
@@ -162,6 +185,33 @@ impl<'a> WalEngine<'a> {
         target_path: &Path,
         caller_exe: &str,
         now_epoch_secs: i64,
+        hook: F,
+    ) -> Result<TxOutcome>
+    where
+        F: FnMut(WalCrashPoint, &WalJournal) -> Result<()>,
+    {
+        self.execute_disable_with_hook_and_cancel(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            None,
+            hook,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_disable_with_hook_and_cancel<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
         mut hook: F,
     ) -> Result<TxOutcome>
     where
@@ -242,8 +292,17 @@ impl<'a> WalEngine<'a> {
             hook(WalCrashPoint::AfterStashWritten, &journal)?;
         }
 
-        // Step 3: CAS check `sha256(target) == sha256_before` before touching target.
+        // Step 3: Poll cancel_flag & CAS check `sha256(target) == sha256_before` before touching target.
         hook(WalCrashPoint::BeforeTargetCas, &journal)?;
+        if is_cancelled(cancel_flag) {
+            if stashed_block.is_some() {
+                let _ = self.stash.remove_stash(client, server_name);
+            }
+            let _ = self.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "transaction cancelled before target rename".into(),
+            ));
+        }
         let current_hash = sha256_hex(&fs::read(target_path)?);
         if current_hash != sha256_before {
             if stashed_block.is_some() {
@@ -263,10 +322,21 @@ impl<'a> WalEngine<'a> {
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterTargetWritten, &journal)?;
 
-        // Step 5: Idempotent audit + COMMITTED -> unlink journal + dir sync.
-        self.write_commit_audit(&journal, AuditAction::McpDisable)?;
+        if is_cancelled(cancel_flag) {
+            self.rollback_post_rename_or_manual_review(&mut journal, &raw_before_bytes)?;
+            if stashed_block.is_some() {
+                let _ = self.stash.remove_stash(client, server_name);
+            }
+            self.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "transaction cancelled before commit; target rolled back".into(),
+            ));
+        }
+
+        // Step 5: Persist COMMITTED strictly BEFORE audit -> idempotent audit -> unlink journal.
         journal.state = WalState::Committed;
         self.write_journal_atomic(&journal)?;
+        self.write_commit_audit(&journal, AuditAction::McpDisable)?;
         hook(WalCrashPoint::AfterCommitted, &journal)?;
 
         self.unlink_journal()?;
@@ -303,6 +373,29 @@ impl<'a> WalEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn execute_enable_cancellable(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<TxOutcome> {
+        self.execute_enable_with_hook_and_cancel(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            cancel_flag,
+            |_, _| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_enable_with_hook<F>(
         &self,
         tx_id: &str,
@@ -311,6 +404,33 @@ impl<'a> WalEngine<'a> {
         target_path: &Path,
         caller_exe: &str,
         now_epoch_secs: i64,
+        hook: F,
+    ) -> Result<TxOutcome>
+    where
+        F: FnMut(WalCrashPoint, &WalJournal) -> Result<()>,
+    {
+        self.execute_enable_with_hook_and_cancel(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            caller_exe,
+            now_epoch_secs,
+            None,
+            hook,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_enable_with_hook_and_cancel<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
         mut hook: F,
     ) -> Result<TxOutcome>
     where
@@ -388,8 +508,14 @@ impl<'a> WalEngine<'a> {
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
 
-        // Step 2: CAS check before writing target.
+        // Step 2: Poll cancel_flag & CAS check before writing target.
         hook(WalCrashPoint::BeforeTargetCas, &journal)?;
+        if is_cancelled(cancel_flag) {
+            let _ = self.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "transaction cancelled before target rename".into(),
+            ));
+        }
         let current_hash = sha256_hex(&fs::read(target_path)?);
         if current_hash != sha256_before {
             let _ = self.unlink_journal();
@@ -406,6 +532,14 @@ impl<'a> WalEngine<'a> {
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterTargetWritten, &journal)?;
 
+        if is_cancelled(cancel_flag) {
+            self.rollback_post_rename_or_manual_review(&mut journal, &raw_before_bytes)?;
+            self.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "transaction cancelled before commit; target rolled back".into(),
+            ));
+        }
+
         // Step 4: If EnableRestore, zero-and-unlink stash -> STASH_REMOVED.
         if op == WalOpKind::EnableRestore {
             self.stash.remove_stash(client, server_name)?;
@@ -414,10 +548,10 @@ impl<'a> WalEngine<'a> {
             hook(WalCrashPoint::AfterStashRemoved, &journal)?;
         }
 
-        // Step 5: Idempotent audit + COMMITTED -> unlink journal.
-        self.write_commit_audit(&journal, AuditAction::McpEnable)?;
+        // Step 5: Persist COMMITTED strictly BEFORE audit -> idempotent audit -> unlink journal.
         journal.state = WalState::Committed;
         self.write_journal_atomic(&journal)?;
+        self.write_commit_audit(&journal, AuditAction::McpEnable)?;
         hook(WalCrashPoint::AfterCommitted, &journal)?;
 
         self.unlink_journal()?;
@@ -456,6 +590,14 @@ impl<'a> WalEngine<'a> {
         }
 
         if journal.state == WalState::Committed {
+            if journal.op == WalOpKind::UnsyncLink {
+                let _ = self
+                    .db
+                    .delete_tombstoned_synced_links_for_tx(&journal.tx_id);
+                if let Some(ref lid) = journal.sync_link_id {
+                    let _ = self.db.delete_synced_link_by_id(lid);
+                }
+            }
             let action = audit_action_for_op(journal.op);
             self.write_commit_audit(&journal, action)?;
             self.unlink_journal()?;
@@ -595,9 +737,9 @@ impl<'a> WalEngine<'a> {
             if current_hash == journal.sha256_after
                 && semantic_postcondition_ok(&journal, &target_bytes)
             {
-                self.write_commit_audit(&journal, AuditAction::McpEnable)?;
                 journal.state = WalState::Committed;
                 self.write_journal_atomic(&journal)?;
+                self.write_commit_audit(&journal, AuditAction::McpEnable)?;
                 self.unlink_journal()?;
                 return Ok(RecoveryReport {
                     tx_id: Some(tx_id),
@@ -656,9 +798,9 @@ impl<'a> WalEngine<'a> {
         }
 
         let action = audit_action_for_op(journal.op);
-        self.write_commit_audit(&journal, action)?;
         journal.state = WalState::Committed;
         self.write_journal_atomic(&journal)?;
+        self.write_commit_audit(&journal, action)?;
         self.unlink_journal()?;
 
         Ok(RecoveryReport {
@@ -676,10 +818,39 @@ impl<'a> WalEngine<'a> {
             if let Some(ref sid) = journal.wrap_server_id {
                 let _ = self.db.delete_wrapped_server(sid);
             }
+        } else if journal.op == WalOpKind::UnsyncLink {
+            let _ = self.db.untombstone_synced_links_for_tx(&journal.tx_id);
         }
     }
 
-    fn enter_manual_review(
+    fn rollback_post_rename_or_manual_review(
+        &self,
+        journal: &mut WalJournal,
+        raw_before_bytes: &[u8],
+    ) -> Result<()> {
+        let live_sha = if journal.target_path.exists() {
+            sha256_hex(&fs::read(&journal.target_path)?)
+        } else {
+            "<missing>".to_string()
+        };
+        if live_sha == journal.sha256_after {
+            atomic_write_target_raw(&journal.target_path, raw_before_bytes)?;
+            return Ok(());
+        }
+        let detail = format!(
+            "external modification detected during post-rename cancel rollback on {} (live {} != after {})",
+            journal.target_path.display(),
+            live_sha,
+            journal.sha256_after
+        );
+        let _ = self.enter_manual_review(journal, detail.clone())?;
+        Err(CoreError::NeedsManualReview {
+            tx_id: journal.tx_id.clone(),
+            detail,
+        })
+    }
+
+    pub(crate) fn enter_manual_review(
         &self,
         journal: &mut WalJournal,
         detail: String,
@@ -897,4 +1068,8 @@ fn atomic_write_target_inner(
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+pub(crate) fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
 }

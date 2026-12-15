@@ -162,10 +162,10 @@ impl OpenCodeSleepGuard {
             });
         }
 
-        // Condition 2: Exact `opencode-cli serve --service`, no ctty, non-shell parent.
-        let Some(serve) = find_exact_opencode_serve_service(procs) else {
+        // Condition 2: Resolved `opencode` / `opencode-cli` + semantic `serve` arg, no ctty, non-shell parent.
+        let Some(serve) = find_opencode_sidecar_serve(procs) else {
             self.reset_idle();
-            if let Some(non_svc) = procs.iter().find(|p| is_non_service_opencode_serve(p)) {
+            if let Some(non_svc) = procs.iter().find(|p| is_non_serve_opencode_cli(p)) {
                 return OpenCodeSleepDecision::Blocked(OpenCodeSleepBlockReason::NonServiceArgs {
                     pid: non_svc.pid,
                 });
@@ -581,11 +581,34 @@ fn is_opencode_app(proc: &RawProcess) -> bool {
         || (comm_lower == "opencode" && exe_lower.contains(".app/"))
 }
 
-fn is_exact_opencode_serve_service(proc: &RawProcess) -> bool {
-    if is_opencode_app(proc) {
+fn is_bridge_process(proc: &RawProcess) -> bool {
+    let exe_lower = proc.exe_path.to_ascii_lowercase();
+    let comm_lower = proc.comm.to_ascii_lowercase();
+    exe_lower.contains("opencode_bridge")
+        || comm_lower.contains("opencode_bridge")
+        || proc
+            .args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("opencode_bridge"))
+}
+
+fn is_opencode_executable(proc: &RawProcess) -> bool {
+    if is_opencode_app(proc) || is_bridge_process(proc) {
         return false;
     }
     let exe_base = file_name_lower(&proc.exe_path);
+    let resolved_base = if !proc.exe_path.is_empty() {
+        std::fs::canonicalize(&proc.exe_path)
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let comm_lower = proc.comm.to_ascii_lowercase();
     let arg0_base = proc
         .args
@@ -593,43 +616,78 @@ fn is_exact_opencode_serve_service(proc: &RawProcess) -> bool {
         .map(|a| file_name_lower(a))
         .unwrap_or_default();
 
-    let is_cli =
-        exe_base == "opencode-cli" || comm_lower == "opencode-cli" || arg0_base == "opencode-cli";
-    is_cli && proc.args.iter().any(|a| a == "serve") && proc.args.iter().any(|a| a == "--service")
+    matches!(exe_base.as_str(), "opencode" | "opencode-cli")
+        || matches!(resolved_base.as_str(), "opencode" | "opencode-cli")
+        || matches!(comm_lower.as_str(), "opencode" | "opencode-cli")
+        || matches!(arg0_base.as_str(), "opencode" | "opencode-cli")
 }
 
-fn is_non_service_opencode_serve(proc: &RawProcess) -> bool {
-    if is_opencode_app(proc) || is_exact_opencode_serve_service(proc) {
+fn has_semantic_serve_subcommand(proc: &RawProcess) -> bool {
+    if proc.args.is_empty() {
         return false;
     }
     let exe_base = file_name_lower(&proc.exe_path);
-    let comm_lower = proc.comm.to_ascii_lowercase();
-    (exe_base == "opencode-cli" || exe_base == "opencode" || comm_lower.contains("opencode"))
-        && proc.args.iter().any(|a| a == "serve")
+    let first_base = file_name_lower(&proc.args[0]);
+    let start_idx = if proc.args[0] == proc.exe_path
+        || matches!(first_base.as_str(), "opencode" | "opencode-cli")
+        || (!exe_base.is_empty() && first_base == exe_base)
+    {
+        1
+    } else {
+        0
+    };
+
+    let mut i = start_idx;
+    while i < proc.args.len() {
+        let arg = proc.args[i].trim();
+        if arg.is_empty() {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--port" | "-p" | "--hostname" | "--host" | "--dir" | "--cwd" | "--config"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "serve";
+    }
+    false
 }
 
-fn find_exact_opencode_serve_service(procs: &[RawProcess]) -> Option<&RawProcess> {
-    procs.iter().find(|p| is_exact_opencode_serve_service(p))
+/// Broadened OpenCode sidecar matcher (`F-10`, `SPEC_V2_3.md §6.3`):
+/// matches resolved executable (`opencode` / `opencode-cli`) + semantic `serve` subcommand,
+/// excluding `OpenCode.app` and `opencode_bridge.py`.
+pub fn is_opencode_sidecar_serve(proc: &RawProcess) -> bool {
+    is_opencode_executable(proc) && has_semantic_serve_subcommand(proc)
+}
+
+fn is_non_serve_opencode_cli(proc: &RawProcess) -> bool {
+    if is_opencode_app(proc) || is_bridge_process(proc) || is_opencode_sidecar_serve(proc) {
+        return false;
+    }
+    is_opencode_executable(proc) && !proc.args.is_empty()
+}
+
+fn find_opencode_sidecar_serve(procs: &[RawProcess]) -> Option<&RawProcess> {
+    procs.iter().find(|p| is_opencode_sidecar_serve(p))
 }
 
 fn is_bridge_or_interactive_cli(proc: &RawProcess) -> bool {
-    if is_opencode_app(proc) || is_exact_opencode_serve_service(proc) {
+    if is_opencode_app(proc) || is_opencode_sidecar_serve(proc) {
         return false;
     }
-    let exe_lower = proc.exe_path.to_ascii_lowercase();
-    let comm_lower = proc.comm.to_ascii_lowercase();
-    let base = file_name_lower(&proc.exe_path);
-
-    if exe_lower.contains("opencode_bridge")
-        || comm_lower.contains("opencode_bridge")
-        || proc
-            .args
-            .iter()
-            .any(|a| a.to_ascii_lowercase().contains("opencode_bridge"))
-    {
+    if is_bridge_process(proc) {
         return true;
     }
 
+    let comm_lower = proc.comm.to_ascii_lowercase();
+    let base = file_name_lower(&proc.exe_path);
     base == "opencode"
         || base == "opencode-cli"
         || comm_lower == "opencode"

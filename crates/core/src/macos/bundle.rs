@@ -1,12 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use crate::macos::code_sign::static_signing_identifier;
+use crate::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
+
 pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
 pub const WINDSURF_BUNDLE_ID: &str = "com.exafunction.windsurf";
+pub const ORCA_BUNDLE_ID: &str = "com.stablyai.orca";
+pub const CHATGPT_BUNDLE_ID: &str = "com.openai.chat";
+pub const CODEX_BUNDLE_ID: &str = "com.openai.codex";
 
 const MAX_CACHE_ENTRIES: usize = 2048;
 
@@ -83,22 +88,51 @@ pub fn resolve_bundle_executable(bundle_or_plist: &Path) -> Option<String> {
     }
 }
 
-/// Identifies Cursor or Windsurf from an `.app` executable path using `CFBundleIdentifier`
-/// (cached by `(app_root, plist_mtime)`), with canonical path fallback ONLY when
-/// `Info.plist` is unreadable and the canonical path starts with `/Applications/{Cursor,Windsurf}`
-/// or `~/Applications/{Cursor,Windsurf}`.
+/// Identifies bundled AI hosts (`Cursor`, `Windsurf`, `Orca`, `ChatGPT`/`Codex`) from an `.app`
+/// executable path (or signed executable) using `CFBundleIdentifier` / code-signing identifier
+/// (cached by `(app_root, plist_mtime)`), with canonical path fallback ONLY when `Info.plist` is
+/// unreadable and the canonical path starts with `/Applications/{...}` or `~/Applications/{...}`.
 pub fn identify_bundled_ai_host(exe_path: &str) -> Option<&'static str> {
     if !exe_path.contains(".app/") && !exe_path.ends_with(".app") {
+        let p = Path::new(exe_path);
+        if p.is_file() {
+            if let Some(id) = static_signing_identifier(p) {
+                return map_bundle_id_to_host(&id);
+            }
+        }
         return None;
     }
     let canon_app_root = canonical_outermost_app_root(exe_path)?;
     match lookup_bundle_plist_cached(&canon_app_root) {
-        BundlePlistLookup::Parsed(info) => match info.bundle_id.as_deref() {
-            Some(CURSOR_BUNDLE_ID) => Some("Cursor"),
-            Some(WINDSURF_BUNDLE_ID) => Some("Windsurf"),
-            _ => None,
-        },
-        BundlePlistLookup::Unreadable => trusted_unreadable_fallback(&canon_app_root),
+        BundlePlistLookup::Parsed(info) => {
+            if let Some(host) = info.bundle_id.as_deref().and_then(map_bundle_id_to_host) {
+                return Some(host);
+            }
+            if let Some(id) = static_signing_identifier(&canon_app_root) {
+                return map_bundle_id_to_host(&id);
+            }
+            None
+        }
+        BundlePlistLookup::Unreadable => {
+            if let Some(id) = static_signing_identifier(&canon_app_root)
+                .or_else(|| static_signing_identifier(Path::new(exe_path)))
+            {
+                if let Some(host) = map_bundle_id_to_host(&id) {
+                    return Some(host);
+                }
+            }
+            trusted_unreadable_fallback(&canon_app_root)
+        }
+    }
+}
+
+pub fn map_bundle_id_to_host(bundle_id: &str) -> Option<&'static str> {
+    match bundle_id.trim() {
+        CURSOR_BUNDLE_ID => Some("Cursor"),
+        WINDSURF_BUNDLE_ID => Some("Windsurf"),
+        ORCA_BUNDLE_ID => Some("Orca"),
+        CHATGPT_BUNDLE_ID | CODEX_BUNDLE_ID => Some("Codex"),
+        _ => None,
     }
 }
 
@@ -190,6 +224,10 @@ fn trusted_unreadable_fallback(canon_app_root: &Path) -> Option<&'static str> {
         Some("Cursor")
     } else if matches_app("Windsurf") {
         Some("Windsurf")
+    } else if matches_app("Orca") {
+        Some("Orca")
+    } else if matches_app("ChatGPT") || matches_app("Codex") {
+        Some("Codex")
     } else {
         None
     }
@@ -225,11 +263,27 @@ fn read_bundle_plist_uncached(plist_path: &Path, app_root: &Path) -> BundlePlist
         return BundlePlistLookup::Unreadable;
     };
     let xml = if bytes.starts_with(b"bplist") {
-        let Ok(out) = StdCommand::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(plist_path)
-            .output()
-        else {
+        let spec = CleanSpawnSpec {
+            program: PathBuf::from("/usr/bin/plutil"),
+            args: vec![
+                "-convert".into(),
+                "xml1".into(),
+                "-o".into(),
+                "-".into(),
+                plist_path.to_string_lossy().into_owned(),
+            ],
+            clear_env: true,
+            path_env: Some("/usr/bin:/bin".into()),
+            stdin: CleanStdio::Null,
+            stdout: CleanStdio::Piped,
+            stderr: CleanStdio::Null,
+            new_process_group: true,
+            ..Default::default()
+        };
+        let Ok(child) = spawn_clean(&spec, &[]) else {
+            return BundlePlistLookup::Unreadable;
+        };
+        let Ok(out) = child.wait_with_output() else {
             return BundlePlistLookup::Unreadable;
         };
         if !out.status.success() {

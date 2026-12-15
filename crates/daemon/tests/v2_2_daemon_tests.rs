@@ -30,6 +30,12 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+fn test_daemon_cfg(home: &Path) -> DaemonConfig {
+    let mut cfg = DaemonConfig::for_home(home);
+    cfg.strict_peer_auth = false;
+    cfg
+}
+
 fn test_proxy_bin(home: &Path) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     for ancestor in exe.ancestors().skip(1).take(6) {
@@ -173,7 +179,7 @@ args = ["--db", "/tmp/test.db"]
 "#,
     );
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.proxy_bin = Some(test_proxy_bin(home));
@@ -490,7 +496,7 @@ enabled = false
 "#,
     );
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.proxy_bin = Some(test_proxy_bin(home));
@@ -690,7 +696,7 @@ async fn test_v2_2_cross_app_sync_unsync_cascade_and_opencode_rules() {
 "#,
     );
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.proxy_bin = Some(test_proxy_bin(home));
@@ -905,7 +911,7 @@ async fn test_v2_2_active_tx_watchdog_timeout_releases_lock_and_audits() {
 "#,
     );
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.tx_watchdog_timeout = Duration::from_millis(450);
@@ -927,9 +933,10 @@ async fn test_v2_2_active_tx_watchdog_timeout_releases_lock_and_audits() {
         .await,
     );
     assert_eq!(timeout_err.code, ErrorCode::ErrTxTimeout);
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_millis(1200),
-        "watchdog must abort well before 2s test_tx_delay"
+        elapsed < Duration::from_millis(1200),
+        "watchdog must abort well before 2s test_tx_delay (elapsed={elapsed:?})"
     );
 
     // Subsequent write must succeed once the cancelled worker exits and active_tx clears.
@@ -1063,7 +1070,7 @@ async fn test_v2_2_stub_connected_break_lock_unwrap_all_and_kill_switch_drain_mo
     };
     write_generic_json_config(home, target_client, empty_target);
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.proxy_bin = Some(test_proxy_bin(home));
@@ -1159,6 +1166,8 @@ async fn test_v2_2_stub_connected_break_lock_unwrap_all_and_kill_switch_drain_mo
         stub_started_after_wrap: true,
         stub_pid: 8888,
         stub_start_abstime: 999_111,
+        config_hmac: None,
+        broker_epoch: String::new(),
     };
     {
         let mut w = ctl_writer.lock().await;
@@ -1364,7 +1373,7 @@ async fn test_v2_2_active_tx_watchdog_blocks_writes_while_blocking_in_flight() {
 "#,
     );
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.tx_watchdog_timeout = Duration::from_millis(600);
@@ -1464,7 +1473,7 @@ async fn test_v2_2_kill_switch_proceeds_when_enter_drain_mode_errors() {
     };
     write_generic_json_config(home, target_client, empty_target);
 
-    let mut cfg = DaemonConfig::for_home(home);
+    let mut cfg = test_daemon_cfg(home);
     cfg.enable_watcher = false;
     cfg.enable_broker = false;
     cfg.proxy_bin = Some(test_proxy_bin(home));

@@ -385,6 +385,18 @@ pub fn is_absolute_hard_denied(target: &KillTarget) -> bool {
 }
 
 pub fn is_protected_ai_host(target: &KillTarget) -> bool {
+    if let Some(bid) = target.bundle_id.as_deref() {
+        if crate::macos::bundle::map_bundle_id_to_host(bid).is_some()
+            || matches!(
+                bid.trim(),
+                "com.anthropic.claudefordesktop"
+                    | "com.microsoft.VSCode"
+                    | "com.microsoft.VSCodeInsiders"
+            )
+        {
+            return true;
+        }
+    }
     is_protected_ai_host_fields(&target.identity.exe_path, &target.comm, &target.args)
 }
 

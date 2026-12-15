@@ -74,6 +74,17 @@ pub enum BrokerControlCommand {
     BreakServerLock {
         server_id: String,
     },
+    UpdatePathSnapshot {
+        path_env: String,
+    },
+    SetPostWakeGrace {
+        grace_until_uptime_secs: u64,
+    },
+    DrainServer {
+        server_id: String,
+        #[serde(default = "default_drain_timeout_secs")]
+        timeout_secs: u32,
+    },
     Shutdown,
 }
 
@@ -90,6 +101,7 @@ pub enum BrokerControlReply {
 }
 
 /// Asynchronous reports pushed from `mcp-pulse-broker` to `mcp-pulsed` over `broker-ctl.sock`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokerReport {
@@ -102,6 +114,26 @@ pub enum BrokerReport {
         prompts_json: String,
         resources_json: String,
         captured_at: u64,
+        #[serde(default)]
+        cache_key_hmac: String,
+        #[serde(default)]
+        hmac_epoch: i64,
+        #[serde(default)]
+        share_profile: String,
+        #[serde(default)]
+        binary_sha256: String,
+        #[serde(default)]
+        client_caps_hash: String,
+        #[serde(default)]
+        cwd_hash: String,
+        #[serde(default)]
+        roots_hash: String,
+        #[serde(default)]
+        client_info_hash: String,
+        #[serde(default)]
+        server_info_json: Option<String>,
+        #[serde(default)]
+        instructions: Option<String>,
     },
     PoolMetricsSnapshot(BrokerPoolStatsDto),
     DeShareNotice {
@@ -124,6 +156,18 @@ pub enum BrokerReport {
         stub_pid: u32,
         #[serde(default)]
         stub_start_abstime: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_hmac: Option<String>,
+        #[serde(default)]
+        broker_epoch: String,
+    },
+    SharedIneligibleDetected {
+        server_id: String,
+        reason: String,
+    },
+    AutoSleepEligibilityProbed {
+        server_id: String,
+        eligible: bool,
     },
 }
 

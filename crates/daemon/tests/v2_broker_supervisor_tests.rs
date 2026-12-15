@@ -2,14 +2,16 @@ use std::fs;
 use std::io::{BufRead, BufReader as StdBufReader, Write as StdWrite};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use mcp_pulse_core::macos::proc_collect::is_pid_alive_non_zombie;
+use mcp_pulse_core::macos::proc_collect::{
+    collect_all_processes, is_pid_alive_non_zombie, kill_pgid_and_descendants,
+};
 use mcp_pulse_core::paths::AppPaths;
+use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::StateDb;
 use mcp_pulse_daemon::broker_supervisor::reap_stale_broker_epochs;
-use mcp_pulse_daemon::{spawn_daemon_for_test, DaemonConfig};
 use mcp_pulse_ipc::framing::{read_frame, write_frame};
 use mcp_pulse_ipc::protocol::{
     Command, CompactStatus, FullSnapshotDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
@@ -38,6 +40,169 @@ fn sibling_workspace_bin(name: &str) -> PathBuf {
         fallback.display()
     );
     fallback
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child guard active")
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if let Ok(None) = c.try_wait() {
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+struct SignedTestCluster {
+    daemon_child: Child,
+    home: PathBuf,
+    paths: AppPaths,
+    socket_path: PathBuf,
+    broker_bin: PathBuf,
+    proxy_bin: PathBuf,
+}
+
+impl SignedTestCluster {
+    async fn start(home: &Path, bin_dir: &Path) -> Self {
+        fs::create_dir_all(bin_dir).unwrap();
+        let src_daemon = PathBuf::from(env!("CARGO_BIN_EXE_mcp-pulsed"));
+        let src_broker = sibling_workspace_bin("mcp-pulse-broker");
+        let src_cli = sibling_workspace_bin("mcp-pulse");
+
+        let daemon_bin = bin_dir.join("mcp-pulsed");
+        let broker_bin = bin_dir.join("mcp-pulse-broker");
+        let proxy_bin = bin_dir.join("mcp-pulse");
+
+        fs::copy(&src_daemon, &daemon_bin).unwrap();
+        fs::copy(&src_broker, &broker_bin).unwrap();
+        fs::copy(&src_cli, &proxy_bin).unwrap();
+
+        for (bin, ident) in [
+            (&daemon_bin, "dev.mcppulse.daemon"),
+            (&broker_bin, "dev.mcppulse.broker"),
+            (&proxy_bin, "dev.mcppulse.cli"),
+        ] {
+            let status = StdCommand::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", ident])
+                .arg(bin)
+                .status()
+                .expect("run codesign");
+            assert!(
+                status.success(),
+                "codesign failed for {} ({ident})",
+                bin.display()
+            );
+        }
+
+        let paths = AppPaths::resolve_with_home(home).unwrap();
+        let mut daemon_child = StdCommand::new(&daemon_bin)
+            .args(["--home", &home.to_string_lossy()])
+            .env("MCP_PULSE_HOME", home)
+            .env("HOME", home)
+            .env("MCP_PULSE_BROKER_BIN", &broker_bin)
+            .env("MCP_PULSE_BIN", &proxy_bin)
+            .env("MCP_PULSE_ALLOW_STUB_EXE", &proxy_bin)
+            // Only relaxes pulse.sock for the unsigned cargo-test `send_rpc` runner;
+            // broker_supervisor uses `clear_env: true`, so daemon<->broker and broker<->stub
+            // still execute with strict peer code-signature verification.
+            .env("MCP_PULSE_TEST_INSECURE_PEER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn signed mcp-pulsed");
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&paths.socket_path).await.is_ok() {
+                return Self {
+                    daemon_child,
+                    home: home.to_path_buf(),
+                    socket_path: paths.socket_path.clone(),
+                    paths,
+                    broker_bin,
+                    proxy_bin,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let _ = daemon_child.kill();
+        let _ = daemon_child.wait();
+        reap_test_cluster_orphans(home, &paths);
+        panic!(
+            "timed out waiting for signed mcp-pulsed socket at {}",
+            paths.socket_path.display()
+        );
+    }
+
+    async fn shutdown(mut self) {
+        unsafe {
+            libc::kill(self.daemon_child.id() as libc::c_int, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.daemon_child.try_wait() {
+                reap_test_cluster_orphans(&self.home, &self.paths);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let _ = self.daemon_child.kill();
+        let _ = self.daemon_child.wait();
+        reap_test_cluster_orphans(&self.home, &self.paths);
+    }
+}
+
+fn reap_test_cluster_orphans(home: &Path, paths: &AppPaths) {
+    let _ = reap_stale_broker_epochs(paths, None);
+    let home_str = home.to_string_lossy();
+    if let Ok(procs) = collect_all_processes() {
+        for p in procs {
+            let is_broker =
+                p.exe_path.ends_with("/mcp-pulse-broker") || p.comm == "mcp-pulse-broker";
+            if is_broker && p.args.iter().any(|a| a == home_str.as_ref()) {
+                kill_pgid_and_descendants(p.pid);
+            }
+        }
+    }
+}
+
+impl Drop for SignedTestCluster {
+    fn drop(&mut self) {
+        if let Ok(None) = self.daemon_child.try_wait() {
+            unsafe {
+                libc::kill(self.daemon_child.id() as libc::c_int, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = self.daemon_child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if let Ok(None) = self.daemon_child.try_wait() {
+                let _ = self.daemon_child.kill();
+                let _ = self.daemon_child.wait();
+            }
+        }
+        reap_test_cluster_orphans(&self.home, &self.paths);
+    }
 }
 
 fn find_python3() -> PathBuf {
@@ -110,8 +275,6 @@ async fn test_sigkill_broker_reaps_orphan_via_epoch_and_respawns_while_stub_stay
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     let paths = AppPaths::resolve_with_home(home).unwrap();
-    let broker_bin = sibling_workspace_bin("mcp-pulse-broker");
-    let proxy_bin = sibling_workspace_bin("mcp-pulse");
 
     // 1. Write Codex config (`~/.codex/config.toml`) with a mock Python MCP server.
     let codex_dir = home.join(".codex");
@@ -127,7 +290,7 @@ for line in sys.stdin:
     m = req.get("method")
     rid = req.get("id")
     if m == "initialize":
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"sup","version":"1.0"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"sup","version":"1.0"},"instructions":"supervised-instructions"}}), flush=True)
     elif m == "tools/list":
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"whoami","inputSchema":{"type":"object"}}]}}), flush=True)
     elif m == "tools/call":
@@ -148,18 +311,14 @@ for line in sys.stdin:
     .unwrap();
 
     // Unrelated user process that MUST NEVER be killed during stale epoch reaping!
-    let mut unrelated = StdCommand::new(&py)
+    let unrelated = StdCommand::new(&py)
         .args(["-c", "import time; time.sleep(30)"])
         .spawn()
         .unwrap();
     let unrelated_pid = unrelated.id();
+    let mut unrelated = ChildGuard::new(unrelated);
 
-    let mut cfg = DaemonConfig::for_home(home);
-    cfg.enable_watcher = false;
-    cfg.enable_broker = true;
-    cfg.broker_bin = Some(broker_bin);
-    cfg.proxy_bin = Some(proxy_bin.clone());
-    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+    let daemon = SignedTestCluster::start(home, &home.join("bin")).await;
 
     // Wait for daemon-supervised broker epoch.
     let broker_pid_1 = wait_for_epoch_broker_pid(&paths, None, Duration::from_secs(5)).await;
@@ -181,17 +340,44 @@ for line in sys.stdin:
     let server_id = wrap_val["server_id"].as_str().unwrap().to_string();
     assert_eq!(server_id, "codex__sup");
 
-    // Spawn real zero-Tokio proxy stub (`mcp-pulse proxy --server-id codex__sup --client codex`).
-    let mut stub = StdCommand::new(&proxy_bin)
-        .env("MCP_PULSE_HOME", home)
-        .args(["proxy", "--server-id", &server_id, "--client", "codex"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stub_stdin = stub.stdin.take().unwrap();
-    let stub_stdout = stub.stdout.take().unwrap();
+    // Spawn real zero-Tokio proxy stub under an authentic `codex` host process ancestor so strict
+    // broker PPID provenance (`evaluate_nearest_host_ancestry(..., true)`) succeeds end-to-end.
+    let fake_codex_host = home.join("bin/codex");
+    fs::copy("/bin/bash", &fake_codex_host).expect("copy /bin/bash as mock codex host");
+    fs::set_permissions(&fake_codex_host, fs::Permissions::from_mode(0o755)).unwrap();
+    let cs_status = StdCommand::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "com.openai.codex"])
+        .arg(&fake_codex_host)
+        .status()
+        .expect("codesign fake codex host");
+    assert!(cs_status.success());
+
+    let mut stub = ChildGuard::new(
+        StdCommand::new(&fake_codex_host)
+            .args([
+                "-c",
+                "\"$@\"; rc=$?; echo -n ''; exit $rc",
+                "_",
+                &daemon.proxy_bin.to_string_lossy(),
+                "proxy",
+                "--server-id",
+                &server_id,
+                "--client",
+                "codex",
+            ])
+            .env("MCP_PULSE_HOME", home)
+            .env("HOME", home)
+            .env("MCP_PULSE_BROKER_BIN", &daemon.broker_bin)
+            .env_remove("MCP_PULSE_TEST_INSECURE_PEER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stub_stdin = stub.as_mut().stdin.take().unwrap();
+    let stub_stdout = stub.as_mut().stdout.take().unwrap();
+    let mut stub_stderr = stub.as_mut().stderr.take().unwrap();
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let mut reader = StdBufReader::new(stub_stdout);
@@ -217,13 +403,51 @@ for line in sys.stdin:
         .unwrap();
     stub_stdin.flush().unwrap();
 
-    let init_r: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let init_line = match tokio::time::timeout(Duration::from_secs(5), line_rx.recv()).await {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            use std::io::Read;
+            let mut err_buf = String::new();
+            let _ = stub_stderr.read_to_string(&mut err_buf);
+            let exit = stub.as_mut().try_wait();
+            panic!("stub stdout EOF early (exit={exit:?}, stderr={err_buf:?})");
+        }
+        Err(_) => {
+            let plist = send_rpc(&daemon.socket_path, None, Command::ProxyList).await;
+            let audit = send_rpc(&daemon.socket_path, None, Command::GetAudit { limit: 20 }).await;
+            let mut logs_dump = String::new();
+            if let Ok(ents) = fs::read_dir(&paths.logs_dir) {
+                for ent in ents.flatten() {
+                    if let Ok(txt) = fs::read_to_string(ent.path()) {
+                        logs_dump.push_str(&format!("--- {} ---\n{txt}\n", ent.path().display()));
+                    }
+                }
+            }
+            let db_ro = StateDb::open_readonly(&paths.state_db_path).ok();
+            let wrapped = db_ro.as_ref().and_then(|d| d.list_wrapped_servers().ok());
+            let stub_meta = mcp_pulse_core::macos::proc_collect::collect_process_identity_with_meta(
+                stub.as_mut().id(),
+            );
+            let stub_ppid_meta =
+                stub_meta
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|(id, _, _)| {
+                        mcp_pulse_core::macos::proc_collect::collect_process_identity_with_meta(
+                            id.ppid,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+            panic!(
+                "timeout waiting for init reply; stub_alive={:?}, stub_meta={stub_meta:?}, stub_ppid_meta={stub_ppid_meta:?}, broker_sock_exists={}, wrapped={wrapped:?}, proxy_list={plist:?}, audit={audit:?}\nlogs:\n{logs_dump}",
+                stub.as_mut().try_wait(),
+                paths.broker_socket_path.exists(),
+            );
+        }
+    };
+    let init_r: Value = serde_json::from_str(&init_line).unwrap();
     assert_eq!(init_r["id"], 1);
     let call1: Value = serde_json::from_str(
         &tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
@@ -235,15 +459,36 @@ for line in sys.stdin:
     let upstream_pid_1 = call1["result"]["pid"].as_u64().unwrap() as u32;
     assert!(is_pid_alive_non_zombie(upstream_pid_1));
 
-    // Confirm ManifestCaptured persisted to StateDb AND manifest_cache/<server_id>.json!
+    // Confirm ManifestCaptured persisted to StateDb AND manifest_cache/<server_id>.json,
+    // AND passes SQLite v5 `get_manifest_v5(..., Some(&hmac_key))` preserving serverInfo & instructions!
     let manifest_deadline = Instant::now() + Duration::from_secs(3);
     let mut manifest_saved = false;
+    let hmac_key = HmacKey::load_or_create(&paths.hmac_key_path).unwrap();
     while Instant::now() < manifest_deadline {
-        if paths.manifest_cache_path(&server_id).is_file() {
+        if paths
+            .manifest_cache_path(&server_id)
+            .is_ok_and(|p| p.is_file())
+        {
             let db = StateDb::open_readonly(&paths.state_db_path).unwrap();
-            if db.get_manifest(&server_id, None).unwrap().is_some() {
-                manifest_saved = true;
-                break;
+            if let Some(m) = db.get_manifest(&server_id, None).unwrap() {
+                if !m.cache_key_hmac.is_empty() {
+                    let v5 = db
+                        .get_manifest_v5(
+                            &server_id,
+                            &m.protocol_version,
+                            &m.cache_key_hmac,
+                            Some(hmac_key.as_bytes()),
+                        )
+                        .unwrap()
+                        .expect("SQLite v5 manifest row_hmac must verify against hmac.key");
+                    assert_eq!(
+                        v5.server_info_json.as_deref(),
+                        Some("{\"name\":\"sup\",\"version\":\"1.0\"}")
+                    );
+                    assert_eq!(v5.instructions.as_deref(), Some("supervised-instructions"));
+                    manifest_saved = true;
+                    break;
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -278,7 +523,7 @@ for line in sys.stdin:
 
     // Stub MUST still be running (never exited!) and reconnect to broker_pid_2!
     assert!(
-        stub.try_wait().unwrap().is_none(),
+        stub.as_mut().try_wait().unwrap().is_none(),
         "proxy stub must never exit when broker dies"
     );
 
@@ -299,9 +544,8 @@ for line in sys.stdin:
     assert_ne!(upstream_pid_2, upstream_pid_1);
 
     drop(stub_stdin);
-    let _ = stub.wait();
-    let _ = unrelated.kill();
-    let _ = unrelated.wait();
+    let _ = stub.as_mut().wait();
+    unrelated.cleanup();
     daemon.shutdown().await;
 }
 
@@ -310,8 +554,6 @@ async fn test_disable_v2_kill_switch_auto_unwraps_all_and_v2_dto_commands() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     let paths = AppPaths::resolve_with_home(home).unwrap();
-    let broker_bin = sibling_workspace_bin("mcp-pulse-broker");
-    let proxy_bin = sibling_workspace_bin("mcp-pulse");
 
     let py = find_python3();
     let script = home.join("fake_demo_mcp.py");
@@ -356,12 +598,7 @@ for line in sys.stdin:
     let reaped0 = reap_stale_broker_epochs(&paths, None);
     assert_eq!(reaped0, 0);
 
-    let mut cfg = DaemonConfig::for_home(home);
-    cfg.enable_watcher = false;
-    cfg.enable_broker = true;
-    cfg.broker_bin = Some(broker_bin);
-    cfg.proxy_bin = Some(proxy_bin);
-    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+    let daemon = SignedTestCluster::start(home, &home.join("bin")).await;
     let _broker_pid = wait_for_epoch_broker_pid(&paths, None, Duration::from_secs(5)).await;
 
     // Update OpenCode sleep & lazy proxy config -> verify FullSnapshotDto reflects them.
@@ -390,6 +627,7 @@ for line in sys.stdin:
     );
 
     // Wrap `claude_code:demo` -> verify verbatim wrap & Status/GetSnapshot v2 fields.
+    // Use `isolate_per_cwd` so ProxyWake/ProxyRefresh/ProxySleep pre-warm lifecycle exercises cleanly.
     let wrap_res = unwrap_ok(
         send_rpc(
             &daemon.socket_path,
@@ -397,7 +635,7 @@ for line in sys.stdin:
             Command::WrapMcp {
                 client: "claude_code".into(),
                 server: "demo".into(),
-                share_mode: Some("lazy_only".into()),
+                share_mode: Some("isolate_per_cwd".into()),
                 dry_run: false,
             },
         )

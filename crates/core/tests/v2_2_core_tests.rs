@@ -13,8 +13,11 @@ use mcp_pulse_core::model::ConfiguredServer;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::profiles::{UserProfileEntry, UserProfileStore};
 use mcp_pulse_core::storage::audit_log::{AuditAction, AuditLog};
-use mcp_pulse_core::storage::state_db::{StateDb, SyncedLinkRecord, STATE_DB_SCHEMA_VERSION};
+use mcp_pulse_core::storage::state_db::{
+    StateDb, SyncedLinkRecord, WrappedServerRecord, STATE_DB_SCHEMA_VERSION,
+};
 use mcp_pulse_core::CoreError;
+use secrecy::SecretString;
 use tempfile::TempDir;
 
 struct TestHarness {
@@ -273,13 +276,13 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
     let db = StateDb::open(&db_path).unwrap();
 
     // Verify collision-proof backup state.db.v3.<ts>.<pid>.bak with 0600 permissions
-    let pid_suffix = format!(".{}.bak", std::process::id());
+    let pid_suffix = format!(".{}.pinned.bak", std::process::id());
     let backups: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("state.db.v3.") && name.ends_with(&pid_suffix)
+            name.starts_with("state.db.pre-v5.") && name.ends_with(&pid_suffix)
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected exactly 1 v3 backup");
@@ -297,7 +300,7 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
             .unwrap()
     };
     assert_eq!(ver, STATE_DB_SCHEMA_VERSION);
-    assert_eq!(STATE_DB_SCHEMA_VERSION, 4);
+    assert_eq!(STATE_DB_SCHEMA_VERSION, 5);
 
     assert_eq!(
         db.get_wrapped_server("antigravity__pw")
@@ -329,6 +332,8 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
         target_server_name: "pw".into(),
         injected_node_sha256: "abc123".into(),
         created_at: 1_700_000_010,
+        suspended_by_profile: false,
+        tombstoned_tx_id: None,
     };
     let link2 = SyncedLinkRecord {
         link_id: "link-2".into(),
@@ -337,6 +342,8 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
         target_server_name: "pw-shared".into(),
         injected_node_sha256: "def456".into(),
         created_at: 1_700_000_020,
+        suspended_by_profile: false,
+        tombstoned_tx_id: None,
     };
     db.insert_synced_link(&link1).unwrap();
     db.insert_synced_link(&link2).unwrap();
@@ -1044,6 +1051,58 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
     let sha_before = hex_sha(orig_cur.as_bytes());
     let sha_after = hex_sha(after_cur.as_bytes());
 
+    h.db.upsert_wrapped_server(&WrappedServerRecord {
+        server_id: "ag__cg".into(),
+        client: ClientId::Antigravity,
+        config_source: ClientId::Antigravity
+            .default_config_path(h.tmp.path())
+            .display()
+            .to_string(),
+        server_name: "cg".into(),
+        original_raw_node: SecretString::from("{}".to_string()),
+        original_command_json: "\"echo\"".into(),
+        original_args_json: "[]".into(),
+        original_env_json: SecretString::from("{}".to_string()),
+        wrapped_node_sha256: "deadbeef".into(),
+        config_version: 1,
+        share_mode: "ISOLATE_PER_CWD".into(),
+        idle_minutes: 10,
+        call_timeout_secs: 120,
+        wrapped_at: 1_700_000_000,
+        wrapped_at_ms: 1_700_000_000_000,
+        wrapped_config_version: 1,
+        host_was_running_at_wrap: false,
+        host_main_pid_at_wrap: None,
+        host_main_start_abstime_at_wrap: None,
+        restart_banner_dismissed: false,
+        safety_class: "stateless".into(),
+        resolved_command_path: None,
+        resolved_interpreter_path: None,
+        binary_dev: None,
+        binary_ino: None,
+        binary_size: None,
+        binary_mtime_ns: None,
+        binary_sha256: None,
+        approved_arg_hashes_json: None,
+        was_enabled_before_wrap: Some(true),
+        auto_sleep_eligible: Some(false),
+        shared_eligible: true,
+        config_hmac: None,
+        hmac_epoch: None,
+        restart_state: "none".into(),
+        unwrapping_tombstone: false,
+        legacy_direct_pid: None,
+        legacy_direct_start_abstime: None,
+        pending_since_boot_uuid: None,
+        pending_since_uptime_secs: None,
+        pending_since_wall_unix: None,
+        awaiting_since_boot_uuid: None,
+        awaiting_since_uptime_secs: None,
+        awaiting_since_wall_unix: None,
+        host_instances_json: None,
+    })
+    .unwrap();
+
     // 1. IntentWritten + live SHA == before -> RolledBack, cleans .tmp.*, deletes partial DB row & journal
     fs::write(&cur_path, orig_cur).unwrap();
     let leftover_tmp = cur_path.with_file_name(".mcp.json.tmp.99999.0");
@@ -1056,6 +1115,8 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         target_server_name: "cg".into(),
         injected_node_sha256: "sha".into(),
         created_at: 1_700_000_000,
+        suspended_by_profile: false,
+        tombstoned_tx_id: None,
     })
     .unwrap();
 
@@ -1146,6 +1207,8 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         target_server_name: "cg".into(),
         injected_node_sha256: "sha".into(),
         created_at: 1_700_000_005,
+        suspended_by_profile: false,
+        tombstoned_tx_id: None,
     })
     .unwrap();
     let j_renamed_ok = WalJournal {
@@ -1237,6 +1300,8 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         target_server_name: "cg".into(),
         injected_node_sha256: "sha".into(),
         created_at: 1_700_000_006,
+        suspended_by_profile: false,
+        tombstoned_tx_id: None,
     })
     .unwrap();
     let j_unsync_tr = WalJournal {

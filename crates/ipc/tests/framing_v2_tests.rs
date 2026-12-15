@@ -600,6 +600,16 @@ fn broker_protocol_round_trips_and_hello_has_no_cwd_field() {
             prompts_json: "[]".to_string(),
             resources_json: "[]".to_string(),
             captured_at: 1_700_000_000,
+            cache_key_hmac: "ck-hmac-1".to_string(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".to_string(),
+            binary_sha256: "bin-sha-1".to_string(),
+            client_caps_hash: "caps-h".to_string(),
+            cwd_hash: "cwd-h".to_string(),
+            roots_hash: "".to_string(),
+            client_info_hash: "cinfo-h".to_string(),
+            server_info_json: Some("{\"name\":\"cg\",\"version\":\"1.0\"}".to_string()),
+            instructions: Some("use cg".to_string()),
         },
         BrokerReport::PoolMetricsSnapshot(stats),
         BrokerReport::DeShareNotice {
@@ -837,6 +847,8 @@ fn v2_protocol_dtos_backwards_compatible_with_v1_json_and_commands() {
         stub_started_after_wrap: true,
         stub_pid: 4242,
         stub_start_abstime: 999_111,
+        config_hmac: None,
+        broker_epoch: String::new(),
     };
     let report_json = serde_json::to_string(&stub_report).unwrap();
     let decoded_report: BrokerReport = serde_json::from_str(&report_json).unwrap();
@@ -937,6 +949,8 @@ fn v2_2_broker_protocol_extensions_and_backwards_compat() {
             stub_started_after_wrap: true,
             stub_pid: 0,
             stub_start_abstime: 0,
+            config_hmac: None,
+            broker_epoch: String::new(),
         }
     );
 
@@ -1256,6 +1270,7 @@ fn v2_2_dtos_round_trip_and_v2_1_backwards_compatibility() {
             in_flight_calls: 1,
         }),
         pending_first_launch: true,
+        ..Default::default()
     };
     let mcp_json = serde_json::to_string(&v2_2_mcp).unwrap();
     assert_eq!(
@@ -1276,6 +1291,7 @@ fn v2_2_dtos_round_trip_and_v2_1_backwards_compatibility() {
         created_at_unix: Some(1_700_000_000),
         entry_count: 4,
         is_user_snapshot: true,
+        ..Default::default()
     };
     let prof_json = serde_json::to_string(&v2_2_profile).unwrap();
     assert_eq!(

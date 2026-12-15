@@ -5,8 +5,9 @@ use sha2::{Digest, Sha256};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 use crate::config::{
-    classify_transport, matches_canonical_proxy_stub, ClientId, ConfigAdapter, ConfigFormat,
-    ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    classify_transport, matches_canonical_proxy_stub, matches_canonical_proxy_stub_exact, ClientId,
+    ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind,
+    WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -99,6 +100,9 @@ impl ConfigAdapter for TomlAdapter {
                 transport: classification.kind,
                 wrappable: classification.wrappable,
                 warning: classification.warning,
+                ambiguous: false,
+                project_scoped: false,
+                blocked_reason_code: None,
             });
         }
         Ok(servers)
@@ -338,6 +342,34 @@ impl ConfigAdapter for TomlAdapter {
         target_server_name: &str,
         expected_source_server_id: &str,
     ) -> Result<StubRemovalOutcome> {
+        self.remove_proxy_stub_impl(raw, target_server_name, expected_source_server_id, None)
+    }
+
+    fn patch_remove_proxy_stub_if_canonical_for(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+        expected_proxy_bin: &str,
+        expected_client_flag: &str,
+    ) -> Result<StubRemovalOutcome> {
+        self.remove_proxy_stub_impl(
+            raw,
+            target_server_name,
+            expected_source_server_id,
+            Some((expected_proxy_bin, expected_client_flag)),
+        )
+    }
+}
+
+impl TomlAdapter {
+    fn remove_proxy_stub_impl(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+        exact_bin_and_client: Option<(&str, &str)>,
+    ) -> Result<StubRemovalOutcome> {
         let mut doc = raw
             .parse::<DocumentMut>()
             .map_err(|e| CoreError::ConfigParse {
@@ -352,7 +384,17 @@ impl ConfigAdapter for TomlAdapter {
         };
 
         let (cmd, args) = extract_toml_entry_cmd_args(item);
-        if !matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id) {
+        let is_match = match exact_bin_and_client {
+            Some((bin, slug)) => matches_canonical_proxy_stub_exact(
+                cmd.as_deref(),
+                &args,
+                bin,
+                expected_source_server_id,
+                slug,
+            ),
+            None => matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id),
+        };
+        if !is_match {
             return Ok(StubRemovalOutcome::UserModifiedSkipped {
                 detail: format!(
                     "target entry '{target_server_name}' in codex was modified and does not match canonical mcp-pulse proxy stub for '{expected_source_server_id}'"

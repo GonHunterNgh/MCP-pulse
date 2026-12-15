@@ -12,6 +12,12 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             connectionBanner
 
+            inlineAlertsSection
+
+            if !coordinator.isConnected {
+                offlineRecoverySection
+            }
+
             Divider()
 
             memorySection
@@ -71,6 +77,107 @@ struct MenuBarPopoverView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineAlertsSection: some View {
+        if let handshakeErr = coordinator.handshakeError {
+            popoverNoticeBanner(text: handshakeErr, color: .red, onDismiss: nil)
+        } else if let compat = coordinator.handshakeCompatibilityNotice, coordinator.isConnected {
+            popoverNoticeBanner(text: compat, color: .orange) {
+                coordinator.handshakeCompatibilityNotice = nil
+            }
+        }
+        if let err = coordinator.lastErrorMessage {
+            popoverNoticeBanner(text: err, color: .red) {
+                coordinator.lastErrorMessage = nil
+            }
+        }
+        if let notice = coordinator.bannerNotice {
+            popoverNoticeBanner(text: notice, color: .accentColor) {
+                coordinator.bannerNotice = nil
+            }
+        }
+    }
+
+    private func popoverNoticeBanner(text: String, color: Color, onDismiss: (() -> Void)?) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let onDismiss {
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private var offlineRecoverySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let startupErr = coordinator.daemonStartupError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(l10n.quarantineTitle, systemImage: "exclamationmark.shield.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                    Text("[\(startupErr.code)] \(startupErr.message)")
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Button(l10n.kickstartDaemonButton) {
+                            coordinator.kickstartDaemon()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(coordinator.helperInstallState == .installing)
+
+                        Button(l10n.copyCommand) {
+                            coordinator.copyToClipboard(l10n.quarantineResolveCommandHint)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.installOrStartHelpers()
+                    } label: {
+                        Label(l10n.menuBarStartHelperButton, systemImage: "wrench.and.screwdriver.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(
+                        coordinator.helperInstallState == .installing
+                            || coordinator.helperInstallState == .uninstalling
+                    )
+
+                    if coordinator.helperInstallState == .installing {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            if coordinator.helperInstallState != .idle && coordinator.helperInstallState != .installing {
+                HelperInstallFeedbackCard(coordinator: coordinator)
             }
         }
     }
@@ -147,6 +254,44 @@ struct MenuBarPopoverView: View {
                 brokerStatusPill
             }
 
+            let pendingRestarts = (coordinator.snapshot?.pendingUnwrapRestarts.count ?? 0)
+                + (coordinator.snapshot?.mcps.filter { $0.restartState == "restart_required" }.count ?? 0)
+            if pendingRestarts > 0 {
+                Text(l10n.menuBarPendingRestartsBadge(pendingRestarts))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.16))
+                    .foregroundStyle(.orange)
+                    .clipShape(Capsule())
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    Task {
+                        _ = try? await coordinator.executeWrapAllSafe()
+                    }
+                } label: {
+                    Label(l10n.menuBarWrapAllSafeButton, systemImage: "moon.zzz.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+
+                let isPaused = coordinator.snapshot?.autoWrap?.isPaused ?? false
+                Button {
+                    coordinator.pauseAutoWrap24h(resume: isPaused)
+                } label: {
+                    Text(isPaused ? l10n.menuBarResumeAutoWrapButton : l10n.menuBarPause24hButton)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+            }
+
             Button {
                 coordinator.cleanTrashNow()
             } label: {
@@ -201,27 +346,37 @@ struct MenuBarPopoverView: View {
                     quickFallbackButton(name: "all_enabled", label: l10n.t("Enable All", "Bật tất cả"))
                 }
             } else {
-                HStack(spacing: 6) {
-                    ForEach(profiles.prefix(4)) { profile in
-                        Button {
-                            coordinator.applyProfile(name: profile.name)
-                        } label: {
-                            HStack(spacing: 4) {
-                                if profile.active {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption2)
+                ScrollView {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 6),
+                            GridItem(.flexible(), spacing: 6),
+                        ],
+                        spacing: 6
+                    ) {
+                        ForEach(profiles) { profile in
+                            let badge = l10n.profileMatchBadge(profile.matchState, active: profile.active)
+                            Button {
+                                coordinator.applyProfile(name: profile.name)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if badge.isMatched {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption2)
+                                    }
+                                    Text(l10n.profileDisplayName(profile))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
                                 }
-                                Text(l10n.profileDisplayName(profile))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            .tint(badge.isMatched ? .accentColor : .secondary)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(profile.active ? .accentColor : .secondary)
-                        .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                     }
                 }
+                .frame(maxHeight: 110)
             }
         }
     }
@@ -269,7 +424,7 @@ struct MenuBarPopoverView: View {
                         }
                         .buttonStyle(.plain)
                         .help(l10n.menuGracefulQuitHelp(app.name))
-                        .disabled(app.protected || app.isAiHost)
+                        .disabled(!app.canQuit || (app.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }

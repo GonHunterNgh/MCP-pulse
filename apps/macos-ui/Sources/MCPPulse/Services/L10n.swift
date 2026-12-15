@@ -255,6 +255,7 @@ public struct L10n: Sendable {
         case .protected: return t("Protected", "Được bảo vệ")
         case .hostManaged: return t("Host Managed", "Host đang giữ")
         case .stopped: return t("Stopped", "Đã dừng")
+        case .unknown(let raw): return raw.isEmpty ? t("Unknown", "Không rõ") : raw
         }
     }
 
@@ -266,6 +267,7 @@ public struct L10n: Sendable {
         case .dirtyDraining: return t("Stopping", "Đang dừng")
         case .unhealthy: return t("Needs Attention", "Cần kiểm tra")
         case .direct: return t("Direct", "Trực tiếp")
+        case .unknown(let raw): return raw.isEmpty ? t("Unknown", "Không rõ") : raw
         }
     }
 
@@ -392,7 +394,7 @@ public struct L10n: Sendable {
         case .errUnsupportedWrap:
             return t(
                 "This server or client does not support Start on Demand wrapping (only toggle supported).",
-                "Hermes/server này không hỗ trợ bọc Khởi động khi cần (chỉ hỗ trợ bật/tắt)."
+                "Client hoặc server này không hỗ trợ bọc Khởi động khi cần (chỉ hỗ trợ bật/tắt)."
             )
         case .errAlreadyWrapped:
             return t(
@@ -408,6 +410,46 @@ public struct L10n: Sendable {
             return t(
                 "Config transaction timed out after 30s and was safely rolled back.",
                 "Giao dịch ghi cấu hình quá 30 giây và đã được hoàn tác an toàn."
+            )
+        case .errKillSwitchActive:
+            return t(
+                "Start on Demand Kill-Switch is currently active. Turn it off before wrapping.",
+                "Công tắc ngắt Khởi động khi cần đang bật. Hãy tắt công tắc này trước khi bọc."
+            )
+        case .errPlanMismatch:
+            return t(
+                "Cleanup plan hash is out of date because active processes changed. Please preview again.",
+                "Kế hoạch dọn dẹp đã thay đổi do tiến trình vừa biến động. Vui lòng xem lại."
+            )
+        case .errBinaryChanged:
+            return t(
+                "Wrapped server binary changed on disk or failed hash verification. Use Re-Resolve Binary to update.",
+                "File thực thi của server đã thay đổi trên ổ đĩa hoặc lệch mã kiểm tra. Hãy bấm Cập nhật binary."
+            )
+        case .errConfigDrift:
+            return t(
+                "Client configuration drifted from HMAC baseline and requires manual review.",
+                "Cấu hình client bị lệch khỏi bản ghi gốc và cần được duyệt thủ công."
+            )
+        case .errStubClientMismatch:
+            return t(
+                "Proxy stub client identifier did not match expected configuration target.",
+                "Định danh client của proxy stub không khớp mục tiêu cấu hình."
+            )
+        case .errIdempotencyReconcileRequired:
+            return t(
+                "An older pending operation requires confirmation to reconcile before continuing\(suffix)",
+                "Có giao dịch cũ cần xác nhận đối soát trước khi tiếp tục\(suffix)"
+            )
+        case .errTxReconcileRequired:
+            return t(
+                "An interrupted configuration transaction requires reconciliation before continuing\(suffix)",
+                "Có giao dịch cấu hình bị gián đoạn cần đối soát trước khi tiếp tục\(suffix)"
+            )
+        case .errUnsupportedCommand:
+            return t(
+                "This background helper version does not support that command.",
+                "Phiên bản trình nền hiện tại chưa hỗ trợ lệnh này."
             )
         case .unknown(let raw):
             if fallback.isEmpty {
@@ -445,9 +487,84 @@ public struct L10n: Sendable {
                 return t("Missing safety idempotency key.", "Thiếu idempotency_key.")
             case .invalidResponse:
                 return t("Invalid IPC response.", "Phản hồi IPC không hợp lệ.")
+            case .peerVerificationFailed(let reason):
+                return t(
+                    "Background helper security verification failed (\(reason))",
+                    "Xác minh bảo mật trình nền thất bại (\(reason))"
+                )
+            case .handshakeRejected(let major, let minor, let message):
+                return t(
+                    "Protocol version v\(major).\(minor) rejected: \(message)",
+                    "Phiên bản giao thức v\(major).\(minor) bị từ chối: \(message)"
+                )
             }
         }
+        if let frameErr = error as? FrameError {
+            switch frameErr {
+            case .unsupportedVersion(let ver):
+                return t(
+                    "Unsupported IPC frame version (\(ver)).",
+                    "Phiên bản khung truyền IPC không được hỗ trợ (\(ver))."
+                )
+            case .frameTooLarge(let bytes):
+                return t(
+                    "IPC payload too large (\(bytes) bytes).",
+                    "Gói tin IPC quá lớn (\(bytes) byte)."
+                )
+            case .unexpectedEOF:
+                return t(
+                    "Background helper connection closed unexpectedly.",
+                    "Kết nối tới trình nền bị đóng đột ngột."
+                )
+            case .posixIO(let code, let msg):
+                return t(
+                    "Socket I/O error (\(code)): \(msg)",
+                    "Lỗi đọc/ghi socket (\(code)): \(msg)"
+                )
+            }
+        }
+        if let installerErr = error as? HelperInstallerError {
+            return installerErr.localizedDescription(locale: language == .vi ? .vi : .en)
+        }
+        if let termErr = error as? AppTerminatorError {
+            return appTerminatorError(termErr)
+        }
         return error.localizedDescription
+    }
+
+    public func appTerminatorError(_ err: AppTerminatorError) -> String {
+        switch err {
+        case .emptyBundleId:
+            return t(
+                "Missing bundle identifier for host app.",
+                "Thiếu bundle ID của ứng dụng AI."
+            )
+        case .unallowedRestartTarget(let target):
+            return t(
+                "Restart target \"\(target)\" is outside the allowed GUI host list.",
+                "Mục tiêu khởi động lại \"\(target)\" không nằm trong danh sách GUI host cho phép."
+            )
+        case .cliHostCannotRestartGui(let client):
+            return t(
+                "\(clientDisplayName(client)) is a CLI host — reload inside its terminal instead of restarting desktop apps.",
+                "\(clientDisplayName(client)) là công cụ dòng lệnh (CLI) — hãy tải lại ngay trong terminal, không đóng ứng dụng desktop."
+            )
+        case .appNotFound(let bundleId):
+            return t(
+                "Could not locate application \(bundleId) in /Applications.",
+                "Không tìm thấy ứng dụng \(bundleId) trong thư mục /Applications."
+            )
+        case .unsafeBundlePath(let path):
+            return t(
+                "Refused to relaunch application from unsafe path: \(path)",
+                "Từ chối mở lại ứng dụng từ đường dẫn không an toàn: \(path)"
+            )
+        case .invalidCodeSignature(let path, let status):
+            return t(
+                "Application signature verification failed for \(path) (OSStatus \(status)).",
+                "Xác minh chữ ký ứng dụng thất bại tại \(path) (OSStatus \(status))."
+            )
+        }
     }
 
     // MARK: - Tabs & Grouping
@@ -646,12 +763,12 @@ public struct L10n: Sendable {
         t("Recommended Setup applied.", "Đã áp dụng Cấu hình Khuyên dùng.")
     }
     public var onboardingStep3Title: String {
-        t("3. Start on Demand, App Restart & Kill-Switch", "3. Khởi động khi cần, Mở lại App & Nút Ngắt Khẩn cấp")
+        t("3. Safe Optimization", "3. Tối ưu an toàn")
     }
     public var onboardingStep3Body: String {
         t(
-            "• Start on Demand (Wrap) keeps idle stdio MCP servers at 0 MB RAM until your AI app calls a tool.\n• After wrapping a server, quit (Cmd+Q) and reopen that AI app once so it loads the updated config.\n• Instant Kill-Switch: create ~/.config/mcp-pulse/disable-v2 (or click Pause in Settings) to restore all original configs automatically.",
-            "• Khởi động khi cần (Bọc Proxy) giữ MCP stdio ở mức 0 MB RAM cho tới khi AI gọi tool.\n• Sau khi bọc server, hãy thoát hẳn (Cmd+Q) và mở lại ứng dụng AI 1 lần để nạp cấu hình mới.\n• Nút Ngắt Khẩn cấp: tạo file ~/.config/mcp-pulse/disable-v2 (hoặc bấm Tạm dừng trong Cài đặt) để tự khôi phục mọi cấu hình gốc."
+            "Optionally wrap safe standalone Mach-O servers into Start on Demand or opt into Auto-Wrap Safe Mode for specific hosts.",
+            "Bạn có thể bọc trước các server Mach-O an toàn vào Khởi động khi cần hoặc chọn bật Tự động bọc an toàn cho từng ứng dụng."
         )
     }
 
@@ -988,6 +1105,9 @@ public struct L10n: Sendable {
     public var diffLabelProtectedApps: String { t("Protected apps list", "Danh sách ứng dụng bảo vệ") }
     public var diffLabelOpenCodeMode: String { t("OpenCode Auto-Sleep", "Tự ngủ OpenCode") }
     public var diffLabelOpenCodeTimer: String { t("OpenCode idle timer", "Ngưỡng rảnh OpenCode") }
+    public func diffLabelAutoWrapClient(_ client: String) -> String {
+        t("Auto-Wrap Safe Mode (\(clientDisplayName(client)))", "Tự động bọc an toàn (\(clientDisplayName(client)))")
+    }
 
     // MARK: - Audit Tab
 
@@ -1414,5 +1534,349 @@ public struct L10n: Sendable {
     }
     public var profileRestoreWarningsTitle: String {
         t("Warnings:", "Cảnh báo:")
+    }
+
+    // MARK: - v2.3 Handshake, Quarantine, Reconcile & Security Notices
+
+    public func handshakeMajorMismatch(daemonMajor: Int, daemonMinor: Int) -> String {
+        t(
+            "Incompatible background helper protocol v\(daemonMajor).\(daemonMinor) (expected v2.x). Reinstall helpers from Onboarding or Settings.",
+            "Giao thức trình nền v\(daemonMajor).\(daemonMinor) không tương thích (yêu cầu v2.x). Hãy cài đặt lại helper trong Cài đặt."
+        )
+    }
+
+    public func handshakeMinorCompatibilityNotice(daemonVersion: String) -> String {
+        t(
+            "Connected to older v\(daemonVersion) helper in compatibility mode — some v2.3 controls may be unavailable.",
+            "Đang kết nối trình nền cũ v\(daemonVersion) ở chế độ tương thích — một số tính năng v2.3 có thể chưa khả dụng."
+        )
+    }
+
+    public var quarantineTitle: String {
+        t("Daemon Startup Quarantine", "Trình nền đang bị cách ly khởi động")
+    }
+    public var quarantineResolveCommandHint: String {
+        "mcp-pulse daemon resolve-quarantine --confirm"
+    }
+    public func quarantinePathLabel(_ path: String) -> String {
+        t("Quarantine artifact: \(path)", "Tệp cách ly: \(path)")
+    }
+    public var quarantineResolveGuide: String {
+        t(
+            "Run the recovery command in Terminal after reviewing the quarantined file, then kickstart the helper:",
+            "Hãy kiểm tra tệp cách ly, chạy lệnh khôi phục trong Terminal rồi nhấn Khởi động lại helper:"
+        )
+    }
+    public var kickstartDaemonButton: String {
+        t("Kickstart Helper", "Khởi động lại Helper")
+    }
+    public var reconcileModalTitle: String {
+        t("Reconcile Pending Transaction", "Đối soát giao dịch đang chờ")
+    }
+    public var reconcileConfirmButton: String {
+        t("Reconcile & Continue", "Xác nhận đối soát")
+    }
+    public var reconcileCancelButton: String {
+        t("Dismiss", "Đóng")
+    }
+    public func reconcilePromptBody(key: String, opHint: String?, targetHint: String?) -> String {
+        let detail = [opHint, targetHint].compactMap { $0 }.joined(separator: " · ")
+        if detail.isEmpty {
+            return t(
+                "Transaction key \"\(key)\" needs explicit reconciliation before retrying.",
+                "Khóa giao dịch \"\(key)\" cần được đối soát trước khi thử lại."
+            )
+        }
+        return t(
+            "Transaction \"\(key)\" (\(detail)) needs explicit reconciliation before retrying.",
+            "Giao dịch \"\(key)\" (\(detail)) cần được đối soát trước khi thử lại."
+        )
+    }
+    public func noticeReconcileCompleted(_ key: String) -> String {
+        t(
+            "Reconciled transaction key \"\(key)\". You can retry the action now.",
+            "Đã đối soát khóa giao dịch \"\(key)\". Bạn có thể thử lại thao tác."
+        )
+    }
+    public func noticeHostRestarted(_ client: String) -> String {
+        t("Restarted \(clientDisplayName(client))", "Đã khởi động lại \(clientDisplayName(client))")
+    }
+    public func noticeCliReloadHint(_ client: String) -> String {
+        t(
+            "Reload \(clientDisplayName(client)) in its terminal session (GUI apps were left untouched).",
+            "Hãy tải lại \(clientDisplayName(client)) ngay trong terminal (không tự đóng ứng dụng desktop)."
+        )
+    }
+    public func noticeUndoAuditCompleted(_ txId: String) -> String {
+        t(
+            "Safely restored config for transaction \(String(txId.prefix(8))).",
+            "Đã hoàn tác cấu hình an toàn cho giao dịch \(String(txId.prefix(8)))."
+        )
+    }
+    public func noticeAutoWrapUpdated(_ client: String) -> String {
+        t(
+            "Updated Auto-Wrap Safe Mode for \(clientDisplayName(client))",
+            "Đã cập nhật Tự động bọc an toàn cho \(clientDisplayName(client))"
+        )
+    }
+    public var noticeAutoWrapPaused24h: String {
+        t("Paused Auto-Wrap for 24 hours", "Đã tạm dừng Tự động bọc trong 24 giờ")
+    }
+    public var noticeAutoWrapResumed: String {
+        t("Resumed Auto-Wrap Safe Mode", "Đã bật lại Tự động bọc an toàn")
+    }
+    public func noticeReviewApproved(_ instanceKey: String) -> String {
+        t("Approved and queued wrap for \(instanceKey)", "Đã duyệt bọc cho \(instanceKey)")
+    }
+    public func noticeReviewRejected(_ instanceKey: String) -> String {
+        t("Rejected & opted out \(instanceKey)", "Đã từ chối và loại trừ \(instanceKey)")
+    }
+    public func noticeBinaryReResolved(_ server: String) -> String {
+        t("Re-resolved binary digest for \(server)", "Đã cập nhật lại dấu vết binary cho \(server)")
+    }
+    public func noticeAutoSleepEligibilityUpdated(_ server: String, eligible: Bool) -> String {
+        eligible
+            ? t("Enabled Auto-Sleep for \(server)", "Đã bật Tự ngủ cho \(server)")
+            : t("Pinned \(server) awake (Auto-Sleep disabled)", "Đã giữ \(server) luôn thức (tắt Tự ngủ)")
+    }
+    public var noticePathSnapshotRefreshed: String {
+        t("Refreshed Shell PATH snapshot", "Đã làm mới ảnh chụp Shell PATH")
+    }
+    public func errorLegacyProcessGone(pid: UInt32) -> String {
+        t("Process PID \(pid) is no longer running.", "Tiến trình PID \(pid) không còn chạy.")
+    }
+
+    // MARK: - v2.3 Labels (System Groups, Caller Kind, Match State, Reason Codes, Restart, Binary Health)
+
+    public func systemGroupLabel(_ kind: String?) -> String {
+        switch kind {
+        case "macos_system": return t("macOS System", "Hệ thống macOS")
+        case "ai_host": return t("AI Host", "Ứng dụng AI")
+        case "user_app": return t("User App", "Ứng dụng người dùng")
+        default: return t("System", "Hệ thống")
+        }
+    }
+
+    public func callerKindBadge(_ callerKind: String, fallbackCaller: String) -> String {
+        switch callerKind {
+        case "ui": return t("UI", "Giao diện")
+        case "cli": return "CLI"
+        case "auto_reaper": return t("Auto-Reap", "Tự động dọn")
+        case "auto_wrap": return t("Auto-Wrap", "Tự động bọc")
+        case "broker": return t("Proxy", "Proxy")
+        default:
+            let lower = fallbackCaller.lowercased()
+            if lower.contains("auto") { return t("Auto-Reap", "Tự động dọn") }
+            if lower.contains("cli") { return "CLI" }
+            if !callerKind.isEmpty { return callerKind }
+            return t("UI", "Giao diện")
+        }
+    }
+
+    public func profileMatchBadge(_ matchState: String, active: Bool) -> (label: String, isMatched: Bool) {
+        switch matchState {
+        case "exact", "matched":
+            return (t("Matched", "Đang khớp"), true)
+        case "partial", "modified":
+            return (t("Modified", "Đã chỉnh sửa"), false)
+        case "mismatch", "empty", "not_active":
+            return (t("Not Active", "Chưa áp dụng"), false)
+        default:
+            return active ? (t("Matched", "Đang khớp"), true) : (t("Not Active", "Chưa áp dụng"), false)
+        }
+    }
+
+    public func blockedReasonLabel(_ code: String, fallback: String? = nil) -> String {
+        switch code {
+        case "hermes_no_wrap_v2":
+            return t("Hermes uses toggle only (wrapping disabled in v2).", "Hermes chỉ hỗ trợ bật/tắt (chưa hỗ trợ bọc).")
+        case "remote_transport_no_wrap":
+            return t("Remote HTTP/SSE endpoint — no local process to wrap.", "Máy chủ HTTP/SSE từ xa — không có tiến trình cục bộ để bọc.")
+        case "non_wrappable_entry":
+            return t("Entry format cannot be wrapped safely.", "Định dạng mục này không thể bọc an toàn.")
+        case "disabled_before_wrap":
+            return t("Server is currently disabled — enable it before wrapping.", "Server đang tắt — hãy bật trước khi bọc.")
+        case "denylist":
+            return t("Excluded by safety denylist.", "Nằm trong danh sách loại trừ an toàn.")
+        case "kill_switch_active":
+            return t("Kill-Switch v2 is currently active.", "Công tắc ngắt v2 đang bật.")
+        case "already_wrapped":
+            return t("Already running on Start on Demand.", "Đã bật Khởi động khi cần.")
+        case "project_scoped_read_only":
+            return t("Project-scoped config is read-only here.", "Cấu hình theo dự án chỉ đọc tại đây.")
+        case "synced_stub":
+            return t("Linked from another app (manage on primary host).", "Liên kết đồng bộ từ app khác (quản lý ở host chính).")
+        case "missing_command":
+            return t("Missing executable command in config.", "Thiếu lệnh thực thi trong cấu hình.")
+        default:
+            return fallback ?? code
+        }
+    }
+
+    public func reviewReasonLabel(_ code: String) -> String {
+        switch code {
+        case "ambiguous_opencode_schema":
+            return t("Ambiguous OpenCode schema", "Cấu hình OpenCode không rõ ràng")
+        case "package_runner_or_container":
+            return t("Uses package runner / container (npx/uvx/docker)", "Chạy qua bộ nạp gói / container (npx/uvx/docker)")
+        case "relative_command_path":
+            return t("Relative executable path", "Đường dẫn lệnh tương đối")
+        case "host_path_mismatch":
+            return t("Shell PATH differs from snapshot", "Shell PATH khác với ảnh chụp an toàn")
+        case "script_or_shebang":
+            return t("Script / shebang instead of Mach-O binary", "Là script / shebang thay vì Mach-O thuần")
+        case "not_standalone_macho":
+            return t("Not a standalone Mach-O executable", "Không phải file thực thi Mach-O độc lập")
+        case "interpreter_or_runner_binary":
+            return t("Interpreter or runtime launcher", "Chạy thông qua trình thông dịch")
+        case "interpreter_signing_id":
+            return t("Runtime signing ID flagged for review", "Chữ ký trình chạy cần kiểm tra thủ công")
+        case "unresolved_executable":
+            return t("Executable not found in PATH snapshot", "Không tìm thấy file thực thi trong Shell PATH")
+        case "non_allowlisted_arg":
+            return t("Arguments outside safe allowlist", "Tham số nằm ngoài danh sách cho phép an toàn")
+        case "relative_path_arg":
+            return t("Relative path argument", "Tham số chứa đường dẫn tương đối")
+        case "non_tier1_env":
+            return t("Contains environment variables requiring review", "Chứa biến môi trường cần duyệt thủ công")
+        case "browser_or_stateful_safety_class":
+            return t("Browser or stateful MCP server", "MCP dạng trình duyệt hoặc có trạng thái riêng")
+        default:
+            return code
+        }
+    }
+
+    public func binaryHealthBadge(_ health: String) -> String {
+        switch health {
+        case "ok", "healthy", "":
+            return t("Binary OK", "Binary chuẩn")
+        case "changed":
+            return t("Binary Changed", "Binary đã thay đổi")
+        case "missing":
+            return t("Binary Missing", "Thiếu binary")
+        default:
+            return health
+        }
+    }
+
+    public func correlationBadge(_ status: String) -> String {
+        switch status {
+        case "exact": return t("Exact", "Chính xác")
+        case "strong": return t("Strong", "Tin cậy cao")
+        case "ambiguous": return t("Ambiguous", "Mơ hồ")
+        default: return status
+        }
+    }
+
+    public func restartActionButtonLabel(_ actionKind: String?, client: String) -> String {
+        if actionKind == "cli_reload_hint" || AppTerminator.cliOnlyClientSlugs.contains(client.lowercased()) {
+            return t("Reload CLI", "Tải lại CLI")
+        }
+        return t("Restart Host", "Khởi động lại App")
+    }
+
+    // MARK: - v2.3 UI Copy (Countdown, Review Queue, Auto-Wrap, PATH Snapshot, Onboarding Step 3)
+
+    public func idleCountdownLabel(remainingSeconds: Int) -> String {
+        let clamped = max(0, remainingSeconds)
+        let mins = clamped / 60
+        let secs = clamped % 60
+        let clock = String(format: "%d:%02d", mins, secs)
+        return t("Sleeps in \(clock)", "Ngủ sau \(clock)")
+    }
+    public var autoSleepToggleLabel: String { t("Auto-Sleep", "Tự ngủ") }
+    public var reResolveBinaryButton: String { t("Re-Resolve Binary", "Cập nhật Binary") }
+    public var killLegacyDirectButton: String { t("Stop Old Direct PID", "Dừng PID trực tiếp cũ") }
+    public var duplicateActiveWarningTitle: String {
+        t("Duplicate direct process still running", "Tiến trình trực tiếp cũ vẫn đang chạy song song")
+    }
+    public var restoreFailedWarningTitle: String {
+        t("Unwrap restore failed — retry needed", "Khôi phục cấu hình gốc thất bại — cần thử lại")
+    }
+    public var retryUnwrapButton: String { t("Retry Unwrap", "Thử lại Bỏ bọc") }
+    public var pendingUnwrapRestartsTitle: String {
+        t("Hosts needing restart after Unwrap", "Ứng dụng cần khởi động lại sau khi Bỏ bọc")
+    }
+    public func crossClientGroupLabel(_ group: String) -> String {
+        t("Shared group: \(group)", "Nhóm chung: \(group)")
+    }
+    public var wrapAllSafeDetailsButton: String { t("Excluded", "Bị loại trừ") }
+    public var wrapAllSafeDetailsTitle: String { t("Excluded Targets", "Mục bị loại trừ khi Bọc an toàn") }
+    public var reviewQueueSectionTitle: String {
+        t("Review Queue", "Hàng đợi cần duyệt")
+    }
+    public func reviewQueueSummary(_ count: Int) -> String {
+        t(
+            "\(count) server(s) need manual review before wrapping.",
+            "Có \(count) server cần bạn duyệt thủ công trước khi bọc."
+        )
+    }
+    public var reviewApproveButton: String { t("Approve & Wrap", "Duyệt & Bọc") }
+    public var reviewRejectButton: String { t("Reject (Opt Out)", "Từ chối (Bỏ qua)") }
+    public var reviewCommandLabel: String { t("Command", "Lệnh") }
+    public var reviewArgsLabel: String { t("Args", "Tham số") }
+    public var reviewEnvKeysLabel: String { t("Env keys", "Khóa Env") }
+
+    // Settings / Profiles v2.3
+    public var useRecommendedSavedNotice: String {
+        t("Recommended setup saved and applied.", "Đã lưu và áp dụng thiết lập khuyến nghị.")
+    }
+    public var autoWrapSectionTitle: String {
+        t("Auto-Wrap Safe Mode", "Tự động bọc chế độ an toàn")
+    }
+    public var autoWrapSectionDescription: String {
+        t(
+            "Opt-in per AI host: only standalone Mach-O binaries wrap automatically into Start on Demand (no sharing). Scripts, package runners, and env secrets always go to Review Queue.",
+            "Chọn bật cho từng ứng dụng AI: chỉ tự động bọc file Mach-O độc lập (không tự chia sẻ giữa app). Script, npx/uvx và biến môi trường luôn đưa vào Hàng đợi cần duyệt."
+        )
+    }
+    public var autoWrapPause24hButton: String { t("Pause 24h", "Tạm dừng 24 giờ") }
+    public var autoWrapResumeButton: String { t("Resume Auto-Wrap", "Tiếp tục Tự bọc") }
+    public func autoWrapPausedUntilLabel(_ timestampUnix: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestampUnix))
+        let formatted = DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        return t("Paused until \(formatted)", "Đang tạm dừng tới \(formatted)")
+    }
+    public var autoWrapCircuitBreakerBadge: String { t("Circuit Breaker Tripped", "Đã ngắt mạch an toàn") }
+    public var autoWrapResetBreakerButton: String { t("Reset", "Đặt lại") }
+    public var autoWrapOptOutSectionTitle: String { t("Opted-Out / Rejected Servers", "Server đã từ chối tự bọc") }
+    public var autoWrapUndoOptOutButton: String { t("Undo Opt-Out", "Gỡ loại trừ") }
+
+    public var pathSnapshotSectionTitle: String { t("Shell PATH Snapshot", "Ảnh chụp Shell PATH") }
+    public func pathSnapshotMetaLabel(source: String, updatedUnix: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(updatedUnix))
+        let formatted = DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        return t("Source: \(source) · Updated \(formatted)", "Nguồn: \(source) · Cập nhật \(formatted)")
+    }
+    public var pathSnapshotEmpty: String {
+        t("No Shell PATH entries recorded yet.", "Chưa ghi nhận đường dẫn Shell PATH nào.")
+    }
+    public var detectShellPathButton: String { t("Detect Shell PATH", "Quét Shell PATH") }
+
+    // Onboarding Step 3
+    public var onboardingStep3Subtitle: String {
+        t(
+            "Optionally wrap safe standalone servers into Start on Demand or opt into Auto-Wrap Safe Mode.",
+            "Bạn có thể bọc trước các server Mach-O an toàn hoặc bật Tự động bọc an toàn cho từng ứng dụng."
+        )
+    }
+    public var onboardingStep3SkipButton: String { t("Skip for now", "Bỏ qua lúc này") }
+    public var onboardingStep3DoneButton: String { t("Finish Setup", "Hoàn tất thiết lập") }
+    public var onboardingWrapAllNowButton: String { t("Wrap All Safe Now", "Bọc an toàn tất cả ngay") }
+    public func wrapAllSafePreviewReady(count: Int) -> String {
+        t("\(count) server(s) ready to wrap safely.", "Có \(count) server sẵn sàng bọc an toàn.")
+    }
+
+    // Menu Bar additions
+    public var menuBarStartHelperButton: String { t("Install / Start Helper", "Cài đặt / Bật Helper") }
+    public var menuBarWrapAllSafeButton: String { t("Wrap All Safe", "Bọc an toàn") }
+    public var menuBarPause24hButton: String { t("Pause Auto-Wrap 24h", "Tạm dừng bọc 24h") }
+    public var menuBarResumeAutoWrapButton: String { t("Resume Auto-Wrap", "Bật lại Tự bọc") }
+    public func menuBarPendingRestartsBadge(_ count: Int) -> String {
+        t("\(count) restart(s) pending", "\(count) app cần khởi động lại")
+    }
+    public var shareAlreadySyncedTag: String { t("Already synced", "Đã đồng bộ") }
+    public var shareConflictPromptTitle: String {
+        t("Conflict on target host", "Phát hiện trùng tên trên ứng dụng đích")
     }
 }

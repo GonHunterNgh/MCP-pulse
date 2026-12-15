@@ -128,6 +128,9 @@ impl ConfigAdapter for YamlAdapter {
                 transport: classification.kind,
                 wrappable: classification.wrappable,
                 warning: classification.warning,
+                ambiguous: false,
+                project_scoped: false,
+                blocked_reason_code: None,
             });
         }
         Ok(servers)

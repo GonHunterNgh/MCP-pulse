@@ -29,6 +29,7 @@ impl FrameError {
                 hint: Some(format!("Use protocol version {PROTOCOL_VERSION}")),
                 supported_versions: Some(vec![PROTOCOL_VERSION]),
                 conflict: None,
+                reconcile_summary: None,
             },
             Self::FrameTooLarge(len) => ApiError::new(
                 ErrorCode::ErrFrameTooLarge,

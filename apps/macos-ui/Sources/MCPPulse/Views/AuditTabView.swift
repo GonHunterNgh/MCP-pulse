@@ -73,7 +73,7 @@ private struct AuditRecordRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    callerBadge(record.caller)
+                    callerBadge(callerKind: record.callerKind, fallbackCaller: record.caller)
 
                     Text(record.summary.isEmpty ? "\(record.action) → \(record.target)" : record.summary)
                         .font(.subheadline.weight(.medium))
@@ -110,7 +110,7 @@ private struct AuditRecordRow: View {
                     .foregroundStyle(.green)
             }
 
-            if record.undoable && !record.dryRun && record.client != nil && record.server != nil {
+            if (record.canUndo || record.undoable) && !record.dryRun && !record.txId.isEmpty {
                 Button(l10n.auditUndoButton) {
                     coordinator.undoAuditConfig(record)
                 }
@@ -121,15 +121,19 @@ private struct AuditRecordRow: View {
         .padding(.vertical, 4)
     }
 
-    private func callerBadge(_ caller: String) -> some View {
-        let normalized = caller.lowercased()
-        let (label, color): (String, Color) = {
-            if normalized.contains("ui") { return ("UI", .blue) }
-            if normalized.contains("cli") { return ("CLI", .teal) }
-            if normalized.contains("reap") || normalized.contains("auto") {
-                return (l10n.auditAutoCleanupBadge, .orange)
+    private func callerBadge(callerKind: String, fallbackCaller: String) -> some View {
+        let label = l10n.callerKindBadge(callerKind, fallbackCaller: fallbackCaller)
+        let color: Color = {
+            switch callerKind {
+            case "ui": return .blue
+            case "cli": return .teal
+            case "auto_reaper", "auto_wrap": return .orange
+            case "broker": return .purple
+            default:
+                let lower = fallbackCaller.lowercased()
+                if lower.contains("auto") || lower.contains("reap") { return .orange }
+                return .secondary
             }
-            return (caller, .secondary)
         }()
 
         return Text(label)

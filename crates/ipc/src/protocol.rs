@@ -4,6 +4,12 @@ use uuid::Uuid;
 use crate::broker_protocol::{LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto};
 use crate::errors::{ApiError, ConflictDetail};
 
+/// Major IPC protocol version negotiated via `Command::Handshake`.
+pub const IPC_PROTOCOL_MAJOR: u16 = 2;
+
+/// Minor IPC protocol version negotiated via `Command::Handshake`.
+pub const IPC_PROTOCOL_MINOR: u16 = 3;
+
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
@@ -100,6 +106,10 @@ pub enum Command {
         idle: bool,
         #[serde(default)]
         dry_run: bool,
+        #[serde(default)]
+        apply: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_hash: Option<String>,
     },
     SetMcp {
         client: String,
@@ -202,6 +212,69 @@ pub enum Command {
     BreakServerLock {
         server_id: String,
     },
+    Handshake {
+        client_major: u16,
+        client_minor: u16,
+        client_version: String,
+    },
+    UpdateAutoWrapPolicy {
+        client: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reset_circuit_breaker: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_opt_out_instance_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    PauseAutoWrap24h {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default)]
+        resume: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    ResolveReviewItem {
+        instance_key: String,
+        approve: bool,
+        expected_config_hmac: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    ReResolveWrappedBinary {
+        client: String,
+        server_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    SetServerAutoSleepEligible {
+        client: String,
+        server_name: String,
+        eligible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    RefreshPathSnapshot {
+        #[serde(default)]
+        probe_shell: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_entries: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
+    ReconcileLegacyIdempotency {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_state_hash: Option<String>,
+    },
+    UndoAuditEntry {
+        tx_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 impl Command {
@@ -218,7 +291,8 @@ impl Command {
             | Self::UnwrapAll { dry_run }
             | Self::WrapAllSafe { dry_run, .. }
             | Self::SyncServerToClients { dry_run, .. }
-            | Self::UnsyncServer { dry_run, .. } => !dry_run,
+            | Self::UnsyncServer { dry_run, .. }
+            | Self::UndoAuditEntry { dry_run, .. } => !dry_run,
             Self::UpdateAutoReap { .. }
             | Self::ProxyWake { .. }
             | Self::ProxySleep { .. }
@@ -228,7 +302,14 @@ impl Command {
             | Self::DismissRestartBanner { .. }
             | Self::SaveCurrentProfile { .. }
             | Self::DeleteProfile { .. }
-            | Self::BreakServerLock { .. } => true,
+            | Self::BreakServerLock { .. }
+            | Self::UpdateAutoWrapPolicy { .. }
+            | Self::PauseAutoWrap24h { .. }
+            | Self::ResolveReviewItem { .. }
+            | Self::ReResolveWrappedBinary { .. }
+            | Self::SetServerAutoSleepEligible { .. }
+            | Self::RefreshPathSnapshot { .. }
+            | Self::ReconcileLegacyIdempotency { .. } => true,
             Self::Status { .. }
             | Self::ListMcps { .. }
             | Self::ListApps { .. }
@@ -239,7 +320,8 @@ impl Command {
             | Self::JobStatus { .. }
             | Self::ListProfiles
             | Self::GetAudit { .. }
-            | Self::ProxyList => false,
+            | Self::ProxyList
+            | Self::Handshake { .. } => false,
         }
     }
 }
@@ -398,6 +480,7 @@ pub struct UiConfirmNonceDto {
 /// Asynchronous events pushed over `SubscribeEvents` streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonEvent {
     SnapshotUpdated {
         seq: u64,
@@ -466,6 +549,111 @@ pub struct FullSnapshotDto {
     pub opencode_detected: bool,
     #[serde(default)]
     pub daemon_version: String,
+    #[serde(default)]
+    pub review_queue: Vec<ReviewQueueItemDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_wrap: Option<AutoWrapSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_snapshot: Option<PathSnapshotDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_wake_grace_until_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub pending_unwrap_restarts: Vec<PendingUnwrapRestartDto>,
+}
+
+/// Reply returned by `Command::Handshake` negotiating protocol compatibility and capabilities.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandshakeReply {
+    pub daemon_major: u16,
+    pub daemon_minor: u16,
+    pub daemon_version: String,
+    pub capabilities: Vec<String>,
+}
+
+/// Secret-free Review Queue entry awaiting explicit user approval before wrapping.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewQueueItemDto {
+    pub instance_key: String,
+    pub client: String,
+    pub server_name: String,
+    pub config_path: String,
+    pub config_hmac: String,
+    pub reason_codes: Vec<String>,
+    pub redacted_env_keys: Vec<String>,
+    pub redacted_args_preview: Vec<String>,
+    pub redacted_command_preview: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Per-client Auto-Wrap policy and circuit breaker summary.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoWrapClientPolicyDto {
+    pub client: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_until_wall_unix: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_broken_reason: Option<String>,
+    pub consecutive_failures: u32,
+}
+
+/// Persisted Auto-Wrap decision entry for rejected or opted-out instances.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoWrapDecisionDto {
+    pub instance_key: String,
+    pub client: String,
+    pub server_name: String,
+    pub decision: String,
+    pub updated_at: i64,
+}
+
+/// Aggregate Auto-Wrap status exposed in `FullSnapshotDto`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoWrapSummaryDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_paused_until_wall_unix: Option<i64>,
+    pub clients: Vec<AutoWrapClientPolicyDto>,
+    pub rejected_decisions: Vec<AutoWrapDecisionDto>,
+}
+
+/// Live sanitized `PATH` snapshot stored in `daemon_meta` and pushed to `mcp-pulse-broker`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathSnapshotDto {
+    pub entries: Vec<String>,
+    pub source: String,
+    pub captured_at: i64,
+    pub path_sha256: String,
+}
+
+/// Structured dry-run plan or execution summary returned by `Command::Clean`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanPlanDto {
+    pub dry_run: bool,
+    pub pids: Vec<u32>,
+    pub freed_mb: u64,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_jobs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
+}
+
+/// Post-unwrap restart reminder tracked after `wrapped_servers` row deletion.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingUnwrapRestartDto {
+    pub client: String,
+    pub server_name: String,
+    pub unwrapped_wall_unix: i64,
+    pub dismissed: bool,
 }
 
 /// Guarded Auto-Sleep configuration & last outcome for `opencode-cli serve`.
@@ -520,7 +708,7 @@ pub struct SystemMemoryDto {
     pub pressure_raw: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum McpStatusDto {
     Active,
@@ -531,6 +719,7 @@ pub enum McpStatusDto {
     Indexing,
     Protected,
     HostManaged,
+    #[default]
     Stopped,
 }
 
@@ -609,7 +798,7 @@ pub struct SyncServerResult {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpEntryDto {
     pub name: String,
     pub client: String,
@@ -670,6 +859,36 @@ pub struct McpEntryDto {
     pub lock_owner: Option<LockOwnerDto>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending_first_launch: bool,
+    #[serde(default)]
+    pub logical_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_client_group: Option<String>,
+    #[serde(default)]
+    pub correlation_status: String,
+    #[serde(default)]
+    pub can_lock: bool,
+    #[serde(default)]
+    pub can_quit: bool,
+    #[serde(default)]
+    pub restart_action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_target_bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason_code: Option<String>,
+    #[serde(default)]
+    pub binary_health: String,
+    #[serde(default)]
+    pub restart_state: String,
+    #[serde(default)]
+    pub active_stub_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_sleep_deadline_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_direct_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sleep_eligible: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,7 +899,7 @@ pub struct AppChildProcDto {
     pub self_phys_footprint_mb: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppGroupDto {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,9 +916,15 @@ pub struct AppGroupDto {
     pub protected: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<AppChildProcDto>,
+    #[serde(default)]
+    pub can_lock: bool,
+    #[serde(default)]
+    pub can_quit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_group_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileDto {
     pub name: String,
     pub display_name_vi: String,
@@ -720,6 +945,8 @@ pub struct ProfileDto {
     pub entry_count: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_user_snapshot: bool,
+    #[serde(default)]
+    pub match_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -730,7 +957,7 @@ pub struct AutoReapConfigDto {
     pub protected_apps: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecordDto {
     pub tx_id: String,
     pub timestamp_unix_ms: u64,
@@ -747,4 +974,10 @@ pub struct AuditRecordDto {
     pub dry_run: bool,
     pub undoable: bool,
     pub summary: String,
+    #[serde(default)]
+    pub caller_kind: String,
+    #[serde(default)]
+    pub can_undo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_target_sha256: Option<String>,
 }

@@ -24,6 +24,7 @@ public struct SettingsDraft: Equatable, Sendable {
     public var openCodeAutoSleepEnabled: Bool
     public var openCodeAutoSleepDryRun: Bool
     public var openCodeIdleMinutes: Int
+    public var autoWrapPolicies: [String: Bool]
 
     public init(
         lazyIdleMinutes: Int = 10,
@@ -34,7 +35,8 @@ public struct SettingsDraft: Equatable, Sendable {
         protectedApps: [String] = [],
         openCodeAutoSleepEnabled: Bool = false,
         openCodeAutoSleepDryRun: Bool = true,
-        openCodeIdleMinutes: Int = 15
+        openCodeIdleMinutes: Int = 15,
+        autoWrapPolicies: [String: Bool] = [:]
     ) {
         self.lazyIdleMinutes = lazyIdleMinutes
         self.v2KillSwitchActive = v2KillSwitchActive
@@ -45,19 +47,26 @@ public struct SettingsDraft: Equatable, Sendable {
         self.openCodeAutoSleepEnabled = openCodeAutoSleepEnabled
         self.openCodeAutoSleepDryRun = openCodeAutoSleepDryRun
         self.openCodeIdleMinutes = openCodeIdleMinutes
+        self.autoWrapPolicies = autoWrapPolicies
     }
 
     public init(snapshot: FullSnapshotDto) {
+        let wrapPolicies = Dictionary(
+            uniqueKeysWithValues: (snapshot.autoWrap?.clients ?? []).map {
+                ($0.client, $0.enabled)
+            }
+        )
         self.init(
             lazyIdleMinutes: max(2, min(60, Int(snapshot.lazyIdleMinutes))),
             v2KillSwitchActive: snapshot.v2KillSwitchActive,
             autoCleanOrphans: snapshot.autoReapSettings.autoCleanOrphans,
             autoIdleEnabled: snapshot.autoReapSettings.autoIdleEnabled,
-            autoIdleMinutes: max(1, Int(snapshot.autoReapSettings.idleMinutes)),
+            autoIdleMinutes: max(5, min(120, Int(snapshot.autoReapSettings.idleMinutes))),
             protectedApps: snapshot.autoReapSettings.protectedApps,
             openCodeAutoSleepEnabled: snapshot.opencodeAutoSleep.enabled,
             openCodeAutoSleepDryRun: snapshot.opencodeAutoSleep.dryRun,
-            openCodeIdleMinutes: max(1, Int(snapshot.opencodeAutoSleep.idleMinutes))
+            openCodeIdleMinutes: max(5, min(120, Int(snapshot.opencodeAutoSleep.idleMinutes))),
+            autoWrapPolicies: wrapPolicies
         )
     }
 
@@ -67,11 +76,12 @@ public struct SettingsDraft: Equatable, Sendable {
             v2KillSwitchActive: false,
             autoCleanOrphans: true,
             autoIdleEnabled: false,
-            autoIdleMinutes: current.autoIdleMinutes,
+            autoIdleMinutes: max(5, min(120, current.autoIdleMinutes)),
             protectedApps: current.protectedApps,
             openCodeAutoSleepEnabled: true,
             openCodeAutoSleepDryRun: true,
-            openCodeIdleMinutes: 15
+            openCodeIdleMinutes: 15,
+            autoWrapPolicies: current.autoWrapPolicies
         )
     }
 
@@ -94,6 +104,16 @@ public struct SettingsDraft: Equatable, Sendable {
         openCodeAutoSleepEnabled != baseline.openCodeAutoSleepEnabled
             || openCodeAutoSleepDryRun != baseline.openCodeAutoSleepDryRun
             || openCodeIdleMinutes != baseline.openCodeIdleMinutes
+    }
+
+    public func changedAutoWrapClients(from baseline: SettingsDraft) -> [(client: String, enabled: Bool)] {
+        let allClients = Set(autoWrapPolicies.keys).union(baseline.autoWrapPolicies.keys).sorted()
+        return allClients.compactMap { client in
+            let oldVal = baseline.autoWrapPolicies[client] ?? false
+            let newVal = autoWrapPolicies[client] ?? false
+            guard oldVal != newVal else { return nil }
+            return (client: client, enabled: newVal)
+        }
     }
 
     @MainActor
@@ -198,6 +218,19 @@ public struct SettingsDraft: Equatable, Sendable {
             )
         }
 
+        for change in changedAutoWrapClients(from: baseline) {
+            let oldVal = (baseline.autoWrapPolicies[change.client] ?? false) ? l10n.diffOn : l10n.diffOff
+            let newVal = change.enabled ? l10n.diffOn : l10n.diffOff
+            items.append(
+                SettingDiffItem(
+                    id: "auto_wrap_\(change.client)",
+                    label: l10n.diffLabelAutoWrapClient(change.client),
+                    oldValue: oldVal,
+                    newValue: newVal
+                )
+            )
+        }
+
         return items
     }
 
@@ -212,6 +245,8 @@ public struct SettingsEditorState: Equatable, Sendable {
     public private(set) var committed: SettingsDraft
     public var draft: SettingsDraft
     public var showRecommendedBanner: Bool = false
+    public var showAlreadyRecommendedNotice: Bool = false
+    public var showRecommendedSavedNotice: Bool = false
 
     public init(committed: SettingsDraft = SettingsDraft()) {
         self.committed = committed
@@ -242,15 +277,26 @@ public struct SettingsEditorState: Equatable, Sendable {
     public mutating func applyRecommendedSetup() {
         draft = SettingsDraft.recommended(preserving: draft)
         showRecommendedBanner = true
+        showAlreadyRecommendedNotice = false
+        showRecommendedSavedNotice = false
     }
 
     public mutating func discard() {
         draft = committed
         showRecommendedBanner = false
+        showAlreadyRecommendedNotice = false
     }
 
-    public mutating func didCommitSave() {
+    public mutating func didCommitSave(recommendedSaved: Bool = false) {
         committed = draft
         showRecommendedBanner = false
+        showAlreadyRecommendedNotice = false
+        showRecommendedSavedNotice = recommendedSaved
+    }
+
+    public mutating func dismissRecommendedNotices() {
+        showRecommendedBanner = false
+        showAlreadyRecommendedNotice = false
+        showRecommendedSavedNotice = false
     }
 }

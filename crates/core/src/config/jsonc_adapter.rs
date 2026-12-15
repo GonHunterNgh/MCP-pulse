@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonc_parser::common::Ranged;
@@ -8,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    classify_json_server_object, matches_canonical_proxy_stub, ClientId, ConfigAdapter,
-    ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    classify_json_server_object, matches_canonical_proxy_stub, matches_canonical_proxy_stub_exact,
+    ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome,
+    TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -27,6 +29,13 @@ struct StashJsonPayload {
 impl JsoncAdapter {
     pub fn new(client: ClientId) -> Self {
         Self { client }
+    }
+
+    fn is_opencode(&self) -> bool {
+        matches!(
+            self.client,
+            ClientId::OpenCodeJsonc | ClientId::OpenCodeJson
+        )
     }
 
     fn container_path(&self) -> &'static [&'static str] {
@@ -93,6 +102,74 @@ impl JsoncAdapter {
         obj
     }
 
+    fn find_server_prop_and_container(
+        &self,
+        root: &CstRootNode,
+        server: &str,
+    ) -> Result<Option<(CstObject, CstObjectProp)>> {
+        if !self.is_opencode() {
+            let Some(container) = self.find_container(root) else {
+                return Ok(None);
+            };
+            let Some(prop) = container.get(server) else {
+                return Ok(None);
+            };
+            return Ok(Some((container, prop)));
+        }
+
+        let Some(root_obj) = root.object_value() else {
+            return Ok(None);
+        };
+        let Some(mcp_obj) = root_obj.object_value("mcp") else {
+            return Ok(None);
+        };
+
+        let direct_prop = mcp_obj
+            .get(server)
+            .filter(|p| !(server == "servers" && is_opencode_servers_subcontainer_prop(p)));
+        let nested_container = mcp_obj
+            .get("servers")
+            .filter(is_opencode_servers_subcontainer_prop)
+            .and_then(|p| p.object_value());
+        let nested_prop = nested_container.as_ref().and_then(|c| c.get(server));
+
+        match (direct_prop, nested_container, nested_prop) {
+            (Some(_), _, Some(_)) => Err(CoreError::ConfigConflict {
+                detail: format!(
+                    "ambiguous OpenCode server '{server}': defined in both mcp.{server} and mcp.servers.{server}"
+                ),
+            }),
+            (None, Some(nc), Some(np)) => Ok(Some((nc, np))),
+            (Some(dp), _, None) => Ok(Some((mcp_obj, dp))),
+            (None, _, None) | (None, None, Some(_)) => Ok(None),
+        }
+    }
+
+    fn find_or_create_insert_container(&self, root: &CstRootNode) -> CstObject {
+        if !self.is_opencode() {
+            return self.find_or_create_container(root);
+        }
+        let root_obj = root.object_value_or_set();
+        let mcp_obj = root_obj.object_value_or_set("mcp");
+        if let Some(servers_prop) = mcp_obj
+            .get("servers")
+            .filter(is_opencode_servers_subcontainer_prop)
+        {
+            if let Some(servers_obj) = servers_prop.object_value() {
+                return servers_obj;
+            }
+        }
+        // If `mcp` already contains direct server objects (and no `mcp.servers`), keep inserting into `mcp`.
+        let has_direct_entries = mcp_obj.properties().iter().any(|p| {
+            p.decoded_name().as_deref() != Some("servers")
+                && p.to_serde_value().is_some_and(|v| v.is_object())
+        });
+        if has_direct_entries || self.client == ClientId::OpenCodeJson {
+            return mcp_obj;
+        }
+        mcp_obj.object_value_or_set("servers")
+    }
+
     fn ast_server_value_range(&self, raw: &str, server: &str) -> Result<Option<(usize, usize)>> {
         let parsed = parse_to_ast(raw, &CollectOptions::default(), &ParseOptions::default())
             .map_err(|e| CoreError::ConfigParse {
@@ -102,16 +179,47 @@ impl JsoncAdapter {
         let Some(mut obj) = parsed.value.as_ref().and_then(|v| v.as_object()) else {
             return Ok(None);
         };
-        for &seg in self.container_path() {
-            let Some(next) = obj.get_object(seg) else {
-                return Ok(None);
-            };
-            obj = next;
+        if !self.is_opencode() {
+            for &seg in self.container_path() {
+                let Some(next) = obj.get_object(seg) else {
+                    return Ok(None);
+                };
+                obj = next;
+            }
+            return Ok(obj.get(server).map(|prop| {
+                let r = prop.value.range();
+                (r.start, r.end)
+            }));
         }
-        Ok(obj.get(server).map(|prop| {
-            let r = prop.value.range();
-            (r.start, r.end)
-        }))
+
+        let Some(mcp_obj) = obj.get_object("mcp") else {
+            return Ok(None);
+        };
+        let direct_range = mcp_obj.get(server).and_then(|prop| {
+            if server == "servers" && is_ast_servers_subcontainer(prop) {
+                None
+            } else {
+                let r = prop.value.range();
+                Some((r.start, r.end))
+            }
+        });
+        let nested_range = mcp_obj
+            .get_object("servers")
+            .and_then(|s| s.get(server))
+            .map(|prop| {
+                let r = prop.value.range();
+                (r.start, r.end)
+            });
+
+        match (direct_range, nested_range) {
+            (Some(_), Some(_)) => Err(CoreError::ConfigConflict {
+                detail: format!(
+                    "ambiguous OpenCode server '{server}': defined in both mcp.{server} and mcp.servers.{server}"
+                ),
+            }),
+            (None, Some(r)) | (Some(r), None) => Ok(Some(r)),
+            (None, None) => Ok(None),
+        }
     }
 
     pub fn patch_replace_server_node(
@@ -123,14 +231,8 @@ impl JsoncAdapter {
         client_arg: &str,
     ) -> Result<WrappedNodePatch> {
         let root = self.parse_root(raw)?;
-        let container = self
-            .find_container(&root)
-            .ok_or_else(|| CoreError::ServerNotFound {
-                client: self.client.slug().to_string(),
-                server: server.to_string(),
-            })?;
-        let prop = container
-            .get(server)
+        let (_, prop) = self
+            .find_server_prop_and_container(&root, server)?
             .ok_or_else(|| CoreError::ServerNotFound {
                 client: self.client.slug().to_string(),
                 server: server.to_string(),
@@ -200,10 +302,7 @@ impl JsoncAdapter {
             client_arg.to_string(),
         ];
 
-        if matches!(
-            self.client,
-            ClientId::OpenCodeJsonc | ClientId::OpenCodeJson
-        ) {
+        if self.is_opencode() {
             let mut full_cmd = Vec::with_capacity(1 + proxy_args.len());
             full_cmd.push(CstInputValue::String(proxy_bin.to_string()));
             full_cmd.extend(proxy_args.into_iter().map(CstInputValue::String));
@@ -287,7 +386,7 @@ impl JsoncAdapter {
                     detail: "stored original_raw_node has no JSON value".to_string(),
                 })?;
             let root = self.parse_root(raw)?;
-            let container = self.find_or_create_container(&root);
+            let container = self.find_or_create_insert_container(&root);
             container.append(server, serde_to_cst_input(&serde_val));
             root.to_string()
         };
@@ -300,6 +399,48 @@ impl JsoncAdapter {
         Ok(self
             .ast_server_value_range(raw, server)?
             .map(|(s, e)| hex::encode(Sha256::digest(&raw.as_bytes()[s..e]))))
+    }
+
+    fn remove_proxy_stub_impl(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+        exact_bin_and_client: Option<(&str, &str)>,
+    ) -> Result<StubRemovalOutcome> {
+        if raw.trim().is_empty() {
+            return Ok(StubRemovalOutcome::NotFound);
+        }
+        let root = self.parse_root(raw)?;
+        let Some((_, prop)) = self.find_server_prop_and_container(&root, target_server_name)?
+        else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+
+        let (cmd, args) = extract_json_entry_cmd_args(&prop);
+        let is_match = match exact_bin_and_client {
+            Some((bin, slug)) => matches_canonical_proxy_stub_exact(
+                cmd.as_deref(),
+                &args,
+                bin,
+                expected_source_server_id,
+                slug,
+            ),
+            None => matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id),
+        };
+        if !is_match {
+            return Ok(StubRemovalOutcome::UserModifiedSkipped {
+                detail: format!(
+                    "target entry '{target_server_name}' in {} was modified and does not match canonical mcp-pulse proxy stub for '{expected_source_server_id}'",
+                    self.client.slug()
+                ),
+            });
+        }
+
+        prop.remove();
+        let patched_text = root.to_string();
+        self.validate_syntax(&patched_text)?;
+        Ok(StubRemovalOutcome::Removed { patched_text })
     }
 }
 
@@ -321,91 +462,81 @@ impl ConfigAdapter for JsoncAdapter {
 
     fn list_servers(&self, raw: &str) -> Result<Vec<ParsedServer>> {
         let root = self.parse_root(raw)?;
-        let Some(container) = self.find_container(&root) else {
+        if !self.is_opencode() {
+            let Some(container) = self.find_container(&root) else {
+                return Ok(Vec::new());
+            };
+            let mut servers = Vec::new();
+            for prop in container.properties() {
+                if let Some(parsed) = parse_jsonc_server_prop(&prop) {
+                    servers.push(parsed);
+                }
+            }
+            return Ok(servers);
+        }
+
+        // OpenCode dual-schema (`F-06`): inspect BOTH `mcp.<name>` and `mcp.servers.<name>`.
+        let Some(root_obj) = root.object_value() else {
+            return Ok(Vec::new());
+        };
+        let Some(mcp_obj) = root_obj.object_value("mcp") else {
             return Ok(Vec::new());
         };
 
-        let mut servers = Vec::new();
-        for prop in container.properties() {
+        let mut direct_map: HashMap<String, ParsedServer> = HashMap::new();
+        let mut nested_map: HashMap<String, ParsedServer> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut seen_order: HashSet<String> = HashSet::new();
+
+        for prop in mcp_obj.properties() {
             let Some(name) = prop.decoded_name() else {
                 continue;
             };
-            let Some(val) = prop.to_serde_value() else {
-                continue;
-            };
-            let Some(obj) = val.as_object() else {
-                continue;
-            };
-
-            let classification = classify_json_server_object(obj);
-            if classification.kind == TransportKind::InvalidOrEmpty {
-                continue;
-            }
-
-            let enabled_val = obj.get("enabled").and_then(|v| v.as_bool());
-            let disabled_val = obj.get("disabled").and_then(|v| v.as_bool());
-            let enabled = match (enabled_val, disabled_val) {
-                (Some(e), Some(d)) => e && !d,
-                (Some(e), None) => e,
-                (None, Some(d)) => !d,
-                (None, None) => true,
-            };
-
-            let (command, mut args) = parse_command_and_args(obj);
-            if args.is_empty() {
-                if let Some(arr) = obj.get("args").and_then(|v| v.as_array()) {
-                    args = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
+            if name == "servers" && is_opencode_servers_subcontainer_prop(&prop) {
+                if let Some(servers_obj) = prop.object_value() {
+                    for sprop in servers_obj.properties() {
+                        if let Some(parsed) = parse_jsonc_server_prop(&sprop) {
+                            if seen_order.insert(parsed.name.clone()) {
+                                order.push(parsed.name.clone());
+                            }
+                            nested_map.insert(parsed.name.clone(), parsed);
+                        }
+                    }
                 }
+                continue;
             }
-
-            let url = obj
-                .get("url")
-                .or_else(|| obj.get("serverUrl"))
-                .or_else(|| obj.get("httpUrl"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let mut env_refs: Vec<String> = obj
-                .get("env")
-                .or_else(|| obj.get("environment"))
-                .and_then(|v| v.as_object())
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-            env_refs.sort();
-            let has_env = !env_refs.is_empty();
-
-            servers.push(ParsedServer {
-                name,
-                enabled,
-                command,
-                args,
-                url,
-                has_env,
-                env_refs,
-                transport: classification.kind,
-                wrappable: classification.wrappable,
-                warning: classification.warning,
-            });
+            if let Some(parsed) = parse_jsonc_server_prop(&prop) {
+                if seen_order.insert(parsed.name.clone()) {
+                    order.push(parsed.name.clone());
+                }
+                direct_map.insert(parsed.name.clone(), parsed);
+            }
         }
 
+        let mut servers = Vec::with_capacity(order.len());
+        for name in order {
+            match (direct_map.remove(&name), nested_map.remove(&name)) {
+                (Some(mut d), Some(_n)) => {
+                    d.ambiguous = true;
+                    d.wrappable = false;
+                    d.blocked_reason_code = Some("ambiguous_opencode_schema".to_string());
+                    d.warning = Some(format!(
+                        "ambiguous OpenCode entry: '{name}' is defined in both mcp.{name} and mcp.servers.{name}"
+                    ));
+                    servers.push(d);
+                }
+                (Some(d), None) => servers.push(d),
+                (None, Some(n)) => servers.push(n),
+                (None, None) => {}
+            }
+        }
         Ok(servers)
     }
 
     fn patch_toggle_flag(&self, raw: &str, server: &str, enabled: bool) -> Result<String> {
         let root = self.parse_root(raw)?;
-        let container = self
-            .find_container(&root)
-            .ok_or_else(|| CoreError::ServerNotFound {
-                client: self.client.slug().to_string(),
-                server: server.to_string(),
-            })?;
-        let server_prop = container
-            .get(server)
+        let (_, server_prop) = self
+            .find_server_prop_and_container(&root, server)?
             .ok_or_else(|| CoreError::ServerNotFound {
                 client: self.client.slug().to_string(),
                 server: server.to_string(),
@@ -443,14 +574,8 @@ impl ConfigAdapter for JsoncAdapter {
 
     fn patch_remove_for_stash(&self, raw: &str, server: &str) -> Result<(String, StashedBlock)> {
         let root = self.parse_root(raw)?;
-        let container = self
-            .find_container(&root)
-            .ok_or_else(|| CoreError::ServerNotFound {
-                client: self.client.slug().to_string(),
-                server: server.to_string(),
-            })?;
-        let prop = container
-            .get(server)
+        let (_, prop) = self
+            .find_server_prop_and_container(&root, server)?
             .ok_or_else(|| CoreError::ServerNotFound {
                 client: self.client.slug().to_string(),
                 server: server.to_string(),
@@ -493,13 +618,16 @@ impl ConfigAdapter for JsoncAdapter {
                 detail: format!("invalid JSON stash payload: {e}"),
             })?;
 
-        let container = self.find_or_create_container(&root);
-        if container.get(server).is_some() {
+        if self
+            .find_server_prop_and_container(&root, server)?
+            .is_some()
+        {
             return Err(CoreError::ServerAlreadyExists {
                 client: self.client.slug().to_string(),
                 server: server.to_string(),
             });
         }
+        let container = self.find_or_create_insert_container(&root);
 
         let cst_val = serde_to_cst_input(&payload.value);
         let len = container.properties().len();
@@ -544,10 +672,7 @@ impl ConfigAdapter for JsoncAdapter {
             return Ok(None);
         }
         let root = self.parse_root(raw)?;
-        let Some(container) = self.find_container(&root) else {
-            return Ok(None);
-        };
-        let Some(prop) = container.get(server) else {
+        let Some((_, prop)) = self.find_server_prop_and_container(&root, server)? else {
             return Ok(None);
         };
         Ok(Some(extract_json_entry_cmd_args(&prop)))
@@ -563,13 +688,16 @@ impl ConfigAdapter for JsoncAdapter {
     ) -> Result<(String, String)> {
         let effective_raw = if raw.trim().is_empty() { "{}\n" } else { raw };
         let root = self.parse_root(effective_raw)?;
-        let container = self.find_or_create_container(&root);
-        if container.get(target_server_name).is_some() {
+        if self
+            .find_server_prop_and_container(&root, target_server_name)?
+            .is_some()
+        {
             return Err(CoreError::ServerAlreadyExists {
                 client: self.client.slug().to_string(),
                 server: target_server_name.to_string(),
             });
         }
+        let container = self.find_or_create_insert_container(&root);
 
         let proxy_args = [
             "proxy",
@@ -578,10 +706,7 @@ impl ConfigAdapter for JsoncAdapter {
             "--client",
             client_flag,
         ];
-        let stub_val = if matches!(
-            self.client,
-            ClientId::OpenCodeJsonc | ClientId::OpenCodeJson
-        ) {
+        let stub_val = if self.is_opencode() {
             let mut full_cmd = Vec::with_capacity(1 + proxy_args.len());
             full_cmd.push(CstInputValue::String(proxy_bin.to_string()));
             full_cmd.extend(
@@ -630,32 +755,140 @@ impl ConfigAdapter for JsoncAdapter {
         target_server_name: &str,
         expected_source_server_id: &str,
     ) -> Result<StubRemovalOutcome> {
-        if raw.trim().is_empty() {
-            return Ok(StubRemovalOutcome::NotFound);
-        }
-        let root = self.parse_root(raw)?;
-        let Some(container) = self.find_container(&root) else {
-            return Ok(StubRemovalOutcome::NotFound);
-        };
-        let Some(prop) = container.get(target_server_name) else {
-            return Ok(StubRemovalOutcome::NotFound);
-        };
-
-        let (cmd, args) = extract_json_entry_cmd_args(&prop);
-        if !matches_canonical_proxy_stub(cmd.as_deref(), &args, expected_source_server_id) {
-            return Ok(StubRemovalOutcome::UserModifiedSkipped {
-                detail: format!(
-                    "target entry '{target_server_name}' in {} was modified and does not match canonical mcp-pulse proxy stub for '{expected_source_server_id}'",
-                    self.client.slug()
-                ),
-            });
-        }
-
-        prop.remove();
-        let patched_text = root.to_string();
-        self.validate_syntax(&patched_text)?;
-        Ok(StubRemovalOutcome::Removed { patched_text })
+        self.remove_proxy_stub_impl(raw, target_server_name, expected_source_server_id, None)
     }
+
+    fn patch_remove_proxy_stub_if_canonical_for(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_source_server_id: &str,
+        expected_proxy_bin: &str,
+        expected_client_flag: &str,
+    ) -> Result<StubRemovalOutcome> {
+        self.remove_proxy_stub_impl(
+            raw,
+            target_server_name,
+            expected_source_server_id,
+            Some((expected_proxy_bin, expected_client_flag)),
+        )
+    }
+}
+
+/// Replaces the `value` inside a JSON `StashJsonPayload` while keeping its original `index`.
+pub(crate) fn replace_json_stash_payload_raw_node(
+    existing_payload_json: &str,
+    original_raw_node: &str,
+) -> Result<String> {
+    let mut payload: StashJsonPayload =
+        serde_json::from_str(existing_payload_json).map_err(|e| CoreError::ConfigParse {
+            client: "stash".to_string(),
+            detail: format!("invalid JSON stash payload: {e}"),
+        })?;
+    let node_root =
+        CstRootNode::parse(original_raw_node, &ParseOptions::default()).map_err(|e| {
+            CoreError::ConfigParse {
+                client: "stash".to_string(),
+                detail: format!("invalid stored original_raw_node: {e}"),
+            }
+        })?;
+    let val = node_root
+        .to_serde_value()
+        .ok_or_else(|| CoreError::ConfigParse {
+            client: "stash".to_string(),
+            detail: "stored original_raw_node has no JSON value".to_string(),
+        })?;
+    payload.value = val;
+    Ok(serde_json::to_string(&payload)?)
+}
+
+fn is_opencode_servers_subcontainer_prop(prop: &CstObjectProp) -> bool {
+    let Some(val) = prop.to_serde_value() else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    !obj.contains_key("command")
+        && !obj.contains_key("url")
+        && !obj.contains_key("serverUrl")
+        && !obj.contains_key("httpUrl")
+        && !obj.contains_key("type")
+}
+
+fn is_ast_servers_subcontainer(prop: &jsonc_parser::ast::ObjectProp<'_>) -> bool {
+    let Some(obj) = prop.value.as_object() else {
+        return false;
+    };
+    obj.get("command").is_none()
+        && obj.get("url").is_none()
+        && obj.get("serverUrl").is_none()
+        && obj.get("httpUrl").is_none()
+        && obj.get("type").is_none()
+}
+
+fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
+    let name = prop.decoded_name()?;
+    let val = prop.to_serde_value()?;
+    let obj = val.as_object()?;
+
+    let classification = classify_json_server_object(obj);
+    if classification.kind == TransportKind::InvalidOrEmpty {
+        return None;
+    }
+
+    let enabled_val = obj.get("enabled").and_then(|v| v.as_bool());
+    let disabled_val = obj.get("disabled").and_then(|v| v.as_bool());
+    let enabled = match (enabled_val, disabled_val) {
+        (Some(e), Some(d)) => e && !d,
+        (Some(e), None) => e,
+        (None, Some(d)) => !d,
+        (None, None) => true,
+    };
+
+    let (command, mut args) = parse_command_and_args(obj);
+    if args.is_empty() {
+        if let Some(arr) = obj.get("args").and_then(|v| v.as_array()) {
+            args = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+    }
+
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut env_refs: Vec<String> = obj
+        .get("env")
+        .or_else(|| obj.get("environment"))
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    env_refs.sort();
+    let has_env = !env_refs.is_empty();
+
+    Some(ParsedServer {
+        name,
+        enabled,
+        command,
+        args,
+        url,
+        has_env,
+        env_refs,
+        transport: classification.kind,
+        wrappable: classification.wrappable,
+        warning: classification.warning,
+        ambiguous: false,
+        project_scoped: false,
+        blocked_reason_code: None,
+    })
 }
 
 fn extract_json_entry_cmd_args(prop: &CstObjectProp) -> (Option<String>, Vec<String>) {

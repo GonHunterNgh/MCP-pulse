@@ -26,6 +26,7 @@ extension McpStatusDto {
         case .protected: return .purple
         case .hostManaged: return .teal
         case .stopped: return .gray
+        case .unknown: return .secondary
         }
     }
 }
@@ -39,6 +40,7 @@ extension ProxyInstanceStateDto {
         case .dirtyDraining: return .orange
         case .unhealthy: return .red
         case .direct: return .secondary
+        case .unknown: return .secondary
         }
     }
 }
@@ -122,6 +124,28 @@ struct DashboardView: View {
                 Text(prompt.serverMessage ?? l10n.unwrapCascadeDialogMessage(server: prompt.server, clients: []))
             }
         }
+        .confirmationDialog(
+            l10n.reconcileModalTitle,
+            isPresented: Binding(
+                get: { coordinator.pendingReconcilePrompt != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        coordinator.dismissReconcilePrompt()
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: coordinator.pendingReconcilePrompt
+        ) { _ in
+            Button(l10n.reconcileConfirmButton, role: .destructive) {
+                coordinator.confirmReconcileLegacyIdempotency()
+            }
+            Button(l10n.reconcileCancelButton, role: .cancel) {
+                coordinator.dismissReconcilePrompt()
+            }
+        } message: { prompt in
+            Text(l10n.reconcilePromptBody(key: prompt.legacyKey, opHint: prompt.opHint, targetHint: prompt.targetHint))
+        }
     }
 
     private var headerBar: some View {
@@ -193,6 +217,14 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var statusBanners: some View {
+        if let handshakeErr = coordinator.handshakeError {
+            bannerView(text: handshakeErr, color: .red, onDismiss: nil)
+        }
+        if let compatNotice = coordinator.handshakeCompatibilityNotice, coordinator.isConnected {
+            bannerView(text: compatNotice, color: .orange) {
+                coordinator.handshakeCompatibilityNotice = nil
+            }
+        }
         if let snap = coordinator.snapshot, snap.foregroundStateUnknown, coordinator.isConnected {
             bannerView(
                 text: l10n.autoIdlePausedBanner,
@@ -308,6 +340,53 @@ struct BackgroundHelperDisconnectedView: View {
 
                 HelperInstallFeedbackCard(coordinator: coordinator)
                     .frame(maxWidth: 620)
+
+                if let startupError = coordinator.daemonStartupError {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(l10n.quarantineTitle, systemImage: "exclamationmark.shield.fill")
+                            .font(.headline)
+                            .foregroundStyle(.red)
+                        Text("[\(startupError.code)] \(startupError.message)")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let qPath = startupError.quarantinePath, !qPath.isEmpty {
+                            Text(l10n.quarantinePathLabel(qPath))
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(l10n.quarantineResolveGuide)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(l10n.quarantineResolveCommandHint)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.background)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        HStack(spacing: 8) {
+                            Button {
+                                coordinator.copyToClipboard(l10n.quarantineResolveCommandHint)
+                            } label: {
+                                Label(l10n.copyCommand, systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            Button(l10n.kickstartDaemonButton) {
+                                coordinator.kickstartDaemon()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
+                                coordinator.helperInstallState == .installing
+                                    || coordinator.helperInstallState == .uninstalling
+                            )
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: 620, alignment: .leading)
+                    .background(Color.red.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
             }
             .padding(32)
             .frame(maxWidth: .infinity)
@@ -566,6 +645,11 @@ private struct KillConfirmationSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Spacer()
+
+                if modal.isSubmitting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
 
                 Button(l10n.confirmStop, role: .destructive) {
                     coordinator.executeConfirmedKill()

@@ -711,6 +711,9 @@ fn test_flag_verifier_lazy_respawn_rearm_and_external_clear() {
         transport: mcp_pulse_core::config::TransportKind::Stdio,
         wrappable: true,
         warning: None,
+        ambiguous: false,
+        project_scoped: false,
+        blocked_reason_code: None,
     }];
     let cleared = verifier
         .on_external_config_reload(&env.db, ClientId::OpenCodeJsonc, &manual_enabled)

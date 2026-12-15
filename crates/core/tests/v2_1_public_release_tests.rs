@@ -128,13 +128,22 @@ fn test_cursor_and_windsurf_jsonc_adapters_and_remote_truth_table() {
         name: "loop".into(),
         enabled: true,
         command: Some("/Users/example/.local/bin/mcp-pulse".into()),
-        args: vec!["proxy".into(), "--server-id".into(), "cursor__loop".into()],
+        args: vec![
+            "proxy".into(),
+            "--server-id".into(),
+            "cursor__loop".into(),
+            "--client".into(),
+            "cursor".into(),
+        ],
         url: None,
         has_env: false,
         env_refs: vec![],
         transport: TransportKind::Stdio,
         wrappable: true,
         warning: None,
+        ambiguous: false,
+        project_scoped: false,
+        blocked_reason_code: None,
     };
     assert!(wrap_denylist_reason(&self_wrap).is_some());
 
@@ -149,6 +158,9 @@ fn test_cursor_and_windsurf_jsonc_adapters_and_remote_truth_table() {
         transport: TransportKind::Stdio,
         wrappable: true,
         warning: None,
+        ambiguous: false,
+        project_scoped: false,
+        blocked_reason_code: None,
     };
     assert!(wrap_denylist_reason(&opencode_serve).is_some());
 
@@ -408,7 +420,11 @@ fn test_state_db_v2_to_v3_migration_creates_backup_and_preserves_data() {
     let backups: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("state.db.v2."))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("state.db.pre-v5.")
+        })
         .collect();
     assert_eq!(
         backups.len(),

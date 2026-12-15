@@ -637,7 +637,8 @@ final class V2_2Tests: XCTestCase {
             socketPath: sockPath,
             userDefaults: defaults,
             initialLanguage: .en,
-            helperInstaller: HelperInstaller(environment: installerEnv)
+            helperInstaller: HelperInstaller(environment: installerEnv),
+            peerVerifier: { _ in }
         )
         XCTAssertFalse(coord.isProxyBinaryInstalled)
 
@@ -889,7 +890,8 @@ final class V2_2Tests: XCTestCase {
         let coord = AppCoordinator(
             socketPath: socketPath,
             userDefaults: defaults,
-            initialLanguage: .en
+            initialLanguage: .en,
+            peerVerifier: { _ in }
         )
         coord.start()
         for _ in 0..<40 {
@@ -985,6 +987,8 @@ private final class MockV22SocketServer: @unchecked Sendable {
                             }
                         } else {
                             switch req.command {
+                            case .handshake:
+                                respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":3,"daemon_version":"2.3.0","capabilities":[]}}}"#
                             case .getSnapshot:
                                 respJson = """
                                 {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"seq":1,"timestamp_unix_ms":1700000000000,"system_memory":{"total_bytes":25769803776,"used_bytes":12884901888,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":12884901888,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false}}}

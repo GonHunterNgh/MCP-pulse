@@ -134,6 +134,14 @@ public struct RestartBannerSummary: Equatable, Sendable {
     }
 }
 
+public enum IdleCountdownHelper: Sendable {
+    public static func remainingSeconds(deadlineUnixMs: Int64?, now: Date = Date()) -> Int? {
+        guard let deadlineUnixMs, deadlineUnixMs > 0 else { return nil }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000.0)
+        return max(0, Int((deadlineUnixMs - nowMs) / 1000))
+    }
+}
+
 public enum WrapAllSafeHelper: Sendable {
     public static func isEligible(_ entry: McpEntryDto) -> Bool {
         entry.configuredEnabled
@@ -146,6 +154,24 @@ public enum WrapAllSafeHelper: Sendable {
 
     public static func eligibleCount(in mcps: [McpEntryDto]) -> Int {
         mcps.filter(isEligible).count
+    }
+
+    public static func dedupedEligibleCount(in mcps: [McpEntryDto]) -> Int {
+        var seen = Set<String>()
+        for entry in mcps where isEligible(entry) {
+            let key: String
+            if !entry.logicalId.isEmpty {
+                key = "logical:\(entry.logicalId)"
+            } else if let instance = entry.instanceId, !instance.isEmpty {
+                key = "instance:\(instance)"
+            } else if !entry.logicalFingerprint.isEmpty {
+                key = "fp:\(entry.logicalFingerprint)"
+            } else {
+                key = "\(entry.client)::\(entry.name)"
+            }
+            seen.insert(key)
+        }
+        return seen.count
     }
 
     public static func retryTargets(from result: WrapAllSafeResult) -> [[String]] {
@@ -163,13 +189,9 @@ struct McpTabView: View {
     @Bindable var coordinator: AppCoordinator
     @Bindable var vm: DashboardViewModel
 
-    @State private var statusFilter: McpStatusFilter = .running
-    @State private var hasInitializedDefaultFilter = false
-    @State private var clientFilter: String? = nil
     @State private var restartBannerExpanded = false
     @State private var showWrapAllSafeSheet = false
     @State private var sharingEntry: McpEntryDto? = nil
-    @State private var cascadeCandidate: CascadeUnwrapPrompt? = nil
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -177,11 +199,15 @@ struct McpTabView: View {
         coordinator.snapshot?.mcps ?? []
     }
 
+    private var statusFilter: McpStatusFilter {
+        vm.mcpStatusFilter ?? McpFilterState.defaultStatusFilter(for: allMcps)
+    }
+
     private var filterState: McpFilterState {
         McpFilterState(
             statusFilter: statusFilter,
-            clientFilter: clientFilter,
-            searchText: vm.searchText
+            clientFilter: vm.mcpClientFilter,
+            searchText: vm.mcpSearchText
         )
     }
 
@@ -190,15 +216,17 @@ struct McpTabView: View {
     }
 
     private var eligibleWrapAllSafeCount: Int {
-        WrapAllSafeHelper.eligibleCount(in: allMcps)
+        WrapAllSafeHelper.dedupedEligibleCount(in: allMcps)
     }
 
     private var restartBannerSummary: RestartBannerSummary {
         RestartBannerSummary(pendingRestarts: coordinator.snapshot?.pendingRestarts ?? [])
     }
 
-    private var filteredSharedPool: [SharedPoolEntryDto] {
-        filterState.filterSharedPool(coordinator.sharedPool)
+    private var sharedPoolByServerId: [String: SharedPoolEntryDto] {
+        Dictionary(
+            uniqueKeysWithValues: coordinator.sharedPool.map { ($0.serverId, $0) }
+        )
     }
 
     private var filteredMcps: [McpEntryDto] {
@@ -260,7 +288,19 @@ struct McpTabView: View {
                 Divider()
             }
 
-            if filteredMcps.isEmpty && filteredSharedPool.isEmpty {
+            let pendingUnwrap = (coordinator.snapshot?.pendingUnwrapRestarts ?? []).filter { !$0.dismissed }
+            if !pendingUnwrap.isEmpty {
+                pendingUnwrapRestartsSection(pendingUnwrap)
+                Divider()
+            }
+
+            let reviewItems = coordinator.snapshot?.reviewQueue ?? []
+            if !reviewItems.isEmpty {
+                reviewQueueSection(reviewItems)
+                Divider()
+            }
+
+            if filteredMcps.isEmpty {
                 ContentUnavailableView(
                     l10n.mcpEmptyTitle,
                     systemImage: "server.rack",
@@ -273,13 +313,7 @@ struct McpTabView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        if !filteredSharedPool.isEmpty {
-                            sharedPoolSection
-                        }
-
-                        if !filteredMcps.isEmpty {
-                            mcpListSection
-                        }
+                        mcpListSection
                     }
                     .padding(16)
                 }
@@ -290,13 +324,13 @@ struct McpTabView: View {
         }
         .onChange(of: coordinator.snapshot) { _, newSnapshot in
             guard let newSnapshot else { return }
-            if !hasInitializedDefaultFilter {
-                hasInitializedDefaultFilter = true
-                statusFilter = McpFilterState.defaultStatusFilter(for: newSnapshot.mcps)
+            if vm.mcpStatusFilter == nil {
+                vm.mcpStatusFilter = McpFilterState.defaultStatusFilter(for: newSnapshot.mcps)
             }
-            if let currentClient = clientFilter,
-               !McpFilterState.availableClients(in: newSnapshot.mcps).contains(currentClient) {
-                clientFilter = nil
+            if let currentClient = vm.mcpClientFilter,
+               !McpFilterState.availableClients(in: newSnapshot.mcps).contains(currentClient)
+            {
+                vm.mcpClientFilter = nil
             }
         }
         .sheet(isPresented: $showWrapAllSafeSheet) {
@@ -305,43 +339,18 @@ struct McpTabView: View {
         .sheet(item: $sharingEntry) { entry in
             ShareServerSheet(coordinator: coordinator, entry: entry)
         }
-        .confirmationDialog(
-            cascadeCandidate.map { l10n.unwrapCascadeDialogTitle(server: $0.server) } ?? "",
-            isPresented: Binding(
-                get: { cascadeCandidate != nil },
-                set: { if !$0 { cascadeCandidate = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: cascadeCandidate
-        ) { prompt in
-            Button(l10n.unwrapCascadeConfirmButton, role: .destructive) {
-                cascadeCandidate = nil
-                coordinator.unwrapMcp(
-                    client: prompt.client,
-                    server: prompt.server,
-                    dryRun: false,
-                    cascadeLinks: true
-                )
-            }
-            Button(l10n.cancel, role: .cancel) {
-                cascadeCandidate = nil
-            }
-        } message: { prompt in
-            Text(l10n.unwrapCascadeDialogMessage(server: prompt.server, clients: prompt.linkedClients))
-        }
     }
 
     private func initializeDefaultFilterIfNeeded() {
-        guard !hasInitializedDefaultFilter, let snap = coordinator.snapshot else { return }
-        hasInitializedDefaultFilter = true
-        statusFilter = McpFilterState.defaultStatusFilter(for: snap.mcps)
+        guard vm.mcpStatusFilter == nil, let snap = coordinator.snapshot else { return }
+        vm.mcpStatusFilter = McpFilterState.defaultStatusFilter(for: snap.mcps)
     }
 
     // MARK: - Toolbar & Filter Pills
 
     private var toolbar: some View {
         HStack(spacing: 10) {
-            TextField(l10n.mcpSearchPlaceholder, text: $vm.searchText)
+            TextField(l10n.mcpSearchPlaceholder, text: $vm.mcpSearchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 160, maxWidth: 230)
 
@@ -356,23 +365,17 @@ struct McpTabView: View {
 
             Spacer()
 
-            if eligibleWrapAllSafeCount > 0 {
-                Button {
-                    showWrapAllSafeSheet = true
-                } label: {
-                    Label(
-                        l10n.mcpWrapAllSafeButton(count: eligibleWrapAllSafeCount),
-                        systemImage: "bolt.shield.fill"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.teal)
-                .disabled(
-                    !coordinator.isConnected
-                        || coordinator.v2KillSwitchActive
-                        || coordinator.isBusyAction
+            Button {
+                showWrapAllSafeSheet = true
+            } label: {
+                Label(
+                    l10n.mcpWrapAllSafeButton(count: eligibleWrapAllSafeCount),
+                    systemImage: "bolt.shield.fill"
                 )
             }
+            .buttonStyle(.borderedProminent)
+            .tint(eligibleWrapAllSafeCount > 0 ? .teal : .secondary)
+            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
 
             Button(l10n.mcpCleanDuplicatesButton) {
                 coordinator.cleanTrashNow()
@@ -401,7 +404,7 @@ struct McpTabView: View {
                             selected: selected,
                             tint: .accentColor
                         ) {
-                            statusFilter = filter
+                            vm.mcpStatusFilter = filter
                         }
                     }
                 }
@@ -416,7 +419,7 @@ struct McpTabView: View {
                             selected: filterState.effectiveClientFilter(in: allMcps) == nil,
                             tint: .teal
                         ) {
-                            clientFilter = nil
+                            vm.mcpClientFilter = nil
                         }
 
                         ForEach(availableClients, id: \.self) { client in
@@ -426,7 +429,7 @@ struct McpTabView: View {
                                 selected: selected,
                                 tint: .teal
                             ) {
-                                clientFilter = client
+                                vm.mcpClientFilter = client
                             }
                         }
                     }
@@ -487,6 +490,8 @@ struct McpTabView: View {
             ? l10n.clientDisplayName(item.client)
             : item.clientDisplayName
         let color: Color = item.hostWasRunning ? .orange : .teal
+        let slug = SyncClientTarget.canonicalSlug(item.client)
+        let isCliHost = AppTerminator.cliOnlyClientSlugs.contains(slug)
         let matchingApp = matchingRunningApp(forClient: item.client)
 
         return HStack(spacing: 10) {
@@ -496,11 +501,13 @@ struct McpTabView: View {
             }
 
             Text(
-                l10n.mcpPendingRestartBanner(
-                    clientDisplay: displayName,
-                    serverCount: item.serverCount,
-                    hostWasRunning: item.hostWasRunning
-                )
+                isCliHost
+                    ? l10n.noticeCliReloadHint(item.client)
+                    : l10n.mcpPendingRestartBanner(
+                        clientDisplay: displayName,
+                        serverCount: item.serverCount,
+                        hostWasRunning: item.hostWasRunning
+                    )
             )
             .font(.caption.weight(.medium))
             .foregroundStyle(.primary)
@@ -508,7 +515,7 @@ struct McpTabView: View {
 
             Spacer()
 
-            if item.hostStillRunning, let app = matchingApp {
+            if !isCliHost, item.hostStillRunning, let app = matchingApp {
                 Button(l10n.mcpQuitAppButton) {
                     coordinator.quitUserApp(app)
                 }
@@ -527,60 +534,154 @@ struct McpTabView: View {
         }
     }
 
-    private func matchingRunningApp(forClient rawClient: String) -> AppGroupDto? {
-        let slug = SyncClientTarget.canonicalSlug(rawClient)
-        let targetNames: [String]
-        switch slug {
-        case "antigravity": targetNames = ["Antigravity"]
-        case "opencode", "opencode_jsonc", "opencode_json": targetNames = ["OpenCode"]
-        case "cursor": targetNames = ["Cursor"]
-        case "windsurf": targetNames = ["Windsurf"]
-        case "claude", "claude_desktop", "claude_code": targetNames = ["Claude", "Claude Desktop"]
-        case "vscode": targetNames = ["VS Code", "Visual Studio Code", "Code"]
-        case "codex": targetNames = ["Codex"]
-        case "hermes": targetNames = ["Hermes"]
-        default: targetNames = [l10n.clientDisplayName(rawClient)]
+    private func pendingUnwrapRestartsSection(_ items: [PendingUnwrapRestartDto]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(l10n.pendingUnwrapRestartsTitle, systemImage: "arrow.uturn.backward.circle.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.orange)
+            ForEach(items) { item in
+                HStack(spacing: 8) {
+                    Text("\(l10n.clientDisplayName(item.client)) · \(item.serverName)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    let isCliHost = AppTerminator.cliOnlyClientSlugs.contains(
+                        SyncClientTarget.canonicalSlug(item.client)
+                    )
+                    if isCliHost {
+                        Text(l10n.noticeCliReloadHint(item.client))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if let app = matchingRunningApp(forClient: item.client) {
+                        Button(l10n.mcpQuitAppButton) {
+                            coordinator.quitUserApp(app)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
         }
-
-        let loweredTargets = Set(targetNames.map { $0.lowercased() })
-        return (coordinator.snapshot?.apps ?? []).first { app in
-            !app.isSystem && app.bundleId != nil && loweredTargets.contains(app.name.lowercased())
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.09))
     }
 
-    // MARK: - Shared Pool & MCP Sections
-
-    private var sharedPoolSection: some View {
-        let poolTotalMb = filteredSharedPool.reduce(0) { $0 + $1.physFootprintMb }
-        let poolSavedMb = filteredSharedPool.reduce(0) { $0 + $1.savedMb }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label(l10n.mcpSharedPoolTitle, systemImage: "square.stack.3d.up.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.teal)
-
-                StatusPillBadge(text: l10n.instanceCount(filteredSharedPool.count), color: .teal)
-                StatusPillBadge(text: l10n.formatMemoryMB(poolTotalMb), color: .secondary)
-
-                if poolSavedMb > 0 {
-                    StatusPillBadge(
-                        text: l10n.mcpSavedBadge(poolSavedMb),
-                        color: .green
-                    )
+    private func reviewQueueSection(_ items: [ReviewQueueItemDto]) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(l10n.reviewQueueSectionTitle, systemImage: "checklist.unchecked")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.orange)
+                    StatusPillBadge(text: "\(items.count)", color: .orange)
+                    Text(l10n.reviewQueueSummary(items.count))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                 }
 
-                Spacer()
-            }
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(item.serverName)
+                                .font(.callout.weight(.semibold))
+                            StatusPillBadge(text: l10n.clientDisplayName(item.client), color: .blue)
+                            Spacer()
+                            Button(l10n.reviewRejectButton, role: .destructive) {
+                                coordinator.resolveReviewItem(
+                                    instanceKey: item.instanceKey,
+                                    approve: false,
+                                    expectedConfigHmac: item.configHmac
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
 
-            ForEach(filteredSharedPool) { entry in
-                SharedPoolRow(coordinator: coordinator, entry: entry)
+                            Button(l10n.reviewApproveButton) {
+                                coordinator.resolveReviewItem(
+                                    instanceKey: item.instanceKey,
+                                    approve: true,
+                                    expectedConfigHmac: item.configHmac
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                            .controlSize(.small)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                        }
+
+                        if !item.reasonCodes.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(item.reasonCodes, id: \.self) { code in
+                                        StatusPillBadge(text: l10n.reviewReasonLabel(code), color: .orange)
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !item.redactedCommandPreview.isEmpty {
+                                Text("\(l10n.reviewCommandLabel): \(item.redactedCommandPreview)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !item.redactedArgsPreview.isEmpty {
+                                Text("\(l10n.reviewArgsLabel): \(item.redactedArgsPreview.joined(separator: " "))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !item.redactedEnvKeys.isEmpty {
+                                Text("\(l10n.reviewEnvKeysLabel): \(item.redactedEnvKeys.joined(separator: ", "))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             }
+            .padding(4)
         }
-        .padding(12)
-        .background(Color.teal.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
+
+    private func matchingRunningApp(forClient rawClient: String) -> AppGroupDto? {
+        let slug = SyncClientTarget.canonicalSlug(rawClient)
+        // Strict CLI safety (`G0-H8`): NEVER map CLI hosts (`claude_code`, `codex`, `opencode*`, `hermes`)
+        // to GUI `.app` processes such as Claude Desktop.
+        if AppTerminator.cliOnlyClientSlugs.contains(slug) {
+            return nil
+        }
+
+        let targetBundleIds: Set<String>
+        switch slug {
+        case "claude", "claude_desktop":
+            targetBundleIds = ["com.anthropic.claudefordesktop"]
+        case "cursor":
+            targetBundleIds = ["com.todesktop.230313mzl4w4u92"]
+        case "vscode":
+            targetBundleIds = ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"]
+        case "windsurf":
+            targetBundleIds = ["com.exafunction.windsurf"]
+        case "antigravity":
+            targetBundleIds = ["com.google.antigravity"]
+        default:
+            targetBundleIds = []
+        }
+
+        guard !targetBundleIds.isEmpty else { return nil }
+        return (coordinator.snapshot?.apps ?? []).first { app in
+            guard app.canQuit, let bundleId = app.bundleId else { return false }
+            return targetBundleIds.contains(bundleId)
+        }
+    }
+
+    // MARK: - Unified MCP List Section
 
     @ViewBuilder
     private var mcpListSection: some View {
@@ -608,12 +709,13 @@ struct McpTabView: View {
                 if family.items.count > 1 || family.totalCount > 1 {
                     DuplicateFamilySection(
                         coordinator: coordinator,
+                        sharedPoolByServerId: sharedPoolByServerId,
                         title: family.title,
                         totalCount: family.totalCount,
                         totalMb: family.totalMb,
                         items: family.items,
                         onShare: { sharingEntry = $0 },
-                        onRequestCascadeUnwrap: { prompt in cascadeCandidate = prompt }
+                        onRequestCascadeUnwrap: { coordinator.pendingCascadeUnwrap = $0 }
                     )
                 } else if let single = family.items.first {
                     rowView(for: single)
@@ -627,11 +729,13 @@ struct McpTabView: View {
     }
 
     private func rowView(for entry: McpEntryDto) -> some View {
-        McpCardRow(
+        let poolEntry = entry.serverId.flatMap { sharedPoolByServerId[$0] }
+        return McpCardRow(
             coordinator: coordinator,
             entry: entry,
+            poolEntry: poolEntry,
             onShare: { sharingEntry = entry },
-            onRequestCascadeUnwrap: { prompt in cascadeCandidate = prompt }
+            onRequestCascadeUnwrap: { coordinator.pendingCascadeUnwrap = $0 }
         )
     }
 }
@@ -664,6 +768,7 @@ private struct FilterPillButton: View {
 
 private struct DuplicateFamilySection: View {
     @Bindable var coordinator: AppCoordinator
+    let sharedPoolByServerId: [String: SharedPoolEntryDto]
     let title: String
     let totalCount: Int
     let totalMb: UInt64
@@ -678,9 +783,11 @@ private struct DuplicateFamilySection: View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(items) { entry in
+                    let poolEntry = entry.serverId.flatMap { sharedPoolByServerId[$0] }
                     McpCardRow(
                         coordinator: coordinator,
                         entry: entry,
+                        poolEntry: poolEntry,
                         onShare: { onShare(entry) },
                         onRequestCascadeUnwrap: onRequestCascadeUnwrap
                     )
@@ -708,125 +815,10 @@ private struct DuplicateFamilySection: View {
     }
 }
 
-private struct SharedPoolRow: View {
-    @Bindable var coordinator: AppCoordinator
-    let entry: SharedPoolEntryDto
-
-    private var l10n: L10n { coordinator.l10n }
-
-    private var clientsAndMemorySummary: String {
-        let clientsText: String
-        if entry.attachedClients.isEmpty {
-            clientsText = entry.serverId
-        } else {
-            clientsText = entry.attachedClients.map { l10n.clientDisplayName($0) }.joined(separator: " · ")
-        }
-        return "\(clientsText) — \(l10n.formatMemoryMB(entry.physFootprintMb))"
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(entry.serverName)
-                        .font(.headline)
-
-                    StatusPillBadge(text: l10n.proxyStateLabel(entry.state), color: entry.state.badgeColor)
-                    StatusPillBadge(text: entry.shareMode, color: .indigo)
-
-                    if entry.savedMb > 0 {
-                        StatusPillBadge(text: l10n.mcpSavedBadge(entry.savedMb), color: .green)
-                    }
-
-                    if let lock = entry.lockOwner {
-                        StatusPillBadge(
-                            text: l10n.mcpLockedByLabel(host: lock.ownerHostLabel, pid: lock.ownerStubPid),
-                            color: .orange
-                        )
-                    }
-                }
-
-                Text(clientsAndMemorySummary)
-                    .font(.subheadline.weight(.medium))
-
-                HStack(spacing: 12) {
-                    if let pid = entry.pid {
-                        Text("PID \(pid)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    if entry.inFlightCalls > 0 {
-                        Text(l10n.mcpInFlightCalls(entry.inFlightCalls))
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    if entry.manifestCached {
-                        Text(l10n.mcpManifestCached)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let cwd = entry.cwd, !cwd.isEmpty {
-                        Text(cwd)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-
-                if let reason = entry.unhealthyReason, !reason.isEmpty {
-                    Text(reason)
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            Spacer()
-
-            HStack(spacing: 8) {
-                if entry.lockOwner != nil {
-                    Button(l10n.mcpReleaseLockSleepNowButton) {
-                        coordinator.breakServerLock(serverId: entry.serverId)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.orange)
-                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-                }
-
-                if entry.state == .sleeping || entry.state == .unhealthy {
-                    Button(l10n.mcpWakeButton) {
-                        coordinator.proxyWake(serverId: entry.serverId)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-                } else if entry.state == .active || entry.state == .warming {
-                    Button(l10n.mcpSleepButton) {
-                        coordinator.proxySleep(serverId: entry.serverId)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-                }
-
-                Button(l10n.mcpRefreshToolsButton) {
-                    coordinator.proxyRefresh(serverId: entry.serverId)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-            }
-        }
-        .padding(10)
-        .background(.background)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-}
-
 private struct McpCardRow: View {
     @Bindable var coordinator: AppCoordinator
     let entry: McpEntryDto
+    let poolEntry: SharedPoolEntryDto?
     let onShare: () -> Void
     let onRequestCascadeUnwrap: (CascadeUnwrapPrompt) -> Void
 
@@ -896,6 +888,42 @@ private struct McpCardRow: View {
                             )
                         }
 
+                        if !entry.correlationStatus.isEmpty {
+                            let corrColor: Color = {
+                                switch entry.correlationStatus {
+                                case "exact": return .green
+                                case "strong": return .teal
+                                default: return .orange
+                                }
+                            }()
+                            StatusPillBadge(
+                                text: l10n.correlationBadge(entry.correlationStatus),
+                                color: corrColor
+                            )
+                        }
+
+                        if let group = entry.crossClientGroup, !group.isEmpty {
+                            StatusPillBadge(
+                                text: l10n.crossClientGroupLabel(group),
+                                color: .secondary
+                            )
+                        }
+
+                        if let pool = poolEntry, pool.savedMb > 0 {
+                            StatusPillBadge(text: l10n.mcpSavedBadge(pool.savedMb), color: .green)
+                        }
+
+                        if isWrapped && !entry.isRemote
+                            && entry.binaryHealth != "ok"
+                            && entry.binaryHealth != "healthy"
+                            && !entry.binaryHealth.isEmpty
+                        {
+                            StatusPillBadge(
+                                text: l10n.binaryHealthBadge(entry.binaryHealth),
+                                color: .red
+                            )
+                        }
+
                         if let lock = entry.lockOwner {
                             StatusPillBadge(
                                 text: l10n.mcpLockedByLabel(host: lock.ownerHostLabel, pid: lock.ownerStubPid),
@@ -923,6 +951,22 @@ private struct McpCardRow: View {
                             Text(l10n.mcpTreeMb(entry.treeUpperBoundMb))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                        }
+
+                        if (entry.proxyState == .active || entry.proxyState == .warming),
+                           let deadlineMs = entry.idleSleepDeadlineUnixMs,
+                           deadlineMs > 0
+                        {
+                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                if let remaining = IdleCountdownHelper.remainingSeconds(
+                                    deadlineUnixMs: deadlineMs,
+                                    now: context.date
+                                ) {
+                                    Text(l10n.idleCountdownLabel(remainingSeconds: remaining))
+                                        .font(.caption.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.teal)
+                                }
+                            }
                         }
 
                         if let toolsCount = entry.toolsCount {
@@ -1006,6 +1050,8 @@ private struct McpCardRow: View {
 
             proxyControlsBar
 
+            inlineRecoveryAndBlockedDetails
+
             if !entry.syncedLinks.isEmpty {
                 syncedLinksChipsBar
             }
@@ -1016,135 +1062,227 @@ private struct McpCardRow: View {
     }
 
     @ViewBuilder
-    private var proxyControlsBar: some View {
-        HStack(spacing: 8) {
-            if entry.isRemote {
-                Button(l10n.mcpEnableStartOnDemand) {}
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(true)
-                    .help(l10n.mcpRemoteTooltip)
-            } else if isWrapped {
-                Button(l10n.mcpUseDirectMode) {
-                    if !entry.syncedLinks.isEmpty {
-                        onRequestCascadeUnwrap(
-                            CascadeUnwrapPrompt(
-                                client: entry.client,
-                                server: entry.name,
-                                linkedClients: entry.syncedLinks.map(\.targetClient)
-                            )
-                        )
-                    } else {
-                        coordinator.unwrapMcp(client: entry.client, server: entry.name, dryRun: false)
-                    }
+    private var inlineRecoveryAndBlockedDetails: some View {
+        if !entry.canWrap && !isWrapped {
+            let reasonText: String? = {
+                if let code = entry.blockedReasonCode, !code.isEmpty {
+                    return l10n.blockedReasonLabel(code, fallback: entry.wrapBlockedReason)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                return entry.wrapBlockedReason
+            }()
+            if let reasonText, !reasonText.isEmpty {
+                Text(reasonText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
 
-                let targetServerId = entry.serverId
-                if entry.proxyState == .sleeping || entry.proxyState == .unhealthy {
-                    Button(l10n.mcpWakeButton) {
-                        if let sid = targetServerId {
-                            coordinator.proxyWake(serverId: sid)
-                        }
+        if entry.restartState == "duplicate_active" {
+            HStack(spacing: 8) {
+                Label(l10n.duplicateActiveWarningTitle, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                Spacer()
+                if entry.legacyDirectPid != nil {
+                    Button(l10n.killLegacyDirectButton) {
+                        coordinator.killLegacyDirectProcess(for: entry)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
-                } else if entry.proxyState == .active || entry.proxyState == .warming {
-                    Button(l10n.mcpSleepButton) {
-                        if let sid = targetServerId {
-                            coordinator.proxySleep(serverId: sid)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
-                }
-
-                Button(l10n.mcpRefreshToolsButton) {
-                    if let sid = targetServerId {
-                        coordinator.proxyRefresh(serverId: sid)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
-
-                let helperInstalled = coordinator.isProxyBinaryInstalled
-                Button {
-                    if let sid = targetServerId {
-                        coordinator.copyProxyCommand(serverId: sid, client: entry.client)
-                    }
-                } label: {
-                    Label(l10n.mcpCopyProxyCommandButton, systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!helperInstalled || targetServerId == nil)
-                .help(helperInstalled ? l10n.mcpCopyProxyCommandButton : l10n.mcpInstallHelperFirstTooltip)
-
-                if canShareToApps {
-                    Button {
-                        onShare()
-                    } label: {
-                        Label(l10n.mcpShareToAppsButton, systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!coordinator.isConnected || coordinator.v2KillSwitchActive || coordinator.isBusyAction)
-                }
-
-                if entry.lockOwner != nil, let sid = targetServerId {
-                    Button(l10n.mcpReleaseLockSleepNowButton) {
-                        coordinator.breakServerLock(serverId: sid)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.orange)
+                    .tint(.red)
                     .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                 }
-            } else {
-                if entry.canWrap {
-                    Button(l10n.mcpEnableStartOnDemand) {
-                        coordinator.wrapMcp(
-                            client: entry.client,
-                            server: entry.name,
-                            shareMode: entry.shareMode.isEmpty ? nil : entry.shareMode,
-                            dryRun: false
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.teal)
-                    .controlSize(.small)
-                    .disabled(
-                        coordinator.v2KillSwitchActive
-                            || !coordinator.isConnected
-                            || coordinator.isBusyAction
+            }
+        }
+
+        if entry.restartState == "restore_failed" {
+            HStack(spacing: 8) {
+                Label(l10n.restoreFailedWarningTitle, systemImage: "xmark.octagon.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
+                Spacer()
+                Button(l10n.retryUnwrapButton) {
+                    coordinator.unwrapMcp(
+                        client: entry.client,
+                        server: entry.name,
+                        dryRun: false,
+                        cascadeLinks: !entry.syncedLinks.isEmpty
                     )
-                    .help(l10n.mcpWrapTooltip)
-                } else {
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.red)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var proxyControlsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if entry.isRemote {
                     Button(l10n.mcpEnableStartOnDemand) {}
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(true)
-                        .help(entry.wrapBlockedReason ?? l10n.mcpToggleOnlyBadge)
-                }
-
-                if canShareToApps {
-                    Button {
-                        onShare()
-                    } label: {
-                        Label(l10n.mcpShareToAppsButton, systemImage: "square.and.arrow.up")
+                        .help(l10n.mcpRemoteTooltip)
+                } else if isWrapped {
+                    Button(l10n.mcpUseDirectMode) {
+                        if !entry.syncedLinks.isEmpty {
+                            onRequestCascadeUnwrap(
+                                CascadeUnwrapPrompt(
+                                    client: entry.client,
+                                    server: entry.name,
+                                    linkedClients: entry.syncedLinks.map(\.targetClient)
+                                )
+                            )
+                        } else {
+                            coordinator.unwrapMcp(client: entry.client, server: entry.name, dryRun: false)
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!coordinator.isConnected || coordinator.v2KillSwitchActive || coordinator.isBusyAction)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+
+                    let targetServerId = entry.serverId
+                    if entry.proxyState == .sleeping || entry.proxyState == .unhealthy {
+                        Button(l10n.mcpWakeButton) {
+                            if let sid = targetServerId {
+                                coordinator.proxyWake(serverId: sid)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
+                    } else if entry.proxyState == .active || entry.proxyState == .warming {
+                        Button(l10n.mcpSleepButton) {
+                            if let sid = targetServerId {
+                                coordinator.proxySleep(serverId: sid)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
+                    }
+
+                    Button(l10n.mcpRefreshToolsButton) {
+                        if let sid = targetServerId {
+                            coordinator.proxyRefresh(serverId: sid)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(targetServerId == nil || !coordinator.isConnected || coordinator.isBusyAction)
+
+                    if entry.binaryHealth != "ok" && entry.binaryHealth != "healthy" && !entry.binaryHealth.isEmpty {
+                        Button(l10n.reResolveBinaryButton) {
+                            coordinator.reResolveWrappedBinary(client: entry.client, serverName: entry.name)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                    }
+
+                    Toggle(
+                        l10n.autoSleepToggleLabel,
+                        isOn: Binding(
+                            get: { entry.autoSleepEligible ?? true },
+                            set: { newVal in
+                                coordinator.setServerAutoSleepEligible(
+                                    client: entry.client,
+                                    serverName: entry.name,
+                                    eligible: newVal
+                                )
+                            }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+
+                    let helperInstalled = coordinator.isProxyBinaryInstalled
+                    Button {
+                        if let sid = targetServerId {
+                            coordinator.copyProxyCommand(serverId: sid, client: entry.client)
+                        }
+                    } label: {
+                        Label(l10n.mcpCopyProxyCommandButton, systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!helperInstalled || targetServerId == nil)
+                    .help(helperInstalled ? l10n.mcpCopyProxyCommandButton : l10n.mcpInstallHelperFirstTooltip)
+
+                    if canShareToApps {
+                        Button {
+                            onShare()
+                        } label: {
+                            Label(l10n.mcpShareToAppsButton, systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!coordinator.isConnected || coordinator.v2KillSwitchActive || coordinator.isBusyAction)
+                    }
+
+                    if entry.lockOwner != nil, let sid = targetServerId {
+                        Button(l10n.mcpReleaseLockSleepNowButton) {
+                            coordinator.breakServerLock(serverId: sid)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.orange)
+                        .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                    }
+                } else {
+                    if entry.canWrap {
+                        Button(l10n.mcpEnableStartOnDemand) {
+                            coordinator.wrapMcp(
+                                client: entry.client,
+                                server: entry.name,
+                                shareMode: entry.shareMode.isEmpty ? nil : entry.shareMode,
+                                dryRun: false
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+                        .controlSize(.small)
+                        .disabled(
+                            coordinator.v2KillSwitchActive
+                                || !coordinator.isConnected
+                                || coordinator.isBusyAction
+                        )
+                        .help(l10n.mcpWrapTooltip)
+                    } else {
+                        Button(l10n.mcpEnableStartOnDemand) {}
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(true)
+                            .help(entry.wrapBlockedReason ?? l10n.mcpToggleOnlyBadge)
+                    }
+
+                    if canShareToApps {
+                        Button {
+                            onShare()
+                        } label: {
+                            Label(l10n.mcpShareToAppsButton, systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!coordinator.isConnected || coordinator.v2KillSwitchActive || coordinator.isBusyAction)
+                    }
+                }
+
+                if entry.restartRequired || entry.restartState == "restart_required" {
+                    Button(l10n.restartActionButtonLabel(entry.restartActionKind, client: entry.client)) {
+                        coordinator.restartHostApp(for: entry)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(.orange)
                 }
             }
-
-            Spacer()
         }
     }
 
@@ -1477,7 +1615,7 @@ private struct ShareServerSheet: View {
     @State private var isSubmitting = false
     @State private var errorMessage: String? = nil
     @State private var activeConflict: ConflictDetail? = nil
-    @State private var pendingRetryClients: [String] = []
+    @State private var remainingConflictQueue: [ConflictDetail] = []
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -1496,7 +1634,7 @@ private struct ShareServerSheet: View {
 
     private var submitDisabled: Bool {
         isSubmitting
-            || selectedTargets.isEmpty
+            || selectedTargets.subtracting(syncedTargetSlugs).isEmpty
             || (requiresStatefulOptIn && !allowStatefulSync)
     }
 
@@ -1530,8 +1668,9 @@ private struct ShareServerSheet: View {
                             Toggle(
                                 target.displayName,
                                 isOn: Binding(
-                                    get: { selectedTargets.contains(target.slug) },
+                                    get: { !alreadySynced && selectedTargets.contains(target.slug) },
                                     set: { checked in
+                                        guard !alreadySynced else { return }
                                         if checked {
                                             selectedTargets.insert(target.slug)
                                         } else {
@@ -1541,6 +1680,7 @@ private struct ShareServerSheet: View {
                                 )
                             )
                             .toggleStyle(.checkbox)
+                            .disabled(alreadySynced)
 
                             Spacer()
 
@@ -1600,10 +1740,10 @@ private struct ShareServerSheet: View {
 
                 Spacer()
 
-                Button(l10n.shareConfirmSyncButton(count: selectedTargets.count)) {
-                    let chosen = Array(selectedTargets).sorted()
+                let validTargets = Array(selectedTargets.subtracting(syncedTargetSlugs)).sorted()
+                Button(l10n.shareConfirmSyncButton(count: validTargets.count)) {
                     Task {
-                        await runSync(targetClients: chosen, conflictPolicy: "skip")
+                        await runSync(targetClients: validTargets, conflictPolicy: "skip")
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1624,21 +1764,13 @@ private struct ShareServerSheet: View {
         ) { conflict in
             let alias = SyncClientTarget.suggestedAlias(for: conflict.targetServerName)
             Button(l10n.shareConflictUseAliasButton(alias: alias)) {
-                let retryList = pendingRetryClients.isEmpty ? [conflict.targetClient] : pendingRetryClients
-                activeConflict = nil
                 Task {
-                    await runSync(targetClients: retryList, conflictPolicy: "alias")
+                    await resolveCurrentConflict(usingAlias: true, current: conflict)
                 }
             }
             Button(l10n.shareConflictSkipButton, role: .cancel) {
-                let remaining = pendingRetryClients.filter { $0 != conflict.targetClient }
-                activeConflict = nil
-                if remaining.isEmpty {
-                    dismiss()
-                } else {
-                    Task {
-                        await runSync(targetClients: remaining, conflictPolicy: "skip")
-                    }
+                Task {
+                    await resolveCurrentConflict(usingAlias: false, current: conflict)
                 }
             }
         } message: { conflict in
@@ -1646,7 +1778,28 @@ private struct ShareServerSheet: View {
         }
     }
 
-    private func runSync(targetClients: [String], conflictPolicy: String) async {
+    private func resolveCurrentConflict(usingAlias: Bool, current: ConflictDetail) async {
+        activeConflict = nil
+        if usingAlias {
+            await runSync(targetClients: [current.targetClient], conflictPolicy: "alias", advanceQueueAfter: true)
+            return
+        }
+        advanceOrDismissConflictQueue()
+    }
+
+    private func advanceOrDismissConflictQueue() {
+        if !remainingConflictQueue.isEmpty {
+            activeConflict = remainingConflictQueue.removeFirst()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func runSync(
+        targetClients: [String],
+        conflictPolicy: String,
+        advanceQueueAfter: Bool = false
+    ) async {
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }
@@ -1660,15 +1813,17 @@ private struct ShareServerSheet: View {
                 allowStatefulSync: allowStatefulSync,
                 dryRun: false
             )
-            if let conflict = result.skippedConflicts.first, conflictPolicy == "skip" {
-                pendingRetryClients = result.skippedConflicts.map(\.targetClient)
-                activeConflict = conflict
+            if conflictPolicy == "skip", !result.skippedConflicts.isEmpty {
+                var queue = result.skippedConflicts
+                activeConflict = queue.removeFirst()
+                remainingConflictQueue = queue
+            } else if advanceQueueAfter {
+                advanceOrDismissConflictQueue()
             } else {
                 dismiss()
             }
         } catch let apiErr as ApiError where apiErr.code == .errConfigConflict {
             if let conflict = apiErr.conflict {
-                pendingRetryClients = targetClients
                 activeConflict = conflict
             } else {
                 errorMessage = l10n.friendlyError(apiErr)
