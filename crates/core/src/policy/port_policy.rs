@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +19,7 @@ use crate::{CoreError, Result};
 pub const ANCESTOR_WALK_DEPTH_CAP: usize = 32;
 pub const MAX_LAUNCH_AGENT_PLISTS: usize = 256;
 pub const MAX_LAUNCH_AGENT_PLIST_BYTES: usize = 256 * 1024;
+pub const LAUNCH_AGENT_DISCOVERY_DEADLINE_MS: u64 = 500;
 
 /// Pure process-instance identity `(pid, start_abstime)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1099,15 +1102,12 @@ pub fn check_per_owner_consent_regression(
         };
     }
 
-    // 3. Target endpoints check (never infer SocketClosedBeforeKill from an incomplete probe).
+    // 3. Target endpoints check (never infer SocketClosedBeforeKill or Proceed from an incomplete probe).
     if !cur.target_probe_complete {
         if !cur.target_endpoints.is_subset(&consented.target_endpoints) {
             return OwnerConsentVerdict::AbortOwnerChanged {
                 reason: "owner listening endpoints on target port expanded".into(),
             };
-        }
-        if cur.target_endpoints == consented.target_endpoints && allow_collateral_unknown_override {
-            return OwnerConsentVerdict::Proceed;
         }
         return OwnerConsentVerdict::AbortPartialScan {
             reason: "target socket probe incomplete during pre-signal revalidation".into(),
@@ -1206,15 +1206,42 @@ pub fn evaluate_plan_consent_regression(
 /// `Program` / `ProgramArguments[0]` executables. Returns `(generic_runtime_basenames, confirmed_service_exes)`
 /// WITHOUT ever storing or exposing script paths.
 pub fn discover_launch_agent_hints_in_dirs(dirs: &[&Path]) -> (BTreeSet<String>, BTreeSet<String>) {
+    discover_launch_agent_hints_in_dirs_bounded(
+        dirs,
+        Duration::from_millis(LAUNCH_AGENT_DISCOVERY_DEADLINE_MS),
+    )
+    .unwrap_or_default()
+}
+
+/// Non-blocking, wall-clock-bounded LaunchAgent plist discovery.
+/// Uses `O_NONBLOCK` (without `O_NOFOLLOW`, preserving Homebrew service symlinks) and verifies
+/// `file.metadata()?.is_file()` on the opened FD so FIFOs/sockets/devices never block.
+pub fn discover_launch_agent_hints_in_dirs_bounded(
+    dirs: &[&Path],
+    deadline: Duration,
+) -> std::result::Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let start = Instant::now();
     let mut generic_runtimes = BTreeSet::new();
     let mut confirmed_exes = BTreeSet::new();
     let mut inspected_plists = 0usize;
 
     'dirs: for dir in dirs {
+        if start.elapsed() > deadline {
+            return Err(format!(
+                "LaunchAgent policy discovery exceeded {}ms deadline",
+                deadline.as_millis()
+            ));
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if start.elapsed() > deadline {
+                return Err(format!(
+                    "LaunchAgent policy discovery exceeded {}ms deadline",
+                    deadline.as_millis()
+                ));
+            }
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("plist") {
                 continue;
@@ -1224,7 +1251,11 @@ pub fn discover_launch_agent_hints_in_dirs(dirs: &[&Path]) -> (BTreeSet<String>,
             }
             inspected_plists += 1;
 
-            let Ok(file) = fs::File::open(&path) else {
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            else {
                 continue;
             };
             if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -1265,7 +1296,7 @@ pub fn discover_launch_agent_hints_in_dirs(dirs: &[&Path]) -> (BTreeSet<String>,
         }
     }
 
-    (generic_runtimes, confirmed_exes)
+    Ok((generic_runtimes, confirmed_exes))
 }
 
 fn extract_plist_program_executable(xml: &str) -> Option<String> {

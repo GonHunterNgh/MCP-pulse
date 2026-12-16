@@ -1,20 +1,27 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_pulse_core::config::ClientId;
 use mcp_pulse_core::macos::code_sign::{read_boot_session_uuid, read_proc_start_abstime};
-use mcp_pulse_core::macos::port_probe::dev_port_scan_count;
+use mcp_pulse_core::macos::port_probe::{
+    dev_port_scan_count, IpFamily, ProcessTreeNode, RuntimeHint, ScannedProcessMeta,
+};
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::denylist::CallerKind;
+use mcp_pulse_core::policy::port_policy::{
+    build_peer_ancestry_cache, ConsentedOwnerSnapshot, PortPolicyContext, ProtectionCompleteness,
+    ProtectionTier, SupervisorTier,
+};
 use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord, IDEMPOTENCY_TTL_SECS};
 use mcp_pulse_daemon::ports_manager::{
-    enforce_list_dev_ports_frame_budget, PortKillTestHooks, MAX_LIST_DEV_PORTS_PAYLOAD_BYTES,
+    enforce_list_dev_ports_frame_budget, evaluate_pre_sigkill_alive_probe, LaunchAgentCache,
+    PortKillTestHooks, PreSigkillCheck, MAX_LIST_DEV_PORTS_PAYLOAD_BYTES,
 };
 use mcp_pulse_daemon::{spawn_daemon_for_test, DaemonConfig, PeerContext, TestDaemonHandle};
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
@@ -3235,4 +3242,749 @@ fn test_enforce_list_dev_ports_frame_budget_caps_strings_and_groups_under_1mib()
         "envelope len {} must be < {MAX_FRAME_SIZE}",
         frame_bytes.len()
     );
+}
+
+#[test]
+fn test_pre_sigkill_requires_complete_target_probe_and_allows_collateral_unknown_override() {
+    let ep_v4 = ("127.0.0.1".to_string(), IpFamily::Ipv4);
+    let consented_complete = ConsentedOwnerSnapshot {
+        exe_dev: 10,
+        exe_ino: 20,
+        target_endpoints: BTreeSet::from([ep_v4.clone()]),
+        protection: ProtectionTier::Unprotected,
+        protection_reason_code: None,
+        supervisor_tier: SupervisorTier::Normal,
+        completeness: ProtectionCompleteness::Complete,
+        collateral_endpoints: BTreeSet::new(),
+    };
+    let mut consented_col_unk = consented_complete.clone();
+    consented_col_unk.completeness = ProtectionCompleteness::CollateralUnknown;
+
+    let meta = ScannedProcessMeta {
+        pid: 4242,
+        ppid: 1000,
+        uid: unsafe { libc::geteuid() },
+        start_abstime: 9001,
+        comm: "node".into(),
+        exe_path: "/opt/homebrew/bin/node".into(),
+        canonical_exe_path: Some("/opt/homebrew/bin/node".into()),
+        exe_basename: "node".into(),
+        exe_dev: Some(10),
+        exe_ino: Some(20),
+        exe_identity_readable: true,
+        bundle_id: None,
+        host_app_name: None,
+        signing_id: None,
+        rss_mb: 32,
+        uptime_secs: 10,
+        has_controlling_tty: true,
+        runtime_hint: RuntimeHint::Node,
+        fd_truncated: false,
+    };
+    let tree = BTreeMap::from([
+        (
+            1000,
+            ProcessTreeNode {
+                pid: 1000,
+                ppid: 1,
+                uid: unsafe { libc::geteuid() },
+                start_abstime: 100,
+            },
+        ),
+        (
+            4242,
+            ProcessTreeNode {
+                pid: 4242,
+                ppid: 1000,
+                uid: unsafe { libc::geteuid() },
+                start_abstime: 9001,
+            },
+        ),
+    ]);
+    let ctx = PortPolicyContext::default();
+    let peer_anc = build_peer_ancestry_cache(&ctx, &tree);
+    let target_eps = BTreeSet::from([(3000, "127.0.0.1".to_string(), IpFamily::Ipv4)]);
+
+    // 1. fd_truncated == true -> ALWAYS UnknownBeforeKill (even with allow_collateral_unknown_override == true!).
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &target_eps,
+            true,
+            false,
+            &consented_col_unk,
+            &tree,
+            &peer_anc,
+            &ctx,
+            true,
+        ),
+        PreSigkillCheck::UnknownBeforeKill
+    );
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &target_eps,
+            true,
+            false,
+            &consented_complete,
+            &tree,
+            &peer_anc,
+            &ctx,
+            false,
+        ),
+        PreSigkillCheck::UnknownBeforeKill
+    );
+
+    // 2. fd_truncated == true with empty target_endpoints -> NEVER SocketClosedBeforeKill!
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &BTreeSet::new(),
+            true,
+            false,
+            &consented_complete,
+            &tree,
+            &peer_anc,
+            &ctx,
+            false,
+        ),
+        PreSigkillCheck::UnknownBeforeKill
+    );
+
+    // 3. fd_truncated == true with expanded target_endpoints -> IdentityChangedBeforeKill!
+    let expanded_eps = BTreeSet::from([
+        (3000, "127.0.0.1".to_string(), IpFamily::Ipv4),
+        (3000, "0.0.0.0".to_string(), IpFamily::Ipv4),
+    ]);
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &expanded_eps,
+            true,
+            false,
+            &consented_complete,
+            &tree,
+            &peer_anc,
+            &ctx,
+            true,
+        ),
+        PreSigkillCheck::IdentityChangedBeforeKill
+    );
+
+    // 4. CollateralUnknown (scan_truncated_globally == true) WITH fd_truncated == false:
+    //    - allow_collateral_unknown_override == true -> ReadyForSigkill!
+    //    - allow_collateral_unknown_override == false -> UnknownBeforeKill!
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &target_eps,
+            false,
+            true,
+            &consented_col_unk,
+            &tree,
+            &peer_anc,
+            &ctx,
+            true,
+        ),
+        PreSigkillCheck::ReadyForSigkill
+    );
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &target_eps,
+            false,
+            true,
+            &consented_col_unk,
+            &tree,
+            &peer_anc,
+            &ctx,
+            false,
+        ),
+        PreSigkillCheck::UnknownBeforeKill
+    );
+
+    // 5. Complete probe with empty target_endpoints -> SocketClosedBeforeKill!
+    assert_eq!(
+        evaluate_pre_sigkill_alive_probe(
+            3000,
+            &meta,
+            &BTreeSet::new(),
+            false,
+            false,
+            &consented_complete,
+            &tree,
+            &peer_anc,
+            &ctx,
+            false,
+        ),
+        PreSigkillCheck::SocketClosedBeforeKill
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ui_collateral_unknown_override_vs_fd_truncated_abort_and_pre_sigkill_unknown() {
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+
+    let tmp = TempDir::new().unwrap();
+    let fix_dir = TempDir::new().unwrap();
+    let hooks = default_test_hooks();
+    let mut cfg = test_daemon_cfg(tmp.path());
+    cfg.port_kill_test_hooks = Some(Arc::clone(&hooks));
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let ui_peer = ui_peer_with_session(Uuid::new_v4());
+    let mut guards = ChildGuard::new();
+
+    // 1. UI overrides CollateralUnknown when per-owner target probe IS complete -> succeeds!
+    let (pid_ok, start_ok, port_ok) = spawn_tcp_listener(
+        &mut guards,
+        fix_dir.path(),
+        "ui_ok",
+        "127.0.0.1",
+        "v4",
+        false,
+        0,
+    )
+    .await;
+    let list_ok = list_ports_as_peer(&handle, &ui_peer, true, true).await;
+    hooks.force_collateral_unknown.store(true, Ordering::SeqCst);
+    let k_ok = Uuid::new_v4().to_string();
+    let prep_ok: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &ui_peer,
+            Some(&k_ok),
+            Some(&list_ok.snapshot_id),
+            port_ok,
+            vec![PortOwnerRef {
+                pid: pid_ok,
+                start_abstime: start_ok,
+            }],
+            true,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let (plan_ok, nonce_ok) = match prep_ok {
+        PrepareKillPortResponse::Prepared { plan } => (plan.plan_id.unwrap(), plan.confirm_nonce),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    let kill_ok: KillPortResponse = serde_json::from_value(unwrap_ok(
+        handle
+            .send_control_as_peer(
+                ui_peer.clone(),
+                Some(&k_ok),
+                Command::KillPort {
+                    plan_id: plan_ok,
+                    confirm_nonce: nonce_ok,
+                },
+            )
+            .await,
+    ))
+    .unwrap();
+    hooks
+        .force_collateral_unknown
+        .store(false, Ordering::SeqCst);
+    assert_eq!(kill_ok.outcome, KillPortOutcomeDto::FreedObserved);
+
+    // 2. UI prepared under CollateralUnknown, then Step 8b sees fd_truncated == true -> ErrPortPartialScan!
+    let (pid_ft, start_ft, port_ft) = spawn_tcp_listener(
+        &mut guards,
+        fix_dir.path(),
+        "ui_ft",
+        "127.0.0.1",
+        "v4",
+        false,
+        0,
+    )
+    .await;
+    let list_ft = list_ports_as_peer(&handle, &ui_peer, true, true).await;
+    hooks.force_collateral_unknown.store(true, Ordering::SeqCst);
+    let k_ft = Uuid::new_v4().to_string();
+    let prep_ft: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &ui_peer,
+            Some(&k_ft),
+            Some(&list_ft.snapshot_id),
+            port_ft,
+            vec![PortOwnerRef {
+                pid: pid_ft,
+                start_abstime: start_ft,
+            }],
+            true,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    hooks
+        .force_collateral_unknown
+        .store(false, Ordering::SeqCst);
+    let (plan_ft, nonce_ft) = match prep_ft {
+        PrepareKillPortResponse::Prepared { plan } => (plan.plan_id.unwrap(), plan.confirm_nonce),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    hooks.force_fd_truncated.store(true, Ordering::SeqCst);
+    let err_ft = unwrap_err(
+        handle
+            .send_control_as_peer(
+                ui_peer.clone(),
+                Some(&k_ft),
+                Command::KillPort {
+                    plan_id: plan_ft,
+                    confirm_nonce: nonce_ft,
+                },
+            )
+            .await,
+    );
+    hooks.force_fd_truncated.store(false, Ordering::SeqCst);
+    assert_eq!(err_ft.code, ErrorCode::ErrPortPartialScan);
+    assert_eq!(
+        read_proc_start_abstime(pid_ft),
+        Some(start_ft),
+        "UI KillPort must NOT signal when Step 8b target probe is truncated"
+    );
+
+    // 3. Mode A post-grace SIGKILL with fd_truncated == true (enabled after Step 8b before SIGTERM)
+    //    on a process ignoring SIGTERM -> UnknownBeforeKill (ZERO SIGKILL sent!).
+    let ig_info = fix_dir.path().join("ig.info");
+    let ig_script = format!(
+        r#"
+import os, socket, time, signal
+info_path = {info:?}
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', 0))
+s.listen(4)
+port = s.getsockname()[1]
+with open(info_path, 'w') as f:
+    f.write(f"{{os.getpid()}}:{{port}}\n")
+    f.flush()
+while True:
+    time.sleep(1)
+"#,
+        info = ig_info.to_string_lossy().into_owned(),
+    );
+    guards.spawn_python(&ig_script);
+    let raw_ig = wait_for_file_nonempty(&ig_info).await;
+    let (pid_ig_s, port_ig_s) = raw_ig.split_once(':').unwrap();
+    let pid_ig: u32 = pid_ig_s.parse().unwrap();
+    let port_ig: u16 = port_ig_s.parse().unwrap();
+    let start_ig = read_proc_start_abstime(pid_ig).unwrap();
+
+    let list_ig = list_ports_as_peer(&handle, &ui_peer, true, true).await;
+    let k_ig = Uuid::new_v4().to_string();
+    let prep_ig: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &ui_peer,
+            Some(&k_ig),
+            Some(&list_ig.snapshot_id),
+            port_ig,
+            vec![PortOwnerRef {
+                pid: pid_ig,
+                start_abstime: start_ig,
+            }],
+            false,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let (plan_ig, nonce_ig) = match prep_ig {
+        PrepareKillPortResponse::Prepared { plan } => (plan.plan_id.unwrap(), plan.confirm_nonce),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    let hooks_c = Arc::clone(&hooks);
+    *hooks.on_before_sigterm_dispatch.lock().unwrap() = Some(Arc::new(move || {
+        hooks_c.force_fd_truncated.store(true, Ordering::SeqCst);
+    }));
+    let kill_ig: KillPortResponse = serde_json::from_value(unwrap_ok(
+        handle
+            .send_control_as_peer(
+                ui_peer,
+                Some(&k_ig),
+                Command::KillPort {
+                    plan_id: plan_ig,
+                    confirm_nonce: nonce_ig,
+                },
+            )
+            .await,
+    ))
+    .unwrap();
+    *hooks.on_before_sigterm_dispatch.lock().unwrap() = None;
+    hooks.force_fd_truncated.store(false, Ordering::SeqCst);
+    assert_eq!(
+        kill_ig.per_owner_results[0].result,
+        OwnerSignalResultDto::UnknownBeforeKill
+    );
+    assert_eq!(
+        read_proc_start_abstime(pid_ig),
+        Some(start_ig),
+        "post-grace pre-SIGKILL must NOT SIGKILL when fd_truncated == true even in UI mode"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_launch_agent_cache_single_flight_coalescing_and_timeout_propagation() {
+    // Part 1: Coalesce 6 async callers + 2 sync callers onto a single discovery execution.
+    let tmp_la = TempDir::new().unwrap();
+    let la_dir = tmp_la.path().join("LaunchAgents");
+    fs::create_dir_all(&la_dir).unwrap();
+    let svc_bin = tmp_la.path().join("coalesced-svc");
+    fs::write(&svc_bin, b"#!/bin/sh\n").unwrap();
+    fs::write(
+        la_dir.join("com.test.coalesce.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Program</key><string>{}</string></dict></plist>"#,
+            svc_bin.display()
+        ),
+    )
+    .unwrap();
+
+    let hooks_la = Arc::new(PortKillTestHooks::default());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(AtomicBool::new(false));
+    let ent_c = Arc::clone(&entered);
+    let rel_c = Arc::clone(&release);
+    *hooks_la.on_launch_agent_discover.lock().unwrap() = Some(Arc::new(move || {
+        ent_c.notify_one();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !rel_c.load(Ordering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+
+    let cache = Arc::new(LaunchAgentCache::with_dirs_and_hooks(
+        vec![la_dir],
+        Some(Arc::clone(&hooks_la)),
+    ));
+
+    let mut async_tasks = Vec::new();
+    let c0 = Arc::clone(&cache);
+    async_tasks.push(tokio::spawn(async move { c0.get_or_refresh_async().await }));
+    entered.notified().await;
+
+    for _ in 0..5 {
+        let c = Arc::clone(&cache);
+        async_tasks.push(tokio::spawn(async move { c.get_or_refresh_async().await }));
+    }
+    let sync_barrier = Arc::new(Barrier::new(3));
+    let mut sync_threads = Vec::new();
+    for _ in 0..2 {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&sync_barrier);
+        sync_threads.push(std::thread::spawn(move || {
+            b.wait();
+            c.get_or_refresh()
+        }));
+    }
+    sync_barrier.wait();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release.store(true, Ordering::Release);
+
+    let canon_svc = fs::canonicalize(&svc_bin)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for t in async_tasks {
+        let (_, conf) = t.await.unwrap().expect("coalesced async result");
+        assert!(conf.contains(&canon_svc));
+    }
+    for th in sync_threads {
+        let (_, conf) = th.join().unwrap().expect("coalesced sync result");
+        assert!(conf.contains(&canon_svc));
+    }
+    assert_eq!(
+        cache.refresh_count(),
+        1,
+        "all 8 concurrent cold-cache callers must coalesce into 1 discovery run"
+    );
+
+    // Part 2: Daemon endpoints fail retryably with ErrPortBusyRetryable when LaunchAgent discovery fails/times out!
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+    let tmp = TempDir::new().unwrap();
+    let fix_dir = TempDir::new().unwrap();
+    let hooks = default_test_hooks();
+    let mut cfg = test_daemon_cfg(tmp.path());
+    cfg.port_kill_test_hooks = Some(Arc::clone(&hooks));
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let peer = default_cli_peer();
+    let mut guards = ChildGuard::new();
+
+    let (pid, start, port) = spawn_tcp_listener(
+        &mut guards,
+        fix_dir.path(),
+        "la_to",
+        "127.0.0.1",
+        "v4",
+        false,
+        0,
+    )
+    .await;
+
+    // 2a. ListDevPorts timeout -> ErrPortBusyRetryable
+    hooks
+        .force_launch_agent_timeout
+        .store(true, Ordering::SeqCst);
+    let list_err = unwrap_err(
+        handle
+            .send_control_as_peer(
+                peer.clone(),
+                None,
+                Command::ListDevPorts {
+                    refresh: true,
+                    include_all: true,
+                },
+            )
+            .await,
+    );
+    assert_eq!(list_err.code, ErrorCode::ErrPortBusyRetryable);
+    hooks
+        .force_launch_agent_timeout
+        .store(false, Ordering::SeqCst);
+
+    // 2b. Valid ListDevPorts, then PrepareKillPort timeout -> ErrPortBusyRetryable
+    let list = list_ports_as_peer(&handle, &peer, true, true).await;
+    hooks
+        .force_launch_agent_timeout
+        .store(true, Ordering::SeqCst);
+    let prep_err = unwrap_err(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&Uuid::new_v4().to_string()),
+            Some(&list.snapshot_id),
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            true,
+            false,
+            false,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(prep_err.code, ErrorCode::ErrPortBusyRetryable);
+    hooks
+        .force_launch_agent_timeout
+        .store(false, Ordering::SeqCst);
+
+    // 2c. Valid PrepareKillPort, then KillPort Step 8b timeout -> ErrPortBusyRetryable (plan restored for retry!)
+    let k_la = Uuid::new_v4().to_string();
+    let prep_ok: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&k_la),
+            Some(&list.snapshot_id),
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            true,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let plan_id = match prep_ok {
+        PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    hooks
+        .force_launch_agent_timeout
+        .store(true, Ordering::SeqCst);
+    let kill_err = unwrap_err(
+        handle
+            .send_control_as_peer(
+                peer.clone(),
+                Some(&k_la),
+                Command::KillPort {
+                    plan_id: plan_id.clone(),
+                    confirm_nonce: None,
+                },
+            )
+            .await,
+    );
+    assert_eq!(kill_err.code, ErrorCode::ErrPortBusyRetryable);
+    hooks
+        .force_launch_agent_timeout
+        .store(false, Ordering::SeqCst);
+
+    let retry_ok: KillPortResponse = serde_json::from_value(unwrap_ok(
+        handle
+            .send_control_as_peer(
+                peer,
+                Some(&k_la),
+                Command::KillPort {
+                    plan_id,
+                    confirm_nonce: None,
+                },
+            )
+            .await,
+    ))
+    .unwrap();
+    assert_eq!(retry_ok.outcome, KillPortOutcomeDto::FreedObserved);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_policy_generation_bump_before_mode_a_sigterm_blocks_sigterm() {
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+
+    let tmp = TempDir::new().unwrap();
+    let fix_dir = TempDir::new().unwrap();
+    let hooks = default_test_hooks();
+    let mut cfg = test_daemon_cfg(tmp.path());
+    cfg.port_kill_test_hooks = Some(Arc::clone(&hooks));
+    let handle = Arc::new(spawn_daemon_for_test(cfg).await.unwrap());
+    let peer = default_cli_peer();
+    let mut guards = ChildGuard::new();
+
+    let term_marker = fix_dir.path().join("mode_a_sigterm_seen.txt");
+    let info_file = fix_dir.path().join("gen_bump.info");
+    let script = format!(
+        r#"
+import os, socket, time, signal
+marker = {marker:?}
+info_path = {info_path:?}
+def on_term(sig, frame):
+    with open(marker, 'w') as f:
+        f.write('SIGTERM\n')
+signal.signal(signal.SIGTERM, on_term)
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', 0))
+s.listen(4)
+port = s.getsockname()[1]
+with open(info_path, 'w') as f:
+    f.write(f"{{os.getpid()}}:{{port}}\n")
+    f.flush()
+while True:
+    time.sleep(1)
+"#,
+        marker = term_marker.to_string_lossy().into_owned(),
+        info_path = info_file.to_string_lossy().into_owned(),
+    );
+    guards.spawn_python(&script);
+    let raw = wait_for_file_nonempty(&info_file).await;
+    let (pid_s, port_s) = raw.split_once(':').unwrap();
+    let pid: u32 = pid_s.parse().unwrap();
+    let port: u16 = port_s.parse().unwrap();
+    let start = read_proc_start_abstime(pid).unwrap();
+
+    let list = list_ports_as_peer(&handle, &peer, true, true).await;
+    let target_exe = list
+        .groups
+        .iter()
+        .find(|g| g.port == port)
+        .expect("target port group")
+        .sockets[0]
+        .owners[0]
+        .exe_basename
+        .clone();
+
+    let k_gen = Uuid::new_v4().to_string();
+    let prep: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&k_gen),
+            Some(&list.snapshot_id),
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            false,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let plan_id = match prep {
+        PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    // Bump `policy_generation` by adding target exe to `protected_apps` AFTER Step 8b sampling
+    // and IMMEDIATELY BEFORE Mode A `SIGTERM` dispatch!
+    let bumped = Arc::new(AtomicBool::new(false));
+    let bumped_c = Arc::clone(&bumped);
+    let handle_c = Arc::clone(&handle);
+    let peer_c = peer.clone();
+    *hooks.on_before_sigterm_dispatch.lock().unwrap() = Some(Arc::new(move || {
+        if !bumped_c.swap(true, Ordering::SeqCst) {
+            let k_uap = Uuid::new_v4().to_string();
+            let resp = handle_c.send_control_blocking(
+                peer_c.clone(),
+                Some(&k_uap),
+                Command::UpdateAutoReap {
+                    auto_clean_orphans: false,
+                    auto_idle_enabled: false,
+                    idle_minutes: 15,
+                    protected_apps: vec![target_exe.clone()],
+                },
+            );
+            assert!(
+                matches!(resp.payload, ResponsePayload::Ok(_)),
+                "UpdateAutoReap failed: {:?}",
+                resp.payload
+            );
+        }
+    }));
+
+    let err = unwrap_err(
+        handle
+            .send_control_as_peer(
+                peer,
+                Some(&k_gen),
+                Command::KillPort {
+                    plan_id,
+                    confirm_nonce: None,
+                },
+            )
+            .await,
+    );
+    *hooks.on_before_sigterm_dispatch.lock().unwrap() = None;
+    assert_eq!(err.code, ErrorCode::ErrPortProtected);
+    assert!(
+        !term_marker.exists(),
+        "Mode A SIGTERM MUST be blocked when policy_generation bumps after Step 8b"
+    );
+    assert_eq!(
+        read_proc_start_abstime(pid),
+        Some(start),
+        "protected target must stay alive when policy_generation bumps before SIGTERM"
+    );
+
+    Arc::try_unwrap(handle)
+        .unwrap_or_else(|_| panic!("all join handles drained"))
+        .shutdown()
+        .await;
 }

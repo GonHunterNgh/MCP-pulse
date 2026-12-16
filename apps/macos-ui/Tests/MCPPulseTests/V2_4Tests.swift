@@ -465,7 +465,13 @@ final class V2_4Tests: XCTestCase {
         )
         XCTAssertFalse(noNonceProtected.canConfirm(at: now, expectedPhrase: "CONFIRM"))
 
-        // 6. Transient retryable errors retain exact same idempotencyKey; Re-Review rotates key
+        // 6. Transient retryable errors retain exact same idempotencyKey; uncertain errors record submission; Re-Review rotates key
+        let submittedSample = UncertainPortKillSubmission(
+            idempotencyKey: "key-retain-me",
+            port: 3000,
+            targetOwners: [ownerRef],
+            immediateKill: false
+        )
         var retryState = PortKillModalState(
             snapshotId: "snap-1",
             port: 3000,
@@ -477,31 +483,56 @@ final class V2_4Tests: XCTestCase {
         XCTAssertTrue(retryState.plan.subsetLeavesRemainingOwners)
         retryState.applyKillError(
             ApiError(code: .errPortBusyRetryable, message: "busy"),
-            friendlyMessage: "busy"
+            friendlyMessage: "busy",
+            submitted: submittedSample
         )
         XCTAssertEqual(retryState.idempotencyKey, "key-retain-me")
         XCTAssertEqual(retryState.retryableErrorCode, .errPortBusyRetryable)
+        XCTAssertEqual(retryState.uncertainSubmission, submittedSample)
         XCTAssertFalse(retryState.requiresReReview)
         XCTAssertTrue(retryState.canConfirm(at: now, expectedPhrase: "CONFIRM"))
 
         retryState.applyKillError(
             ApiError(code: .errTxInProgress, message: "in progress"),
-            friendlyMessage: "in progress"
+            friendlyMessage: "in progress",
+            submitted: submittedSample
         )
         XCTAssertEqual(retryState.idempotencyKey, "key-retain-me")
         XCTAssertEqual(retryState.retryableErrorCode, .errTxInProgress)
+        XCTAssertEqual(retryState.uncertainSubmission, submittedSample)
+
+        retryState.applyKillError(
+            FrameError.unexpectedEOF,
+            friendlyMessage: "eof",
+            submitted: submittedSample
+        )
+        XCTAssertEqual(retryState.idempotencyKey, "key-retain-me")
+        XCTAssertEqual(retryState.uncertainSubmission, submittedSample)
+        XCTAssertFalse(retryState.canConfirm(at: expiredTime, expectedPhrase: "CONFIRM"))
+
+        retryState.applyKillError(
+            ApiError(code: .errTxReconcileRequired, message: "reconcile"),
+            friendlyMessage: "reconcile",
+            submitted: submittedSample
+        )
+        XCTAssertTrue(retryState.requiresReReview)
+        XCTAssertEqual(retryState.uncertainSubmission, submittedSample)
 
         retryState.applyKillError(
             ApiError(code: .errPortOwnerChanged, message: "changed"),
-            friendlyMessage: "changed"
+            friendlyMessage: "changed",
+            submitted: submittedSample
         )
         XCTAssertTrue(retryState.requiresReReview)
+        XCTAssertNil(retryState.uncertainSubmission)
         XCTAssertFalse(retryState.canConfirm(at: now, expectedPhrase: "CONFIRM"))
 
+        retryState.uncertainSubmission = submittedSample
         retryState.applyReReviewedPlan(makePlan(), snapshotId: "snap-2", newIdempotencyKey: "key-rotated")
         XCTAssertEqual(retryState.idempotencyKey, "key-rotated")
         XCTAssertEqual(retryState.snapshotId, "snap-2")
         XCTAssertFalse(retryState.requiresReReview)
+        XCTAssertNil(retryState.uncertainSubmission)
         XCTAssertTrue(retryState.canConfirm(at: now, expectedPhrase: "CONFIRM"))
     }
 
@@ -839,9 +870,9 @@ final class V2_4Tests: XCTestCase {
         coord.preparePortKillModal(snapshotId: "snap-1", port: 3000, targetOwners: [owner1], immediateKill: false)
         coord.preparePortKillModal(snapshotId: "snap-1", port: 3001, targetOwners: [owner2], immediateKill: true)
 
-        await mock.waitUntilPaused(.prepare)
-
         // Third Stop click while first prepare RPC is still in-flight
+        try await mock.waitUntilPaused(.prepare)
+
         coord.preparePortKillModal(snapshotId: "snap-1", port: 3002, targetOwners: [owner2], immediateKill: true)
         await mock.resume(.prepare)
 
@@ -959,7 +990,7 @@ final class V2_4Tests: XCTestCase {
         await mock.armPause(.prepare)
         await mock.setNextPreparePlanId("plan-stale-A")
         coord.reReviewPortKillModal()
-        await mock.waitUntilPaused(.prepare)
+        try await mock.waitUntilPaused(.prepare)
 
         let modalB = PortKillModalState(
             snapshotId: "snap-1",
@@ -995,7 +1026,7 @@ final class V2_4Tests: XCTestCase {
         await mock.armPause(.prepare)
         await mock.setNextPrepareError(code: "ERR_PORT_OWNER_CHANGED", message: "owner drifted")
         coord.rePreparePortKillModalForImmediateKillChange()
-        await mock.waitUntilPaused(.prepare)
+        try await mock.waitUntilPaused(.prepare)
 
         let modalC = PortKillModalState(
             snapshotId: "snap-1",
@@ -1031,7 +1062,7 @@ final class V2_4Tests: XCTestCase {
         await mock.armPause(.prepare)
         await mock.setNextPrepareError(code: "ERR_PORT_OWNER_CHANGED", message: "stale failure")
         coord.reReviewPortKillModal()
-        await mock.waitUntilPaused(.prepare)
+        try await mock.waitUntilPaused(.prepare)
 
         coord.dashboardViewModel?.portKillModal?.immediateKill = true
         await mock.setNextPreparePlanId("plan-D2")
@@ -1132,7 +1163,7 @@ final class V2_4Tests: XCTestCase {
         coord.portKillModal = makeModal(port: 3000, planId: "plan-A1", key: "key-A1")
         await mock.armPause(.kill)
         coord.executePortKill()
-        await mock.waitUntilPaused(.kill)
+        try await mock.waitUntilPaused(.kill)
 
         coord.dismissPortKillModal()
         XCTAssertNil(coord.portKillModal)
@@ -1151,7 +1182,7 @@ final class V2_4Tests: XCTestCase {
         coord.portKillModal = makeModal(port: 3000, planId: "plan-A2", key: "key-A2")
         await mock.armPause(.kill)
         coord.executePortKill()
-        await mock.waitUntilPaused(.kill)
+        try await mock.waitUntilPaused(.kill)
 
         let replacementSuccess = makeModal(port: 4000, planId: "plan-B", key: "key-B")
         coord.portKillModal = replacementSuccess
@@ -1172,7 +1203,7 @@ final class V2_4Tests: XCTestCase {
         await mock.setFailNextKillWithBusy(true)
         await mock.armPause(.kill)
         coord.executePortKill()
-        await mock.waitUntilPaused(.kill)
+        try await mock.waitUntilPaused(.kill)
 
         let replacementFailure = makeModal(port: 5000, planId: "plan-C", key: "key-C")
         coord.portKillModal = replacementFailure
@@ -1239,7 +1270,7 @@ final class V2_4Tests: XCTestCase {
         await mock.armPause(.listPorts)
         await mock.setNextListDevPortsOverride(snapshotId: "snap-stale-vm1", groupCount: 2)
         coord.reReviewPortKillModal()
-        await mock.waitUntilPaused(.listPorts)
+        try await mock.waitUntilPaused(.listPorts)
 
         coord.closeDashboard()
         coord.openDashboard()
@@ -1274,7 +1305,7 @@ final class V2_4Tests: XCTestCase {
         await mock.armPause(.listPorts)
         await mock.setNextListDevPortsOverride(snapshotId: "snap-stale-retry", groupCount: 3)
         coord.reReviewPortKillModal()
-        await mock.waitUntilPaused(.listPorts)
+        try await mock.waitUntilPaused(.listPorts)
 
         let vm2 = try XCTUnwrap(coord.dashboardViewModel)
         coord.closeDashboard()
@@ -1291,6 +1322,263 @@ final class V2_4Tests: XCTestCase {
         XCTAssertEqual(coord.cachedDevPortsCount, 1)
         XCTAssertNil(coord.dashboardViewModel?.portKillModal)
         XCTAssertNil(coord.lastErrorMessage)
+    }
+
+    @MainActor
+    func testUncertainPortKillRecoveryViaReplayProbeAfterPlanExpiry() async throws {
+        let sockPath = "/tmp/mcppulse-v24-r2-replay-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        let suite = "dev.mcppulse.tests.v24r2replay.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            portsAutoRefreshIntervalNanoseconds: 12_000_000_000,
+            isAppActiveForPortsPolling: { true },
+            peerVerifier: { _ in }
+        )
+        coord.start()
+        defer { coord.stop() }
+
+        for _ in 0..<40 {
+            if coord.isConnected && coord.supportsDevPorts { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coord.supportsDevPorts)
+
+        coord.openDashboard()
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let target = PortOwnerRef(pid: 4242, startAbstime: 777)
+
+        func waitConnected() async throws {
+            for _ in 0..<60 {
+                if coord.isConnected { return }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            XCTFail("Coordinator did not reconnect in time")
+        }
+
+        func expireOpenPlan() throws {
+            let existing = try XCTUnwrap(coord.portKillModal?.plan)
+            coord.dashboardViewModel?.portKillModal?.plan = KillPortPlanDto(
+                planId: existing.planId,
+                confirmNonce: existing.confirmNonce,
+                port: existing.port,
+                immediateKill: existing.immediateKill,
+                verifiedOwners: existing.verifiedOwners,
+                aggregateProtection: existing.aggregateProtection,
+                protectionCompleteness: existing.protectionCompleteness,
+                subsetLeavesRemainingOwners: existing.subsetLeavesRemainingOwners,
+                riskDigest: existing.riskDigest,
+                warningCode: existing.warningCode,
+                supervisorHintCode: existing.supervisorHintCode,
+                targetRssMb: existing.targetRssMb,
+                expiresAtUnixMs: 1_000
+            )
+        }
+
+        // Case A: EOF after kill_port -> plan expires + immediateKill toggled -> Re-Review probes replay_probe_only=true
+        // with ORIGINAL key & immediateKill=false -> daemon returns .replayed(freed_observed) -> recovers outcome!
+        await mock.setNextPreparePlanId("plan-eof-A")
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3000, targetOwners: [target], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.portKillModal?.plan.planId == "plan-eof-A" { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let keyA = try XCTUnwrap(coord.portKillModal?.idempotencyKey)
+
+        await mock.setDropConnectionOnNextKill(true)
+        coord.executePortKill()
+        for _ in 0..<60 {
+            if coord.portKillModal?.uncertainSubmission != nil && coord.portKillModal?.isSubmitting == false {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(
+            coord.portKillModal?.uncertainSubmission,
+            UncertainPortKillSubmission(
+                idempotencyKey: keyA,
+                port: 3000,
+                targetOwners: [target],
+                immediateKill: false
+            )
+        )
+        XCTAssertEqual(coord.portKillModal?.idempotencyKey, keyA)
+
+        try expireOpenPlan()
+        XCTAssertFalse(coord.portKillModal?.canConfirm(at: Date(), expectedPhrase: coord.l10n.killConfirmPhrase) ?? true)
+        coord.executePortKill()
+        let killCountBeforeProbeA = await mock.recordedCommands.filter { $0 == "kill_port" }.count
+        XCTAssertEqual(killCountBeforeProbeA, 1, "Expired modal MUST NOT execute kill_port")
+
+        // User toggles immediateKill before clicking Re-Review; probe must still use ORIGINAL immediateKill=false.
+        coord.dashboardViewModel?.portKillModal?.immediateKill = true
+        try await waitConnected()
+
+        let replayedOkPayload = """
+        {"kind":"replayed","response":{"port":3000,"outcome":"freed_observed","verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"respawn_suspected":false,"per_owner_results":[{"pid":4242,"start_abstime":777,"exe_basename":"node","result":"signaled_term"}],"target_rss_mb":64,"remaining_sockets":[]}}
+        """
+        await mock.setNextReplayProbeResponsePayload(replayedOkPayload)
+        coord.reReviewPortKillModal()
+
+        for _ in 0..<60 {
+            if coord.portKillModal == nil && coord.lastPortKillOutcome != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertNil(coord.portKillModal)
+        XCTAssertEqual(coord.lastPortKillOutcome?.outcome, .freedObserved)
+        XCTAssertNotNil(coord.bannerNotice)
+
+        let prepReqsAfterA = await mock.recordedPrepareRequests
+        XCTAssertEqual(prepReqsAfterA.count, 2)
+        XCTAssertEqual(prepReqsAfterA[1].replayProbeOnly, true)
+        XCTAssertNil(prepReqsAfterA[1].snapshotId)
+        XCTAssertEqual(prepReqsAfterA[1].port, 3000)
+        XCTAssertEqual(prepReqsAfterA[1].targetOwners, [target])
+        XCTAssertEqual(prepReqsAfterA[1].immediateKill, false)
+        XCTAssertEqual(prepReqsAfterA[1].idempotencyKey, keyA)
+        let killCountAfterProbeA = await mock.recordedCommands.filter { $0 == "kill_port" }.count
+        XCTAssertEqual(killCountAfterProbeA, 1, "Recovered replay MUST NOT dispatch a second kill_port")
+
+        // Case B: Replay probe hits ERR_TX_RECONCILE_REQUIRED -> keeps uncertainSubmission intact;
+        // subsequent Re-Review receives .notFoundProceed -> clears uncertainSubmission & prepares fresh plan with NEW rotated key!
+        coord.lastPortKillOutcome = nil
+        coord.bannerNotice = nil
+        let snapB = coord.devPortsSnapshot?.snapshotId ?? "snap-1"
+        await mock.setNextPreparePlanId("plan-eof-B1")
+        coord.preparePortKillModal(snapshotId: snapB, port: 3000, targetOwners: [target], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.portKillModal?.plan.planId == "plan-eof-B1" { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let keyB = try XCTUnwrap(coord.portKillModal?.idempotencyKey)
+
+        await mock.setDropConnectionOnNextKill(true)
+        coord.executePortKill()
+        for _ in 0..<60 {
+            if coord.portKillModal?.uncertainSubmission != nil && coord.portKillModal?.isSubmitting == false {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try expireOpenPlan()
+        coord.dashboardViewModel?.portKillModal?.immediateKill = true
+        try await waitConnected()
+
+        // B.1: Probe itself fails with ERR_TX_RECONCILE_REQUIRED -> MUST preserve uncertainSubmission & keyB
+        await mock.setNextPrepareError(code: "ERR_TX_RECONCILE_REQUIRED", message: "reconcile needed")
+        coord.rePreparePortKillModalForImmediateKillChange()
+        for _ in 0..<60 {
+            if coord.portKillModal?.isPreparing == false && coord.portKillModal?.errorMessage != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(coord.portKillModal?.idempotencyKey, keyB)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, true)
+        XCTAssertEqual(
+            coord.portKillModal?.uncertainSubmission,
+            UncertainPortKillSubmission(
+                idempotencyKey: keyB,
+                port: 3000,
+                targetOwners: [target],
+                immediateKill: false
+            )
+        )
+
+        // B.2: Next Re-Review probes with keyB & original immediateKill=false -> mock returns .notFoundProceed
+        // -> clears uncertainSubmission and prepares fresh plan with NEW rotated key & desired immediateKill=true!
+        await mock.setNextPreparePlanId("plan-fresh-B2")
+        coord.reReviewPortKillModal()
+        for _ in 0..<60 {
+            if coord.portKillModal?.plan.planId == "plan-fresh-B2" && coord.portKillModal?.isPreparing == false {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let rotatedKeyB = try XCTUnwrap(coord.portKillModal?.idempotencyKey)
+        XCTAssertNotEqual(rotatedKeyB, keyB)
+        XCTAssertNil(coord.portKillModal?.uncertainSubmission)
+        XCTAssertEqual(coord.portKillModal?.plan.immediateKill, true)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, false)
+
+        let prepReqsAfterB = await mock.recordedPrepareRequests
+        // [0] open A, [1] probe A, [2] open B1, [3] probe B.1 (err), [4] probe B.2 (notFoundProceed), [5] fresh prepare B2
+        XCTAssertEqual(prepReqsAfterB.count, 6)
+        XCTAssertEqual(prepReqsAfterB[4].replayProbeOnly, true)
+        XCTAssertEqual(prepReqsAfterB[4].idempotencyKey, keyB)
+        XCTAssertEqual(prepReqsAfterB[4].immediateKill, false)
+        XCTAssertEqual(prepReqsAfterB[5].replayProbeOnly, false)
+        XCTAssertEqual(prepReqsAfterB[5].idempotencyKey, rotatedKeyB)
+        XCTAssertEqual(prepReqsAfterB[5].immediateKill, true)
+
+        // Case C: Replay probe returns .replayedError -> clears uncertainSubmission and displays recorded error
+        await mock.setDropConnectionOnNextKill(true)
+        coord.executePortKill()
+        for _ in 0..<60 {
+            if coord.portKillModal?.uncertainSubmission != nil && coord.portKillModal?.isSubmitting == false {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try expireOpenPlan()
+        try await waitConnected()
+
+        await mock.setNextReplayProbeResponsePayload(
+            #"{"kind":"replayed_error","error":{"code":"ERR_PORT_OWNER_CHANGED","message":"owner drifted"}}"#
+        )
+        coord.reReviewPortKillModal()
+        for _ in 0..<60 {
+            if coord.portKillModal?.isPreparing == false && coord.portKillModal?.errorMessage != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNil(coord.portKillModal?.uncertainSubmission)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, true)
+        XCTAssertNotNil(coord.portKillModal?.errorMessage)
+    }
+
+    @MainActor
+    func testWaitUntilPausedTimesOutWithExpectedGateName() async throws {
+        let sockPath = "/tmp/mcppulse-v24-r2-wait-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        await mock.armPause(.kill)
+        let startedAt = Date()
+        do {
+            try await mock.waitUntilPaused(.kill, timeoutSeconds: 0.15)
+            XCTFail("Expected waitUntilPaused(.kill) to time out when no RPC arrives")
+        } catch {
+            let elapsed = Date().timeIntervalSince(startedAt)
+            XCTAssertLessThan(elapsed, 2.0)
+            let description = String(describing: error)
+            XCTAssertTrue(
+                description.contains("kill"),
+                "Expected timeout error to name expected gate kind 'kill', got: \(description)"
+            )
+        }
     }
 
     // MARK: - 6. 100% EN/VI L10n Parity & Zero Vietnamese Leak in EN
@@ -1449,26 +1737,56 @@ final class V2_4Tests: XCTestCase {
 
 // MARK: - V2.4 Mock Server
 
-private enum V24MockGateKind: Hashable, Sendable {
+private enum V24MockGateKind: String, Hashable, Sendable {
     case listPorts
     case prepare
     case kill
 }
 
+private struct V24MockWaitTimeoutError: Error, LocalizedError, CustomStringConvertible, Sendable {
+    let kind: V24MockGateKind
+    let timeoutSeconds: Double
+
+    var description: String {
+        "Timed out after \(timeoutSeconds)s waiting for mock RPC gate '\(kind.rawValue)'"
+    }
+
+    var errorDescription: String? { description }
+}
+
+private struct V24RecordedPrepareRequest: Sendable, Equatable {
+    let snapshotId: String?
+    let port: UInt16
+    let targetOwners: [PortOwnerRef]
+    let immediateKill: Bool
+    let dryRun: Bool
+    let replayProbeOnly: Bool
+    let expectRiskDigest: String?
+    let idempotencyKey: String?
+}
+
 private actor V24MockState {
+    struct Waiter {
+        let token: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     struct Gate {
         var armed = false
         var isPaused = false
         var resumeContinuation: CheckedContinuation<Void, Never>?
-        var waiterContinuation: CheckedContinuation<Void, Never>?
+        var waiter: Waiter?
     }
 
     var commands: [String] = []
     var killKeys: [String] = []
+    var prepareRequests: [V24RecordedPrepareRequest] = []
     var failNextKillWithBusy = false
+    var dropConnectionOnNextKill = false
     var killSuccessOutcomeFreed = false
     var nextPreparePlanId: String?
     var nextPrepareError: (code: String, message: String)?
+    var nextReplayProbeResponsePayload: String?
     var nextListDevPortsOverride: (snapshotId: String, groupCount: Int)?
     var snapCounter = 0
     private var gates: [V24MockGateKind: Gate] = [:]
@@ -1481,8 +1799,16 @@ private actor V24MockState {
         killKeys.append(key)
     }
 
+    func recordPrepareRequest(_ req: V24RecordedPrepareRequest) {
+        prepareRequests.append(req)
+    }
+
     func setFailNextKillWithBusy(_ value: Bool) {
         failNextKillWithBusy = value
+    }
+
+    func setDropConnectionOnNextKill(_ value: Bool) {
+        dropConnectionOnNextKill = value
     }
 
     func setKillSuccessOutcomeFreed(_ value: Bool) {
@@ -1495,6 +1821,10 @@ private actor V24MockState {
 
     func setNextPrepareError(code: String, message: String) {
         nextPrepareError = (code, message)
+    }
+
+    func setNextReplayProbeResponsePayload(_ value: String?) {
+        nextReplayProbeResponsePayload = value
     }
 
     func setNextListDevPortsOverride(snapshotId: String, groupCount: Int) {
@@ -1513,6 +1843,12 @@ private actor V24MockState {
         return err
     }
 
+    func consumeNextReplayProbeResponsePayload() -> String? {
+        let val = nextReplayProbeResponsePayload
+        nextReplayProbeResponsePayload = nil
+        return val
+    }
+
     func consumeNextListDevPortsOverride() -> (snapshotId: String, groupCount: Int)? {
         let val = nextListDevPortsOverride
         nextListDevPortsOverride = nil
@@ -1522,6 +1858,12 @@ private actor V24MockState {
     func consumeBusyFail() -> Bool {
         let cur = failNextKillWithBusy
         failNextKillWithBusy = false
+        return cur
+    }
+
+    func consumeDropConnectionOnNextKill() -> Bool {
+        let cur = dropConnectionOnNextKill
+        dropConnectionOnNextKill = false
         return cur
     }
 
@@ -1541,10 +1883,10 @@ private actor V24MockState {
         guard var gate = gates[kind], gate.armed else { return }
         gate.armed = false
         gate.isPaused = true
-        let waiter = gate.waiterContinuation
-        gate.waiterContinuation = nil
+        let waiter = gate.waiter
+        gate.waiter = nil
         gates[kind] = gate
-        waiter?.resume()
+        waiter?.continuation.resume()
         await withCheckedContinuation { continuation in
             var current = gates[kind] ?? Gate()
             current.resumeContinuation = continuation
@@ -1552,13 +1894,43 @@ private actor V24MockState {
         }
     }
 
-    func waitUntilPaused(_ kind: V24MockGateKind) async {
+    func waitUntilPaused(_ kind: V24MockGateKind, timeoutSeconds: Double = 5.0) async throws {
         if gates[kind]?.isPaused == true { return }
-        await withCheckedContinuation { continuation in
+        guard timeoutSeconds > 0 else {
+            throw V24MockWaitTimeoutError(kind: kind, timeoutSeconds: timeoutSeconds)
+        }
+        let token = UUID()
+        let clampedSeconds = min(timeoutSeconds, 3600.0)
+        let timeoutNs = UInt64(clampedSeconds * 1_000_000_000)
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled else { return }
+            await self?.expireWaiter(kind: kind, token: token, timeoutSeconds: timeoutSeconds)
+        }
+        defer { timeoutTask.cancel() }
+        try await withCheckedThrowingContinuation { continuation in
+            if gates[kind]?.isPaused == true {
+                continuation.resume()
+                return
+            }
             var gate = gates[kind] ?? Gate()
-            gate.waiterContinuation = continuation
+            if let previous = gate.waiter {
+                previous.continuation.resume(throwing: CancellationError())
+            }
+            gate.waiter = Waiter(token: token, continuation: continuation)
             gates[kind] = gate
         }
+    }
+
+    private func expireWaiter(kind: V24MockGateKind, token: UUID, timeoutSeconds: Double) {
+        guard var gate = gates[kind], let waiter = gate.waiter, waiter.token == token else {
+            return
+        }
+        gate.waiter = nil
+        gates[kind] = gate
+        waiter.continuation.resume(
+            throwing: V24MockWaitTimeoutError(kind: kind, timeoutSeconds: timeoutSeconds)
+        )
     }
 
     func resume(_ kind: V24MockGateKind) {
@@ -1576,12 +1948,12 @@ private actor V24MockState {
             gate.armed = false
             gate.isPaused = false
             let resumeCont = gate.resumeContinuation
-            let waiterCont = gate.waiterContinuation
+            let waiter = gate.waiter
             gate.resumeContinuation = nil
-            gate.waiterContinuation = nil
+            gate.waiter = nil
             gates[kind] = gate
             resumeCont?.resume()
-            waiterCont?.resume()
+            waiter?.continuation.resume(throwing: CancellationError())
         }
     }
 }
@@ -1602,8 +1974,16 @@ private final class V24MockServer: @unchecked Sendable {
         get async { await state.killKeys }
     }
 
+    var recordedPrepareRequests: [V24RecordedPrepareRequest] {
+        get async { await state.prepareRequests }
+    }
+
     func setFailNextKillWithBusy(_ value: Bool) async {
         await state.setFailNextKillWithBusy(value)
+    }
+
+    func setDropConnectionOnNextKill(_ value: Bool) async {
+        await state.setDropConnectionOnNextKill(value)
     }
 
     func setKillSuccessOutcomeFreed(_ value: Bool) async {
@@ -1618,6 +1998,10 @@ private final class V24MockServer: @unchecked Sendable {
         await state.setNextPrepareError(code: code, message: message)
     }
 
+    func setNextReplayProbeResponsePayload(_ value: String?) async {
+        await state.setNextReplayProbeResponsePayload(value)
+    }
+
     func setNextListDevPortsOverride(snapshotId: String, groupCount: Int) async {
         await state.setNextListDevPortsOverride(snapshotId: snapshotId, groupCount: groupCount)
     }
@@ -1626,8 +2010,8 @@ private final class V24MockServer: @unchecked Sendable {
         await state.armPause(kind)
     }
 
-    func waitUntilPaused(_ kind: V24MockGateKind) async {
-        await state.waitUntilPaused(kind)
+    func waitUntilPaused(_ kind: V24MockGateKind, timeoutSeconds: Double = 5.0) async throws {
+        try await state.waitUntilPaused(kind, timeoutSeconds: timeoutSeconds)
     }
 
     func resume(_ kind: V24MockGateKind) async {
@@ -1672,7 +2056,7 @@ private final class V24MockServer: @unchecked Sendable {
         let box = self.state
 
         self.acceptTask = Task.detached {
-            for _ in 0..<16 {
+            for _ in 0..<32 {
                 let connFd = Darwin.accept(fd, nil, nil)
                 if connFd < 0 { break }
                 Task.detached {
@@ -1732,11 +2116,29 @@ private final class V24MockServer: @unchecked Sendable {
                             respJson = """
                             {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"snapshot_id":"\(snapId)","scanned_at_unix_ms":\(nowMs),"expires_at_unix_ms":\(nowMs + 60_000),"verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"groups":[\(groupsJson)]}}}
                             """
-                        case .prepareKillPort(_, let port, let targetOwners, let immediateKill, _, _, _):
+                        case .prepareKillPort(let snapshotId, let port, let targetOwners, let immediateKill, let dryRun, let replayProbeOnly, let expectRiskDigest):
                             await box.recordCommand("prepare_kill_port")
+                            await box.recordPrepareRequest(
+                                V24RecordedPrepareRequest(
+                                    snapshotId: snapshotId,
+                                    port: port,
+                                    targetOwners: targetOwners,
+                                    immediateKill: immediateKill,
+                                    dryRun: dryRun,
+                                    replayProbeOnly: replayProbeOnly,
+                                    expectRiskDigest: expectRiskDigest,
+                                    idempotencyKey: req.idempotencyKey
+                                )
+                            )
                             await box.pauseIfArmed(.prepare)
                             if let prepErr = await box.consumeNextPrepareError() {
                                 respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"\#(prepErr.code)","message":"\#(prepErr.message)"}}}"#
+                            } else if replayProbeOnly {
+                                if let customPayload = await box.consumeNextReplayProbeResponsePayload() {
+                                    respJson = #"{"request_id":"\#(reqId)","replayed":true,"payload":{"ok":\#(customPayload)}}"#
+                                } else {
+                                    respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":{"kind":"not_found_proceed"}}}"#
+                                }
                             } else {
                                 let planId = await box.consumeNextPreparePlanId()
                                 let owners = targetOwners.isEmpty ? [PortOwnerRef(pid: 4242, startAbstime: 777)] : targetOwners
@@ -1755,6 +2157,9 @@ private final class V24MockServer: @unchecked Sendable {
                                 await box.recordKillKey(key)
                             }
                             await box.pauseIfArmed(.kill)
+                            if await box.consumeDropConnectionOnNextKill() {
+                                return
+                            }
                             if await box.consumeBusyFail() {
                                 respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_PORT_BUSY_RETRYABLE","message":"worker busy"}}}"#
                             } else if await box.killSuccessOutcomeFreed {

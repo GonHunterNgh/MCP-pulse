@@ -224,6 +224,25 @@ public struct KillModalState: Sendable, Identifiable {
     }
 }
 
+public struct UncertainPortKillSubmission: Sendable, Equatable {
+    public let idempotencyKey: String
+    public let port: UInt16
+    public let targetOwners: [PortOwnerRef]
+    public let immediateKill: Bool
+
+    public init(
+        idempotencyKey: String,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool
+    ) {
+        self.idempotencyKey = idempotencyKey
+        self.port = port
+        self.targetOwners = targetOwners
+        self.immediateKill = immediateKill
+    }
+}
+
 public struct PortKillModalState: Sendable, Identifiable, Equatable {
     public let id = UUID()
     public var snapshotId: String
@@ -238,6 +257,7 @@ public struct PortKillModalState: Sendable, Identifiable, Equatable {
     public var requiresReReview: Bool = false
     public var errorMessage: String? = nil
     public var retryableErrorCode: ErrorCode? = nil
+    public var uncertainSubmission: UncertainPortKillSubmission? = nil
 
     public init(
         snapshotId: String,
@@ -251,7 +271,8 @@ public struct PortKillModalState: Sendable, Identifiable, Equatable {
         isSubmitting: Bool = false,
         requiresReReview: Bool = false,
         errorMessage: String? = nil,
-        retryableErrorCode: ErrorCode? = nil
+        retryableErrorCode: ErrorCode? = nil,
+        uncertainSubmission: UncertainPortKillSubmission? = nil
     ) {
         self.snapshotId = snapshotId
         self.port = port
@@ -265,6 +286,7 @@ public struct PortKillModalState: Sendable, Identifiable, Equatable {
         self.requiresReReview = requiresReReview
         self.errorMessage = errorMessage
         self.retryableErrorCode = retryableErrorCode
+        self.uncertainSubmission = uncertainSubmission
     }
 
     public var isHardBlocked: Bool {
@@ -338,9 +360,27 @@ public struct PortKillModalState: Sendable, Identifiable, Equatable {
         return false
     }
 
-    public mutating func applyKillError(_ error: Error, friendlyMessage: String) {
+    public static func isUncertainSubmissionError(_ error: Error) -> Bool {
+        if let sockErr = error as? SocketClientError, case .missingIdempotencyKey = sockErr {
+            return false
+        }
+        return !IntentIdempotencyTracker.isTerminalError(error)
+    }
+
+    public mutating func applyKillError(
+        _ error: Error,
+        friendlyMessage: String,
+        submitted: UncertainPortKillSubmission? = nil
+    ) {
         isSubmitting = false
         errorMessage = friendlyMessage
+        if Self.isUncertainSubmissionError(error) {
+            if let submitted {
+                uncertainSubmission = submitted
+            }
+        } else {
+            uncertainSubmission = nil
+        }
         if Self.isTransientRetryable(error) {
             retryableErrorCode = (error as? ApiError)?.code
             // Retain exact same idempotencyKey and frozen plan for safe retry.
@@ -365,6 +405,7 @@ public struct PortKillModalState: Sendable, Identifiable, Equatable {
         self.requiresReReview = false
         self.errorMessage = nil
         self.retryableErrorCode = nil
+        self.uncertainSubmission = nil
     }
 }
 
@@ -2452,7 +2493,8 @@ public final class AppCoordinator {
         let seq = portKillRePrepareSeq
 
         let desiredImmediateKill = modal.immediateKill
-        let newKey = rotateKey ? UUID().uuidString.lowercased() : modal.idempotencyKey
+        let uncertainSubmission = modal.uncertainSubmission
+        let newKey = (rotateKey || uncertainSubmission != nil) ? UUID().uuidString.lowercased() : modal.idempotencyKey
         modal.isPreparing = true
         modal.errorMessage = nil
         modal.retryableErrorCode = nil
@@ -2466,6 +2508,74 @@ public final class AppCoordinator {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
+                if let submitted = uncertainSubmission {
+                    let probeResponse: PrepareKillPortResponse
+                    do {
+                        probeResponse = try await self.client.prepareKillPort(
+                            snapshotId: nil,
+                            port: submitted.port,
+                            targetOwners: submitted.targetOwners,
+                            immediateKill: submitted.immediateKill,
+                            dryRun: false,
+                            replayProbeOnly: true,
+                            expectRiskDigest: nil,
+                            idempotencyKey: submitted.idempotencyKey
+                        )
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        guard self.isCurrentPortKillRePrepare(
+                            dashboardId: expectedDashboardId,
+                            dashboardGeneration: expectedDashboardGen,
+                            modalId: expectedModalId,
+                            seq: seq
+                        ) else { return }
+                        if !PortKillModalState.isUncertainSubmissionError(error) {
+                            self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                        }
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(error)
+                        return
+                    }
+
+                    guard !Task.isCancelled else { return }
+                    let isSameDashboard = self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                    let isCurrentModal = self.isCurrentPortKillRePrepare(
+                        dashboardId: expectedDashboardId,
+                        dashboardGeneration: expectedDashboardGen,
+                        modalId: expectedModalId,
+                        seq: seq
+                    )
+
+                    switch probeResponse {
+                    case .replayed(let killResp):
+                        if isCurrentModal {
+                            self.dashboardViewModel?.portKillModal = nil
+                        }
+                        self.handlePortKillOutcome(killResp)
+                        if isSameDashboard {
+                            self.refreshDevPorts(refresh: true)
+                            self.refreshAudit()
+                        }
+                        return
+                    case .replayedError(let apiErr):
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(apiErr)
+                        return
+                    case .notFoundProceed:
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                    case .prepared, .preview, .unknown:
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        return
+                    }
+                }
+
                 var activeSnapshotId = initialSnapshotId
                 let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
                 let cachedSnap = self.dashboardViewModel?.devPortsSnapshot
@@ -2605,6 +2715,12 @@ public final class AppCoordinator {
         let expectedModalId = modal.id
         let key = modal.idempotencyKey
         let confirmNonce = modal.plan.confirmNonce
+        let submitted = UncertainPortKillSubmission(
+            idempotencyKey: key,
+            port: modal.port,
+            targetOwners: modal.targetOwners,
+            immediateKill: modal.plan.immediateKill
+        )
         modal.isSubmitting = true
         modal.errorMessage = nil
         modal.retryableErrorCode = nil
@@ -2641,7 +2757,11 @@ public final class AppCoordinator {
                     dashboardGeneration: expectedDashboardGen,
                     modalId: expectedModalId
                 ) {
-                    self.dashboardViewModel?.portKillModal?.applyKillError(error, friendlyMessage: msg)
+                    self.dashboardViewModel?.portKillModal?.applyKillError(
+                        error,
+                        friendlyMessage: msg,
+                        submitted: submitted
+                    )
                 } else {
                     self.lastErrorMessage = msg
                 }

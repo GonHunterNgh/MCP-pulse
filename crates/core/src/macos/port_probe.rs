@@ -1164,27 +1164,47 @@ fn push_unique_reason(reasons: &mut Vec<PartialScanReason>, reason: PartialScanR
     }
 }
 
-fn list_all_pids_via_proc_listallpids() -> Result<BTreeSet<u32>> {
-    let needed = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-    if needed < 0 {
-        return Err(CoreError::Io(std::io::Error::last_os_error()));
+fn classify_proc_list_result(
+    ret: libc::c_int,
+    errno: libc::c_int,
+) -> std::result::Result<usize, std::io::Error> {
+    if ret < 0 || (ret == 0 && errno != 0) {
+        return Err(std::io::Error::from_raw_os_error(if errno != 0 {
+            errno
+        } else {
+            libc::EIO
+        }));
     }
-    let mut cap = (needed as usize).saturating_add(64).max(128);
+    Ok(ret as usize)
+}
+
+fn list_all_pids_via_proc_listallpids() -> Result<BTreeSet<u32>> {
+    unsafe {
+        *libc::__error() = 0;
+    }
+    let needed = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    let err = unsafe { *libc::__error() };
+    let needed_count = classify_proc_list_result(needed, err)?;
+    if needed_count == 0 {
+        return Ok(BTreeSet::new());
+    }
+    let mut cap = needed_count.saturating_add(64).max(128);
     let mut buf = Vec::new();
     let mut actual = 0usize;
 
     for attempt in 0..3 {
         buf.resize(cap, 0 as libc::pid_t);
+        unsafe {
+            *libc::__error() = 0;
+        }
         let ret = unsafe {
             libc::proc_listallpids(
                 buf.as_mut_ptr() as *mut libc::c_void,
                 (buf.len() * size_of::<libc::pid_t>()) as libc::c_int,
             )
         };
-        if ret < 0 {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
-        }
-        actual = ret as usize;
+        let err = unsafe { *libc::__error() };
+        actual = classify_proc_list_result(ret, err)?;
         if actual < cap || attempt == 2 {
             break;
         }
@@ -1201,11 +1221,16 @@ fn list_all_pids_via_proc_listallpids() -> Result<BTreeSet<u32>> {
 }
 
 fn list_uid_pids(euid: u32) -> Result<BTreeSet<u32>> {
-    let bytes_needed = unsafe { libc::proc_listpids(PROC_UID_ONLY, euid, ptr::null_mut(), 0) };
-    if bytes_needed < 0 {
-        return Err(CoreError::Io(std::io::Error::last_os_error()));
+    unsafe {
+        *libc::__error() = 0;
     }
-    let mut cap = ((bytes_needed as usize) / size_of::<libc::pid_t>())
+    let bytes_needed = unsafe { libc::proc_listpids(PROC_UID_ONLY, euid, ptr::null_mut(), 0) };
+    let err = unsafe { *libc::__error() };
+    let bytes_needed = classify_proc_list_result(bytes_needed, err)?;
+    if bytes_needed == 0 {
+        return Ok(BTreeSet::new());
+    }
+    let mut cap = (bytes_needed / size_of::<libc::pid_t>())
         .saturating_add(64)
         .max(128);
     let mut buf = Vec::new();
@@ -1213,6 +1238,9 @@ fn list_uid_pids(euid: u32) -> Result<BTreeSet<u32>> {
 
     for attempt in 0..3 {
         buf.resize(cap, 0 as libc::pid_t);
+        unsafe {
+            *libc::__error() = 0;
+        }
         let bytes = unsafe {
             libc::proc_listpids(
                 PROC_UID_ONLY,
@@ -1221,10 +1249,9 @@ fn list_uid_pids(euid: u32) -> Result<BTreeSet<u32>> {
                 (buf.len() * size_of::<libc::pid_t>()) as libc::c_int,
             )
         };
-        if bytes < 0 {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
-        }
-        actual = (bytes as usize) / size_of::<libc::pid_t>();
+        let err = unsafe { *libc::__error() };
+        let bytes_read = classify_proc_list_result(bytes, err)?;
+        actual = bytes_read / size_of::<libc::pid_t>();
         if actual < cap || attempt == 2 {
             break;
         }
@@ -1245,4 +1272,24 @@ fn read_mach_absolute_time() -> u64 {
         fn mach_absolute_time() -> u64;
     }
     unsafe { mach_absolute_time() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_proc_list_result_handles_darwin_zero_errno_and_valid_empty() {
+        let err_zero = classify_proc_list_result(0, libc::EPERM).unwrap_err();
+        assert_eq!(err_zero.raw_os_error(), Some(libc::EPERM));
+
+        let err_neg = classify_proc_list_result(-1, libc::EPERM).unwrap_err();
+        assert_eq!(err_neg.raw_os_error(), Some(libc::EPERM));
+
+        let err_neg_zero_errno = classify_proc_list_result(-1, 0).unwrap_err();
+        assert_eq!(err_neg_zero_errno.raw_os_error(), Some(libc::EIO));
+
+        assert_eq!(classify_proc_list_result(0, 0).unwrap(), 0);
+        assert_eq!(classify_proc_list_result(64, 0).unwrap(), 64);
+    }
 }

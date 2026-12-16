@@ -373,7 +373,7 @@ pub enum InternalMsg {
         immediate_kill: bool,
         dry_run: bool,
         expect_risk_digest: Option<String>,
-        policy_ctx: PortPolicyContext,
+        policy_ctx: Result<PortPolicyContext, Box<ApiError>>,
         request_id: Uuid,
         reply_tx: Option<oneshot::Sender<ActorReply>>,
     },
@@ -2599,22 +2599,42 @@ impl ManagerState {
             }
         }
 
+        let mut connected_ui_peers: Vec<(u32, u64)> =
+            self.connected_ui_peers.keys().copied().collect();
+        connected_ui_peers.sort_unstable();
+
         LivePortPolicyState {
             protected_apps: self.auto_reap.protected_apps.clone(),
             managed_mcp_roots,
             managed_registry_state,
             broker_pid: self.broker_pid,
-            connected_ui_peers: self.connected_ui_peers.keys().copied().collect(),
+            connected_ui_peers,
+            policy_generation: 0,
         }
     }
 
-    fn sync_live_port_policy_state(&self) {
-        let next = self.compute_live_port_policy_state();
+    fn sync_and_read_live_port_policy_state(&self) -> LivePortPolicyState {
+        let mut next = self.compute_live_port_policy_state();
         let mut guard = self
             .live_port_policy_state
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = next;
+        let changed = guard.protected_apps != next.protected_apps
+            || guard.managed_mcp_roots != next.managed_mcp_roots
+            || guard.managed_registry_state != next.managed_registry_state
+            || guard.broker_pid != next.broker_pid
+            || guard.connected_ui_peers != next.connected_ui_peers;
+        next.policy_generation = if changed {
+            guard.policy_generation.saturating_add(1)
+        } else {
+            guard.policy_generation
+        };
+        *guard = next.clone();
+        next
+    }
+
+    fn sync_live_port_policy_state(&self) {
+        let _ = self.sync_and_read_live_port_policy_state();
     }
 
     fn build_port_policy_context(&self, requesting_peer: &PeerContext) -> PortPolicyContext {
@@ -2633,14 +2653,7 @@ impl ManagerState {
         requesting_peer: &PeerContext,
         include_connected_ui_peers: bool,
     ) -> PortPolicyContext {
-        let live = self.compute_live_port_policy_state();
-        {
-            let mut guard = self
-                .live_port_policy_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            *guard = live.clone();
-        }
+        let live = self.sync_and_read_live_port_policy_state();
         let ui_peers: &[(u32, u64)] = if include_connected_ui_peers {
             &live.connected_ui_peers
         } else {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -23,12 +23,13 @@ use mcp_pulse_core::macos::proc_collect::{hash_args, ProcessIdentity};
 use mcp_pulse_core::policy::denylist::{is_absolute_hard_denied, KillTarget};
 use mcp_pulse_core::policy::port_policy::{
     build_peer_ancestry_cache, check_per_owner_consent_regression, compute_port_risk_digest,
-    discover_launch_agent_hints_in_dirs, evaluate_kill_port_plan, evaluate_owner_policy,
-    evaluate_plan_consent_regression, evaluate_scan_groups, filter_default_dev_groups,
-    ConsentedOwnerSnapshot, CurrentOwnerProbeState, CurrentOwnerSnapshot, KnownProcessIdentity,
-    ManagedMcpRegistryState, OwnerConsentVerdict, PlanConsentVerdict, PortOwnerId,
-    PortPolicyContext, ProtectionCompleteness, ProtectionTier, SupervisorTier,
-    ANCESTOR_WALK_DEPTH_CAP, MAX_LAUNCH_AGENT_PLISTS, MAX_LAUNCH_AGENT_PLIST_BYTES,
+    discover_launch_agent_hints_in_dirs, discover_launch_agent_hints_in_dirs_bounded,
+    evaluate_kill_port_plan, evaluate_owner_policy, evaluate_plan_consent_regression,
+    evaluate_scan_groups, filter_default_dev_groups, ConsentedOwnerSnapshot,
+    CurrentOwnerProbeState, CurrentOwnerSnapshot, KnownProcessIdentity, ManagedMcpRegistryState,
+    OwnerConsentVerdict, PlanConsentVerdict, PortOwnerId, PortPolicyContext,
+    ProtectionCompleteness, ProtectionTier, SupervisorTier, ANCESTOR_WALK_DEPTH_CAP,
+    LAUNCH_AGENT_DISCOVERY_DEADLINE_MS, MAX_LAUNCH_AGENT_PLISTS, MAX_LAUNCH_AGENT_PLIST_BYTES,
 };
 use mcp_pulse_core::storage::state_db::{
     is_db_busy_or_locked, PortKillClaimOutcome, StateDb, STATE_DB_SCHEMA_VERSION,
@@ -1034,6 +1035,59 @@ fn test_canonical_risk_digest_and_per_owner_consent_regression_precedence() {
         OwnerConsentVerdict::AbortPartialScan { .. }
     ));
 
+    // Matching target_endpoints with INCOMPLETE probe MUST STILL abort with AbortPartialScan EVEN WITH allow_collateral_unknown_override == true (R2 #4)!
+    let mut consented_col_unk = consented.clone();
+    consented_col_unk.completeness = ProtectionCompleteness::CollateralUnknown;
+    let mut cur_incomplete_matching = baseline_cur.clone();
+    cur_incomplete_matching.completeness = ProtectionCompleteness::CollateralUnknown;
+    cur_incomplete_matching.target_probe_complete = false;
+    assert!(matches!(
+        check_per_owner_consent_regression(
+            &consented_col_unk,
+            &CurrentOwnerProbeState::Alive(cur_incomplete_matching),
+            true
+        ),
+        OwnerConsentVerdict::AbortPartialScan { .. }
+    ));
+
+    // Incomplete probe with expanded target_endpoints -> AbortOwnerChanged even with override!
+    let mut cur_incomplete_expanded = baseline_cur.clone();
+    cur_incomplete_expanded
+        .target_endpoints
+        .insert(("0.0.0.0".to_string(), IpFamily::Ipv4));
+    cur_incomplete_expanded.target_probe_complete = false;
+    assert!(matches!(
+        check_per_owner_consent_regression(
+            &consented,
+            &CurrentOwnerProbeState::Alive(cur_incomplete_expanded),
+            true
+        ),
+        OwnerConsentVerdict::AbortOwnerChanged { .. }
+    ));
+
+    // CollateralUnknown WITH target_probe_complete == true:
+    // - allow_collateral_unknown_override == true -> Proceed!
+    // - allow_collateral_unknown_override == false -> AbortPartialScan!
+    let mut cur_col_unk_complete = baseline_cur.clone();
+    cur_col_unk_complete.completeness = ProtectionCompleteness::CollateralUnknown;
+    cur_col_unk_complete.target_probe_complete = true;
+    assert_eq!(
+        check_per_owner_consent_regression(
+            &consented_col_unk,
+            &CurrentOwnerProbeState::Alive(cur_col_unk_complete.clone()),
+            true
+        ),
+        OwnerConsentVerdict::Proceed
+    );
+    assert!(matches!(
+        check_per_owner_consent_regression(
+            &consented_col_unk,
+            &CurrentOwnerProbeState::Alive(cur_col_unk_complete),
+            false
+        ),
+        OwnerConsentVerdict::AbortPartialScan { .. }
+    ));
+
     // IdentityOrRegistryUnknown / AbsoluteHardDeny -> AbortProtected
     let mut cur_id_unk = baseline_cur.clone();
     cur_id_unk.completeness = ProtectionCompleteness::IdentityOrRegistryUnknown;
@@ -1400,4 +1454,78 @@ fn test_ipv6_wildcard_listener_cap_descendant_pid_reuse_and_depth32_fail_closed(
         baseline.baseline_completeness,
         VerificationCompleteness::SameUidComplete
     );
+}
+
+#[test]
+fn test_launch_agent_discovery_skips_fifo_nonblocking_supports_symlink_and_enforces_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let la_dir = tmp.path().join("LaunchAgents");
+    let ext_dir = tmp.path().join("HomebrewCellar");
+    fs::create_dir_all(&la_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    // 1. Create a real FIFO named `evil.plist` with NO writer (would hang `File::open` indefinitely!).
+    let fifo_path = la_dir.join("evil.plist");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    // 2. Create a valid regular `good.plist`.
+    let good_bin = tmp.path().join("good-launchd-bin");
+    fs::write(&good_bin, b"#!/bin/sh\n").unwrap();
+    fs::write(
+        la_dir.join("good.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Program</key><string>{}</string></dict></plist>"#,
+            good_bin.display()
+        ),
+    )
+    .unwrap();
+
+    // 3. Create a Homebrew-style symlink plist pointing to a regular plist file outside `la_dir`.
+    let brew_bin = tmp.path().join("brew-redis-bin");
+    fs::write(&brew_bin, b"#!/bin/sh\n").unwrap();
+    let brew_target_plist = ext_dir.join("homebrew.mxcl.custom.plist");
+    fs::write(
+        &brew_target_plist,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>{}</string></array></dict></plist>"#,
+            brew_bin.display()
+        ),
+    )
+    .unwrap();
+    symlink(
+        &brew_target_plist,
+        la_dir.join("homebrew.mxcl.custom.plist"),
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let (gen_rt, conf_exes) = discover_launch_agent_hints_in_dirs_bounded(
+        &[&la_dir],
+        Duration::from_millis(LAUNCH_AGENT_DISCOVERY_DEADLINE_MS),
+    )
+    .expect("bounded LaunchAgent discovery must succeed without blocking on FIFO");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "discovery took too long ({elapsed:?}), FIFO may have blocked"
+    );
+    assert!(gen_rt.is_empty());
+
+    let canon_good = fs::canonicalize(&good_bin)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_brew = fs::canonicalize(&brew_bin)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(conf_exes.contains(&canon_good));
+    assert!(conf_exes.contains(&canon_brew));
+
+    // 4. Zero deadline must fail deterministically instead of silently returning empty.
+    let err = discover_launch_agent_hints_in_dirs_bounded(&[&la_dir], Duration::ZERO)
+        .expect_err("zero deadline must fail");
+    assert!(err.contains("deadline"));
 }

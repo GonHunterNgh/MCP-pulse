@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_pulse_core::macos::code_sign::read_proc_start_abstime;
@@ -10,18 +10,18 @@ use mcp_pulse_core::macos::port_probe::{
     build_pre_signal_baseline_from_scan, collect_same_uid_process_tree,
     probe_process_listening_meta, scan_listening_tcp_ports, scan_port_listeners, BindExposure,
     IpFamily, ListeningPortScanResult, PartialScanReason, PortEndpoint, PreSignalBaseline,
-    ProcessTreeNode, RuntimeHint, SingleProcessProbeOutcome, VerificationCompleteness,
-    SCAN_TIMEOUT_MS,
+    ProcessTreeNode, RuntimeHint, ScannedProcessMeta, SingleProcessProbeOutcome,
+    VerificationCompleteness, SCAN_TIMEOUT_MS,
 };
 use mcp_pulse_core::macos::proc_collect::{is_pid_alive_non_zombie, read_process_pidpath};
 use mcp_pulse_core::policy::denylist::CallerKind;
 use mcp_pulse_core::policy::port_policy::{
-    build_peer_ancestry_cache, canonicalize_owner_ids, discover_launch_agent_hints_in_dirs,
+    build_peer_ancestry_cache, canonicalize_owner_ids, discover_launch_agent_hints_in_dirs_bounded,
     evaluate_kill_port_plan, evaluate_owner_policy, evaluate_plan_consent_regression,
     evaluate_scan_groups, filter_default_dev_groups, ConsentedOwnerSnapshot,
     CurrentOwnerProbeState, CurrentOwnerSnapshot, EvaluatedDevPortGroup, KnownProcessIdentity,
-    ManagedMcpRegistryState, PlanConsentVerdict, PortOwnerId, PortPolicyContext,
-    ProtectionCompleteness, ProtectionTier, SupervisorTier,
+    ManagedMcpRegistryState, PeerAncestryCache, PlanConsentVerdict, PortOwnerId, PortPolicyContext,
+    ProtectionCompleteness, ProtectionTier, SupervisorTier, LAUNCH_AGENT_DISCOVERY_DEADLINE_MS,
 };
 use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
 use mcp_pulse_core::storage::state_db::{
@@ -71,6 +71,7 @@ pub const STEP11_SETTLE_RESCAN1_DELAY: Duration = Duration::from_millis(400);
 pub const STEP11_SETTLE_RESCAN2_DELAY: Duration = Duration::from_millis(900);
 pub const STEP11_TOTAL_SETTLE_BUDGET: Duration = Duration::from_millis(1500);
 pub const LAUNCH_AGENT_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const LAUNCH_AGENT_WAIT_TIMEOUT_MS: u64 = 1000;
 pub const MAX_LIST_DEV_PORTS_PAYLOAD_BYTES: usize = 768 * 1024;
 pub const MAX_DEV_PORT_DISPLAY_STR_CHARS: usize = 160;
 
@@ -82,6 +83,8 @@ pub struct PortKillTestHooks {
     pub force_baseline_timeout: AtomicBool,
     pub force_step8b_busy: AtomicBool,
     pub force_pre_sigkill_unknown: AtomicBool,
+    pub force_fd_truncated: AtomicBool,
+    pub force_launch_agent_timeout: AtomicBool,
     pub force_eperm_pid: AtomicU32,
     pub force_post_signal_db_commit_fail: AtomicBool,
     pub force_business_abort_db_commit_fail: AtomicBool,
@@ -92,6 +95,8 @@ pub struct PortKillTestHooks {
     pub allow_in_process_self_descendant: AtomicBool,
     pub on_before_baseline: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub on_after_baseline_before_revalidate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub on_before_sigterm_dispatch: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub on_launch_agent_discover: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub on_after_terminal_commit_before_disarm: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub on_before_disarm_after_business_abort: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub on_between_step6_and_step7: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -347,9 +352,14 @@ impl ScanCoordinator {
         })
         .await;
 
-        let raw_scan = match blocking_res {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) | Err(_) => synthetic_timeout_scan_result(),
+        let (scan_ok, raw_scan) = match blocking_res {
+            Ok(Ok(res)) => (true, res),
+            Ok(Err(mcp_pulse_core::CoreError::Io(err)))
+                if err.raw_os_error() == Some(libc::EPERM) =>
+            {
+                (false, synthetic_eperm_scan_result())
+            }
+            Ok(Err(_)) | Err(_) => (false, synthetic_timeout_scan_result()),
         };
         let scanned_at_unix_ms = now_unix_ms();
         let outcome = Arc::new(ScanOutcome {
@@ -359,10 +369,11 @@ impl ScanCoordinator {
 
         {
             let mut st = self.state.lock().await;
-            let should_cache = !outcome
-                .raw_scan
-                .partial_reasons
-                .contains(&PartialScanReason::ScanTimeout);
+            let should_cache = scan_ok
+                && !outcome
+                    .raw_scan
+                    .partial_reasons
+                    .contains(&PartialScanReason::ScanTimeout);
             if should_cache {
                 st.cache.insert(
                     include_all,
@@ -643,40 +654,266 @@ pub enum PortKillWorkerOutcome {
     },
 }
 
-type LaunchAgentCacheEntry = (Instant, BTreeSet<String>, BTreeSet<String>);
+pub type LaunchAgentHints = (BTreeSet<String>, BTreeSet<String>);
+
+#[derive(Default)]
+struct InFlightLaunchAgentRefresh {
+    done: AtomicBool,
+    result: Mutex<Option<Result<LaunchAgentHints, String>>>,
+    condvar: Condvar,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct LaunchAgentCacheState {
+    entry: Option<(Instant, LaunchAgentHints)>,
+    in_flight: Option<Arc<InFlightLaunchAgentRefresh>>,
+}
+
+struct LaunchAgentLeaderGuard<'a> {
+    cache: &'a LaunchAgentCache,
+    flight: Arc<InFlightLaunchAgentRefresh>,
+    finished: bool,
+}
+
+impl Drop for LaunchAgentLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.cache.finish_leader(
+            &self.flight,
+            Err("LaunchAgent policy discovery aborted".to_string()),
+        );
+    }
+}
 
 pub struct LaunchAgentCache {
     home: PathBuf,
-    entries: Mutex<Option<LaunchAgentCacheEntry>>,
+    dirs_override: Option<Vec<PathBuf>>,
+    state: Mutex<LaunchAgentCacheState>,
+    refresh_count: AtomicUsize,
+    test_hooks: Option<Arc<PortKillTestHooks>>,
 }
 
 impl LaunchAgentCache {
     pub fn new(home: PathBuf) -> Self {
+        Self::with_hooks(home, None)
+    }
+
+    pub fn with_hooks(home: PathBuf, test_hooks: Option<Arc<PortKillTestHooks>>) -> Self {
         Self {
             home,
-            entries: Mutex::new(None),
+            dirs_override: None,
+            state: Mutex::new(LaunchAgentCacheState::default()),
+            refresh_count: AtomicUsize::new(0),
+            test_hooks,
         }
     }
 
-    pub fn get_or_refresh(&self) -> (BTreeSet<String>, BTreeSet<String>) {
-        {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fetched_at, ref gen_rt, ref conf_exes)) = *guard {
-                if fetched_at.elapsed() < LAUNCH_AGENT_CACHE_TTL {
-                    return (gen_rt.clone(), conf_exes.clone());
-                }
+    #[doc(hidden)]
+    pub fn with_dirs_and_hooks(
+        dirs: Vec<PathBuf>,
+        test_hooks: Option<Arc<PortKillTestHooks>>,
+    ) -> Self {
+        Self {
+            home: PathBuf::new(),
+            dirs_override: Some(dirs),
+            state: Mutex::new(LaunchAgentCacheState::default()),
+            refresh_count: AtomicUsize::new(0),
+            test_hooks,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn refresh_count(&self) -> usize {
+        self.refresh_count.load(Ordering::SeqCst)
+    }
+
+    fn execute_discovery(&self) -> Result<LaunchAgentHints, String> {
+        self.refresh_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref h) = self.test_hooks {
+            let cb = h.on_launch_agent_discover.lock().unwrap().clone();
+            if let Some(cb) = cb {
+                cb();
             }
+            if h.force_launch_agent_timeout.load(Ordering::Relaxed) {
+                return Err("LaunchAgent policy discovery timed out (injected)".to_string());
+            }
+        }
+        let deadline = Duration::from_millis(LAUNCH_AGENT_DISCOVERY_DEADLINE_MS);
+        if let Some(ref dirs) = self.dirs_override {
+            let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+            return discover_launch_agent_hints_in_dirs_bounded(&refs, deadline);
         }
         let user_la = self.home.join("Library/LaunchAgents");
         let sys_la = PathBuf::from("/Library/LaunchAgents");
-        let (gen_rt, conf_exes) = if self.home.as_os_str().is_empty() {
-            discover_launch_agent_hints_in_dirs(&[sys_la.as_path()])
+        if self.home.as_os_str().is_empty() {
+            discover_launch_agent_hints_in_dirs_bounded(&[sys_la.as_path()], deadline)
         } else {
-            discover_launch_agent_hints_in_dirs(&[user_la.as_path(), sys_la.as_path()])
+            discover_launch_agent_hints_in_dirs_bounded(
+                &[user_la.as_path(), sys_la.as_path()],
+                deadline,
+            )
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn try_cached_or_join(
+        &self,
+    ) -> Result<Result<LaunchAgentHints, (Arc<InFlightLaunchAgentRefresh>, bool)>, Box<ApiError>>
+    {
+        if self
+            .test_hooks
+            .as_ref()
+            .is_some_and(|h| h.force_launch_agent_timeout.load(Ordering::Relaxed))
+        {
+            return Err(Box::new(ApiError::new(
+                ErrorCode::ErrPortBusyRetryable,
+                "LaunchAgent policy discovery timed out; retry",
+            )));
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, ref hints)) = guard.entry {
+            if fetched_at.elapsed() < LAUNCH_AGENT_CACHE_TTL {
+                return Ok(Ok(hints.clone()));
+            }
+        }
+        if let Some(ref flight) = guard.in_flight {
+            return Ok(Err((Arc::clone(flight), false)));
+        }
+        let flight = Arc::new(InFlightLaunchAgentRefresh::default());
+        guard.in_flight = Some(Arc::clone(&flight));
+        Ok(Err((flight, true)))
+    }
+
+    fn finish_leader(
+        &self,
+        flight: &Arc<InFlightLaunchAgentRefresh>,
+        res: Result<LaunchAgentHints, String>,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(ref hints) = res {
+                st.entry = Some((Instant::now(), hints.clone()));
+            }
+            if st
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, flight))
+            {
+                st.in_flight = None;
+            }
+        }
+        {
+            let mut rguard = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            *rguard = Some(res);
+        }
+        flight.done.store(true, Ordering::Release);
+        flight.condvar.notify_all();
+        flight.notify.notify_waiters();
+    }
+
+    fn run_leader_blocking(&self, flight: &Arc<InFlightLaunchAgentRefresh>) {
+        let mut leader_guard = LaunchAgentLeaderGuard {
+            cache: self,
+            flight: Arc::clone(flight),
+            finished: false,
         };
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((Instant::now(), gen_rt.clone(), conf_exes.clone()));
-        (gen_rt, conf_exes)
+        let res = self.execute_discovery();
+        leader_guard.finished = true;
+        self.finish_leader(flight, res);
+    }
+
+    fn map_flight_result(
+        flight: &InFlightLaunchAgentRefresh,
+    ) -> Result<LaunchAgentHints, Box<ApiError>> {
+        let guard = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(Ok(hints)) => Ok(hints.clone()),
+            _ => Err(Box::new(ApiError::new(
+                ErrorCode::ErrPortBusyRetryable,
+                "LaunchAgent policy discovery timed out; retry",
+            ))),
+        }
+    }
+
+    pub fn get_or_refresh(&self) -> Result<LaunchAgentHints, Box<ApiError>> {
+        let (flight, is_leader) = match self.try_cached_or_join()? {
+            Ok(hints) => return Ok(hints),
+            Err(pair) => pair,
+        };
+        if is_leader {
+            self.run_leader_blocking(&flight);
+            return Self::map_flight_result(&flight);
+        }
+        let deadline = Instant::now() + Duration::from_millis(LAUNCH_AGENT_WAIT_TIMEOUT_MS);
+        let mut res_guard = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        while res_guard.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Box::new(ApiError::new(
+                    ErrorCode::ErrPortBusyRetryable,
+                    "LaunchAgent policy discovery timed out; retry",
+                )));
+            }
+            let (g, wait_res) = flight
+                .condvar
+                .wait_timeout(res_guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            res_guard = g;
+            if wait_res.timed_out() && res_guard.is_none() {
+                return Err(Box::new(ApiError::new(
+                    ErrorCode::ErrPortBusyRetryable,
+                    "LaunchAgent policy discovery timed out; retry",
+                )));
+            }
+        }
+        match res_guard.as_ref() {
+            Some(Ok(hints)) => Ok(hints.clone()),
+            _ => Err(Box::new(ApiError::new(
+                ErrorCode::ErrPortBusyRetryable,
+                "LaunchAgent policy discovery timed out; retry",
+            ))),
+        }
+    }
+
+    pub async fn get_or_refresh_async(self: &Arc<Self>) -> Result<LaunchAgentHints, Box<ApiError>> {
+        let (flight, is_leader) = match self.try_cached_or_join()? {
+            Ok(hints) => return Ok(hints),
+            Err(pair) => pair,
+        };
+        if is_leader {
+            let cache = Arc::clone(self);
+            let fl = Arc::clone(&flight);
+            tokio::task::spawn_blocking(move || {
+                cache.run_leader_blocking(&fl);
+            });
+        }
+        let deadline = Instant::now() + Duration::from_millis(LAUNCH_AGENT_WAIT_TIMEOUT_MS);
+        loop {
+            let notified = flight.notify.notified();
+            if flight.done.load(Ordering::Acquire) {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Box::new(ApiError::new(
+                    ErrorCode::ErrPortBusyRetryable,
+                    "LaunchAgent policy discovery timed out; retry",
+                )));
+            }
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                if flight.done.load(Ordering::Acquire) {
+                    break;
+                }
+                return Err(Box::new(ApiError::new(
+                    ErrorCode::ErrPortBusyRetryable,
+                    "LaunchAgent policy discovery timed out; retry",
+                )));
+            }
+        }
+        Self::map_flight_result(&flight)
     }
 }
 
@@ -687,6 +924,7 @@ pub struct LivePortPolicyState {
     pub managed_registry_state: ManagedMcpRegistryState,
     pub broker_pid: Option<u32>,
     pub connected_ui_peers: Vec<(u32, u64)>,
+    pub policy_generation: u64,
 }
 
 impl Default for LivePortPolicyState {
@@ -697,6 +935,7 @@ impl Default for LivePortPolicyState {
             managed_registry_state: ManagedMcpRegistryState::Verified,
             broker_pid: None,
             connected_ui_peers: Vec::new(),
+            policy_generation: 0,
         }
     }
 }
@@ -745,7 +984,7 @@ impl PortsManager {
             active_port_kills: HashMap::new(),
             active_port_kill_owners: HashMap::new(),
             live_policy_state,
-            launch_agent_cache: Arc::new(LaunchAgentCache::new(home)),
+            launch_agent_cache: Arc::new(LaunchAgentCache::with_hooks(home, test_hooks.clone())),
             test_hooks,
         }
     }
@@ -974,15 +1213,17 @@ impl PortsManager {
         let hooks = self.test_hooks.clone();
         let la_cache = Arc::clone(&self.launch_agent_cache);
         tokio::spawn(async move {
-            let scan_res = coord.request_list_scan(include_all, refresh, hooks).await;
+            let mut scan_res = coord.request_list_scan(include_all, refresh, hooks).await;
             let mut policy_ctx = policy_ctx;
             if scan_res.is_ok() {
-                let la_c = Arc::clone(&la_cache);
-                if let Ok((gen_rt, conf_exes)) =
-                    tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
-                {
-                    policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
-                    policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                match la_cache.get_or_refresh_async().await {
+                    Ok((gen_rt, conf_exes)) => {
+                        policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
+                        policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                    }
+                    Err(la_err) => {
+                        scan_res = Err(la_err);
+                    }
                 }
             }
             let _ = internal_tx.send(InternalMsg::ListDevPortsCompleted {
@@ -1308,16 +1549,18 @@ impl PortsManager {
             let target_owners_vec = target_owners.to_vec();
             let expect_digest = expect_risk_digest.map(str::to_string);
             tokio::spawn(async move {
-                let scan_res = coord.request_list_scan(true, true, hooks).await;
+                let mut scan_res = coord.request_list_scan(true, true, hooks).await;
                 let mut policy_ctx = policy_ctx;
                 if let Ok((_, ref raw_scan)) = scan_res {
                     if validate_prepare_targets(raw_scan, port, &target_owners_vec, true).is_ok() {
-                        let la_c = Arc::clone(&la_cache);
-                        if let Ok((gen_rt, conf_exes)) =
-                            tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
-                        {
-                            policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
-                            policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                        match la_cache.get_or_refresh_async().await {
+                            Ok((gen_rt, conf_exes)) => {
+                                policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
+                                policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                            }
+                            Err(la_err) => {
+                                scan_res = Err(la_err);
+                            }
                         }
                     }
                 }
@@ -1357,14 +1600,15 @@ impl PortsManager {
         let idem_key_owned = idempotency_key.map(str::to_string);
         let expect_digest = expect_risk_digest.map(str::to_string);
         tokio::spawn(async move {
-            let mut policy_ctx = policy_ctx;
-            let la_c = Arc::clone(&la_cache);
-            if let Ok((gen_rt, conf_exes)) =
-                tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
-            {
-                policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
-                policy_ctx.confirmed_launchd_service_exes = conf_exes;
-            }
+            let policy_ctx = match la_cache.get_or_refresh_async().await {
+                Ok((gen_rt, conf_exes)) => {
+                    let mut ctx = policy_ctx;
+                    ctx.launch_agent_generic_runtime_exes = gen_rt;
+                    ctx.confirmed_launchd_service_exes = conf_exes;
+                    Ok(ctx)
+                }
+                Err(la_err) => Err(la_err),
+            };
             let _ = internal_tx.send(InternalMsg::PrepareWithSnapshotCompleted {
                 quota_key: auth.quota_key,
                 is_ui: auth.is_ui,
@@ -1394,10 +1638,17 @@ impl PortsManager {
         immediate_kill: bool,
         dry_run: bool,
         expect_risk_digest: Option<String>,
-        policy_ctx: PortPolicyContext,
+        policy_ctx: Result<PortPolicyContext, Box<ApiError>>,
         request_id: Uuid,
         reply_tx: Option<oneshot::Sender<ActorReply>>,
     ) {
+        let policy_ctx = match policy_ctx {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                send_err_reply(reply_tx, request_id, *e);
+                return;
+            }
+        };
         let now = Instant::now();
         self.sweep_expired(now);
         match self.build_prepare_response(
@@ -2303,21 +2554,80 @@ async fn execute_reserved_port_kill(
         let la_cache = Arc::clone(&la_cache);
         let hooks = hooks.clone();
         move || {
-            let live_ctx =
-                refresh_live_policy_ctx(&policy_ctx, &live_policy, &la_cache, hooks.as_deref());
-            revalidate_all_owners_step8b(
+            let (mut live_ctx, mut sampled_gen_8b) = match refresh_live_policy_ctx(
+                &policy_ctx,
+                &live_policy,
+                &la_cache,
+                hooks.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(busy_err) => {
+                    return (
+                        BTreeMap::new(),
+                        PlanConsentVerdict::AbortBusyRetryable {
+                            reason: busy_err.message,
+                        },
+                        0,
+                    );
+                }
+            };
+            let (mut process_tree_8b, mut verdict_8b) = revalidate_all_owners_step8b(
                 port,
                 &per_owner_consent,
                 &live_ctx,
                 allow_collateral_unknown_override,
                 hooks.as_deref(),
-            )
+            );
+            if live_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .policy_generation
+                != sampled_gen_8b
+            {
+                match refresh_live_policy_ctx(
+                    &policy_ctx,
+                    &live_policy,
+                    &la_cache,
+                    hooks.as_deref(),
+                ) {
+                    Ok((new_ctx, new_gen)) => {
+                        live_ctx = new_ctx;
+                        sampled_gen_8b = new_gen;
+                        let (pt2, v2) = revalidate_all_owners_step8b(
+                            port,
+                            &per_owner_consent,
+                            &live_ctx,
+                            allow_collateral_unknown_override,
+                            hooks.as_deref(),
+                        );
+                        process_tree_8b = pt2;
+                        verdict_8b = v2;
+                        if live_policy
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .policy_generation
+                            != sampled_gen_8b
+                            && matches!(verdict_8b, PlanConsentVerdict::Proceed { .. })
+                        {
+                            verdict_8b = PlanConsentVerdict::AbortProtected {
+                                reason: "live port policy changed concurrently during pre-signal revalidation".into(),
+                            };
+                        }
+                    }
+                    Err(busy_err) => {
+                        verdict_8b = PlanConsentVerdict::AbortBusyRetryable {
+                            reason: busy_err.message,
+                        };
+                    }
+                }
+            }
+            (process_tree_8b, verdict_8b, sampled_gen_8b)
         }
     })
     .await;
 
-    let (process_tree_8b, verdict_8b) = match reval_res {
-        Ok(pair) => pair,
+    let (process_tree_8b, verdict_8b, sampled_gen_8b) = match reval_res {
+        Ok(triple) => triple,
         Err(join_err) => {
             // Re-propagate panic so OuterTaskPanicFallback sees guard outcome cleanly.
             std::panic::resume_unwind(join_err.into_panic());
@@ -2397,17 +2707,14 @@ async fn execute_reserved_port_kill(
                 let signals_dispatched = Arc::clone(&signals_dispatched);
                 let hooks = hooks.clone();
                 move || {
-                    let live_ctx = refresh_live_policy_ctx(
-                        &policy_ctx,
-                        &live_policy,
-                        &la_cache,
-                        hooks.as_deref(),
-                    );
                     dispatch_mode_b_immediate_sigkill(
                         port,
                         &ordered_eligible,
                         &per_owner_consent,
-                        &live_ctx,
+                        &policy_ctx,
+                        &live_policy,
+                        &la_cache,
+                        sampled_gen_8b,
                         allow_collateral_unknown_override,
                         &signals_dispatched,
                         hooks.as_deref(),
@@ -2415,25 +2722,98 @@ async fn execute_reserved_port_kill(
                 }
             })
             .await;
-            let outcomes = match mode_b_res {
+            let mode_b_outcome = match mode_b_res {
                 Ok(v) => v,
                 Err(join_err) => std::panic::resume_unwind(join_err.into_panic()),
             };
-            for (owner, res) in outcomes {
-                owner_results_map.insert(owner, res);
+            match mode_b_outcome {
+                ModeBOutcome::PreSignalAbort(abort) => match *abort {
+                    PreSignalAbortKind::Busy(err) => {
+                        return run_transient_pre_signal_rollback(
+                            db_path,
+                            key,
+                            exec_id_str,
+                            guard,
+                            err,
+                        )
+                        .await;
+                    }
+                    PreSignalAbortKind::Business(err) => {
+                        return run_business_abort_commit(
+                            db_path,
+                            key,
+                            exec_id_str,
+                            guard,
+                            hooks,
+                            err,
+                        )
+                        .await;
+                    }
+                },
+                ModeBOutcome::Dispatched(outcomes) => {
+                    for (owner, res) in outcomes {
+                        owner_results_map.insert(owner, res);
+                    }
+                }
             }
         } else {
             // Mode A: Graceful SIGTERM -> 3s grace -> full revalidation -> SIGKILL.
             let term_res = tokio::task::spawn_blocking({
                 let ordered = ordered_eligible.clone();
+                let per_owner_consent = per_owner_consent.clone();
+                let policy_ctx = policy_ctx.clone();
+                let live_policy = Arc::clone(&live_policy);
+                let la_cache = Arc::clone(&la_cache);
                 let signals_dispatched = Arc::clone(&signals_dispatched);
                 let hooks = hooks.clone();
-                move || dispatch_mode_a_sigterm(&ordered, &signals_dispatched, hooks.as_deref())
+                move || {
+                    dispatch_mode_a_sigterm(
+                        port,
+                        &ordered,
+                        &per_owner_consent,
+                        &policy_ctx,
+                        &live_policy,
+                        &la_cache,
+                        sampled_gen_8b,
+                        allow_collateral_unknown_override,
+                        &signals_dispatched,
+                        hooks.as_deref(),
+                    )
+                }
             })
             .await;
-            let (term_outcomes, term_sent_owners) = match term_res {
+            let term_outcome = match term_res {
                 Ok(v) => v,
                 Err(join_err) => std::panic::resume_unwind(join_err.into_panic()),
+            };
+            let (term_outcomes, term_sent_owners) = match term_outcome {
+                ModeASigtermOutcome::PreSignalAbort(abort) => match *abort {
+                    PreSignalAbortKind::Busy(err) => {
+                        return run_transient_pre_signal_rollback(
+                            db_path,
+                            key,
+                            exec_id_str,
+                            guard,
+                            err,
+                        )
+                        .await;
+                    }
+                    PreSignalAbortKind::Business(err) => {
+                        return run_business_abort_commit(
+                            db_path,
+                            key,
+                            exec_id_str,
+                            guard,
+                            hooks,
+                            err,
+                        )
+                        .await;
+                    }
+                },
+                ModeASigtermOutcome::Dispatched {
+                    outcomes,
+                    term_sent,
+                } => (outcomes, term_sent),
             };
             for (owner, res) in term_outcomes {
                 owner_results_map.insert(owner, res);
@@ -2462,17 +2842,13 @@ async fn execute_reserved_port_kill(
                     let la_cache = Arc::clone(&la_cache);
                     let hooks = hooks.clone();
                     move || {
-                        let live_ctx = refresh_live_policy_ctx(
-                            &policy_ctx,
-                            &live_policy,
-                            &la_cache,
-                            hooks.as_deref(),
-                        );
                         dispatch_mode_a_post_grace_sigkill(
                             port,
                             &term_sent_owners,
                             &per_owner_consent,
-                            &live_ctx,
+                            &policy_ctx,
+                            &live_policy,
+                            &la_cache,
                             allow_collateral_unknown_override,
                             hooks.as_deref(),
                         )
@@ -2548,8 +2924,9 @@ async fn execute_reserved_port_kill(
 
     // Step 11 response evaluation + Step 12 DB CAS Terminal Commit FIRST, then secret-free audit write, then disarm guard!
     let step12_res = tokio::task::spawn_blocking(move || {
-        let live_ctx =
-            refresh_live_policy_ctx(&policy_ctx, &live_policy, &la_cache, hooks.as_deref());
+        let live_ctx = refresh_live_policy_ctx(&policy_ctx, &live_policy, &la_cache, hooks.as_deref())
+            .map(|(ctx, _)| ctx)
+            .unwrap_or_else(|_| policy_ctx.clone());
         let mut resp = build_step11_kill_port_response(
             port,
             plan_target_rss_mb,
@@ -2849,7 +3226,7 @@ fn revalidate_all_owners_step8b(
                     .cloned()
                     .collect();
                 let force_trunc = fd_truncated
-                    || hooks.is_some_and(|h| h.force_collateral_unknown.load(Ordering::Relaxed));
+                    || hooks.is_some_and(|h| h.force_fd_truncated.load(Ordering::Relaxed));
 
                 CurrentOwnerProbeState::Alive(CurrentOwnerSnapshot {
                     exe_dev: meta.exe_dev,
@@ -2875,30 +3252,58 @@ fn revalidate_all_owners_step8b(
     (process_tree, verdict)
 }
 
-type SigtermDispatchResult = (Vec<((u32, u64), OwnerSignalResultDto)>, Vec<(u32, u64)>);
+enum PreSignalAbortKind {
+    Busy(ApiError),
+    Business(ApiError),
+}
 
+enum ModeASigtermOutcome {
+    PreSignalAbort(Box<PreSignalAbortKind>),
+    Dispatched {
+        outcomes: Vec<((u32, u64), OwnerSignalResultDto)>,
+        term_sent: Vec<(u32, u64)>,
+    },
+}
+
+enum ModeBOutcome {
+    PreSignalAbort(Box<PreSignalAbortKind>),
+    Dispatched(Vec<((u32, u64), OwnerSignalResultDto)>),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_mode_a_sigterm(
+    port: u16,
     ordered_eligible: &[(u32, u64)],
+    per_owner_consent: &BTreeMap<(u32, u64), ConsentedOwnerSnapshot>,
+    base_policy_ctx: &PortPolicyContext,
+    live_policy: &RwLock<LivePortPolicyState>,
+    la_cache: &LaunchAgentCache,
+    sampled_gen_8b: u64,
+    allow_collateral_unknown_override: bool,
     signals_dispatched: &AtomicBool,
     hooks: Option<&PortKillTestHooks>,
-) -> SigtermDispatchResult {
+) -> ModeASigtermOutcome {
+    if let Some(h) = hooks {
+        let cb = h.on_before_sigterm_dispatch.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    let mut current_gen = sampled_gen_8b;
     let mut outcomes = Vec::new();
     let mut term_sent = Vec::new();
     let forced_eperm = hooks
         .map(|h| h.force_eperm_pid.load(Ordering::Relaxed))
         .unwrap_or(0);
 
-    for (idx, &(pid, start_abstime)) in ordered_eligible.iter().enumerate() {
+    'owners: for (idx, &(pid, start_abstime)) in ordered_eligible.iter().enumerate() {
         if pid <= 1 || pid == std::process::id() {
             outcomes.push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
             for &rem in &ordered_eligible[idx + 1..] {
                 outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
             }
             break;
-        }
-        if read_proc_start_abstime(pid) != Some(start_abstime) {
-            outcomes.push(((pid, start_abstime), OwnerSignalResultDto::AlreadyExited));
-            continue;
         }
         if forced_eperm != 0 && forced_eperm == pid {
             outcomes.push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
@@ -2908,9 +3313,210 @@ fn dispatch_mode_a_sigterm(
             break;
         }
 
-        // Set `signals_dispatched` IMMEDIATELY BEFORE the first `libc::kill(2)` syscall.
-        signals_dispatched.store(true, Ordering::SeqCst);
-        let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGTERM) };
+        let mut reval_attempts = 0u8;
+        let rc = loop {
+            let observed_gen = live_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .policy_generation;
+            if observed_gen != current_gen {
+                if reval_attempts >= 1 {
+                    if !signals_dispatched.load(Ordering::Acquire) {
+                        return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                            PreSignalAbortKind::Business(ApiError::new(
+                                ErrorCode::ErrPortProtected,
+                                "live port policy changed concurrently before SIGTERM",
+                            )),
+                        ));
+                    }
+                    outcomes.push((
+                        (pid, start_abstime),
+                        OwnerSignalResultDto::IdentityChangedBeforeKill,
+                    ));
+                    for &rem in &ordered_eligible[idx + 1..] {
+                        outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                    }
+                    break 'owners;
+                }
+                reval_attempts += 1;
+
+                let (new_ctx, new_gen) =
+                    match refresh_live_policy_ctx(base_policy_ctx, live_policy, la_cache, hooks) {
+                        Ok(pair) => pair,
+                        Err(busy_err) => {
+                            if !signals_dispatched.load(Ordering::Acquire) {
+                                return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                                    PreSignalAbortKind::Busy(*busy_err),
+                                ));
+                            }
+                            outcomes.push((
+                                (pid, start_abstime),
+                                OwnerSignalResultDto::UnknownBeforeKill,
+                            ));
+                            for &rem in &ordered_eligible[idx + 1..] {
+                                outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                            }
+                            break 'owners;
+                        }
+                    };
+
+                let subset_keys: BTreeMap<(u32, u64), ConsentedOwnerSnapshot> =
+                    if !signals_dispatched.load(Ordering::Acquire) {
+                        ordered_eligible[idx..]
+                            .iter()
+                            .filter_map(|k| per_owner_consent.get(k).map(|v| (*k, v.clone())))
+                            .collect()
+                    } else {
+                        per_owner_consent
+                            .get(&(pid, start_abstime))
+                            .map(|v| BTreeMap::from([((pid, start_abstime), v.clone())]))
+                            .unwrap_or_default()
+                    };
+
+                if subset_keys.len()
+                    != if !signals_dispatched.load(Ordering::Acquire) {
+                        ordered_eligible[idx..].len()
+                    } else {
+                        1
+                    }
+                {
+                    if !signals_dispatched.load(Ordering::Acquire) {
+                        return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                            PreSignalAbortKind::Business(ApiError::new(
+                                ErrorCode::ErrPortOwnerChanged,
+                                "consented owner missing during pre-SIGTERM revalidation",
+                            )),
+                        ));
+                    }
+                    outcomes.push((
+                        (pid, start_abstime),
+                        OwnerSignalResultDto::UnknownBeforeKill,
+                    ));
+                    for &rem in &ordered_eligible[idx + 1..] {
+                        outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                    }
+                    break 'owners;
+                }
+
+                let (_, verdict) = revalidate_all_owners_step8b(
+                    port,
+                    &subset_keys,
+                    &new_ctx,
+                    allow_collateral_unknown_override,
+                    hooks,
+                );
+                match verdict {
+                    PlanConsentVerdict::Proceed {
+                        excluded_exited,
+                        excluded_socket_closed,
+                        ..
+                    } => {
+                        current_gen = new_gen;
+                        if excluded_exited.contains(&(pid, start_abstime)) {
+                            outcomes
+                                .push(((pid, start_abstime), OwnerSignalResultDto::AlreadyExited));
+                            continue 'owners;
+                        }
+                        if excluded_socket_closed.contains(&(pid, start_abstime)) {
+                            outcomes.push((
+                                (pid, start_abstime),
+                                OwnerSignalResultDto::SocketClosedBeforeKill,
+                            ));
+                            continue 'owners;
+                        }
+                    }
+                    PlanConsentVerdict::AbortBusyRetryable { reason } => {
+                        if !signals_dispatched.load(Ordering::Acquire) {
+                            return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                                PreSignalAbortKind::Busy(ApiError::new(
+                                    ErrorCode::ErrPortBusyRetryable,
+                                    reason,
+                                )),
+                            ));
+                        }
+                        outcomes.push((
+                            (pid, start_abstime),
+                            OwnerSignalResultDto::UnknownBeforeKill,
+                        ));
+                        for &rem in &ordered_eligible[idx + 1..] {
+                            outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                        }
+                        break 'owners;
+                    }
+                    PlanConsentVerdict::AbortProtected { reason } => {
+                        if !signals_dispatched.load(Ordering::Acquire) {
+                            return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                                PreSignalAbortKind::Business(ApiError::new(
+                                    ErrorCode::ErrPortProtected,
+                                    reason,
+                                )),
+                            ));
+                        }
+                        outcomes.push((
+                            (pid, start_abstime),
+                            OwnerSignalResultDto::IdentityChangedBeforeKill,
+                        ));
+                        for &rem in &ordered_eligible[idx + 1..] {
+                            outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                        }
+                        break 'owners;
+                    }
+                    PlanConsentVerdict::AbortOwnerChanged { reason } => {
+                        if !signals_dispatched.load(Ordering::Acquire) {
+                            return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                                PreSignalAbortKind::Business(ApiError::new(
+                                    ErrorCode::ErrPortOwnerChanged,
+                                    reason,
+                                )),
+                            ));
+                        }
+                        outcomes.push((
+                            (pid, start_abstime),
+                            OwnerSignalResultDto::IdentityChangedBeforeKill,
+                        ));
+                        for &rem in &ordered_eligible[idx + 1..] {
+                            outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                        }
+                        break 'owners;
+                    }
+                    PlanConsentVerdict::AbortPartialScan { reason } => {
+                        if !signals_dispatched.load(Ordering::Acquire) {
+                            return ModeASigtermOutcome::PreSignalAbort(Box::new(
+                                PreSignalAbortKind::Business(ApiError::new(
+                                    ErrorCode::ErrPortPartialScan,
+                                    reason,
+                                )),
+                            ));
+                        }
+                        outcomes.push((
+                            (pid, start_abstime),
+                            OwnerSignalResultDto::UnknownBeforeKill,
+                        ));
+                        for &rem in &ordered_eligible[idx + 1..] {
+                            outcomes.push((rem, OwnerSignalResultDto::SkippedAfterAbort));
+                        }
+                        break 'owners;
+                    }
+                }
+            }
+
+            if read_proc_start_abstime(pid) != Some(start_abstime) {
+                outcomes.push(((pid, start_abstime), OwnerSignalResultDto::AlreadyExited));
+                continue 'owners;
+            }
+
+            let gen_guard = live_policy.read().unwrap_or_else(|e| e.into_inner());
+            if gen_guard.policy_generation != current_gen {
+                drop(gen_guard);
+                continue;
+            }
+            // Set `signals_dispatched` IMMEDIATELY BEFORE the first `libc::kill(2)` syscall.
+            signals_dispatched.store(true, Ordering::SeqCst);
+            let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGTERM) };
+            drop(gen_guard);
+            break rc;
+        };
+
         if rc == 0 {
             outcomes.push(((pid, start_abstime), OwnerSignalResultDto::SignaledTerm));
             term_sent.push((pid, start_abstime));
@@ -2930,29 +3536,40 @@ fn dispatch_mode_a_sigterm(
         }
     }
 
-    (outcomes, term_sent)
+    ModeASigtermOutcome::Dispatched {
+        outcomes,
+        term_sent,
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_mode_a_post_grace_sigkill(
     port: u16,
     term_sent_owners: &[(u32, u64)],
     per_owner_consent: &BTreeMap<(u32, u64), ConsentedOwnerSnapshot>,
-    policy_ctx: &PortPolicyContext,
+    base_policy_ctx: &PortPolicyContext,
+    live_policy: &RwLock<LivePortPolicyState>,
+    la_cache: &LaunchAgentCache,
     allow_collateral_unknown_override: bool,
     hooks: Option<&PortKillTestHooks>,
 ) -> Vec<((u32, u64), OwnerSignalResultDto)> {
-    let mut ctx = policy_ctx.clone();
-    if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
-        ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
-    }
-    let Ok((process_tree, _)) = collect_same_uid_process_tree() else {
+    let Ok((mut ctx, mut current_gen)) =
+        refresh_live_policy_ctx(base_policy_ctx, live_policy, la_cache, hooks)
+    else {
         return term_sent_owners
             .iter()
             .map(|&o| (o, OwnerSignalResultDto::UnknownBeforeKill))
             .collect();
     };
-    let peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
+    let Ok((mut process_tree, _)) = collect_same_uid_process_tree() else {
+        return term_sent_owners
+            .iter()
+            .map(|&o| (o, OwnerSignalResultDto::UnknownBeforeKill))
+            .collect();
+    };
+    let mut peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
     let force_unknown = hooks.is_some_and(|h| h.force_pre_sigkill_unknown.load(Ordering::Relaxed));
+    let force_fd_truncated = hooks.is_some_and(|h| h.force_fd_truncated.load(Ordering::Relaxed));
     let forced_eperm = hooks
         .map(|h| h.force_eperm_pid.load(Ordering::Relaxed))
         .unwrap_or(0);
@@ -2983,87 +3600,115 @@ fn dispatch_mode_a_post_grace_sigkill(
             continue;
         };
 
-        match revalidate_owner_before_sigkill(
-            port,
-            pid,
-            start_abstime,
-            consented,
-            &process_tree,
-            &peer_ancestry,
-            &ctx,
-            allow_collateral_unknown_override,
-            true,
-        ) {
-            PreSigkillCheck::Exited => {
-                outcomes.push(((pid, start_abstime), OwnerSignalResultDto::SignaledTerm));
-            }
-            PreSigkillCheck::UnknownBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::UnknownBeforeKill,
-                ));
-            }
-            PreSigkillCheck::IdentityChangedBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::IdentityChangedBeforeKill,
-                ));
-            }
-            PreSigkillCheck::SocketClosedBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::SocketClosedBeforeKill,
-                ));
-            }
-            PreSigkillCheck::ReadyForSigkill => {
-                if forced_eperm != 0 && forced_eperm == pid {
-                    outcomes.push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
-                    aborted = true;
-                    continue;
+        let mut attempts = 0u8;
+        let outcome = loop {
+            match revalidate_owner_before_sigkill(
+                port,
+                pid,
+                start_abstime,
+                consented,
+                &process_tree,
+                &peer_ancestry,
+                &ctx,
+                allow_collateral_unknown_override,
+                force_fd_truncated,
+                true,
+            ) {
+                PreSigkillCheck::Exited => break OwnerSignalResultDto::SignaledTerm,
+                PreSigkillCheck::UnknownBeforeKill => {
+                    break OwnerSignalResultDto::UnknownBeforeKill;
                 }
-                let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
-                if rc == 0 {
-                    outcomes.push(((pid, start_abstime), OwnerSignalResultDto::SignaledKill));
-                } else {
-                    let errno = std::io::Error::last_os_error()
-                        .raw_os_error()
-                        .unwrap_or(libc::EPERM);
-                    if errno == libc::ESRCH {
-                        outcomes.push(((pid, start_abstime), OwnerSignalResultDto::SignaledTerm));
-                    } else {
-                        outcomes
-                            .push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
+                PreSigkillCheck::IdentityChangedBeforeKill => {
+                    aborted = true;
+                    break OwnerSignalResultDto::IdentityChangedBeforeKill;
+                }
+                PreSigkillCheck::SocketClosedBeforeKill => {
+                    break OwnerSignalResultDto::SocketClosedBeforeKill;
+                }
+                PreSigkillCheck::ReadyForSigkill => {
+                    if forced_eperm != 0 && forced_eperm == pid {
                         aborted = true;
+                        break OwnerSignalResultDto::PermissionDenied;
+                    }
+                    let gen_guard = live_policy.read().unwrap_or_else(|e| e.into_inner());
+                    if gen_guard.policy_generation != current_gen {
+                        drop(gen_guard);
+                        if attempts >= 1 {
+                            aborted = true;
+                            break OwnerSignalResultDto::IdentityChangedBeforeKill;
+                        }
+                        attempts += 1;
+                        let Ok((new_ctx, new_gen)) =
+                            refresh_live_policy_ctx(base_policy_ctx, live_policy, la_cache, hooks)
+                        else {
+                            aborted = true;
+                            break OwnerSignalResultDto::UnknownBeforeKill;
+                        };
+                        let Ok((new_tree, _)) = collect_same_uid_process_tree() else {
+                            aborted = true;
+                            break OwnerSignalResultDto::UnknownBeforeKill;
+                        };
+                        ctx = new_ctx;
+                        current_gen = new_gen;
+                        process_tree = new_tree;
+                        peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
+                        continue;
+                    }
+                    let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
+                    drop(gen_guard);
+                    if rc == 0 {
+                        break OwnerSignalResultDto::SignaledKill;
+                    } else {
+                        let errno = std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EPERM);
+                        if errno == libc::ESRCH {
+                            break OwnerSignalResultDto::SignaledTerm;
+                        } else {
+                            aborted = true;
+                            break OwnerSignalResultDto::PermissionDenied;
+                        }
                     }
                 }
             }
-        }
+        };
+        outcomes.push(((pid, start_abstime), outcome));
     }
 
     outcomes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_mode_b_immediate_sigkill(
     port: u16,
     ordered_eligible: &[(u32, u64)],
     per_owner_consent: &BTreeMap<(u32, u64), ConsentedOwnerSnapshot>,
-    policy_ctx: &PortPolicyContext,
+    base_policy_ctx: &PortPolicyContext,
+    live_policy: &RwLock<LivePortPolicyState>,
+    la_cache: &LaunchAgentCache,
+    sampled_gen_8b: u64,
     allow_collateral_unknown_override: bool,
     signals_dispatched: &AtomicBool,
     hooks: Option<&PortKillTestHooks>,
-) -> Vec<((u32, u64), OwnerSignalResultDto)> {
-    let mut ctx = policy_ctx.clone();
-    if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
-        ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
-    }
-    let Ok((process_tree, _)) = collect_same_uid_process_tree() else {
-        return ordered_eligible
-            .iter()
-            .map(|&o| (o, OwnerSignalResultDto::UnknownBeforeKill))
-            .collect();
+) -> ModeBOutcome {
+    let (mut ctx, mut current_gen) =
+        match refresh_live_policy_ctx(base_policy_ctx, live_policy, la_cache, hooks) {
+            Ok(pair) => pair,
+            Err(busy_err) => {
+                return ModeBOutcome::PreSignalAbort(Box::new(PreSignalAbortKind::Busy(*busy_err)));
+            }
+        };
+    let Ok((mut process_tree, _)) = collect_same_uid_process_tree() else {
+        return ModeBOutcome::Dispatched(
+            ordered_eligible
+                .iter()
+                .map(|&o| (o, OwnerSignalResultDto::UnknownBeforeKill))
+                .collect(),
+        );
     };
-    let peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
+    let mut peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
     let force_unknown = hooks.is_some_and(|h| h.force_pre_sigkill_unknown.load(Ordering::Relaxed));
+    let force_fd_truncated = hooks.is_some_and(|h| h.force_fd_truncated.load(Ordering::Relaxed));
     let forced_eperm = hooks
         .map(|h| h.force_eperm_pid.load(Ordering::Relaxed))
         .unwrap_or(0);
@@ -3099,74 +3744,197 @@ fn dispatch_mode_b_immediate_sigkill(
             continue;
         };
 
-        match revalidate_owner_before_sigkill(
-            port,
-            pid,
-            start_abstime,
-            consented,
-            &process_tree,
-            &peer_ancestry,
-            &ctx,
-            allow_collateral_unknown_override,
-            false,
-        ) {
-            PreSigkillCheck::Exited => {
-                outcomes.push(((pid, start_abstime), OwnerSignalResultDto::AlreadyExited));
-            }
-            PreSigkillCheck::UnknownBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::UnknownBeforeKill,
-                ));
-            }
-            PreSigkillCheck::IdentityChangedBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::IdentityChangedBeforeKill,
-                ));
-            }
-            PreSigkillCheck::SocketClosedBeforeKill => {
-                outcomes.push((
-                    (pid, start_abstime),
-                    OwnerSignalResultDto::SocketClosedBeforeKill,
-                ));
-            }
-            PreSigkillCheck::ReadyForSigkill => {
-                if forced_eperm != 0 && forced_eperm == pid {
-                    outcomes.push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
-                    aborted = true;
-                    continue;
+        let mut attempts = 0u8;
+        let outcome = loop {
+            match revalidate_owner_before_sigkill(
+                port,
+                pid,
+                start_abstime,
+                consented,
+                &process_tree,
+                &peer_ancestry,
+                &ctx,
+                allow_collateral_unknown_override,
+                force_fd_truncated,
+                false,
+            ) {
+                PreSigkillCheck::Exited => break OwnerSignalResultDto::AlreadyExited,
+                PreSigkillCheck::UnknownBeforeKill => {
+                    break OwnerSignalResultDto::UnknownBeforeKill;
                 }
-                // Set `signals_dispatched` IMMEDIATELY BEFORE the first `libc::kill(2)` syscall.
-                signals_dispatched.store(true, Ordering::SeqCst);
-                let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
-                if rc == 0 {
-                    outcomes.push(((pid, start_abstime), OwnerSignalResultDto::SignaledKill));
-                } else {
-                    let errno = std::io::Error::last_os_error()
-                        .raw_os_error()
-                        .unwrap_or(libc::EPERM);
-                    if errno == libc::ESRCH {
-                        outcomes.push(((pid, start_abstime), OwnerSignalResultDto::AlreadyExited));
-                    } else {
-                        outcomes
-                            .push(((pid, start_abstime), OwnerSignalResultDto::PermissionDenied));
+                PreSigkillCheck::IdentityChangedBeforeKill => {
+                    if !signals_dispatched.load(Ordering::Acquire) && current_gen != sampled_gen_8b
+                    {
+                        return ModeBOutcome::PreSignalAbort(Box::new(
+                            PreSignalAbortKind::Business(ApiError::new(
+                                ErrorCode::ErrPortProtected,
+                                "live port policy changed before SIGKILL",
+                            )),
+                        ));
+                    }
+                    aborted = true;
+                    break OwnerSignalResultDto::IdentityChangedBeforeKill;
+                }
+                PreSigkillCheck::SocketClosedBeforeKill => {
+                    break OwnerSignalResultDto::SocketClosedBeforeKill;
+                }
+                PreSigkillCheck::ReadyForSigkill => {
+                    if forced_eperm != 0 && forced_eperm == pid {
                         aborted = true;
+                        break OwnerSignalResultDto::PermissionDenied;
+                    }
+                    let gen_guard = live_policy.read().unwrap_or_else(|e| e.into_inner());
+                    if gen_guard.policy_generation != current_gen {
+                        drop(gen_guard);
+                        if attempts >= 1 {
+                            if !signals_dispatched.load(Ordering::Acquire) {
+                                return ModeBOutcome::PreSignalAbort(Box::new(
+                                    PreSignalAbortKind::Business(ApiError::new(
+                                        ErrorCode::ErrPortProtected,
+                                        "live port policy changed concurrently before SIGKILL",
+                                    )),
+                                ));
+                            }
+                            aborted = true;
+                            break OwnerSignalResultDto::IdentityChangedBeforeKill;
+                        }
+                        attempts += 1;
+                        let (new_ctx, new_gen) = match refresh_live_policy_ctx(
+                            base_policy_ctx,
+                            live_policy,
+                            la_cache,
+                            hooks,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(busy_err) => {
+                                if !signals_dispatched.load(Ordering::Acquire) {
+                                    return ModeBOutcome::PreSignalAbort(Box::new(
+                                        PreSignalAbortKind::Busy(*busy_err),
+                                    ));
+                                }
+                                aborted = true;
+                                break OwnerSignalResultDto::UnknownBeforeKill;
+                            }
+                        };
+                        let Ok((new_tree, _)) = collect_same_uid_process_tree() else {
+                            aborted = true;
+                            break OwnerSignalResultDto::UnknownBeforeKill;
+                        };
+                        ctx = new_ctx;
+                        current_gen = new_gen;
+                        process_tree = new_tree;
+                        peer_ancestry = build_peer_ancestry_cache(&ctx, &process_tree);
+                        continue;
+                    }
+                    // Set `signals_dispatched` IMMEDIATELY BEFORE the first `libc::kill(2)` syscall.
+                    signals_dispatched.store(true, Ordering::SeqCst);
+                    let rc = unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
+                    drop(gen_guard);
+                    if rc == 0 {
+                        break OwnerSignalResultDto::SignaledKill;
+                    } else {
+                        let errno = std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EPERM);
+                        if errno == libc::ESRCH {
+                            break OwnerSignalResultDto::AlreadyExited;
+                        } else {
+                            aborted = true;
+                            break OwnerSignalResultDto::PermissionDenied;
+                        }
                     }
                 }
             }
-        }
+        };
+        outcomes.push(((pid, start_abstime), outcome));
     }
 
-    outcomes
+    ModeBOutcome::Dispatched(outcomes)
 }
 
-enum PreSigkillCheck {
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreSigkillCheck {
     Exited,
     UnknownBeforeKill,
     IdentityChangedBeforeKill,
     SocketClosedBeforeKill,
     ReadyForSigkill,
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_pre_sigkill_alive_probe(
+    port: u16,
+    meta: &ScannedProcessMeta,
+    all_listening_endpoints: &BTreeSet<(u16, String, IpFamily)>,
+    fd_truncated: bool,
+    scan_truncated_globally: bool,
+    consented: &ConsentedOwnerSnapshot,
+    process_tree: &BTreeMap<u32, ProcessTreeNode>,
+    peer_ancestry: &PeerAncestryCache,
+    ctx: &PortPolicyContext,
+    allow_collateral_unknown_override: bool,
+) -> PreSigkillCheck {
+    let mut effective_meta = meta.clone();
+    if fd_truncated && !effective_meta.fd_truncated {
+        effective_meta.fd_truncated = true;
+    }
+    let eval = evaluate_owner_policy(
+        &effective_meta,
+        all_listening_endpoints,
+        port,
+        scan_truncated_globally,
+        process_tree,
+        peer_ancestry,
+        ctx,
+    );
+    if eval.protection == ProtectionTier::AbsoluteHardDeny
+        || eval.protection_completeness == ProtectionCompleteness::IdentityOrRegistryUnknown
+    {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    if meta.exe_dev != Some(consented.exe_dev) || meta.exe_ino != Some(consented.exe_ino) {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    if eval.protection > consented.protection
+        || eval.supervisor_tier > consented.supervisor_tier
+        || (eval.protection != ProtectionTier::Unprotected
+            && eval.protection_reason_code != consented.protection_reason_code)
+    {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    let current_collateral: BTreeSet<(u16, String, IpFamily)> = all_listening_endpoints
+        .iter()
+        .filter(|(p, _, _)| *p != port)
+        .cloned()
+        .collect();
+    if !current_collateral.is_subset(&consented.collateral_endpoints) {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    let current_targets: BTreeSet<(String, IpFamily)> = all_listening_endpoints
+        .iter()
+        .filter(|(p, _, _)| *p == port)
+        .map(|(_, addr, fam)| (addr.clone(), *fam))
+        .collect();
+    if !current_targets.is_subset(&consented.target_endpoints) {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    if fd_truncated {
+        return PreSigkillCheck::UnknownBeforeKill;
+    }
+    if eval.protection_completeness == ProtectionCompleteness::CollateralUnknown
+        && !allow_collateral_unknown_override
+    {
+        return PreSigkillCheck::UnknownBeforeKill;
+    }
+    if eval.protection_completeness > consented.completeness {
+        return PreSigkillCheck::IdentityChangedBeforeKill;
+    }
+    if current_targets.is_empty() {
+        return PreSigkillCheck::SocketClosedBeforeKill;
+    }
+    PreSigkillCheck::ReadyForSigkill
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3176,9 +3944,10 @@ fn revalidate_owner_before_sigkill(
     start_abstime: u64,
     consented: &ConsentedOwnerSnapshot,
     process_tree: &BTreeMap<u32, ProcessTreeNode>,
-    peer_ancestry: &mcp_pulse_core::policy::port_policy::PeerAncestryCache,
+    peer_ancestry: &PeerAncestryCache,
     ctx: &PortPolicyContext,
     allow_collateral_unknown_override: bool,
+    force_fd_truncated: bool,
     _after_sigterm: bool,
 ) -> PreSigkillCheck {
     match probe_process_listening_meta(pid, Some(start_abstime)) {
@@ -3188,63 +3957,18 @@ fn revalidate_owner_before_sigkill(
             meta,
             all_listening_endpoints,
             fd_truncated,
-        } => {
-            let eval = evaluate_owner_policy(
-                &meta,
-                &all_listening_endpoints,
-                port,
-                false,
-                process_tree,
-                peer_ancestry,
-                ctx,
-            );
-            if eval.protection == ProtectionTier::AbsoluteHardDeny
-                || eval.protection_completeness == ProtectionCompleteness::IdentityOrRegistryUnknown
-            {
-                return PreSigkillCheck::IdentityChangedBeforeKill;
-            }
-            if (fd_truncated
-                || eval.protection_completeness == ProtectionCompleteness::CollateralUnknown)
-                && !allow_collateral_unknown_override
-            {
-                return PreSigkillCheck::UnknownBeforeKill;
-            }
-            if meta.exe_dev != Some(consented.exe_dev) || meta.exe_ino != Some(consented.exe_ino) {
-                return PreSigkillCheck::IdentityChangedBeforeKill;
-            }
-            if eval.protection > consented.protection
-                || eval.supervisor_tier > consented.supervisor_tier
-                || eval.protection_completeness > consented.completeness
-                || (eval.protection != ProtectionTier::Unprotected
-                    && eval.protection_reason_code != consented.protection_reason_code)
-            {
-                return PreSigkillCheck::IdentityChangedBeforeKill;
-            }
-            let current_collateral: BTreeSet<(u16, String, IpFamily)> = all_listening_endpoints
-                .iter()
-                .filter(|(p, _, _)| *p != port)
-                .cloned()
-                .collect();
-            if !current_collateral.is_subset(&consented.collateral_endpoints) {
-                return PreSigkillCheck::IdentityChangedBeforeKill;
-            }
-            let current_targets: BTreeSet<(String, IpFamily)> = all_listening_endpoints
-                .iter()
-                .filter(|(p, _, _)| *p == port)
-                .map(|(_, addr, fam)| (addr.clone(), *fam))
-                .collect();
-            if current_targets.is_empty() {
-                return if fd_truncated {
-                    PreSigkillCheck::UnknownBeforeKill
-                } else {
-                    PreSigkillCheck::SocketClosedBeforeKill
-                };
-            }
-            if !current_targets.is_subset(&consented.target_endpoints) {
-                return PreSigkillCheck::IdentityChangedBeforeKill;
-            }
-            PreSigkillCheck::ReadyForSigkill
-        }
+        } => evaluate_pre_sigkill_alive_probe(
+            port,
+            &meta,
+            &all_listening_endpoints,
+            fd_truncated || force_fd_truncated,
+            false,
+            consented,
+            process_tree,
+            peer_ancestry,
+            ctx,
+            allow_collateral_unknown_override,
+        ),
     }
 }
 
@@ -3549,8 +4273,13 @@ fn refresh_live_policy_ctx(
     live: &RwLock<LivePortPolicyState>,
     la_cache: &LaunchAgentCache,
     hooks: Option<&PortKillTestHooks>,
-) -> PortPolicyContext {
+) -> Result<(PortPolicyContext, u64), Box<ApiError>> {
+    // Load LaunchAgent hints BEFORE sampling live policy state so live policy generation covers the whole view.
+    let (gen_rt, conf_exes) = la_cache.get_or_refresh()?;
+
     let snapshot = live.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let sampled_generation = snapshot.policy_generation;
+
     let mut ctx = base.clone();
     ctx.set_user_protected_apps(snapshot.protected_apps.iter());
     ctx.managed_mcp_roots = snapshot.managed_mcp_roots;
@@ -3587,14 +4316,13 @@ fn refresh_live_policy_ctx(
         }
     }
 
-    let (gen_rt, conf_exes) = la_cache.get_or_refresh();
     ctx.launch_agent_generic_runtime_exes = gen_rt;
     ctx.confirmed_launchd_service_exes = conf_exes;
 
     if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
         ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
     }
-    ctx
+    Ok((ctx, sampled_generation))
 }
 
 fn validate_prepare_targets(
@@ -3833,6 +4561,19 @@ fn synthetic_timeout_scan_result() -> ListeningPortScanResult {
         groups: Vec::new(),
         verification_completeness: VerificationCompleteness::SameUidPartial,
         partial_reasons: vec![PartialScanReason::ScanTimeout],
+        other_uid_pids_skipped: 0,
+        total_listeners_observed: 0,
+        scan_truncated_globally: true,
+        processes_by_pid: BTreeMap::new(),
+        process_tree: BTreeMap::new(),
+    }
+}
+
+fn synthetic_eperm_scan_result() -> ListeningPortScanResult {
+    ListeningPortScanResult {
+        groups: Vec::new(),
+        verification_completeness: VerificationCompleteness::SameUidPartial,
+        partial_reasons: vec![PartialScanReason::SameUidEperm],
         other_uid_pids_skipped: 0,
         total_listeners_observed: 0,
         scan_truncated_globally: true,
