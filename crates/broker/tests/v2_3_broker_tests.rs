@@ -794,12 +794,14 @@ async fn test_broker_25s_client_wait_timeout_preserves_warming_and_60s_kills_pgi
     let tmp_a = TempDir::new().unwrap();
     let paths_a = AppPaths::resolve_with_home(tmp_a.path()).unwrap();
     let boot_count_file = tmp_a.path().join("boot_count.txt");
+    let release_init_file = tmp_a.path().join("release_init.flag");
     let script_slow_ok = write_mock_mcp_script(
         tmp_a.path(),
         "slow_warm_ok.py",
         &format!(
             r#"import json, pathlib, sys, time
 bf = pathlib.Path({:?})
+rf = pathlib.Path({:?})
 for line in sys.stdin:
     line = line.strip()
     if not line: continue
@@ -808,14 +810,16 @@ for line in sys.stdin:
     if m == "initialize":
         cnt = int(bf.read_text()) if bf.exists() else 0
         bf.write_text(str(cnt + 1))
-        time.sleep(0.55)
+        deadline = time.monotonic() + 5.0
+        while not rf.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
         print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}}}}}}), flush=True)
     elif m == "tools/list":
         print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"ping","inputSchema":{{"type":"object"}}}}]}}}}), flush=True)
     elif m == "tools/call":
         print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"ok":True}}}}), flush=True)
 "#,
-            boot_count_file
+            boot_count_file, release_init_file
         ),
     );
     let srv_a = register_server(
@@ -837,8 +841,8 @@ for line in sys.stdin:
     let mut cfg_a = BrokerConfig::for_home(tmp_a.path());
     cfg_a.strict_peer_auth = false;
     cfg_a.require_proxy_argv = false;
-    cfg_a.client_wake_wait_timeout = Duration::from_millis(220);
-    cfg_a.upstream_init_hard_timeout = Duration::from_millis(2500);
+    cfg_a.client_wake_wait_timeout = Duration::from_millis(400);
+    cfg_a.upstream_init_hard_timeout = Duration::from_millis(5000);
     let broker_a = spawn_broker_for_test(cfg_a).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
 
@@ -856,13 +860,12 @@ for line in sys.stdin:
     .await
     .unwrap();
 
-    // Wait until init (550ms) has ~200ms remaining -> s1 times out at ~220ms,
-    // then sleep 140ms so at t~360ms s2 joins the STILL-warming upstream (`360 + 220 > 550`)!
+    // Upstream initialize blocks on `release_init_file`, so s1 deterministically hits client timeout.
     let r1_msg = read_chunked_message(
         &mut s1,
         &budget,
         DEFAULT_MAX_MESSAGE_SIZE,
-        Duration::from_secs(2),
+        Duration::from_secs(3),
     )
     .await
     .unwrap();
@@ -872,16 +875,25 @@ for line in sys.stdin:
         "client 1 must receive timeout error"
     );
 
-    tokio::time::sleep(Duration::from_millis(140)).await;
-
-    // Verify s2 sent at t~360ms joins STILL-WARMING upstream WITHOUT booting a 2nd child!
-    let r2 = send_jsonrpc_and_read_next(
-        &mut s2,
-        &budget,
-        2,
+    // Send s2 while upstream is STILL warming, then release initialize so s2 completes on the SAME child!
+    let s2_payload = serde_json::to_vec(
         &json!({"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"ping","arguments":{}}}),
     )
-    .await;
+    .unwrap();
+    write_chunked_message(&mut s2, 2, FLAG_JSONRPC, &s2_payload)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fs::write(&release_init_file, b"go").unwrap();
+    let r2_msg = read_chunked_message(
+        &mut s2,
+        &budget,
+        DEFAULT_MAX_MESSAGE_SIZE,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let r2: Value = serde_json::from_slice(&r2_msg.payload).unwrap();
     assert_eq!(r2["result"]["ok"], true);
     assert_eq!(
         boot_count_file
