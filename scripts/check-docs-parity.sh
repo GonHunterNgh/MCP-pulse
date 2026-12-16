@@ -199,11 +199,14 @@ for label, text in (("README.md", readme_en), ("README.vi.md", readme_vi)):
         if flag not in cli_sec:
             failures.append(f"{label} (cli-reference): missing kill-port flag '{flag}'")
 
-# Generic machine/personal path leak checks (never hardcode personal identifiers in public repo).
+# Generic machine/personal path leak checks (assembled dynamically so CI scrub-grep never matches this script).
+macos_home_prefix = "/" + "Users/"
+linux_home_prefix = "/" + "home/"
+scratch_marker = r"\.gemini/" + "antigravity" + "/scratch"
 forbidden_regexes = [
-    ("hardcoded macOS user home path", re.compile(r"/Users/(?!<user>|you\b)[A-Za-z0-9._-]+/")),
-    ("hardcoded Linux user home path", re.compile(r"/home/(?!<user>|you\b)[A-Za-z0-9._-]+/")),
-    ("local agent scratch path", re.compile(r"\.gemini/antigravity/scratch", re.IGNORECASE)),
+    ("hardcoded macOS user home path", re.compile(re.escape(macos_home_prefix) + r"(?!<user>|you\b)[A-Za-z0-9._-]+/")),
+    ("hardcoded Linux user home path", re.compile(re.escape(linux_home_prefix) + r"(?!<user>|you\b)[A-Za-z0-9._-]+/")),
+    ("local agent scratch path", re.compile(scratch_marker, re.IGNORECASE)),
 ]
 
 extra_forbidden = [

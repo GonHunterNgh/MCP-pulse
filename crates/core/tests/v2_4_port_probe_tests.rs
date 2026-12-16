@@ -442,7 +442,7 @@ fn test_ppid1_supervisor_tiers_and_launch_agent_plist_parsing() {
             <key>ProgramArguments</key>
             <array>
                 <string>/opt/homebrew/bin/node</string>
-                <string>/Users/alice/secret_token_path/server.js</string>
+                <string>/Users/example/secret_token_path/server.js</string>
             </array>
         </dict></plist>"#,
     )
