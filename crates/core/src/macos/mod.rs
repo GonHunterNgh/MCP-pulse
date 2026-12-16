@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod code_sign;
 pub mod fd_probe;
 pub mod foreground;
+pub mod port_probe;
 pub mod proc_collect;
 pub mod spawn;
 pub mod sys_memory;

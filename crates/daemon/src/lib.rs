@@ -2,6 +2,7 @@ pub mod actor;
 pub mod broker_supervisor;
 pub mod engine_v2_3;
 pub mod logging;
+pub mod ports_manager;
 pub mod reaper;
 pub mod server;
 pub mod startup;
@@ -14,8 +15,8 @@ use std::path::PathBuf;
 use mcp_pulse_core::paths::AppPaths;
 use tokio::sync::oneshot;
 
-pub use actor::DaemonConfig;
 use actor::{spawn_actor, ActorInit, InternalMsg};
+pub use actor::{ActorHandle, ActorReply, ControlEnvelope, DaemonConfig, PeerContext};
 use broker_supervisor::{spawn_broker_supervisor, BrokerSupervisorHandle};
 use logging::init_daemon_logging;
 use server::run_accept_loop;
@@ -25,6 +26,7 @@ use watcher::{spawn_config_watcher, RecentWrites};
 pub struct TestDaemonHandle {
     pub socket_path: PathBuf,
     pub paths: AppPaths,
+    control_tx: tokio::sync::mpsc::Sender<ControlEnvelope>,
     internal_tx: tokio::sync::mpsc::UnboundedSender<InternalMsg>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
@@ -35,6 +37,125 @@ impl TestDaemonHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
         rx.await.unwrap_or(true)
+    }
+
+    #[doc(hidden)]
+    pub async fn send_control_as_peer(
+        &self,
+        peer: PeerContext,
+        idempotency_key: Option<&str>,
+        command: mcp_pulse_ipc::protocol::Command,
+    ) -> mcp_pulse_ipc::protocol::ResponseEnvelope {
+        let req_id = uuid::Uuid::new_v4();
+        let (tx, rx) = oneshot::channel();
+        let env = ControlEnvelope {
+            request: mcp_pulse_ipc::protocol::RequestEnvelope {
+                request_id: req_id,
+                idempotency_key: idempotency_key.map(String::from),
+                command,
+            },
+            peer,
+            reap_reason: None,
+            reply_tx: Some(tx),
+        };
+        self.control_tx.send(env).await.expect("send control");
+        match rx.await.expect("control reply") {
+            ActorReply::Immediate(resp) => resp,
+            ActorReply::Coalesced {
+                request_id,
+                rx: mut brx,
+            } => {
+                let payload = brx.recv().await.expect("coalesced payload");
+                mcp_pulse_ipc::protocol::ResponseEnvelope {
+                    request_id,
+                    replayed: true,
+                    payload,
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn register_ui_peer(&self, pid: u32, start_abstime: u64, connected: bool) {
+        let msg = if connected {
+            InternalMsg::UiPeerRegistered { pid, start_abstime }
+        } else {
+            InternalMsg::UiPeerUnregistered { pid, start_abstime }
+        };
+        let _ = self.internal_tx.send(msg);
+    }
+
+    #[doc(hidden)]
+    pub fn send_control_blocking(
+        &self,
+        peer: PeerContext,
+        idempotency_key: Option<&str>,
+        command: mcp_pulse_ipc::protocol::Command,
+    ) -> mcp_pulse_ipc::protocol::ResponseEnvelope {
+        let control_tx = self.control_tx.clone();
+        let idem = idempotency_key.map(String::from);
+        std::thread::spawn(move || {
+            let req_id = uuid::Uuid::new_v4();
+            let (tx, rx) = oneshot::channel();
+            let env = ControlEnvelope {
+                request: mcp_pulse_ipc::protocol::RequestEnvelope {
+                    request_id: req_id,
+                    idempotency_key: idem,
+                    command,
+                },
+                peer,
+                reap_reason: None,
+                reply_tx: Some(tx),
+            };
+            control_tx
+                .blocking_send(env)
+                .expect("blocking send control");
+            match rx.blocking_recv().expect("blocking control reply") {
+                ActorReply::Immediate(resp) => resp,
+                ActorReply::Coalesced {
+                    request_id,
+                    rx: mut brx,
+                } => {
+                    let payload = brx.blocking_recv().expect("blocking coalesced payload");
+                    mcp_pulse_ipc::protocol::ResponseEnvelope {
+                        request_id,
+                        replayed: true,
+                        payload,
+                    }
+                }
+            }
+        })
+        .join()
+        .expect("send_control_blocking thread")
+    }
+
+    #[doc(hidden)]
+    pub async fn send_broker_status_for_test(&self, alive: bool, pid: Option<u32>) {
+        let _ = self.internal_tx.send(InternalMsg::BrokerStatsUpdated {
+            alive,
+            pid,
+            stats: None,
+        });
+        let (tx, rx) = oneshot::channel();
+        let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+        let _ = rx.await;
+    }
+
+    #[doc(hidden)]
+    pub fn send_broker_status_blocking(&self, alive: bool, pid: Option<u32>) {
+        let internal_tx = self.internal_tx.clone();
+        std::thread::spawn(move || {
+            let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
+                alive,
+                pid,
+                stats: None,
+            });
+            let (tx, rx) = oneshot::channel();
+            let _ = internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+            let _ = rx.blocking_recv();
+        })
+        .join()
+        .expect("send_broker_status_blocking thread");
     }
 
     pub async fn shutdown(mut self) {
@@ -95,6 +216,7 @@ pub async fn run_daemon(
 
     let watcher_guard = if config.enable_watcher {
         let (ext_tx, mut ext_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _control_tx = actor_handle.control_tx.clone();
         let internal_tx = actor_handle.internal_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = ext_rx.recv().await {
@@ -159,6 +281,7 @@ pub async fn spawn_daemon_for_test(
         recent_writes.clone(),
         actor_shutdown_rx,
     );
+    let control_tx = actor_handle.control_tx.clone();
     let internal_tx = actor_handle.internal_tx.clone();
     let supervisor_handle =
         match spawn_broker_supervisor(config.clone(), paths.clone(), internal_tx.clone()) {
@@ -209,6 +332,7 @@ pub async fn spawn_daemon_for_test(
     Ok(TestDaemonHandle {
         socket_path,
         paths,
+        control_tx,
         internal_tx,
         shutdown_tx: Some(shutdown_tx),
         join: Some(join),

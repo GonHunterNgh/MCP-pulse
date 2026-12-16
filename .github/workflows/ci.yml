@@ -89,6 +89,9 @@ jobs:
           fi
           echo "Scrub-grep gate passed cleanly."
 
+      - name: Run docs parity & anti-stale gate
+        run: ./scripts/check-docs-parity.sh
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 

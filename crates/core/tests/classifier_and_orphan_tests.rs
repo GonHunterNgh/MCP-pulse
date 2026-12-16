@@ -762,6 +762,7 @@ fn test_orphan_lineage_thresholds_shared_daemon_and_poc_failsafe() {
             soi_state: 0x0020,
             tcp_state: Some(5),
             local_port: Some(37777),
+            local_addr: None,
             remote_port: Some(54000),
             remote_addr: None,
             unix_path: None,

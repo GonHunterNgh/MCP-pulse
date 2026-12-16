@@ -815,10 +815,17 @@ public enum SocketConnectionState: Sendable, Equatable {
 
 public actor SocketClient {
     public static let supportedClientMajor: UInt16 = 2
-    public static let supportedClientMinor: UInt16 = 3
-    public static let supportedClientVersion = "2.3.0"
+    public static let supportedClientMinor: UInt16 = 4
+    public static let supportedClientVersion = "2.4.0"
+    public static let processUiSessionId = UUID()
 
     public let socketPath: String
+    public nonisolated let uiSessionId: UUID
+    public private(set) var negotiatedDaemonMajor: Int = 0
+    public private(set) var negotiatedDaemonMinor: Int = 0
+    public var supportsDevPorts: Bool {
+        negotiatedDaemonMajor == Int(Self.supportedClientMajor) && negotiatedDaemonMinor >= 4
+    }
     private let peerVerifier: DaemonPeerVerifier.PeerVerifier
     private let backoffNanoseconds: [UInt64] = [
         100_000_000,
@@ -849,9 +856,11 @@ public actor SocketClient {
 
     public init(
         socketPath: String = SocketPathResolver.resolveSocketPath(),
+        uiSessionId: UUID = SocketClient.processUiSessionId,
         peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
     ) {
         self.socketPath = socketPath
+        self.uiSessionId = uiSessionId
         self.peerVerifier = peerVerifier
     }
 
@@ -1338,6 +1347,59 @@ public actor SocketClient {
         )
     }
 
+    // MARK: - v2.4 Dev Ports RPCs
+
+    public func listDevPorts(
+        refresh: Bool = false,
+        includeAll: Bool = false
+    ) async throws -> ListDevPortsResponse {
+        try await send(
+            .listDevPorts(refresh: refresh, includeAll: includeAll),
+            idempotencyKey: nil,
+            as: ListDevPortsResponse.self
+        )
+    }
+
+    public func prepareKillPort(
+        snapshotId: String?,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool = false,
+        dryRun: Bool = false,
+        replayProbeOnly: Bool = false,
+        expectRiskDigest: String? = nil,
+        idempotencyKey: String?
+    ) async throws -> PrepareKillPortResponse {
+        if (!dryRun || replayProbeOnly), (idempotencyKey ?? "").isEmpty {
+            throw SocketClientError.missingIdempotencyKey
+        }
+        return try await send(
+            .prepareKillPort(
+                snapshotId: snapshotId,
+                port: port,
+                targetOwners: targetOwners,
+                immediateKill: immediateKill,
+                dryRun: dryRun,
+                replayProbeOnly: replayProbeOnly,
+                expectRiskDigest: expectRiskDigest
+            ),
+            idempotencyKey: idempotencyKey,
+            as: PrepareKillPortResponse.self
+        )
+    }
+
+    public func killPort(
+        planId: String,
+        confirmNonce: String?,
+        idempotencyKey: String
+    ) async throws -> KillPortResponse {
+        try await send(
+            .killPort(planId: planId, confirmNonce: confirmNonce),
+            idempotencyKey: idempotencyKey,
+            as: KillPortResponse.self
+        )
+    }
+
     // MARK: - Core Framed RPC Execution
 
     public func send<T: Decodable & Sendable>(
@@ -1473,6 +1535,8 @@ public actor SocketClient {
                 try peerVerifier(newRpc.unsafeFileDescriptor)
 
                 let handshakeReply = try await performHandshakeOnStream(newRpc)
+                negotiatedDaemonMajor = Int(handshakeReply.daemonMajor)
+                negotiatedDaemonMinor = Int(handshakeReply.daemonMinor)
                 onHandshake?(handshakeReply)
                 if handshakeReply.daemonMajor != Self.supportedClientMajor {
                     throw SocketClientError.handshakeRejected(

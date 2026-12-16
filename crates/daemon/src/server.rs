@@ -1,17 +1,24 @@
+use std::fs;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use mcp_pulse_core::macos::code_sign::{
-    verify_peer_audit_token_strict, verify_peer_executable_non_symlink_inode, PeerAuditToken,
-    PeerCodeSignStatus, STRICT_PEER_AUTH_COMPILE_TIME,
+    read_proc_start_abstime, verify_peer_audit_token_strict,
+    verify_peer_executable_non_symlink_inode, PeerAuditToken, PeerCodeSignStatus,
+    STRICT_PEER_AUTH_COMPILE_TIME,
 };
 use mcp_pulse_core::macos::proc_collect::read_process_pidpath;
 use mcp_pulse_core::policy::denylist::CallerKind;
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
-use mcp_pulse_ipc::framing::{read_frame, write_frame, FrameError};
-use mcp_pulse_ipc::protocol::{Command, RequestEnvelope, ResponseEnvelope};
+use mcp_pulse_ipc::framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE};
+use mcp_pulse_ipc::protocol::{
+    Command, RequestEnvelope, ResponseEnvelope, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -62,6 +69,34 @@ pub async fn run_accept_loop(
     }
 }
 
+static DAEMON_UI_SESSION_NS: OnceLock<Uuid> = OnceLock::new();
+
+fn derive_ui_session_id(
+    euid: u32,
+    peer_pid: u32,
+    peer_start_abstime: u64,
+    exe_dev: u64,
+    exe_ino: u64,
+    identifier: &str,
+) -> Uuid {
+    if peer_pid == 0 || peer_start_abstime == 0 {
+        return Uuid::new_v4();
+    }
+    let ns = DAEMON_UI_SESSION_NS.get_or_init(Uuid::new_v4);
+    let mut h = Sha256::new();
+    h.update(ns.as_bytes());
+    h.update(euid.to_be_bytes());
+    h.update(peer_pid.to_be_bytes());
+    h.update(peer_start_abstime.to_be_bytes());
+    h.update(exe_dev.to_be_bytes());
+    h.update(exe_ino.to_be_bytes());
+    h.update(identifier.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
 fn capture_peer_context(
     stream: &UnixStream,
     expected_ui_bundle_id: &str,
@@ -106,11 +141,22 @@ fn capture_peer_context(
     } else {
         0
     };
+    let peer_start_abstime = if peer_pid_u32 > 0 {
+        read_proc_start_abstime(peer_pid_u32).unwrap_or(0)
+    } else {
+        0
+    };
     let peer_exe = if peer_pid_u32 > 0 {
         read_process_pidpath(peer_pid_u32)
     } else {
         None
     };
+    let (peer_exe_dev, peer_exe_ino) = peer_exe
+        .as_deref()
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .map(|m| (m.dev(), m.ino()))
+        .unwrap_or((0, 0));
 
     let mut token = PeerAuditToken([0u32; 8]);
     let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
@@ -139,7 +185,14 @@ fn capture_peer_context(
             Ok(PeerCodeSignStatus::Valid { identifier, .. }) => {
                 is_ui = true;
                 CallerKind::UiSession {
-                    session_id: Uuid::new_v4(),
+                    session_id: derive_ui_session_id(
+                        euid,
+                        peer_pid_u32,
+                        peer_start_abstime,
+                        peer_exe_dev,
+                        peer_exe_ino,
+                        &identifier,
+                    ),
                     bundle_id: identifier,
                 }
             }
@@ -200,6 +253,12 @@ fn capture_peer_context(
         peer_exe,
         is_ui,
         caller_kind,
+        peer_uid: euid,
+        peer_start_abstime,
+        peer_exe_dev,
+        peer_exe_ino,
+        negotiated_major: IPC_PROTOCOL_MAJOR,
+        negotiated_minor: IPC_PROTOCOL_MINOR,
     })
 }
 
@@ -223,6 +282,22 @@ async fn handle_connection(
         }
     };
 
+    let _ui_rpc_guard = if peer.is_ui && peer.peer_pid > 1 && peer.peer_start_abstime > 0 {
+        let _ = actor.internal_tx.send(InternalMsg::UiPeerRegistered {
+            pid: peer.peer_pid,
+            start_abstime: peer.peer_start_abstime,
+        });
+        Some(UiPeerPresenceGuard {
+            pid: peer.peer_pid,
+            start_abstime: peer.peer_start_abstime,
+            internal_tx: actor.internal_tx.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut negotiated_major: u16 = IPC_PROTOCOL_MAJOR;
+    let mut negotiated_minor: u16 = IPC_PROTOCOL_MINOR;
     let mut first_frame = true;
     loop {
         let idle_wait = if first_frame {
@@ -272,9 +347,28 @@ async fn handle_connection(
         };
 
         if matches!(req.command, Command::SubscribeEvents) {
-            run_event_stream(stream, actor, peer).await;
+            let mut event_peer = peer.clone();
+            event_peer.negotiated_major = negotiated_major;
+            event_peer.negotiated_minor = negotiated_minor;
+            run_event_stream(stream, actor, event_peer).await;
             return;
         }
+
+        if let Command::Handshake {
+            client_major,
+            client_minor,
+            ..
+        } = &req.command
+        {
+            if *client_major == IPC_PROTOCOL_MAJOR {
+                negotiated_major = *client_major;
+                negotiated_minor = (*client_minor).min(IPC_PROTOCOL_MINOR);
+            }
+        }
+
+        let mut req_peer = peer.clone();
+        req_peer.negotiated_major = negotiated_major;
+        req_peer.negotiated_minor = negotiated_minor;
 
         let req_id = req.request_id;
         let response = if matches!(req.command, Command::ForegroundHeartbeat { .. }) {
@@ -312,7 +406,7 @@ async fn handle_connection(
             let (tx, rx) = oneshot::channel();
             match actor.control_tx.try_send(ControlEnvelope {
                 request: req,
-                peer: peer.clone(),
+                peer: req_peer,
                 reap_reason: None,
                 reply_tx: Some(tx),
             }) {
@@ -347,20 +441,66 @@ async fn handle_connection(
             }
         };
 
-        let Ok(resp_bytes) = serde_json::to_vec(&response) else {
-            break;
+        let mut resp_bytes = match serde_json::to_vec(&response) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(request_id = %req_id, error = %err, "failed serializing daemon IPC response");
+                break;
+            }
         };
-        if tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp_bytes))
-            .await
-            .is_err()
-        {
-            break;
+        if resp_bytes.len() > MAX_FRAME_SIZE {
+            tracing::warn!(
+                request_id = %req_id,
+                bytes = resp_bytes.len(),
+                max_frame_size = MAX_FRAME_SIZE,
+                "daemon response exceeded 1 MiB IPC frame limit"
+            );
+            let err_env = ResponseEnvelope::err(
+                req_id,
+                false,
+                ApiError::new(
+                    ErrorCode::ErrInternal,
+                    "daemon response exceeded 1 MiB IPC frame limit",
+                ),
+            );
+            let Ok(err_bytes) = serde_json::to_vec(&err_env) else {
+                break;
+            };
+            resp_bytes = err_bytes;
         }
+        match tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp_bytes)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(write_err)) => {
+                tracing::warn!(request_id = %req_id, error = %write_err, "failed writing daemon IPC response frame");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(request_id = %req_id, "timed out writing daemon IPC response frame");
+                break;
+            }
+        }
+    }
+}
+
+struct UiPeerPresenceGuard {
+    pid: u32,
+    start_abstime: u64,
+    internal_tx: tokio::sync::mpsc::UnboundedSender<InternalMsg>,
+}
+
+impl Drop for UiPeerPresenceGuard {
+    fn drop(&mut self) {
+        let _ = self.internal_tx.send(InternalMsg::UiPeerUnregistered {
+            pid: self.pid,
+            start_abstime: self.start_abstime,
+        });
     }
 }
 
 struct UiConnectionGuard {
     is_ui: bool,
+    peer_pid: u32,
+    peer_start_abstime: u64,
     internal_tx: tokio::sync::mpsc::UnboundedSender<InternalMsg>,
 }
 
@@ -368,6 +508,12 @@ impl Drop for UiConnectionGuard {
     fn drop(&mut self) {
         if self.is_ui {
             let _ = self.internal_tx.send(InternalMsg::UiEventDisconnected);
+            if self.peer_pid > 1 && self.peer_start_abstime > 0 {
+                let _ = self.internal_tx.send(InternalMsg::UiPeerUnregistered {
+                    pid: self.peer_pid,
+                    start_abstime: self.peer_start_abstime,
+                });
+            }
         }
     }
 }
@@ -375,9 +521,17 @@ impl Drop for UiConnectionGuard {
 async fn run_event_stream(stream: UnixStream, actor: ActorHandle, peer: PeerContext) {
     if peer.is_ui {
         let _ = actor.internal_tx.send(InternalMsg::UiEventConnected);
+        if peer.peer_pid > 1 && peer.peer_start_abstime > 0 {
+            let _ = actor.internal_tx.send(InternalMsg::UiPeerRegistered {
+                pid: peer.peer_pid,
+                start_abstime: peer.peer_start_abstime,
+            });
+        }
     }
     let _guard = UiConnectionGuard {
         is_ui: peer.is_ui,
+        peer_pid: peer.peer_pid,
+        peer_start_abstime: peer.peer_start_abstime,
         internal_tx: actor.internal_tx.clone(),
     };
 

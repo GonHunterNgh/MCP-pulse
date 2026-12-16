@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser};
 use mcp_pulse_cli::{command_preview_for_contract, Cli};
-use mcp_pulse_ipc::protocol::{Command, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR};
+use mcp_pulse_ipc::protocol::{Command, PortOwnerRef, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +223,20 @@ fn classify_command_contract(cmd: &Command) -> CliContractMapping {
             "--expected-sha256",
             "deadbeef",
         ]),
+        Command::ListDevPorts { .. } => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "ports", "--compact"])
+        }
+        Command::PrepareKillPort { .. } => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "kill-port", "3000", "--dry-run"])
+        }
+        Command::KillPort { .. } => CliContractMapping::Subcommand(&[
+            "mcp-pulse",
+            "kill-port",
+            "3000",
+            "--owner",
+            "1234:999",
+            "--yes",
+        ]),
     }
 }
 
@@ -397,6 +411,26 @@ fn all_protocol_command_samples() -> Vec<Command> {
             expected_sha256: None,
             dry_run: false,
         },
+        Command::ListDevPorts {
+            refresh: false,
+            include_all: false,
+        },
+        Command::PrepareKillPort {
+            snapshot_id: None,
+            port: 3000,
+            target_owners: vec![PortOwnerRef {
+                pid: 1234,
+                start_abstime: 999,
+            }],
+            immediate_kill: false,
+            dry_run: true,
+            replay_probe_only: false,
+            expect_risk_digest: None,
+        },
+        Command::KillPort {
+            plan_id: "plan-1".into(),
+            confirm_nonce: None,
+        },
     ]
 }
 
@@ -473,6 +507,31 @@ fn test_clap_debug_assert_and_exhaustive_command_parity() {
         &["mcp-pulse", "daemon", "stop"],
         &["mcp-pulse", "daemon", "status"],
         &["mcp-pulse", "config", "auto-wrap-pause-24h", "--resume"],
+        &["mcp-pulse", "ports"],
+        &[
+            "mcp-pulse",
+            "ports",
+            "--compact",
+            "--json",
+            "--all",
+            "--refresh",
+            "--strict",
+        ],
+        &["mcp-pulse", "kill-port", "3000"],
+        &[
+            "mcp-pulse",
+            "kill-port",
+            "3000",
+            "--owner",
+            "1234:999",
+            "--expect-risk",
+            "a1b2c3d4e5f60718",
+            "--idempotency-key",
+            "00000000-0000-4000-8000-000000000000",
+            "--immediate-kill",
+            "--yes",
+            "--json",
+        ],
     ] {
         Cli::try_parse_from(extra_argv)
             .unwrap_or_else(|e| panic!("failed to parse fixture {extra_argv:?}: {e}"));
@@ -530,4 +589,103 @@ fn test_no_raw_process_command_outside_spawn_clean() {
         "found forbidden raw process Command::new outside crates/core/src/macos/spawn.rs:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn test_readme_cli_reference_matches_clap_introspection() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let root_cmd = Cli::command();
+    let subcommand_names: std::collections::BTreeSet<String> = root_cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+
+    let ports_cmd = root_cmd
+        .find_subcommand("ports")
+        .expect("ports subcommand missing");
+    let ports_flags: std::collections::BTreeSet<String> = ports_cmd
+        .get_arguments()
+        .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+        .collect();
+
+    let kill_port_cmd = root_cmd
+        .find_subcommand("kill-port")
+        .expect("kill-port subcommand missing");
+    let kill_port_flags: std::collections::BTreeSet<String> = kill_port_cmd
+        .get_arguments()
+        .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+        .collect();
+
+    for readme_name in ["README.md", "README.vi.md"] {
+        let raw = fs::read_to_string(workspace_root.join(readme_name))
+            .unwrap_or_else(|e| panic!("failed reading {readme_name}: {e}"));
+        let section = raw
+            .split("<!-- section:cli-reference -->")
+            .nth(1)
+            .and_then(|s| s.split("<!-- section:").next())
+            .unwrap_or_else(|| panic!("missing cli-reference section in {readme_name}"));
+
+        // Verify all documented top-level `mcp-pulse <subcommand>` references resolve in Clap.
+        for line in section.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("mcp-pulse ") {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if !first.is_empty() && !first.starts_with('[') && !first.starts_with('-') {
+                    assert!(
+                        subcommand_names.contains(first),
+                        "{readme_name} documents unknown subcommand `{first}` (line: {trimmed})"
+                    );
+                }
+            }
+        }
+
+        // Verify documented `ports` and `kill-port` flags & exit codes match Clap introspection.
+        for req_sub in ["ports", "kill-port"] {
+            assert!(
+                subcommand_names.contains(req_sub),
+                "Clap missing required subcommand {req_sub}"
+            );
+            assert!(
+                section.contains(&format!("mcp-pulse {req_sub}")),
+                "{readme_name} cli-reference missing `mcp-pulse {req_sub}`"
+            );
+        }
+        for flag in ["--compact", "--json", "--all", "--refresh", "--strict"] {
+            assert!(
+                ports_flags.contains(flag),
+                "Clap `ports` missing flag {flag}"
+            );
+            assert!(
+                section.contains(flag),
+                "{readme_name} missing ports flag {flag}"
+            );
+        }
+        for flag in [
+            "--owner",
+            "--expect-risk",
+            "--idempotency-key",
+            "--yes",
+            "--dry-run",
+            "--immediate-kill",
+            "--json",
+        ] {
+            assert!(
+                kill_port_flags.contains(flag),
+                "Clap `kill-port` missing flag {flag}"
+            );
+            assert!(
+                section.contains(flag),
+                "{readme_name} missing kill-port flag {flag}"
+            );
+        }
+        for exit_code in ["`0`", "`2`", "`3`", "`4`", "`5`", "`6`"] {
+            assert!(
+                section.contains(exit_code),
+                "{readme_name} cli-reference missing kill-port/ports exit code {exit_code}"
+            );
+        }
+    }
 }

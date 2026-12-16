@@ -114,7 +114,15 @@ public struct IntentIdempotencyTracker: Sendable {
              .errMissingIdempotencyKey,
              .errNeedsManualReview,
              .errFrameTooLarge,
-             .errInvalidJson:
+             .errInvalidJson,
+             .errInvalidArgument,
+             .errIdempotencyConflict,
+             .errPortSnapshotStale,
+             .errPortOwnerChanged,
+             .errPortMultiOwner,
+             .errPortProtected,
+             .errPortNotFound,
+             .errPortPartialScan:
             return true
         case .errInternal,
              .errBusy,
@@ -130,6 +138,8 @@ public struct IntentIdempotencyTracker: Sendable {
              .errTxTimeout,
              .errIdempotencyReconcileRequired,
              .errTxReconcileRequired,
+             .errPortRateLimited,
+             .errPortBusyRetryable,
              .unknown:
             return false
         }
@@ -151,6 +161,7 @@ public enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
     case apps = "Ứng dụng"
     case profiles = "Profiles & Tự động"
     case audit = "Nhật ký"
+    case ports = "Cổng Dev"
 
     public var id: String { rawValue }
 }
@@ -213,6 +224,191 @@ public struct KillModalState: Sendable, Identifiable {
     }
 }
 
+public struct UncertainPortKillSubmission: Sendable, Equatable {
+    public let idempotencyKey: String
+    public let port: UInt16
+    public let targetOwners: [PortOwnerRef]
+    public let immediateKill: Bool
+
+    public init(
+        idempotencyKey: String,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool
+    ) {
+        self.idempotencyKey = idempotencyKey
+        self.port = port
+        self.targetOwners = targetOwners
+        self.immediateKill = immediateKill
+    }
+}
+
+public struct PortKillModalState: Sendable, Identifiable, Equatable {
+    public let id = UUID()
+    public var snapshotId: String
+    public let port: UInt16
+    public let targetOwners: [PortOwnerRef]
+    public var immediateKill: Bool
+    public var plan: KillPortPlanDto
+    public var idempotencyKey: String
+    public var typedConfirmation: String = ""
+    public var isPreparing: Bool = false
+    public var isSubmitting: Bool = false
+    public var requiresReReview: Bool = false
+    public var errorMessage: String? = nil
+    public var retryableErrorCode: ErrorCode? = nil
+    public var uncertainSubmission: UncertainPortKillSubmission? = nil
+
+    public init(
+        snapshotId: String,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool,
+        plan: KillPortPlanDto,
+        idempotencyKey: String,
+        typedConfirmation: String = "",
+        isPreparing: Bool = false,
+        isSubmitting: Bool = false,
+        requiresReReview: Bool = false,
+        errorMessage: String? = nil,
+        retryableErrorCode: ErrorCode? = nil,
+        uncertainSubmission: UncertainPortKillSubmission? = nil
+    ) {
+        self.snapshotId = snapshotId
+        self.port = port
+        self.targetOwners = targetOwners
+        self.immediateKill = immediateKill
+        self.plan = plan
+        self.idempotencyKey = idempotencyKey
+        self.typedConfirmation = typedConfirmation
+        self.isPreparing = isPreparing
+        self.isSubmitting = isSubmitting
+        self.requiresReReview = requiresReReview
+        self.errorMessage = errorMessage
+        self.retryableErrorCode = retryableErrorCode
+        self.uncertainSubmission = uncertainSubmission
+    }
+
+    public var isHardBlocked: Bool {
+        plan.aggregateProtection == .absoluteHardDeny
+            || plan.aggregateProtection.isUnknown
+            || plan.protectionCompleteness == .identityOrRegistryUnknown
+            || plan.protectionCompleteness.isUnknown
+            || plan.verifiedOwners.contains {
+                $0.protection == .absoluteHardDeny
+                    || $0.protection.isUnknown
+                    || $0.protectionCompleteness == .identityOrRegistryUnknown
+                    || $0.protectionCompleteness.isUnknown
+            }
+    }
+
+    public var requiresTypedConfirmation: Bool {
+        plan.aggregateProtection == .protectedOverrideableByUi
+            || plan.protectionCompleteness == .collateralUnknown
+    }
+
+    public var needsRePrepareForImmediateKillChange: Bool {
+        immediateKill != plan.immediateKill
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        guard let expiresAtUnixMs = plan.expiresAtUnixMs else { return false }
+        let nowMs = UInt64(max(0, now.timeIntervalSince1970 * 1000.0))
+        return nowMs >= expiresAtUnixMs
+    }
+
+    public func remainingSeconds(at now: Date = Date()) -> Int? {
+        guard let expiresAtUnixMs = plan.expiresAtUnixMs else { return nil }
+        let nowMs = Int64(max(0, now.timeIntervalSince1970 * 1000.0))
+        let deltaMs = Int64(expiresAtUnixMs) - nowMs
+        if deltaMs <= 0 { return 0 }
+        return Int((deltaMs + 999) / 1000)
+    }
+
+    public func canConfirm(at now: Date = Date(), expectedPhrase: String) -> Bool {
+        guard !isPreparing, !isSubmitting, !requiresReReview else { return false }
+        guard !isHardBlocked else { return false }
+        guard !needsRePrepareForImmediateKillChange else { return false }
+        guard !isExpired(at: now) else { return false }
+        guard let planId = plan.planId, !planId.isEmpty else { return false }
+
+        if requiresTypedConfirmation {
+            guard let nonce = plan.confirmNonce, !nonce.isEmpty else { return false }
+            let trimmed = typedConfirmation.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed == expectedPhrase
+        }
+        return true
+    }
+
+    public static func isTransientRetryable(_ error: Error) -> Bool {
+        if let apiErr = error as? ApiError {
+            return apiErr.code == .errPortBusyRetryable || apiErr.code == .errTxInProgress
+        }
+        if let sockErr = error as? SocketClientError {
+            switch sockErr {
+            case .notConnected, .connectionFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if let frameErr = error as? FrameError {
+            if case .unexpectedEOF = frameErr {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isUncertainSubmissionError(_ error: Error) -> Bool {
+        if let sockErr = error as? SocketClientError, case .missingIdempotencyKey = sockErr {
+            return false
+        }
+        return !IntentIdempotencyTracker.isTerminalError(error)
+    }
+
+    public mutating func applyKillError(
+        _ error: Error,
+        friendlyMessage: String,
+        submitted: UncertainPortKillSubmission? = nil
+    ) {
+        isSubmitting = false
+        errorMessage = friendlyMessage
+        if Self.isUncertainSubmissionError(error) {
+            if let submitted {
+                uncertainSubmission = submitted
+            }
+        } else {
+            uncertainSubmission = nil
+        }
+        if Self.isTransientRetryable(error) {
+            retryableErrorCode = (error as? ApiError)?.code
+            // Retain exact same idempotencyKey and frozen plan for safe retry.
+        } else {
+            retryableErrorCode = nil
+            requiresReReview = true
+        }
+    }
+
+    public mutating func applyReReviewedPlan(
+        _ newPlan: KillPortPlanDto,
+        snapshotId: String,
+        newIdempotencyKey: String
+    ) {
+        self.snapshotId = snapshotId
+        self.plan = newPlan
+        self.immediateKill = newPlan.immediateKill
+        self.idempotencyKey = newIdempotencyKey
+        self.typedConfirmation = ""
+        self.isPreparing = false
+        self.isSubmitting = false
+        self.requiresReReview = false
+        self.errorMessage = nil
+        self.retryableErrorCode = nil
+        self.uncertainSubmission = nil
+    }
+}
+
 @Observable
 @MainActor
 public final class DashboardViewModel {
@@ -249,9 +445,16 @@ public final class DashboardViewModel {
     public var mcpSearchText: String = ""
     public var appSearchText: String = ""
     public var showSystemProcesses: Bool = false
+    public var portsSearchText: String = ""
+    public var portsShowAll: Bool = false
+    public var devPortsSnapshot: ListDevPortsResponse?
+    public var isLoadingDevPorts: Bool = false
+    public var devPortsError: String?
     public var auditRecords: [AuditRecordDto] = []
     public var isLoadingAudit: Bool = false
     public var killModal: KillModalState?
+    public var portKillModal: PortKillModalState?
+    public var lastPortKillOutcome: KillPortResponse?
     public var activeJobs: [UUID: KillJobResult] = [:]
 
     private var tasks: [Task<Void, Never>] = []
@@ -285,7 +488,12 @@ public final class DashboardViewModel {
         }
         tasks.removeAll()
         auditRecords.removeAll()
+        devPortsSnapshot = nil
+        devPortsError = nil
+        isLoadingDevPorts = false
         killModal = nil
+        portKillModal = nil
+        lastPortKillOutcome = nil
         activeJobs.removeAll()
     }
 }
@@ -369,6 +577,52 @@ public final class AppCoordinator {
     public var lastSyncConflict: ConflictDetail?
     public var pendingCascadeUnwrap: CascadeUnwrapPrompt?
     public var pendingReconcilePrompt: ReconcileLegacyPrompt?
+    public private(set) var cachedDevPortsCount: Int?
+    public private(set) var isDashboardVisible: Bool = false
+    public private(set) var isPortsAutoRefreshActive: Bool = false
+
+    public var uiSessionId: UUID { client.uiSessionId }
+
+    public var negotiatedDaemonMinor: Int {
+        Int(handshakeReply?.daemonMinor ?? 0)
+    }
+
+    public var supportsDevPorts: Bool {
+        guard let reply = handshakeReply else { return false }
+        return reply.daemonMajor == SocketClient.supportedClientMajor && reply.daemonMinor >= 4
+    }
+
+    public var portsSearchText: String {
+        get { dashboardViewModel?.portsSearchText ?? "" }
+        set { dashboardViewModel?.portsSearchText = newValue }
+    }
+
+    public var portsShowAll: Bool {
+        get { dashboardViewModel?.portsShowAll ?? false }
+        set { dashboardViewModel?.portsShowAll = newValue }
+    }
+
+    public var devPortsSnapshot: ListDevPortsResponse? {
+        dashboardViewModel?.devPortsSnapshot
+    }
+
+    public var isLoadingDevPorts: Bool {
+        dashboardViewModel?.isLoadingDevPorts ?? false
+    }
+
+    public var devPortsError: String? {
+        dashboardViewModel?.devPortsError
+    }
+
+    public var portKillModal: PortKillModalState? {
+        get { dashboardViewModel?.portKillModal }
+        set { dashboardViewModel?.portKillModal = newValue }
+    }
+
+    public var lastPortKillOutcome: KillPortResponse? {
+        get { dashboardViewModel?.lastPortKillOutcome }
+        set { dashboardViewModel?.lastPortKillOutcome = newValue }
+    }
 
     public var l10n: L10n {
         L10n(language)
@@ -378,12 +632,21 @@ public final class AppCoordinator {
     private let userDefaults: UserDefaults
     private let helperInstaller: HelperInstaller
     private let homeDirectory: String?
+    private let portsAutoRefreshIntervalNanoseconds: UInt64
+    private let isAppActiveForPortsPolling: @MainActor () -> Bool
     private var intentTracker = IntentIdempotencyTracker()
     private var heartbeatTask: Task<Void, Never>?
+    private var portsAutoRefreshTask: Task<Void, Never>?
     private var workspaceObserver: NSObjectProtocol?
+    private var appActivityObservers: [NSObjectProtocol] = []
+    private var pendingInitialDashboardTab: DashboardTab?
     private var lastSampleSeq: UInt64 = 0
     private var inFlightActions: Set<UUID> = []
     private var started = false
+    private var isOpeningPortKillModal = false
+    private var portKillOpenSeq: UInt64 = 0
+    private var portKillRePrepareSeq: UInt64 = 0
+    private var dashboardGeneration: UInt64 = 0
 
     public init(
         socketPath: String = SocketPathResolver.resolveSocketPath(),
@@ -391,12 +654,16 @@ public final class AppCoordinator {
         initialLanguage: AppLanguage? = nil,
         helperInstaller: HelperInstaller = HelperInstaller(),
         homeDirectory: String? = nil,
+        portsAutoRefreshIntervalNanoseconds: UInt64 = 12_000_000_000,
+        isAppActiveForPortsPolling: (@MainActor () -> Bool)? = nil,
         peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
     ) {
         self.client = SocketClient(socketPath: socketPath, peerVerifier: peerVerifier)
         self.userDefaults = userDefaults
         self.helperInstaller = helperInstaller
         self.homeDirectory = homeDirectory
+        self.portsAutoRefreshIntervalNanoseconds = max(10_000_000_000, portsAutoRefreshIntervalNanoseconds)
+        self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp.isActive }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
         self.showOnboardingSheet = !userDefaults.bool(forKey: Self.onboardingCompletedKey)
     }
@@ -435,16 +702,22 @@ public final class AppCoordinator {
 
         startHeartbeatLoop()
         startWorkspaceObserver()
+        startAppActivityObservers()
     }
 
     public func stop() {
         started = false
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        stopPortsAutoRefreshLoop()
         if let observer = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             workspaceObserver = nil
         }
+        for observer in appActivityObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        appActivityObservers.removeAll()
         closeDashboard()
         Task {
             await client.stop()
@@ -453,18 +726,59 @@ public final class AppCoordinator {
 
     // MARK: - Dashboard Lifecycle (<= 20 MB Menu Bar idle budget)
 
+    public func openPortsTab() {
+        if let vm = dashboardViewModel {
+            vm.selectedTab = .ports
+            handleSelectedTabChange(.ports)
+        } else {
+            pendingInitialDashboardTab = .ports
+        }
+    }
+
     public func openDashboard() {
         if dashboardViewModel == nil {
-            dashboardViewModel = DashboardViewModel(userDefaults: userDefaults)
+            dashboardGeneration &+= 1
+            let vm = DashboardViewModel(userDefaults: userDefaults)
+            if let initialTab = pendingInitialDashboardTab {
+                vm.selectedTab = initialTab
+                pendingInitialDashboardTab = nil
+            }
+            dashboardViewModel = vm
+        } else if let initialTab = pendingInitialDashboardTab {
+            dashboardViewModel?.selectedTab = initialTab
+            pendingInitialDashboardTab = nil
         }
+        isDashboardVisible = true
         refreshStartupError()
         refreshSnapshot()
         refreshAudit()
+        if dashboardViewModel?.selectedTab == .ports {
+            refreshDevPorts(refresh: false)
+        }
+        updatePortsAutoRefreshLoop()
     }
 
     public func closeDashboard() {
+        isDashboardVisible = false
+        stopPortsAutoRefreshLoop()
+        dashboardGeneration &+= 1
+        portKillOpenSeq &+= 1
+        isOpeningPortKillModal = false
+        portKillRePrepareSeq &+= 1
         dashboardViewModel?.tearDown()
         dashboardViewModel = nil
+    }
+
+    public func selectDashboardTab(_ tab: DashboardTab) {
+        dashboardViewModel?.selectedTab = tab
+        handleSelectedTabChange(tab)
+    }
+
+    public func handleSelectedTabChange(_ tab: DashboardTab) {
+        if tab == .ports {
+            refreshDevPorts(refresh: false)
+        }
+        updatePortsAutoRefreshLoop()
     }
 
     // MARK: - Computed Menu Bar Summary
@@ -612,9 +926,15 @@ public final class AppCoordinator {
         case .connected:
             daemonStartupError = nil
             handshakeError = nil
+            if isDashboardVisible && dashboardViewModel?.selectedTab == .ports {
+                refreshDevPorts(refresh: false)
+            }
+            updatePortsAutoRefreshLoop()
         case .disconnected:
+            stopPortsAutoRefreshLoop()
             refreshStartupError()
         case .reconnecting(_, let message):
+            stopPortsAutoRefreshLoop()
             refreshStartupError()
             if message.localizedCaseInsensitiveContains("protocol") || message.localizedCaseInsensitiveContains("handshake") {
                 handshakeError = message
@@ -643,6 +963,7 @@ public final class AppCoordinator {
                 handshakeCompatibilityNotice = nil
             }
         }
+        updatePortsAutoRefreshLoop()
     }
 
     private func applySnapshot(_ snap: FullSnapshotDto) {
@@ -1916,6 +2237,563 @@ public final class AppCoordinator {
             }
         }
         vm.trackTask(task)
+    }
+
+    // MARK: - v2.4 Dev Ports Discovery, Zero-Background-Polling & Frozen Kill Modal
+
+    private func startAppActivityObservers() {
+        guard appActivityObservers.isEmpty else { return }
+        let names: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+        ]
+        for name in names {
+            let obs = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updatePortsAutoRefreshLoop()
+                }
+            }
+            appActivityObservers.append(obs)
+        }
+    }
+
+    public var shouldRunPortsAutoRefresh: Bool {
+        started
+            && isConnected
+            && supportsDevPorts
+            && isDashboardVisible
+            && dashboardViewModel?.selectedTab == .ports
+            && isAppActiveForPortsPolling()
+    }
+
+    public func updatePortsAutoRefreshLoop() {
+        guard shouldRunPortsAutoRefresh else {
+            stopPortsAutoRefreshLoop()
+            return
+        }
+        guard portsAutoRefreshTask == nil else { return }
+        isPortsAutoRefreshActive = true
+        let intervalNs = portsAutoRefreshIntervalNanoseconds
+        portsAutoRefreshTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                if Task.isCancelled || !self.shouldRunPortsAutoRefresh {
+                    break
+                }
+                if self.dashboardViewModel?.portKillModal == nil {
+                    await self.performDevPortsFetch(refresh: true)
+                }
+            }
+            self?.isPortsAutoRefreshActive = false
+            self?.portsAutoRefreshTask = nil
+        }
+    }
+
+    private func stopPortsAutoRefreshLoop() {
+        portsAutoRefreshTask?.cancel()
+        portsAutoRefreshTask = nil
+        isPortsAutoRefreshActive = false
+    }
+
+    public func refreshDevPorts(refresh: Bool = false) {
+        guard let vm = dashboardViewModel else { return }
+        guard isConnected else { return }
+        guard supportsDevPorts else {
+            vm.devPortsSnapshot = nil
+            vm.devPortsError = nil
+            vm.isLoadingDevPorts = false
+            cachedDevPortsCount = nil
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performDevPortsFetch(refresh: refresh)
+        }
+        vm.trackTask(task)
+    }
+
+    private func performDevPortsFetch(refresh: Bool) async {
+        guard let vm = dashboardViewModel else { return }
+        guard isConnected && supportsDevPorts else { return }
+        vm.isLoadingDevPorts = true
+        vm.devPortsError = nil
+        defer { self.dashboardViewModel?.isLoadingDevPorts = false }
+
+        do {
+            let includeAll = vm.portsShowAll
+            let response = try await client.listDevPorts(refresh: refresh, includeAll: includeAll)
+            if !Task.isCancelled, let currentVm = dashboardViewModel {
+                currentVm.devPortsSnapshot = response
+                currentVm.devPortsError = nil
+                cachedDevPortsCount = response.groups.count
+            }
+        } catch {
+            if !Task.isCancelled, let currentVm = dashboardViewModel {
+                if let apiErr = error as? ApiError,
+                   apiErr.code == .errUnsupportedCommand || apiErr.code == .errInvalidJson
+                {
+                    currentVm.devPortsError = l10n.portsRequiresDaemonV24Title
+                } else {
+                    currentVm.devPortsError = friendlyErrorMessage(error)
+                }
+            }
+        }
+    }
+
+    private func isCurrentDashboard(
+        _ dashboardId: ObjectIdentifier,
+        generation: UInt64
+    ) -> Bool {
+        dashboardGeneration == generation
+            && dashboardViewModel.map(ObjectIdentifier.init) == dashboardId
+    }
+
+    private func isActivePortKillModal(
+        dashboardId: ObjectIdentifier,
+        dashboardGeneration: UInt64,
+        modalId: UUID
+    ) -> Bool {
+        isCurrentDashboard(dashboardId, generation: dashboardGeneration)
+            && dashboardViewModel?.portKillModal?.id == modalId
+    }
+
+    private func isCurrentPortKillRePrepare(
+        dashboardId: ObjectIdentifier,
+        dashboardGeneration: UInt64,
+        modalId: UUID,
+        seq: UInt64
+    ) -> Bool {
+        isActivePortKillModal(
+            dashboardId: dashboardId,
+            dashboardGeneration: dashboardGeneration,
+            modalId: modalId
+        ) && portKillRePrepareSeq == seq
+    }
+
+    public func preparePortKillModal(
+        snapshotId: String,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool = false
+    ) {
+        guard let vm = dashboardViewModel else { return }
+        guard supportsDevPorts else {
+            lastErrorMessage = l10n.portsRequiresDaemonV24Title
+            return
+        }
+        guard !isOpeningPortKillModal, vm.portKillModal == nil else { return }
+
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        isOpeningPortKillModal = true
+        portKillOpenSeq &+= 1
+        let openSeq = portKillOpenSeq
+        let idempotencyKey = UUID().uuidString.lowercased()
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.portKillOpenSeq == openSeq {
+                    self.isOpeningPortKillModal = false
+                }
+            }
+            do {
+                let response = try await self.client.prepareKillPort(
+                    snapshotId: snapshotId,
+                    port: port,
+                    targetOwners: targetOwners,
+                    immediateKill: immediateKill,
+                    dryRun: false,
+                    replayProbeOnly: false,
+                    expectRiskDigest: nil,
+                    idempotencyKey: idempotencyKey
+                )
+                guard !Task.isCancelled else { return }
+                guard self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      self.portKillOpenSeq == openSeq
+                else { return }
+                self.handlePreparePortKillResponse(
+                    response,
+                    snapshotId: snapshotId,
+                    port: port,
+                    targetOwners: targetOwners,
+                    immediateKill: immediateKill,
+                    idempotencyKey: idempotencyKey
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      self.portKillOpenSeq == openSeq
+                else { return }
+                self.recordError(error)
+                if let apiErr = error as? ApiError,
+                   apiErr.code == .errPortSnapshotStale || apiErr.code == .errPortOwnerChanged
+                {
+                    self.refreshDevPorts(refresh: true)
+                }
+            }
+        }
+        vm.trackTask(task)
+    }
+
+    private func handlePreparePortKillResponse(
+        _ response: PrepareKillPortResponse,
+        snapshotId: String,
+        port: UInt16,
+        targetOwners: [PortOwnerRef],
+        immediateKill: Bool,
+        idempotencyKey: String
+    ) {
+        switch response {
+        case .prepared(let plan), .preview(let plan):
+            guard dashboardViewModel?.portKillModal == nil else { return }
+            dashboardViewModel?.portKillModal = PortKillModalState(
+                snapshotId: snapshotId,
+                port: port,
+                targetOwners: targetOwners,
+                immediateKill: plan.immediateKill,
+                plan: plan,
+                idempotencyKey: idempotencyKey
+            )
+        case .replayed(let killResp):
+            handlePortKillOutcome(killResp)
+            refreshDevPorts(refresh: true)
+            refreshAudit()
+        case .replayedError(let apiErr):
+            lastErrorMessage = friendlyErrorMessage(apiErr)
+        case .notFoundProceed:
+            lastErrorMessage = friendlyErrorMessage(
+                ApiError(code: .errPortNotFound, message: "No prepared plan returned")
+            )
+        case .unknown(let raw):
+            lastErrorMessage = raw
+        }
+    }
+
+    public func reReviewPortKillModal() {
+        rePrepareOpenPortKillModal(rotateKey: true)
+    }
+
+    public func rePreparePortKillModalForImmediateKillChange() {
+        rePrepareOpenPortKillModal(rotateKey: true)
+    }
+
+    private func rePrepareOpenPortKillModal(rotateKey: Bool) {
+        guard let vm = dashboardViewModel, var modal = vm.portKillModal, !modal.isSubmitting else { return }
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        let expectedModalId = modal.id
+        portKillRePrepareSeq &+= 1
+        let seq = portKillRePrepareSeq
+
+        let desiredImmediateKill = modal.immediateKill
+        let uncertainSubmission = modal.uncertainSubmission
+        let newKey = (rotateKey || uncertainSubmission != nil) ? UUID().uuidString.lowercased() : modal.idempotencyKey
+        modal.isPreparing = true
+        modal.errorMessage = nil
+        modal.retryableErrorCode = nil
+        vm.portKillModal = modal
+
+        let initialSnapshotId = modal.snapshotId
+        let port = modal.port
+        let targetOwners = modal.targetOwners
+        let includeAll = vm.portsShowAll
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if let submitted = uncertainSubmission {
+                    let probeResponse: PrepareKillPortResponse
+                    do {
+                        probeResponse = try await self.client.prepareKillPort(
+                            snapshotId: nil,
+                            port: submitted.port,
+                            targetOwners: submitted.targetOwners,
+                            immediateKill: submitted.immediateKill,
+                            dryRun: false,
+                            replayProbeOnly: true,
+                            expectRiskDigest: nil,
+                            idempotencyKey: submitted.idempotencyKey
+                        )
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        guard self.isCurrentPortKillRePrepare(
+                            dashboardId: expectedDashboardId,
+                            dashboardGeneration: expectedDashboardGen,
+                            modalId: expectedModalId,
+                            seq: seq
+                        ) else { return }
+                        if !PortKillModalState.isUncertainSubmissionError(error) {
+                            self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                        }
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(error)
+                        return
+                    }
+
+                    guard !Task.isCancelled else { return }
+                    let isSameDashboard = self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                    let isCurrentModal = self.isCurrentPortKillRePrepare(
+                        dashboardId: expectedDashboardId,
+                        dashboardGeneration: expectedDashboardGen,
+                        modalId: expectedModalId,
+                        seq: seq
+                    )
+
+                    switch probeResponse {
+                    case .replayed(let killResp):
+                        if isCurrentModal {
+                            self.dashboardViewModel?.portKillModal = nil
+                        }
+                        self.handlePortKillOutcome(killResp)
+                        if isSameDashboard {
+                            self.refreshDevPorts(refresh: true)
+                            self.refreshAudit()
+                        }
+                        return
+                    case .replayedError(let apiErr):
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(apiErr)
+                        return
+                    case .notFoundProceed:
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.uncertainSubmission = nil
+                    case .prepared, .preview, .unknown:
+                        guard isCurrentModal else { return }
+                        self.dashboardViewModel?.portKillModal?.isPreparing = false
+                        self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                        return
+                    }
+                }
+
+                var activeSnapshotId = initialSnapshotId
+                let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+                let cachedSnap = self.dashboardViewModel?.devPortsSnapshot
+                if cachedSnap == nil || cachedSnap?.snapshotId != activeSnapshotId || nowMs >= (cachedSnap?.expiresAtUnixMs ?? 0) {
+                    let freshSnap = try await self.client.listDevPorts(refresh: true, includeAll: includeAll)
+                    guard !Task.isCancelled,
+                          self.isCurrentPortKillRePrepare(
+                              dashboardId: expectedDashboardId,
+                              dashboardGeneration: expectedDashboardGen,
+                              modalId: expectedModalId,
+                              seq: seq
+                          )
+                    else { return }
+                    self.dashboardViewModel?.devPortsSnapshot = freshSnap
+                    self.cachedDevPortsCount = freshSnap.groups.count
+                    activeSnapshotId = freshSnap.snapshotId
+                }
+
+                let response: PrepareKillPortResponse
+                do {
+                    response = try await self.client.prepareKillPort(
+                        snapshotId: activeSnapshotId,
+                        port: port,
+                        targetOwners: targetOwners,
+                        immediateKill: desiredImmediateKill,
+                        dryRun: false,
+                        replayProbeOnly: false,
+                        expectRiskDigest: nil,
+                        idempotencyKey: newKey
+                    )
+                } catch let apiErr as ApiError where apiErr.code == .errPortSnapshotStale {
+                    guard !Task.isCancelled,
+                          self.isCurrentPortKillRePrepare(
+                              dashboardId: expectedDashboardId,
+                              dashboardGeneration: expectedDashboardGen,
+                              modalId: expectedModalId,
+                              seq: seq
+                          )
+                    else { return }
+                    let freshSnap = try await self.client.listDevPorts(refresh: true, includeAll: includeAll)
+                    guard !Task.isCancelled,
+                          self.isCurrentPortKillRePrepare(
+                              dashboardId: expectedDashboardId,
+                              dashboardGeneration: expectedDashboardGen,
+                              modalId: expectedModalId,
+                              seq: seq
+                          )
+                    else { return }
+                    self.dashboardViewModel?.devPortsSnapshot = freshSnap
+                    self.cachedDevPortsCount = freshSnap.groups.count
+                    activeSnapshotId = freshSnap.snapshotId
+                    response = try await self.client.prepareKillPort(
+                        snapshotId: activeSnapshotId,
+                        port: port,
+                        targetOwners: targetOwners,
+                        immediateKill: desiredImmediateKill,
+                        dryRun: false,
+                        replayProbeOnly: false,
+                        expectRiskDigest: nil,
+                        idempotencyKey: newKey
+                    )
+                }
+
+                guard !Task.isCancelled else { return }
+                let isSameDashboard = self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                let isCurrentModal = self.isCurrentPortKillRePrepare(
+                    dashboardId: expectedDashboardId,
+                    dashboardGeneration: expectedDashboardGen,
+                    modalId: expectedModalId,
+                    seq: seq
+                )
+
+                switch response {
+                case .prepared(let newPlan), .preview(let newPlan):
+                    guard isCurrentModal else { return }
+                    self.dashboardViewModel?.portKillModal?.applyReReviewedPlan(
+                        newPlan,
+                        snapshotId: activeSnapshotId,
+                        newIdempotencyKey: newKey
+                    )
+                case .replayed(let killResp):
+                    if isCurrentModal {
+                        self.dashboardViewModel?.portKillModal = nil
+                    }
+                    self.handlePortKillOutcome(killResp)
+                    if isSameDashboard {
+                        self.refreshDevPorts(refresh: true)
+                        self.refreshAudit()
+                    }
+                case .replayedError(let apiErr):
+                    guard isCurrentModal else { return }
+                    self.dashboardViewModel?.portKillModal?.isPreparing = false
+                    self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                    self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(apiErr)
+                case .notFoundProceed, .unknown:
+                    guard isCurrentModal else { return }
+                    self.dashboardViewModel?.portKillModal?.isPreparing = false
+                    self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard self.isCurrentPortKillRePrepare(
+                    dashboardId: expectedDashboardId,
+                    dashboardGeneration: expectedDashboardGen,
+                    modalId: expectedModalId,
+                    seq: seq
+                ) else { return }
+                self.dashboardViewModel?.portKillModal?.isPreparing = false
+                self.dashboardViewModel?.portKillModal?.requiresReReview = true
+                self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(error)
+            }
+        }
+        vm.trackTask(task)
+    }
+
+    public func executePortKill() {
+        guard let vm = dashboardViewModel, var modal = vm.portKillModal else { return }
+        guard !modal.isSubmitting, !modal.isPreparing else { return }
+
+        let now = Date()
+        let phrase = l10n.killConfirmPhrase
+        guard modal.canConfirm(at: now, expectedPhrase: phrase) else {
+            if modal.isExpired(at: now) {
+                modal.errorMessage = l10n.portKillPlanExpiredBanner
+            } else if modal.needsRePrepareForImmediateKillChange {
+                modal.errorMessage = l10n.portKillImmediateChangedNotice
+            } else if modal.requiresTypedConfirmation {
+                modal.errorMessage = l10n.killMustTypeExact(phrase)
+            }
+            vm.portKillModal = modal
+            return
+        }
+        guard let planId = modal.plan.planId, !planId.isEmpty else { return }
+
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        let expectedModalId = modal.id
+        let key = modal.idempotencyKey
+        let confirmNonce = modal.plan.confirmNonce
+        let submitted = UncertainPortKillSubmission(
+            idempotencyKey: key,
+            port: modal.port,
+            targetOwners: modal.targetOwners,
+            immediateKill: modal.plan.immediateKill
+        )
+        modal.isSubmitting = true
+        modal.errorMessage = nil
+        modal.retryableErrorCode = nil
+        vm.portKillModal = modal
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await self.client.killPort(
+                    planId: planId,
+                    confirmNonce: confirmNonce,
+                    idempotencyKey: key
+                )
+                guard !Task.isCancelled else { return }
+                let isSameDashboard = self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                let isSameModal = self.isActivePortKillModal(
+                    dashboardId: expectedDashboardId,
+                    dashboardGeneration: expectedDashboardGen,
+                    modalId: expectedModalId
+                )
+                if isSameModal {
+                    self.dashboardViewModel?.portKillModal = nil
+                }
+                self.handlePortKillOutcome(response)
+                if isSameDashboard {
+                    self.refreshDevPorts(refresh: true)
+                    self.refreshAudit()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                let msg = self.friendlyErrorMessage(error)
+                if self.isActivePortKillModal(
+                    dashboardId: expectedDashboardId,
+                    dashboardGeneration: expectedDashboardGen,
+                    modalId: expectedModalId
+                ) {
+                    self.dashboardViewModel?.portKillModal?.applyKillError(
+                        error,
+                        friendlyMessage: msg,
+                        submitted: submitted
+                    )
+                } else {
+                    self.lastErrorMessage = msg
+                }
+            }
+        }
+        vm.trackTask(task)
+    }
+
+    public func dismissPortKillModal() {
+        portKillRePrepareSeq &+= 1
+        dashboardViewModel?.portKillModal = nil
+    }
+
+    private func handlePortKillOutcome(_ response: KillPortResponse) {
+        dashboardViewModel?.lastPortKillOutcome = response
+        let message = l10n.portKillOutcomeBannerText(response)
+        let hasWarnings = (response.persistenceWarning?.isEmpty == false)
+            || (response.auditWarning?.isEmpty == false)
+            || response.respawnSuspected
+        if response.outcome == .freedObserved && !hasWarnings {
+            warningNotice = nil
+            lastErrorMessage = nil
+            bannerNotice = message
+        } else if response.outcome == .stillListeningSameOwner {
+            bannerNotice = nil
+            warningNotice = nil
+            lastErrorMessage = message
+        } else {
+            bannerNotice = nil
+            lastErrorMessage = nil
+            warningNotice = message
+        }
     }
 
     // MARK: - Error Helpers
