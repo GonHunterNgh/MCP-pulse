@@ -40,6 +40,16 @@ pub enum ErrorCode {
     ErrIdempotencyReconcileRequired,
     ErrTxReconcileRequired,
     ErrUnsupportedCommand,
+    ErrInvalidArgument,
+    ErrIdempotencyConflict,
+    ErrPortSnapshotStale,
+    ErrPortOwnerChanged,
+    ErrPortMultiOwner,
+    ErrPortProtected,
+    ErrPortNotFound,
+    ErrPortPartialScan,
+    ErrPortRateLimited,
+    ErrPortBusyRetryable,
 }
 
 /// Structured conflict detail returned on `ERR_CONFIG_CONFLICT` during sync or unwrap.

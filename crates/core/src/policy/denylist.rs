@@ -377,10 +377,24 @@ pub fn is_absolute_hard_denied(target: &KillTarget) -> bool {
 
     matches!(
         comm_l.as_str(),
-        "kernel_task" | "launchd" | "windowserver" | "loginwindow" | "mcp-pulsed" | "mcppulse"
+        "kernel_task"
+            | "launchd"
+            | "windowserver"
+            | "loginwindow"
+            | "mcp-pulsed"
+            | "mcp-pulse-broker"
+            | "mcp-pulse"
+            | "mcppulse"
     ) || matches!(
         base_l.as_str(),
-        "kernel_task" | "launchd" | "windowserver" | "loginwindow" | "mcp-pulsed" | "mcppulse"
+        "kernel_task"
+            | "launchd"
+            | "windowserver"
+            | "loginwindow"
+            | "mcp-pulsed"
+            | "mcp-pulse-broker"
+            | "mcp-pulse"
+            | "mcppulse"
     )
 }
 

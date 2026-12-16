@@ -220,12 +220,20 @@ pub struct SocketFdSummary {
     pub soi_state: i16,
     pub tcp_state: Option<i32>,
     pub local_port: Option<u16>,
+    pub local_addr: Option<IpAddr>,
     pub remote_port: Option<u16>,
     pub remote_addr: Option<IpAddr>,
     pub unix_path: Option<String>,
     pub is_connected: bool,
     pub is_listening: bool,
     pub peer_closed_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningTcpProbeResult {
+    pub sockets: Vec<SocketFdSummary>,
+    pub total_fds: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +348,182 @@ pub fn probe_capabilities() -> FdProbeCapabilities {
     })
 }
 
+/// Lightweight fast-path TCP `LISTEN` probe for Dev Ports discovery and pre-signal revalidation.
+/// - Reads `PROC_PIDLISTFDS` with bounded buffer growth (max 3 retries).
+/// - Sets `truncated = true` when `total_fds > max_fds` (or buffer growth hits retry cap).
+/// - Skips `PIPE`, `VNODE`, and all non-socket FDs completely.
+/// - Calls `PROC_PIDFDSOCKETINFO` ONLY for `PROX_FDTYPE_SOCKET`, keeping ONLY `SOCKINFO_TCP` + `TSI_S_LISTEN`.
+pub fn probe_process_listening_tcp_fds(
+    pid: u32,
+    max_fds: usize,
+) -> Result<ListeningTcpProbeResult> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(CoreError::Syscall {
+            op: "proc_pidinfo(PROC_PIDLISTFDS)",
+            detail: format!("invalid pid {pid}"),
+        });
+    }
+    let ipid = pid as libc::c_int;
+
+    unsafe { *libc::__error() = 0 };
+    let bytes_needed =
+        unsafe { libc::proc_pidinfo(ipid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if bytes_needed < 0 {
+        return Err(CoreError::Io(std::io::Error::last_os_error()));
+    }
+    if bytes_needed == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error().is_some_and(|e| e != 0) {
+            return Err(CoreError::Io(err));
+        }
+        return Ok(ListeningTcpProbeResult {
+            sockets: Vec::new(),
+            total_fds: 0,
+            truncated: false,
+        });
+    }
+
+    let initial_fds = (bytes_needed as usize) / size_of::<libc::proc_fdinfo>();
+    let max_alloc = max_fds.saturating_add(16).max(16);
+    let mut cap = (initial_fds.saturating_add(16)).min(max_alloc).max(16);
+    let mut fds = Vec::new();
+    let mut actual = 0usize;
+
+    for attempt in 0..3 {
+        fds.resize(cap, unsafe { zeroed::<libc::proc_fdinfo>() });
+        unsafe { *libc::__error() = 0 };
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                ipid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr() as *mut libc::c_void,
+                (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int,
+            )
+        };
+        if bytes < 0 {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        if bytes == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().is_some_and(|e| e != 0) {
+                return Err(CoreError::Io(err));
+            }
+            return Ok(ListeningTcpProbeResult {
+                sockets: Vec::new(),
+                total_fds: 0,
+                truncated: false,
+            });
+        }
+        actual = (bytes as usize) / size_of::<libc::proc_fdinfo>();
+        if actual < cap || cap > max_fds {
+            break;
+        }
+        if attempt < 2 {
+            cap = cap.saturating_mul(2).min(max_alloc);
+        }
+    }
+
+    let hit_retry_cap = actual >= cap && cap <= max_fds;
+    let truncated = actual > max_fds || hit_retry_cap;
+    let scan_len = actual.min(max_fds);
+
+    let mut sockets = Vec::new();
+    for fd_entry in &fds[..scan_len] {
+        if fd_entry.proc_fdtype as libc::c_int != libc::PROX_FDTYPE_SOCKET {
+            continue;
+        }
+        match query_listening_tcp_socket_fd(ipid, fd_entry.proc_fd)? {
+            Some(sock) => sockets.push(sock),
+            None => continue,
+        }
+    }
+
+    Ok(ListeningTcpProbeResult {
+        sockets,
+        total_fds: actual,
+        truncated,
+    })
+}
+
+fn query_listening_tcp_socket_fd(pid: libc::c_int, fd: i32) -> Result<Option<SocketFdSummary>> {
+    let mut info: SocketFdInfo = unsafe { zeroed() };
+    unsafe { *libc::__error() = 0 };
+    let ret = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDSOCKETINFO,
+            (&mut info as *mut SocketFdInfo) as *mut libc::c_void,
+            size_of::<SocketFdInfo>() as libc::c_int,
+        )
+    };
+    if ret != size_of::<SocketFdInfo>() as libc::c_int {
+        if ret <= 0 {
+            let err = std::io::Error::last_os_error();
+            if let Some(code) = err.raw_os_error() {
+                if code == libc::EPERM || code == libc::ESRCH {
+                    return Err(CoreError::Io(err));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    let psi = &info.psi;
+    if psi.soi_kind != SOCKINFO_TCP {
+        return Ok(None);
+    }
+    if psi.soi_family != libc::AF_INET && psi.soi_family != libc::AF_INET6 {
+        return Ok(None);
+    }
+
+    let tcp = unsafe { psi.soi_proto.pri_tcp };
+    Ok(parse_listening_tcp_sock_info(
+        fd,
+        psi.soi_family,
+        psi.soi_type,
+        psi.soi_protocol,
+        psi.soi_state,
+        &tcp,
+    ))
+}
+
+fn parse_listening_tcp_sock_info(
+    fd: i32,
+    family: i32,
+    sock_type: i32,
+    protocol: i32,
+    soi_state: i16,
+    tcp: &TcpSockInfo,
+) -> Option<SocketFdSummary> {
+    if tcp.tcpsi_state != TSI_S_LISTEN {
+        return None;
+    }
+    let local_port = nz_be_port(tcp.tcpsi_ini.insi_lport)?;
+    let local_addr = unsafe { parse_in_local_addr(&tcp.tcpsi_ini) }?;
+    let remote_port = nz_be_port(tcp.tcpsi_ini.insi_fport);
+    let remote_addr = unsafe { parse_in_remote_addr(&tcp.tcpsi_ini) };
+
+    Some(SocketFdSummary {
+        fd,
+        family,
+        sock_type,
+        protocol,
+        soi_kind: SOCKINFO_TCP,
+        soi_state,
+        tcp_state: Some(tcp.tcpsi_state),
+        local_port: Some(local_port),
+        local_addr: Some(local_addr),
+        remote_port,
+        remote_addr,
+        unix_path: None,
+        is_connected: false,
+        is_listening: true,
+        peer_closed_read: false,
+    })
+}
+
 pub fn probe_process_fds(pid: u32) -> Result<FdSummary> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(CoreError::Syscall {
@@ -445,6 +629,7 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
     let psi = &info.psi;
     let mut tcp_state = None;
     let mut local_port = None;
+    let mut local_addr = None;
     let mut remote_port = None;
     let mut remote_addr = None;
     let mut unix_path = None;
@@ -455,12 +640,14 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
                 let tcp = psi.soi_proto.pri_tcp;
                 tcp_state = Some(tcp.tcpsi_state);
                 local_port = nz_be_port(tcp.tcpsi_ini.insi_lport);
+                local_addr = parse_in_local_addr(&tcp.tcpsi_ini);
                 remote_port = nz_be_port(tcp.tcpsi_ini.insi_fport);
                 remote_addr = parse_in_remote_addr(&tcp.tcpsi_ini);
             }
             SOCKINFO_IN => {
                 let ini = psi.soi_proto.pri_in;
                 local_port = nz_be_port(ini.insi_lport);
+                local_addr = parse_in_local_addr(&ini);
                 remote_port = nz_be_port(ini.insi_fport);
                 remote_addr = parse_in_remote_addr(&ini);
             }
@@ -492,6 +679,7 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
         soi_state: psi.soi_state,
         tcp_state,
         local_port,
+        local_addr,
         remote_port,
         remote_addr,
         unix_path,
@@ -499,6 +687,20 @@ fn query_socket_fd(pid: libc::c_int, fd: i32) -> Option<SocketFdSummary> {
         is_listening,
         peer_closed_read,
     })
+}
+
+/// Parses `insi_laddr` from `InSockInfo`, preserving `0.0.0.0` and `::` wildcard listening binds.
+/// Checks `INI_IPV6` before `INI_IPV4` because macOS dual-stack `[::]` sockets set `INI_IPV4 | INI_IPV6`.
+unsafe fn parse_in_local_addr(ini: &InSockInfo) -> Option<IpAddr> {
+    if (ini.insi_vflag & INI_IPV6) != 0 {
+        return Some(IpAddr::V6(Ipv6Addr::from(ini.insi_laddr.ina_6.s6_addr)));
+    }
+    if (ini.insi_vflag & INI_IPV4) != 0 {
+        return Some(IpAddr::V4(Ipv4Addr::from(
+            ini.insi_laddr.ina_46.i46a_addr4.s_addr.to_ne_bytes(),
+        )));
+    }
+    None
 }
 
 unsafe fn parse_in_remote_addr(ini: &InSockInfo) -> Option<IpAddr> {
@@ -586,4 +788,105 @@ fn test_socket_state_capability() -> bool {
         && sock.tcp_state == Some(TSI_S_ESTABLISHED)
         && sock.is_connected
         && sock.remote_port == Some(addr.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_in_sock_v4(port_host_order: u16, addr: Ipv4Addr) -> InSockInfo {
+        let mut ini: InSockInfo = unsafe { zeroed() };
+        ini.insi_lport = port_host_order.to_be() as libc::c_int;
+        ini.insi_vflag = INI_IPV4;
+        ini.insi_laddr.ina_46.i46a_addr4.s_addr = u32::from_ne_bytes(addr.octets());
+        ini
+    }
+
+    fn make_in_sock_v6(port_host_order: u16, addr: Ipv6Addr, dual_stack: bool) -> InSockInfo {
+        let mut ini: InSockInfo = unsafe { zeroed() };
+        ini.insi_lport = port_host_order.to_be() as libc::c_int;
+        ini.insi_vflag = if dual_stack {
+            INI_IPV4 | INI_IPV6
+        } else {
+            INI_IPV6
+        };
+        ini.insi_laddr.ina_6.s6_addr = addr.octets();
+        ini
+    }
+
+    #[test]
+    fn test_parse_listening_tcp_byte_order_wildcards_and_non_listen_filtered() {
+        let mut tcp_v4: TcpSockInfo = unsafe { zeroed() };
+        tcp_v4.tcpsi_ini = make_in_sock_v4(5173, Ipv4Addr::UNSPECIFIED);
+        tcp_v4.tcpsi_state = TSI_S_LISTEN;
+
+        let parsed_v4 = parse_listening_tcp_sock_info(
+            10,
+            libc::AF_INET,
+            libc::SOCK_STREAM,
+            libc::IPPROTO_TCP,
+            0,
+            &tcp_v4,
+        )
+        .expect("0.0.0.0:5173 LISTEN must parse");
+        assert_eq!(parsed_v4.local_port, Some(5173));
+        assert_eq!(
+            parsed_v4.local_addr,
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
+        assert!(parsed_v4.is_listening);
+
+        // Port > 32767 verifies high-bit u16::from_be correctness
+        let mut tcp_hi: TcpSockInfo = unsafe { zeroed() };
+        tcp_hi.tcpsi_ini = make_in_sock_v4(60751, Ipv4Addr::LOCALHOST);
+        tcp_hi.tcpsi_state = TSI_S_LISTEN;
+        let parsed_hi = parse_listening_tcp_sock_info(
+            11,
+            libc::AF_INET,
+            libc::SOCK_STREAM,
+            libc::IPPROTO_TCP,
+            0,
+            &tcp_hi,
+        )
+        .expect("127.0.0.1:60751 LISTEN must parse");
+        assert_eq!(parsed_hi.local_port, Some(60751));
+        assert_eq!(parsed_hi.local_addr, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        // Dual-stack [::] has INI_IPV4 | INI_IPV6; must decode as IpAddr::V6(::), NEVER 0.0.0.0!
+        let mut tcp_v6_dual: TcpSockInfo = unsafe { zeroed() };
+        tcp_v6_dual.tcpsi_ini = make_in_sock_v6(3000, Ipv6Addr::UNSPECIFIED, true);
+        tcp_v6_dual.tcpsi_state = TSI_S_LISTEN;
+        let parsed_v6 = parse_listening_tcp_sock_info(
+            12,
+            libc::AF_INET6,
+            libc::SOCK_STREAM,
+            libc::IPPROTO_TCP,
+            0,
+            &tcp_v6_dual,
+        )
+        .expect("[::]:3000 dual-stack LISTEN must parse");
+        assert_eq!(parsed_v6.local_port, Some(3000));
+        assert_eq!(
+            parsed_v6.local_addr,
+            Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        );
+
+        // Non-LISTEN TCP states (ESTABLISHED, TIME_WAIT, CLOSE_WAIT) MUST be filtered out
+        for state in [TSI_S_ESTABLISHED, TSI_S_TIME_WAIT, TSI_S_CLOSE_WAIT] {
+            let mut non_listen = tcp_v4;
+            non_listen.tcpsi_state = state;
+            assert!(
+                parse_listening_tcp_sock_info(
+                    13,
+                    libc::AF_INET,
+                    libc::SOCK_STREAM,
+                    libc::IPPROTO_TCP,
+                    0,
+                    &non_listen,
+                )
+                .is_none(),
+                "TCP state {state} must be filtered"
+            );
+        }
+    }
 }

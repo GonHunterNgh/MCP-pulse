@@ -11,7 +11,7 @@ use serde_json::json;
 #[test]
 fn v2_3_protocol_version_constants() {
     assert_eq!(IPC_PROTOCOL_MAJOR, 2);
-    assert_eq!(IPC_PROTOCOL_MINOR, 3);
+    const { assert!(IPC_PROTOCOL_MINOR >= 3) };
 }
 
 #[test]

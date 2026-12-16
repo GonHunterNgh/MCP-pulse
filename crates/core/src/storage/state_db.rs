@@ -198,6 +198,52 @@ pub enum IdempotencyLookup {
     BindingMismatch,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortKillIdempotencyRow {
+    pub key: String,
+    pub execution_id: Option<String>,
+    pub plan_hash: Option<String>,
+    pub caller_identity: Option<String>,
+    pub command_name: Option<String>,
+    pub payload_sha256: Option<String>,
+    pub status: String,
+    pub response_json: Option<String>,
+    pub lease_boot_uuid: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum PortKillClaimOutcome {
+    Claimed,
+    AlreadyExists(PortKillIdempotencyRow),
+}
+
+pub fn is_db_busy_or_locked(err: &CoreError) -> bool {
+    matches!(err, CoreError::Db(sql_err) if is_busy_or_locked(sql_err))
+}
+
+struct ScopedBusyTimeout<'a> {
+    conn: &'a Connection,
+    restore_ms: u64,
+}
+
+impl<'a> ScopedBusyTimeout<'a> {
+    fn enter(conn: &'a Connection, timeout_ms: u64, restore_ms: u64) -> Result<Self> {
+        conn.execute_batch(&format!("PRAGMA busy_timeout = {timeout_ms};"))?;
+        Ok(Self { conn, restore_ms })
+    }
+}
+
+impl Drop for ScopedBusyTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA busy_timeout = {};", self.restore_ms));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingUnwrapRestartRecord {
     pub client: ClientId,
@@ -973,6 +1019,158 @@ impl StateDb {
             params![now_epoch_secs, cutoff],
         )?;
         Ok(count)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dev Ports v2.4 Bounded-Timeout SQLite v5 DB-CAS Idempotency (Zero Migration)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_port_kill_in_progress(
+        &self,
+        key: &str,
+        caller_identity: &str,
+        payload_sha256: &str,
+        execution_id: &str,
+        plan_hash: &str,
+        boot_uuid: &str,
+        now_epoch_secs: i64,
+        ttl_secs: i64,
+    ) -> Result<PortKillClaimOutcome> {
+        let _busy_guard = ScopedBusyTimeout::enter(&self.conn, 500, 5000)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+
+        let tx_res = (|| -> Result<PortKillClaimOutcome> {
+            let existing: Option<IdempotencyRecord> = self
+                .conn
+                .query_row(
+                    "SELECT key, caller_identity, command_name, payload_sha256, status,
+                            response_json, redacted_summary_json, lease_boot_uuid,
+                            lease_expires_uptime_secs, created_at, expires_at
+                     FROM idempotency_cache WHERE key = ?1",
+                    params![key],
+                    row_to_idempotency_record,
+                )
+                .optional()?;
+
+            if let Some(rec) = existing {
+                let is_expired_terminal = matches!(rec.status.as_str(), "completed" | "tombstoned")
+                    && now_epoch_secs > rec.expires_at;
+                if !is_expired_terminal {
+                    self.conn.execute_batch("COMMIT;")?;
+                    return Ok(PortKillClaimOutcome::AlreadyExists(
+                        idempotency_record_to_port_kill_row(rec),
+                    ));
+                }
+                self.conn
+                    .execute("DELETE FROM idempotency_cache WHERE key = ?1", params![key])?;
+            }
+
+            let summary_json = serde_json::json!({
+                "execution_id": execution_id,
+                "plan_hash": plan_hash,
+                "caller_identity": caller_identity,
+            })
+            .to_string();
+            let expires_at = now_epoch_secs.saturating_add(ttl_secs);
+            let lease_expires_uptime_secs = i64::try_from(
+                crate::macos::code_sign::clock_uptime_raw_secs()
+                    .saturating_add(ttl_secs.max(0) as u64),
+            )
+            .unwrap_or(i64::MAX);
+
+            self.conn.execute(
+                "INSERT INTO idempotency_cache
+                     (key, caller_identity, command_name, payload_sha256, status, response_json,
+                      redacted_summary_json, lease_boot_uuid, lease_expires_uptime_secs, created_at, expires_at)
+                 VALUES (?1, ?2, 'kill_port', ?3, 'in_progress', NULL, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    key,
+                    caller_identity,
+                    payload_sha256,
+                    summary_json,
+                    boot_uuid,
+                    lease_expires_uptime_secs,
+                    now_epoch_secs,
+                    expires_at,
+                ],
+            )?;
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(PortKillClaimOutcome::Claimed)
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
+    }
+
+    pub fn commit_port_kill_completed_cas(
+        &self,
+        key: &str,
+        execution_id: &str,
+        response_json: &str,
+    ) -> Result<usize> {
+        let _busy_guard = ScopedBusyTimeout::enter(&self.conn, 500, 5000)?;
+        let rows = self.conn.execute(
+            "UPDATE idempotency_cache
+             SET status = 'completed',
+                 response_json = ?3,
+                 lease_boot_uuid = NULL,
+                 lease_expires_uptime_secs = NULL
+             WHERE key = ?1
+               AND status = 'in_progress'
+               AND json_extract(redacted_summary_json, '$.execution_id') = ?2",
+            params![key, execution_id, response_json],
+        )?;
+        Ok(rows)
+    }
+
+    pub fn rollback_port_kill_in_progress_cas(
+        &self,
+        key: &str,
+        execution_id: &str,
+    ) -> Result<usize> {
+        let _busy_guard = ScopedBusyTimeout::enter(&self.conn, 500, 5000)?;
+        let rows = self.conn.execute(
+            "DELETE FROM idempotency_cache
+             WHERE key = ?1
+               AND status = 'in_progress'
+               AND json_extract(redacted_summary_json, '$.execution_id') = ?2",
+            params![key, execution_id],
+        )?;
+        Ok(rows)
+    }
+
+    pub fn expire_port_kill_in_progress_cas(&self, key: &str, execution_id: &str) -> Result<usize> {
+        let _busy_guard = ScopedBusyTimeout::enter(&self.conn, 500, 5000)?;
+        let rows = self.conn.execute(
+            "UPDATE idempotency_cache
+             SET status = 'expired_in_progress'
+             WHERE key = ?1
+               AND status = 'in_progress'
+               AND json_extract(redacted_summary_json, '$.execution_id') = ?2",
+            params![key, execution_id],
+        )?;
+        Ok(rows)
+    }
+
+    pub fn lookup_port_kill_idempotency(
+        &self,
+        key: &str,
+    ) -> Result<Option<PortKillIdempotencyRow>> {
+        let row: Option<IdempotencyRecord> = self
+            .conn
+            .query_row(
+                "SELECT key, caller_identity, command_name, payload_sha256, status,
+                        response_json, redacted_summary_json, lease_boot_uuid,
+                        lease_expires_uptime_secs, created_at, expires_at
+                 FROM idempotency_cache WHERE key = ?1",
+                params![key],
+                row_to_idempotency_record,
+            )
+            .optional()?;
+        Ok(row.map(idempotency_record_to_port_kill_row))
     }
 
     // -------------------------------------------------------------------------
@@ -3598,6 +3796,42 @@ fn row_to_idempotency_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Idempo
         created_at: row.get(9)?,
         expires_at: row.get(10)?,
     })
+}
+
+fn idempotency_record_to_port_kill_row(rec: IdempotencyRecord) -> PortKillIdempotencyRow {
+    let parsed_summary = rec
+        .redacted_summary_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let execution_id = parsed_summary
+        .as_ref()
+        .and_then(|v| v.get("execution_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let plan_hash = parsed_summary
+        .as_ref()
+        .and_then(|v| v.get("plan_hash"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let summary_caller = parsed_summary
+        .as_ref()
+        .and_then(|v| v.get("caller_identity"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    PortKillIdempotencyRow {
+        key: rec.key,
+        execution_id,
+        plan_hash,
+        caller_identity: rec.caller_identity.or(summary_caller),
+        command_name: rec.command_name,
+        payload_sha256: rec.payload_sha256,
+        status: rec.status,
+        response_json: rec.response_json,
+        lease_boot_uuid: rec.lease_boot_uuid,
+        created_at: rec.created_at,
+        expires_at: rec.expires_at,
+    }
 }
 
 fn row_to_flag_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<FlagPendingRecord>> {

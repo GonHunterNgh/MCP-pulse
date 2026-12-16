@@ -8,7 +8,20 @@ use crate::errors::{ApiError, ConflictDetail};
 pub const IPC_PROTOCOL_MAJOR: u16 = 2;
 
 /// Minor IPC protocol version negotiated via `Command::Handshake`.
-pub const IPC_PROTOCOL_MINOR: u16 = 3;
+pub const IPC_PROTOCOL_MINOR: u16 = 4;
+
+/// Canonical verification scope string emitted in Dev Ports responses.
+pub const VERIFICATION_SCOPE_SAME_UID: &str = "same_uid_processes";
+
+/// Validates an authoritative Dev Ports idempotency key:
+/// non-empty, `<= 128` ASCII bytes, restricted to `[A-Za-z0-9._:-]`.
+pub fn validate_port_idempotency_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
@@ -275,6 +288,32 @@ pub enum Command {
         #[serde(default)]
         dry_run: bool,
     },
+    ListDevPorts {
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        include_all: bool,
+    },
+    PrepareKillPort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<String>,
+        port: u16,
+        #[serde(default)]
+        target_owners: Vec<PortOwnerRef>,
+        #[serde(default)]
+        immediate_kill: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        replay_probe_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_risk_digest: Option<String>,
+    },
+    KillPort {
+        plan_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_nonce: Option<String>,
+    },
 }
 
 impl Command {
@@ -309,7 +348,8 @@ impl Command {
             | Self::ReResolveWrappedBinary { .. }
             | Self::SetServerAutoSleepEligible { .. }
             | Self::RefreshPathSnapshot { .. }
-            | Self::ReconcileLegacyIdempotency { .. } => true,
+            | Self::ReconcileLegacyIdempotency { .. }
+            | Self::KillPort { .. } => true,
             Self::Status { .. }
             | Self::ListMcps { .. }
             | Self::ListApps { .. }
@@ -321,7 +361,9 @@ impl Command {
             | Self::ListProfiles
             | Self::GetAudit { .. }
             | Self::ProxyList
-            | Self::Handshake { .. } => false,
+            | Self::Handshake { .. }
+            | Self::ListDevPorts { .. }
+            | Self::PrepareKillPort { .. } => false,
         }
     }
 }
@@ -980,4 +1022,373 @@ pub struct AuditRecordDto {
     pub can_undo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_target_sha256: Option<String>,
+}
+
+// =============================================================================
+// IPC v2.4 — Dev Ports Manager (Strictly Zero-Secret DTOs)
+// =============================================================================
+
+/// Pure process-instance identity used for Dev Ports owner selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PortOwnerRef {
+    pub pid: u32,
+    pub start_abstime: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFamilyDto {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindExposureDto {
+    Loopback,
+    AllInterfaces,
+    SpecificInterface,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationCompletenessDto {
+    SameUidComplete,
+    SameUidPartial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialScanReasonDto {
+    SameUidEperm,
+    FdCapExceeded,
+    ListenerCapExceeded,
+    ScanTimeout,
+    ProcessExitedDuringScan,
+}
+
+/// Severity-ordered protection tier (`Unprotected < ProtectedOverrideableByUi < AbsoluteHardDeny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionTierDto {
+    AbsoluteHardDeny,
+    ProtectedOverrideableByUi,
+    Unprotected,
+}
+
+impl ProtectionTierDto {
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::Unprotected => 0,
+            Self::ProtectedOverrideableByUi => 1,
+            Self::AbsoluteHardDeny => 2,
+        }
+    }
+}
+
+impl PartialOrd for ProtectionTierDto {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProtectionTierDto {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.severity().cmp(&other.severity())
+    }
+}
+
+/// Severity-ordered protection completeness (`Complete < CollateralUnknown < IdentityOrRegistryUnknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionCompletenessDto {
+    Complete,
+    CollateralUnknown,
+    IdentityOrRegistryUnknown,
+}
+
+impl ProtectionCompletenessDto {
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::Complete => 0,
+            Self::CollateralUnknown => 1,
+            Self::IdentityOrRegistryUnknown => 2,
+        }
+    }
+}
+
+impl PartialOrd for ProtectionCompletenessDto {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProtectionCompletenessDto {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.severity().cmp(&other.severity())
+    }
+}
+
+/// Severity-ordered `ppid == 1` supervisor tier (`Normal < OrphanDevCandidate < SuspectedSupervisor < ConfirmedSupervisor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorTierDto {
+    ConfirmedSupervisor,
+    SuspectedSupervisor,
+    OrphanDevCandidate,
+    Normal,
+}
+
+impl SupervisorTierDto {
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::OrphanDevCandidate => 1,
+            Self::SuspectedSupervisor => 2,
+            Self::ConfirmedSupervisor => 3,
+        }
+    }
+}
+
+impl PartialOrd for SupervisorTierDto {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SupervisorTierDto {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.severity().cmp(&other.severity())
+    }
+}
+
+/// Closed static allowlist for process runtime hint (arbitrary script basenames are NEVER emitted).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeHintDto {
+    Node,
+    Bun,
+    Deno,
+    Python,
+    Ruby,
+    Java,
+    Go,
+    Php,
+    Vite,
+    Next,
+    Nuxt,
+    Webpack,
+    Esbuild,
+    Tsx,
+    Uvicorn,
+    Gunicorn,
+    Django,
+    Flask,
+    Fastapi,
+    Rails,
+    Cargo,
+    Spring,
+    Postgres,
+    Mysql,
+    Redis,
+    Mongo,
+    Docker,
+    Chrome,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PortEndpointDto {
+    pub bind_addr: String,
+    pub family: IpFamilyDto,
+    pub exposure: BindExposureDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevPortOwnerDto {
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub ppid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_in_same_port_group: Option<u32>,
+    pub exe_basename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_app_name: Option<String>,
+    pub rss_mb: u64,
+    pub uptime_secs: u64,
+    pub runtime_hint: RuntimeHintDto,
+    pub protection: ProtectionTierDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reason_code: Option<String>,
+    pub protection_completeness: ProtectionCompletenessDto,
+    pub supervisor_tier: SupervisorTierDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_hint_code: Option<String>,
+    pub collateral_ports_count: usize,
+    #[serde(default)]
+    pub other_listening_ports: Vec<u16>,
+    #[serde(default)]
+    pub other_listening_ports_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevPortSocketDto {
+    pub bind_addr: String,
+    pub family: IpFamilyDto,
+    pub exposure: BindExposureDto,
+    #[serde(default)]
+    pub owners: Vec<DevPortOwnerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevPortGroupDto {
+    pub port: u16,
+    #[serde(default)]
+    pub sockets: Vec<DevPortSocketDto>,
+    pub total_rss_mb: u64,
+    pub any_lan_exposed: bool,
+    pub is_known_dev_port_hint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDevPortsResponse {
+    pub snapshot_id: String,
+    pub scanned_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub verification_scope: String,
+    pub verification_completeness: VerificationCompletenessDto,
+    #[serde(default)]
+    pub partial_reasons: Vec<PartialScanReasonDto>,
+    pub other_uid_pids_skipped: usize,
+    #[serde(default)]
+    pub groups: Vec<DevPortGroupDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedPortOwnerDto {
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub exe_basename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_app_name: Option<String>,
+    pub runtime_hint: RuntimeHintDto,
+    pub rss_mb: u64,
+    #[serde(default)]
+    pub target_endpoints: Vec<PortEndpointDto>,
+    pub protection: ProtectionTierDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reason_code: Option<String>,
+    pub protection_completeness: ProtectionCompletenessDto,
+    pub supervisor_tier: SupervisorTierDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_hint_code: Option<String>,
+    pub collateral_ports_count: usize,
+    #[serde(default)]
+    pub other_listening_ports: Vec<u16>,
+    #[serde(default)]
+    pub other_listening_ports_truncated: bool,
+    #[serde(default)]
+    pub protected_collateral_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillPortPlanDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_nonce: Option<String>,
+    pub port: u16,
+    pub immediate_kill: bool,
+    #[serde(default)]
+    pub verified_owners: Vec<VerifiedPortOwnerDto>,
+    pub aggregate_protection: ProtectionTierDto,
+    pub protection_completeness: ProtectionCompletenessDto,
+    pub subset_leaves_remaining_owners: bool,
+    pub risk_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_hint_code: Option<String>,
+    pub target_rss_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerSignalResultDto {
+    SignaledTerm,
+    SignaledKill,
+    AlreadyExited,
+    PermissionDenied,
+    SkippedAfterAbort,
+    SocketClosedBeforeKill,
+    UnknownBeforeKill,
+    IdentityChangedBeforeKill,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerKillOutcomeDto {
+    pub pid: u32,
+    pub start_abstime: u64,
+    pub exe_basename: String,
+    pub result: OwnerSignalResultDto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillPortOutcomeDto {
+    FreedObserved,
+    StillListeningSameOwner,
+    InheritedSocketOwner,
+    PartiallyFreed,
+    NewOwnerListening,
+    UnverifiedPartial,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillPortResponse {
+    pub port: u16,
+    pub outcome: KillPortOutcomeDto,
+    pub verification_scope: String,
+    pub verification_completeness: VerificationCompletenessDto,
+    #[serde(default)]
+    pub partial_reasons: Vec<PartialScanReasonDto>,
+    pub other_uid_pids_skipped: usize,
+    pub respawn_suspected: bool,
+    #[serde(default)]
+    pub per_owner_results: Vec<OwnerKillOutcomeDto>,
+    pub target_rss_mb: u64,
+    #[serde(default)]
+    pub remaining_sockets: Vec<DevPortSocketDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum PrepareKillPortResponse {
+    Replayed { response: KillPortResponse },
+    ReplayedError { error: ApiError },
+    NotFoundProceed,
+    Preview { plan: KillPortPlanDto },
+    Prepared { plan: KillPortPlanDto },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum IdempotentKillPortResult {
+    Ok { response: KillPortResponse },
+    Err { error: ApiError },
 }

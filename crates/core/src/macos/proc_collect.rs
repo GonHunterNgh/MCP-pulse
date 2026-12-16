@@ -441,8 +441,15 @@ fn list_all_pids() -> Result<Vec<libc::pid_t>> {
     Ok(pids)
 }
 
-fn read_bsdinfo(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
+pub(crate) fn read_bsdinfo(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
+    read_bsdinfo_result(pid).ok()
+}
+
+pub(crate) fn read_bsdinfo_result(
+    pid: libc::c_int,
+) -> std::result::Result<libc::proc_bsdinfo, std::io::Error> {
     let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+    unsafe { *libc::__error() = 0 };
     let ret = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -453,13 +460,18 @@ fn read_bsdinfo(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
         )
     };
     if ret == size_of::<libc::proc_bsdinfo>() as libc::c_int {
-        Some(info)
+        Ok(info)
     } else {
-        None
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error().is_some_and(|e| e != 0) {
+            Err(err)
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+        }
     }
 }
 
-fn read_rusage_v4(pid: libc::c_int) -> Option<libc::rusage_info_v4> {
+pub(crate) fn read_rusage_v4(pid: libc::c_int) -> Option<libc::rusage_info_v4> {
     let mut info: libc::rusage_info_v4 = unsafe { zeroed() };
     let ret = unsafe {
         libc::proc_pid_rusage(
@@ -475,7 +487,7 @@ fn read_rusage_v4(pid: libc::c_int) -> Option<libc::rusage_info_v4> {
     }
 }
 
-fn read_taskinfo(pid: libc::c_int) -> Option<libc::proc_taskinfo> {
+pub(crate) fn read_taskinfo(pid: libc::c_int) -> Option<libc::proc_taskinfo> {
     let mut info: libc::proc_taskinfo = unsafe { zeroed() };
     let ret = unsafe {
         libc::proc_pidinfo(
@@ -493,7 +505,7 @@ fn read_taskinfo(pid: libc::c_int) -> Option<libc::proc_taskinfo> {
     }
 }
 
-fn read_pidpath(pid: libc::c_int) -> String {
+pub(crate) fn read_pidpath(pid: libc::c_int) -> String {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let ret =
         unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
@@ -527,7 +539,7 @@ fn read_cwd(pid: libc::c_int) -> Option<String> {
     }
 }
 
-fn read_procargs2(
+pub(crate) fn read_procargs2(
     pid: libc::c_int,
     buf: &mut Vec<u8>,
     parse_env: bool,
@@ -617,7 +629,7 @@ fn parse_procargs2_bytes(
     (args, envs)
 }
 
-fn query_argmax() -> usize {
+pub(crate) fn query_argmax() -> usize {
     static ARGMAX: OnceLock<usize> = OnceLock::new();
     *ARGMAX.get_or_init(|| {
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -641,7 +653,7 @@ fn query_argmax() -> usize {
     })
 }
 
-fn mach_ticks_to_ns(ticks: u64) -> u64 {
+pub(crate) fn mach_ticks_to_ns(ticks: u64) -> u64 {
     #[repr(C)]
     struct MachTimebaseInfo {
         numer: u32,
