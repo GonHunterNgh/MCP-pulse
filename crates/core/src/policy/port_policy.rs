@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ use crate::policy::denylist::is_protected_ai_host_fields;
 use crate::{CoreError, Result};
 
 pub const ANCESTOR_WALK_DEPTH_CAP: usize = 32;
+pub const MAX_LAUNCH_AGENT_PLISTS: usize = 256;
+pub const MAX_LAUNCH_AGENT_PLIST_BYTES: usize = 256 * 1024;
 
 /// Pure process-instance identity `(pid, start_abstime)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1008,9 +1011,9 @@ pub fn compute_port_risk_digest(
 /// Pure helper enforcing `SPEC_V2_4.md §4.4` per-owner consent regression in exact precedence order:
 /// 1. Definitive `ESRCH` (`Exited`) -> `ExcludeAlreadyExited`
 /// 2. Identity, protection & collateral checked BEFORE `target_endpoints`:
-///    - `AbsoluteHardDeny` or `IdentityOrRegistryUnknown` -> `AbortProtected`
+///    - `AbsoluteHardDeny`, `IdentityOrRegistryUnknown`, or escalated `protection` -> `AbortProtected`
 ///    - `(exe_dev, exe_ino)` changed (`execve` detection) -> `AbortOwnerChanged`
-///    - `protection` / `supervisor_tier` / `completeness` worsened OR `protection_reason_code` swapped -> `AbortOwnerChanged`
+///    - `supervisor_tier` / `completeness` worsened OR `protection_reason_code` swapped -> `AbortOwnerChanged`
 ///    - `CollateralUnknown` when `!allow_collateral_unknown_override` -> `AbortPartialScan`
 ///    - `!(current_collateral ⊆ consented_collateral)` -> `AbortOwnerChanged`
 /// 3. `target_endpoints` (ONLY from complete probe!):
@@ -1051,10 +1054,13 @@ pub fn check_per_owner_consent_regression(
         };
     }
 
-    // 2c. Per-owner protection, reason, supervisor_tier, or completeness worsened or swapped.
+    // 2c. Per-owner protection escalation fails closed as AbortProtected; supervisor_tier, completeness, or reason swap -> AbortOwnerChanged.
     if cur.protection > consented.protection {
-        return OwnerConsentVerdict::AbortOwnerChanged {
-            reason: "owner protection tier escalated since PrepareKillPort".into(),
+        return OwnerConsentVerdict::AbortProtected {
+            reason: cur
+                .protection_reason_code
+                .clone()
+                .unwrap_or_else(|| "owner protection tier escalated since PrepareKillPort".into()),
         };
     }
     if cur.supervisor_tier > consented.supervisor_tier {
@@ -1202,8 +1208,9 @@ pub fn evaluate_plan_consent_regression(
 pub fn discover_launch_agent_hints_in_dirs(dirs: &[&Path]) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut generic_runtimes = BTreeSet::new();
     let mut confirmed_exes = BTreeSet::new();
+    let mut inspected_plists = 0usize;
 
-    for dir in dirs {
+    'dirs: for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -1212,7 +1219,29 @@ pub fn discover_launch_agent_hints_in_dirs(dirs: &[&Path]) -> (BTreeSet<String>,
             if path.extension().and_then(|s| s.to_str()) != Some("plist") {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
+            if inspected_plists >= MAX_LAUNCH_AGENT_PLISTS {
+                break 'dirs;
+            }
+            inspected_plists += 1;
+
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if file
+                .take((MAX_LAUNCH_AGENT_PLIST_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                continue;
+            }
+            if buf.len() > MAX_LAUNCH_AGENT_PLIST_BYTES {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(buf) else {
                 continue;
             };
             let Some(program) = extract_plist_program_executable(&content) else {

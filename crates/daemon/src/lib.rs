@@ -85,6 +85,79 @@ impl TestDaemonHandle {
         let _ = self.internal_tx.send(msg);
     }
 
+    #[doc(hidden)]
+    pub fn send_control_blocking(
+        &self,
+        peer: PeerContext,
+        idempotency_key: Option<&str>,
+        command: mcp_pulse_ipc::protocol::Command,
+    ) -> mcp_pulse_ipc::protocol::ResponseEnvelope {
+        let control_tx = self.control_tx.clone();
+        let idem = idempotency_key.map(String::from);
+        std::thread::spawn(move || {
+            let req_id = uuid::Uuid::new_v4();
+            let (tx, rx) = oneshot::channel();
+            let env = ControlEnvelope {
+                request: mcp_pulse_ipc::protocol::RequestEnvelope {
+                    request_id: req_id,
+                    idempotency_key: idem,
+                    command,
+                },
+                peer,
+                reap_reason: None,
+                reply_tx: Some(tx),
+            };
+            control_tx
+                .blocking_send(env)
+                .expect("blocking send control");
+            match rx.blocking_recv().expect("blocking control reply") {
+                ActorReply::Immediate(resp) => resp,
+                ActorReply::Coalesced {
+                    request_id,
+                    rx: mut brx,
+                } => {
+                    let payload = brx.blocking_recv().expect("blocking coalesced payload");
+                    mcp_pulse_ipc::protocol::ResponseEnvelope {
+                        request_id,
+                        replayed: true,
+                        payload,
+                    }
+                }
+            }
+        })
+        .join()
+        .expect("send_control_blocking thread")
+    }
+
+    #[doc(hidden)]
+    pub async fn send_broker_status_for_test(&self, alive: bool, pid: Option<u32>) {
+        let _ = self.internal_tx.send(InternalMsg::BrokerStatsUpdated {
+            alive,
+            pid,
+            stats: None,
+        });
+        let (tx, rx) = oneshot::channel();
+        let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+        let _ = rx.await;
+    }
+
+    #[doc(hidden)]
+    pub fn send_broker_status_blocking(&self, alive: bool, pid: Option<u32>) {
+        let internal_tx = self.internal_tx.clone();
+        std::thread::spawn(move || {
+            let _ = internal_tx.send(InternalMsg::BrokerStatsUpdated {
+                alive,
+                pid,
+                stats: None,
+            });
+            let (tx, rx) = oneshot::channel();
+            let _ = internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+            let _ = rx.blocking_recv();
+        })
+        .join()
+        .expect("send_broker_status_blocking thread");
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());

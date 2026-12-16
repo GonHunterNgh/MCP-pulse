@@ -983,15 +983,32 @@ impl StateDb {
     }
 
     pub fn reconcile_legacy_idempotency(&self, key: &str, now_epoch_secs: i64) -> Result<bool> {
+        self.reconcile_idempotency_key(key, false, now_epoch_secs)
+    }
+
+    pub fn reconcile_idempotency_key(
+        &self,
+        key: &str,
+        allow_stale_port_kill_in_progress: bool,
+        now_epoch_secs: i64,
+    ) -> Result<bool> {
         let expires_at = now_epoch_secs.saturating_add(IDEMPOTENCY_TTL_SECS);
-        let count = self.conn.execute(
+        let sql = if allow_stale_port_kill_in_progress {
             "UPDATE idempotency_cache
              SET status = 'tombstoned',
                  response_json = NULL,
                  expires_at = ?2
-             WHERE key = ?1 AND status IN ('legacy_completed', 'expired_in_progress')",
-            params![key, expires_at],
-        )?;
+             WHERE key = ?1
+               AND (status IN ('legacy_completed', 'expired_in_progress')
+                    OR (command_name = 'kill_port' AND status = 'in_progress'))"
+        } else {
+            "UPDATE idempotency_cache
+             SET status = 'tombstoned',
+                 response_json = NULL,
+                 expires_at = ?2
+             WHERE key = ?1 AND status IN ('legacy_completed', 'expired_in_progress')"
+        };
+        let count = self.conn.execute(sql, params![key, expires_at])?;
         Ok(count > 0)
     }
 

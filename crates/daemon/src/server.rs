@@ -14,7 +14,7 @@ use mcp_pulse_core::macos::code_sign::{
 use mcp_pulse_core::macos::proc_collect::read_process_pidpath;
 use mcp_pulse_core::policy::denylist::CallerKind;
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
-use mcp_pulse_ipc::framing::{read_frame, write_frame, FrameError};
+use mcp_pulse_ipc::framing::{read_frame, write_frame, FrameError, MAX_FRAME_SIZE};
 use mcp_pulse_ipc::protocol::{
     Command, RequestEnvelope, ResponseEnvelope, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
 };
@@ -441,14 +441,43 @@ async fn handle_connection(
             }
         };
 
-        let Ok(resp_bytes) = serde_json::to_vec(&response) else {
-            break;
+        let mut resp_bytes = match serde_json::to_vec(&response) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(request_id = %req_id, error = %err, "failed serializing daemon IPC response");
+                break;
+            }
         };
-        if tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp_bytes))
-            .await
-            .is_err()
-        {
-            break;
+        if resp_bytes.len() > MAX_FRAME_SIZE {
+            tracing::warn!(
+                request_id = %req_id,
+                bytes = resp_bytes.len(),
+                max_frame_size = MAX_FRAME_SIZE,
+                "daemon response exceeded 1 MiB IPC frame limit"
+            );
+            let err_env = ResponseEnvelope::err(
+                req_id,
+                false,
+                ApiError::new(
+                    ErrorCode::ErrInternal,
+                    "daemon response exceeded 1 MiB IPC frame limit",
+                ),
+            );
+            let Ok(err_bytes) = serde_json::to_vec(&err_env) else {
+                break;
+            };
+            resp_bytes = err_bytes;
+        }
+        match tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp_bytes)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(write_err)) => {
+                tracing::warn!(request_id = %req_id, error = %write_err, "failed writing daemon IPC response frame");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(request_id = %req_id, "timed out writing daemon IPC response frame");
+                break;
+            }
         }
     }
 }

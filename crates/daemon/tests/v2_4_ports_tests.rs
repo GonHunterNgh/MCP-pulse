@@ -1,26 +1,32 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mcp_pulse_core::config::ClientId;
 use mcp_pulse_core::macos::code_sign::{read_boot_session_uuid, read_proc_start_abstime};
 use mcp_pulse_core::macos::port_probe::dev_port_scan_count;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::denylist::CallerKind;
-use mcp_pulse_core::storage::state_db::{StateDb, IDEMPOTENCY_TTL_SECS};
-use mcp_pulse_daemon::ports_manager::PortKillTestHooks;
+use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord, IDEMPOTENCY_TTL_SECS};
+use mcp_pulse_daemon::ports_manager::{
+    enforce_list_dev_ports_frame_budget, PortKillTestHooks, MAX_LIST_DEV_PORTS_PAYLOAD_BYTES,
+};
 use mcp_pulse_daemon::{spawn_daemon_for_test, DaemonConfig, PeerContext, TestDaemonHandle};
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
-use mcp_pulse_ipc::framing::{read_frame, write_frame};
+use mcp_pulse_ipc::framing::{read_frame, write_frame, MAX_FRAME_SIZE};
 use mcp_pulse_ipc::protocol::{
-    Command, HandshakeReply, KillPortOutcomeDto, KillPortResponse, ListDevPortsResponse,
-    OwnerSignalResultDto, PortOwnerRef, PrepareKillPortResponse, RequestEnvelope, ResponseEnvelope,
-    ResponsePayload, VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    BindExposureDto, Command, DevPortGroupDto, DevPortOwnerDto, DevPortSocketDto, HandshakeReply,
+    IpFamilyDto, KillPortOutcomeDto, KillPortResponse, ListDevPortsResponse, OwnerSignalResultDto,
+    PartialScanReasonDto, PortOwnerRef, PrepareKillPortResponse, ProtectionCompletenessDto,
+    ProtectionTierDto, RequestEnvelope, ResponseEnvelope, ResponsePayload, RuntimeHintDto,
+    SupervisorTierDto, VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
 };
+use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -2582,4 +2588,651 @@ async fn test_scan_semaphore_bounded_queue_overflow_and_timeout() {
         .unwrap_or_else(|_| panic!("all join handles drained"))
         .shutdown()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_live_protected_apps_and_stale_broker_mid_kill_abort_step8b() {
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+
+    // 1. Adding target app to `protected_apps` via `UpdateAutoReap` between Step 8a baseline
+    //    and Step 8b must abort with `ErrPortProtected` and zero signals sent!
+    {
+        let tmp = TempDir::new().unwrap();
+        let fix_dir = TempDir::new().unwrap();
+        let hooks = default_test_hooks();
+        let mut cfg = test_daemon_cfg(tmp.path());
+        cfg.port_kill_test_hooks = Some(Arc::clone(&hooks));
+        let handle = Arc::new(spawn_daemon_for_test(cfg).await.unwrap());
+        let peer = default_cli_peer();
+        let mut guards = ChildGuard::new();
+
+        let (pid, start, port) = spawn_tcp_listener(
+            &mut guards,
+            fix_dir.path(),
+            "uap",
+            "127.0.0.1",
+            "v4",
+            false,
+            0,
+        )
+        .await;
+
+        let list = list_ports_as_peer(&handle, &peer, true, true).await;
+        let target_exe = list
+            .groups
+            .iter()
+            .find(|g| g.port == port)
+            .expect("target port group")
+            .sockets[0]
+            .owners[0]
+            .exe_basename
+            .clone();
+
+        let k_prot = Uuid::new_v4().to_string();
+        let prep: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+            prepare_kill_as_peer(
+                &handle,
+                &peer,
+                Some(&k_prot),
+                Some(&list.snapshot_id),
+                port,
+                vec![PortOwnerRef {
+                    pid,
+                    start_abstime: start,
+                }],
+                true,
+                false,
+                false,
+                None,
+            )
+            .await,
+        ))
+        .unwrap();
+        let plan_id = match prep {
+            PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+
+        let updated = Arc::new(AtomicBool::new(false));
+        let updated_c = Arc::clone(&updated);
+        let handle_c = Arc::clone(&handle);
+        let peer_c = peer.clone();
+        *hooks.on_after_baseline_before_revalidate.lock().unwrap() = Some(Arc::new(move || {
+            if !updated_c.swap(true, Ordering::SeqCst) {
+                let k_uap = Uuid::new_v4().to_string();
+                let resp = handle_c.send_control_blocking(
+                    peer_c.clone(),
+                    Some(&k_uap),
+                    Command::UpdateAutoReap {
+                        auto_clean_orphans: false,
+                        auto_idle_enabled: false,
+                        idle_minutes: 15,
+                        protected_apps: vec![target_exe.clone()],
+                    },
+                );
+                assert!(
+                    matches!(resp.payload, ResponsePayload::Ok(_)),
+                    "UpdateAutoReap failed: {:?}",
+                    resp.payload
+                );
+            }
+        }));
+
+        let err = unwrap_err(
+            handle
+                .send_control_as_peer(
+                    peer.clone(),
+                    Some(&k_prot),
+                    Command::KillPort {
+                        plan_id,
+                        confirm_nonce: None,
+                    },
+                )
+                .await,
+        );
+        *hooks.on_after_baseline_before_revalidate.lock().unwrap() = None;
+        assert_eq!(err.code, ErrorCode::ErrPortProtected);
+        assert_eq!(
+            read_proc_start_abstime(pid),
+            Some(start),
+            "process added to protected_apps before Step 8b must never be signaled"
+        );
+
+        Arc::try_unwrap(handle)
+            .unwrap_or_else(|_| panic!("all join handles drained"))
+            .shutdown()
+            .await;
+    }
+
+    // 2. Broker going stale/unreadable between Step 8a baseline and Step 8b blocks signaling!
+    {
+        let tmp2 = TempDir::new().unwrap();
+        let fix_dir2 = TempDir::new().unwrap();
+        let broker_stub = tmp2.path().join("dummy-broker.sh");
+        fs::write(&broker_stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&broker_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hooks2 = default_test_hooks();
+        let mut cfg2 = test_daemon_cfg(tmp2.path());
+        cfg2.enable_broker = true;
+        cfg2.broker_bin = Some(broker_stub);
+        cfg2.port_kill_test_hooks = Some(Arc::clone(&hooks2));
+        let handle2 = Arc::new(spawn_daemon_for_test(cfg2).await.unwrap());
+        let peer = default_cli_peer();
+        let mut guards2 = ChildGuard::new();
+
+        // Insert a wrapped server record so broker_alive == false makes managed_registry_state stale.
+        {
+            let db = StateDb::open(&handle2.paths.state_db_path).unwrap();
+            db.upsert_wrapped_server(&WrappedServerRecord {
+                server_id: "cursor__srv".into(),
+                client: ClientId::Cursor,
+                config_source: ClientId::Cursor
+                    .default_config_path(tmp2.path())
+                    .display()
+                    .to_string(),
+                server_name: "srv".into(),
+                original_raw_node: SecretString::from("{}".to_string()),
+                original_command_json: "\"echo\"".into(),
+                original_args_json: "[]".into(),
+                original_env_json: SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "deadbeef".into(),
+                config_version: 1,
+                share_mode: "ISOLATE_PER_CWD".into(),
+                idle_minutes: 10,
+                call_timeout_secs: 120,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".into(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: true,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".into(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+        }
+        handle2.send_broker_status_for_test(true, None).await;
+
+        let (pid2, start2, port2) = spawn_tcp_listener(
+            &mut guards2,
+            fix_dir2.path(),
+            "brk",
+            "127.0.0.1",
+            "v4",
+            false,
+            0,
+        )
+        .await;
+
+        let list2 = list_ports_as_peer(&handle2, &peer, true, true).await;
+        let k_brk = Uuid::new_v4().to_string();
+        let prep2: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+            prepare_kill_as_peer(
+                &handle2,
+                &peer,
+                Some(&k_brk),
+                Some(&list2.snapshot_id),
+                port2,
+                vec![PortOwnerRef {
+                    pid: pid2,
+                    start_abstime: start2,
+                }],
+                true,
+                false,
+                false,
+                None,
+            )
+            .await,
+        ))
+        .unwrap();
+        let plan_id2 = match prep2 {
+            PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+            other => panic!("expected Prepared, got {other:?}"),
+        };
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_c = Arc::clone(&dropped);
+        let handle2_c = Arc::clone(&handle2);
+        *hooks2.on_after_baseline_before_revalidate.lock().unwrap() = Some(Arc::new(move || {
+            if !dropped_c.swap(true, Ordering::SeqCst) {
+                handle2_c.send_broker_status_blocking(false, None);
+            }
+        }));
+
+        let err2 = unwrap_err(
+            handle2
+                .send_control_as_peer(
+                    peer,
+                    Some(&k_brk),
+                    Command::KillPort {
+                        plan_id: plan_id2,
+                        confirm_nonce: None,
+                    },
+                )
+                .await,
+        );
+        *hooks2.on_after_baseline_before_revalidate.lock().unwrap() = None;
+        assert_eq!(err2.code, ErrorCode::ErrPortProtected);
+        assert_eq!(
+            read_proc_start_abstime(pid2),
+            Some(start2),
+            "process must never be signaled when broker goes stale before Step 8b"
+        );
+
+        Arc::try_unwrap(handle2)
+            .unwrap_or_else(|_| panic!("all join handles drained"))
+            .shutdown()
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_stale_kill_port_in_progress_vs_live_worker() {
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+
+    let tmp = TempDir::new().unwrap();
+    let fix_dir = TempDir::new().unwrap();
+    let hooks = default_test_hooks();
+    let mut cfg = test_daemon_cfg(tmp.path());
+    cfg.port_kill_test_hooks = Some(Arc::clone(&hooks));
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let peer = default_cli_peer();
+    let mut guards = ChildGuard::new();
+
+    let (pid, start, port) = spawn_tcp_listener(
+        &mut guards,
+        fix_dir.path(),
+        "rec",
+        "127.0.0.1",
+        "v4",
+        false,
+        0,
+    )
+    .await;
+
+    // 1. Stale `kill_port` `in_progress` row with NO live worker in RAM:
+    let stale_key = Uuid::new_v4().to_string();
+    let mut owner_set = BTreeSet::new();
+    owner_set.insert((pid, start));
+    let payload_sha = mcp_pulse_daemon::ports_manager::compute_port_kill_payload_sha256(
+        false, port, &owner_set, true,
+    );
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let boot_uuid = read_boot_session_uuid().unwrap_or_default();
+    {
+        let db = StateDb::open(&handle.paths.state_db_path).unwrap();
+        db.claim_port_kill_in_progress(
+            &stale_key,
+            &format!(
+                "cli:{}:{}:{}",
+                unsafe { libc::geteuid() },
+                peer.peer_exe_dev,
+                peer.peer_exe_ino
+            ),
+            &payload_sha,
+            &Uuid::new_v4().to_string(),
+            &sha256_hex("plan-stale-reconcile"),
+            &boot_uuid,
+            now_secs,
+            IDEMPOTENCY_TTL_SECS,
+        )
+        .unwrap();
+    }
+
+    // PrepareKillPort(replay_probe_only: true) returns ErrTxReconcileRequired WITHOUT mutating DB.
+    let probe_err = unwrap_err(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&stale_key),
+            None,
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            true,
+            false,
+            true,
+            None,
+        )
+        .await,
+    );
+    assert_eq!(probe_err.code, ErrorCode::ErrTxReconcileRequired);
+    {
+        let ro_db = StateDb::open_readonly(&handle.paths.state_db_path).unwrap();
+        let row = ro_db
+            .lookup_port_kill_idempotency(&stale_key)
+            .unwrap()
+            .expect("stale row still present");
+        assert_eq!(
+            row.status, "in_progress",
+            "replay_probe_only must stay strictly read-only"
+        );
+    }
+
+    // Command::ReconcileLegacyIdempotency cleanly tombstones stale `kill_port` `in_progress` row!
+    let k_rec = Uuid::new_v4().to_string();
+    let rec_val = unwrap_ok(
+        handle
+            .send_control_as_peer(
+                peer.clone(),
+                Some(&k_rec),
+                Command::ReconcileLegacyIdempotency {
+                    key: stale_key.clone(),
+                    expected_state_hash: None,
+                },
+            )
+            .await,
+    );
+    assert_eq!(rec_val["reconciled"], true);
+    {
+        let ro_db = StateDb::open_readonly(&handle.paths.state_db_path).unwrap();
+        let row = ro_db
+            .lookup_port_kill_idempotency(&stale_key)
+            .unwrap()
+            .expect("tombstoned row present");
+        assert_eq!(row.status, "tombstoned");
+    }
+
+    // 2. Live worker's active `in_progress` key MUST be rejected with ErrTxInProgress!
+    let list = list_ports_as_peer(&handle, &peer, true, true).await;
+    let k_live = Uuid::new_v4().to_string();
+    let prep_live: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&k_live),
+            Some(&list.snapshot_id),
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            true,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let plan_live = match prep_live {
+        PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    let barrier_entered = Arc::new(Notify::new());
+    let barrier_release = Arc::new(AtomicBool::new(false));
+    let be = Arc::clone(&barrier_entered);
+    let br = Arc::clone(&barrier_release);
+    *hooks.on_before_baseline.lock().unwrap() = Some(Arc::new(move || {
+        be.notify_one();
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !br.load(Ordering::Acquire) && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
+
+    let live_resp: KillPortResponse = {
+        let kill_live_fut = handle.send_control_as_peer(
+            peer.clone(),
+            Some(&k_live),
+            Command::KillPort {
+                plan_id: plan_live,
+                confirm_nonce: None,
+            },
+        );
+        tokio::pin!(kill_live_fut);
+        tokio::select! {
+            _ = barrier_entered.notified() => {}
+            _ = &mut kill_live_fut => panic!("live kill finished before barrier"),
+        }
+
+        let k_rec_live = Uuid::new_v4().to_string();
+        let live_rec_err = unwrap_err(
+            handle
+                .send_control_as_peer(
+                    peer,
+                    Some(&k_rec_live),
+                    Command::ReconcileLegacyIdempotency {
+                        key: k_live.clone(),
+                        expected_state_hash: None,
+                    },
+                )
+                .await,
+        );
+        assert_eq!(live_rec_err.code, ErrorCode::ErrTxInProgress);
+
+        barrier_release.store(true, Ordering::Release);
+        *hooks.on_before_baseline.lock().unwrap() = None;
+        serde_json::from_value(unwrap_ok((&mut kill_live_fut).await)).unwrap()
+    };
+    assert_eq!(live_resp.outcome, KillPortOutcomeDto::FreedObserved);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_pre_sigkill_extra_endpoint_on_target_port_returns_identity_changed_before_kill() {
+    let _read_guard = TEST_SCAN_LOCK.read().await;
+
+    let tmp = TempDir::new().unwrap();
+    let fix_dir = TempDir::new().unwrap();
+    let cfg = test_daemon_cfg(tmp.path());
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let peer = default_cli_peer();
+    let mut guards = ChildGuard::new();
+
+    let info_file = fix_dir.path().join("expand_ep.info");
+    let script = format!(
+        r#"
+import os, socket, time, signal
+info_path = {info_path:?}
+s4 = None
+port = 0
+for _ in range(10):
+    cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cand.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    cand.bind(('127.0.0.1', 0))
+    cand.listen(4)
+    p = cand.getsockname()[1]
+    try:
+        probe6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        probe6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe6.bind(('::1', p))
+        probe6.close()
+        s4 = cand
+        port = p
+        break
+    except OSError:
+        cand.close()
+assert s4 is not None
+extra_sockets = []
+def on_term(sig, frame):
+    try:
+        s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s6.bind(('::1', port))
+        s6.listen(4)
+        extra_sockets.append(s6)
+    except OSError:
+        pass
+signal.signal(signal.SIGTERM, on_term)
+with open(info_path, 'w') as f:
+    f.write(f"{{os.getpid()}}:{{port}}\n")
+    f.flush()
+while True:
+    time.sleep(1)
+"#,
+        info_path = info_file.to_string_lossy().into_owned(),
+    );
+    guards.spawn_python(&script);
+    let raw = wait_for_file_nonempty(&info_file).await;
+    let (pid_s, port_s) = raw.split_once(':').unwrap();
+    let pid: u32 = pid_s.parse().unwrap();
+    let port: u16 = port_s.parse().unwrap();
+    let start = read_proc_start_abstime(pid).unwrap();
+
+    let list = list_ports_as_peer(&handle, &peer, true, true).await;
+    let k_exp = Uuid::new_v4().to_string();
+    let prep: PrepareKillPortResponse = serde_json::from_value(unwrap_ok(
+        prepare_kill_as_peer(
+            &handle,
+            &peer,
+            Some(&k_exp),
+            Some(&list.snapshot_id),
+            port,
+            vec![PortOwnerRef {
+                pid,
+                start_abstime: start,
+            }],
+            false,
+            false,
+            false,
+            None,
+        )
+        .await,
+    ))
+    .unwrap();
+    let plan_id = match prep {
+        PrepareKillPortResponse::Prepared { plan } => plan.plan_id.unwrap(),
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    let kill_resp: KillPortResponse = serde_json::from_value(unwrap_ok(
+        handle
+            .send_control_as_peer(
+                peer,
+                Some(&k_exp),
+                Command::KillPort {
+                    plan_id,
+                    confirm_nonce: None,
+                },
+            )
+            .await,
+    ))
+    .unwrap();
+    assert_eq!(
+        kill_resp.per_owner_results[0].result,
+        OwnerSignalResultDto::IdentityChangedBeforeKill
+    );
+    assert_eq!(
+        read_proc_start_abstime(pid),
+        Some(start),
+        "process that expanded target endpoints after SIGTERM must not receive SIGKILL"
+    );
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn test_enforce_list_dev_ports_frame_budget_caps_strings_and_groups_under_1mib() {
+    let long_utf8 = format!("{}é", "x".repeat(238));
+    assert!(long_utf8.len() >= 240);
+
+    let groups: Vec<DevPortGroupDto> = (0..1024u16)
+        .map(|i| DevPortGroupDto {
+            port: 10_000 + i,
+            sockets: vec![DevPortSocketDto {
+                bind_addr: "127.0.0.1".into(),
+                family: IpFamilyDto::Ipv4,
+                exposure: BindExposureDto::Loopback,
+                owners: vec![DevPortOwnerDto {
+                    pid: 1000 + u32::from(i),
+                    start_abstime: 50_000 + u64::from(i),
+                    ppid: 1,
+                    parent_in_same_port_group: None,
+                    exe_basename: long_utf8.clone(),
+                    bundle_id: Some("b".repeat(240)),
+                    host_app_name: Some("h".repeat(240)),
+                    rss_mb: 32,
+                    uptime_secs: 120,
+                    runtime_hint: RuntimeHintDto::Node,
+                    protection: ProtectionTierDto::Unprotected,
+                    protection_reason_code: None,
+                    protection_completeness: ProtectionCompletenessDto::Complete,
+                    supervisor_tier: SupervisorTierDto::Normal,
+                    supervisor_hint_code: None,
+                    collateral_ports_count: 0,
+                    other_listening_ports: Vec::new(),
+                    other_listening_ports_truncated: false,
+                }],
+            }],
+            total_rss_mb: 32,
+            any_lan_exposed: false,
+            is_known_dev_port_hint: false,
+        })
+        .collect();
+
+    let mut resp = ListDevPortsResponse {
+        snapshot_id: "snap-budget-test".into(),
+        scanned_at_unix_ms: 1_700_000_000_000,
+        expires_at_unix_ms: 1_700_000_060_000,
+        verification_scope: "same_uid_processes".into(),
+        verification_completeness: VerificationCompletenessDto::SameUidComplete,
+        partial_reasons: Vec::new(),
+        other_uid_pids_skipped: 0,
+        groups,
+    };
+
+    enforce_list_dev_ports_frame_budget(&mut resp);
+
+    assert!(!resp.groups.is_empty());
+    assert!(resp.groups.len() < 1024);
+    assert_eq!(
+        resp.verification_completeness,
+        VerificationCompletenessDto::SameUidPartial
+    );
+    assert!(resp
+        .partial_reasons
+        .contains(&PartialScanReasonDto::ListenerCapExceeded));
+    for g in &resp.groups {
+        for s in &g.sockets {
+            for o in &s.owners {
+                assert!(o.exe_basename.chars().count() <= 160);
+                assert!(o.bundle_id.as_ref().unwrap().chars().count() <= 160);
+                assert!(o.host_app_name.as_ref().unwrap().chars().count() <= 160);
+            }
+        }
+    }
+
+    let payload_bytes = serde_json::to_vec(&resp).unwrap();
+    assert!(payload_bytes.len() <= MAX_LIST_DEV_PORTS_PAYLOAD_BYTES);
+
+    let env = ResponseEnvelope::ok(Uuid::new_v4(), false, &resp).unwrap();
+    let frame_bytes = serde_json::to_vec(&env).unwrap();
+    assert!(
+        frame_bytes.len() < MAX_FRAME_SIZE,
+        "envelope len {} must be < {MAX_FRAME_SIZE}",
+        frame_bytes.len()
+    );
 }

@@ -28,7 +28,7 @@ use mcp_pulse_core::policy::port_policy::{
     ConsentedOwnerSnapshot, CurrentOwnerProbeState, CurrentOwnerSnapshot, KnownProcessIdentity,
     ManagedMcpRegistryState, OwnerConsentVerdict, PlanConsentVerdict, PortOwnerId,
     PortPolicyContext, ProtectionCompleteness, ProtectionTier, SupervisorTier,
-    ANCESTOR_WALK_DEPTH_CAP,
+    ANCESTOR_WALK_DEPTH_CAP, MAX_LAUNCH_AGENT_PLISTS, MAX_LAUNCH_AGENT_PLIST_BYTES,
 };
 use mcp_pulse_core::storage::state_db::{
     is_db_busy_or_locked, PortKillClaimOutcome, StateDb, STATE_DB_SCHEMA_VERSION,
@@ -471,6 +471,39 @@ fn test_ppid1_supervisor_tiers_and_launch_agent_plist_parsing() {
         .to_string_lossy()
         .into_owned();
     assert!(confirmed_exes.contains(&canon_svc));
+
+    // Oversized plist (> MAX_LAUNCH_AGENT_PLIST_BYTES) & invalid UTF-8 plist are skipped safely;
+    // directory inspection is capped at MAX_LAUNCH_AGENT_PLISTS.
+    let mut oversized = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Program</key><string>/usr/local/bin/oversized-launchd-svc</string><key>Pad</key><string>"#,
+    );
+    oversized.push_str(&"A".repeat(MAX_LAUNCH_AGENT_PLIST_BYTES + 1024));
+    oversized.push_str("</string></dict></plist>");
+    fs::write(plist_dir.join("com.user.oversized.plist"), oversized).unwrap();
+    fs::write(
+        plist_dir.join("com.user.invalidutf8.plist"),
+        b"\xff\xfe<plist><key>Program</key><string>/usr/local/bin/badutf8-svc</string>",
+    )
+    .unwrap();
+    let (_g2, conf2) = discover_launch_agent_hints_in_dirs(&[&plist_dir]);
+    assert!(conf2.contains(&canon_svc));
+    assert!(!conf2
+        .iter()
+        .any(|s| s.contains("oversized-launchd-svc") || s.contains("badutf8-svc")));
+
+    let cap_dir = tmp.path().join("LaunchAgentsCap");
+    fs::create_dir_all(&cap_dir).unwrap();
+    for idx in 0..(MAX_LAUNCH_AGENT_PLISTS + 12) {
+        fs::write(
+            cap_dir.join(format!("com.user.cap.{idx:03}.plist")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Program</key><string>/usr/local/bin/cap-svc-{idx:03}</string></dict></plist>"#
+            ),
+        )
+        .unwrap();
+    }
+    let (_g_cap, conf_cap) = discover_launch_agent_hints_in_dirs(&[&cap_dir]);
+    assert_eq!(conf_cap.len(), MAX_LAUNCH_AGENT_PLISTS);
 
     // 1. ConfirmedSupervisor (verified launchd service path or /Library/)
     let mut m_conf = dummy_meta(
@@ -933,6 +966,22 @@ fn test_canonical_risk_digest_and_per_owner_consent_regression_precedence() {
             false
         ),
         OwnerConsentVerdict::AbortOwnerChanged { .. }
+    ));
+
+    // Escalation Unprotected -> ProtectedOverrideableByUi -> AbortProtected
+    let mut unprot_consented = consented.clone();
+    unprot_consented.protection = ProtectionTier::Unprotected;
+    unprot_consented.protection_reason_code = None;
+    let mut escalated_cur = baseline_cur.clone();
+    escalated_cur.protection = ProtectionTier::ProtectedOverrideableByUi;
+    escalated_cur.protection_reason_code = Some("user_protected_app".into());
+    assert!(matches!(
+        check_per_owner_consent_regression(
+            &unprot_consented,
+            &CurrentOwnerProbeState::Alive(escalated_cur),
+            false
+        ),
+        OwnerConsentVerdict::AbortProtected { .. }
     ));
 
     // Downgrade to Unprotected is allowed (and reason clears)

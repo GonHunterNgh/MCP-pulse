@@ -366,7 +366,17 @@ fn test_launchd_clean_env_runs_wrapped_npx_and_node_zero_enoent() {
         .into_owned();
     assert!(snapshot.entries.contains(&canon_local_bin));
 
-    let info = resolve_executable_and_interpreter("npx", &snapshot.entries).unwrap();
+    // Place `canon_local_bin` first for test assertions so `/opt/homebrew/bin/npx` or
+    // `/opt/homebrew/bin/node` on CI macOS runners cannot shadow the test's temp binaries.
+    let mut test_entries = Vec::with_capacity(snapshot.entries.len());
+    test_entries.push(canon_local_bin.clone());
+    for entry in &snapshot.entries {
+        if entry != &canon_local_bin {
+            test_entries.push(entry.clone());
+        }
+    }
+
+    let info = resolve_executable_and_interpreter("npx", &test_entries).unwrap();
     assert_eq!(
         info.resolved_canonical_path,
         fs::canonicalize(&npx_target).unwrap().to_string_lossy()
@@ -386,12 +396,12 @@ fn test_launchd_clean_env_runs_wrapped_npx_and_node_zero_enoent() {
     assert!(info.binary_ino > 0);
     assert!(!info.binary_sha256.is_empty());
 
-    let node_info = resolve_executable_and_interpreter("node", &snapshot.entries).unwrap();
+    let node_info = resolve_executable_and_interpreter("node", &test_entries).unwrap();
     assert!(node_info.is_macho);
     assert!(!node_info.is_script);
     assert_eq!(node_info.resolved_interpreter_path, None);
 
-    let d2_info = resolve_executable_and_interpreter("depth2-npx", &snapshot.entries).unwrap();
+    let d2_info = resolve_executable_and_interpreter("depth2-npx", &test_entries).unwrap();
     assert_eq!(
         d2_info.resolved_interpreter_path.as_deref(),
         Some(
@@ -401,15 +411,15 @@ fn test_launchd_clean_env_runs_wrapped_npx_and_node_zero_enoent() {
                 .as_ref()
         )
     );
-    assert!(resolve_executable_and_interpreter("depth3-too-deep", &snapshot.entries).is_err());
+    assert!(resolve_executable_and_interpreter("depth3-too-deep", &test_entries).is_err());
 
-    // Simulate launchd clean env (`clear_env = true`) with injected `snapshot.joined_path()`:
+    // Simulate launchd clean env (`clear_env = true`) with injected `PATH`:
     // `/usr/bin/env node` resolves `node` with ZERO ENOENT!
     let spec = CleanSpawnSpec {
         program: PathBuf::from(&info.resolved_canonical_path),
         args: vec!["--mcp-ok".into()],
         clear_env: true,
-        path_env: Some(snapshot.joined_path()),
+        path_env: Some(test_entries.join(":")),
         stdin: CleanStdio::Null,
         stdout: CleanStdio::Piped,
         stderr: CleanStdio::Piped,

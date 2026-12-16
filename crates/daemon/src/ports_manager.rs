@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_pulse_core::macos::code_sign::read_proc_start_abstime;
@@ -69,6 +70,9 @@ pub const SIGTERM_GRACE_DURATION: Duration = Duration::from_secs(3);
 pub const STEP11_SETTLE_RESCAN1_DELAY: Duration = Duration::from_millis(400);
 pub const STEP11_SETTLE_RESCAN2_DELAY: Duration = Duration::from_millis(900);
 pub const STEP11_TOTAL_SETTLE_BUDGET: Duration = Duration::from_millis(1500);
+pub const LAUNCH_AGENT_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const MAX_LIST_DEV_PORTS_PAYLOAD_BYTES: usize = 768 * 1024;
+pub const MAX_DEV_PORT_DISPLAY_STR_CHARS: usize = 160;
 
 /// Optional deterministic fault-injection hooks for `v2_4_ports_tests` (disabled in production).
 #[doc(hidden)]
@@ -639,6 +643,64 @@ pub enum PortKillWorkerOutcome {
     },
 }
 
+type LaunchAgentCacheEntry = (Instant, BTreeSet<String>, BTreeSet<String>);
+
+pub struct LaunchAgentCache {
+    home: PathBuf,
+    entries: Mutex<Option<LaunchAgentCacheEntry>>,
+}
+
+impl LaunchAgentCache {
+    pub fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            entries: Mutex::new(None),
+        }
+    }
+
+    pub fn get_or_refresh(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, ref gen_rt, ref conf_exes)) = *guard {
+                if fetched_at.elapsed() < LAUNCH_AGENT_CACHE_TTL {
+                    return (gen_rt.clone(), conf_exes.clone());
+                }
+            }
+        }
+        let user_la = self.home.join("Library/LaunchAgents");
+        let sys_la = PathBuf::from("/Library/LaunchAgents");
+        let (gen_rt, conf_exes) = if self.home.as_os_str().is_empty() {
+            discover_launch_agent_hints_in_dirs(&[sys_la.as_path()])
+        } else {
+            discover_launch_agent_hints_in_dirs(&[user_la.as_path(), sys_la.as_path()])
+        };
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), gen_rt.clone(), conf_exes.clone()));
+        (gen_rt, conf_exes)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LivePortPolicyState {
+    pub protected_apps: Vec<String>,
+    pub managed_mcp_roots: BTreeSet<(u32, u64)>,
+    pub managed_registry_state: ManagedMcpRegistryState,
+    pub broker_pid: Option<u32>,
+    pub connected_ui_peers: Vec<(u32, u64)>,
+}
+
+impl Default for LivePortPolicyState {
+    fn default() -> Self {
+        Self {
+            protected_apps: Vec::new(),
+            managed_mcp_roots: BTreeSet::new(),
+            managed_registry_state: ManagedMcpRegistryState::Verified,
+            broker_pid: None,
+            connected_ui_peers: Vec::new(),
+        }
+    }
+}
+
 pub struct PortsManager {
     pub scan_coordinator: ScanCoordinator,
     ui_snapshots: HashMap<String, StoredSnapshot>,
@@ -648,6 +710,8 @@ pub struct PortsManager {
     rate_limits: HashMap<(PeerQuotaKey, RateBucket), VecDeque<Instant>>,
     pub active_port_kills: HashMap<String, Uuid>,
     pub active_port_kill_owners: HashMap<(u32, u64), Uuid>,
+    pub live_policy_state: Arc<RwLock<LivePortPolicyState>>,
+    pub launch_agent_cache: Arc<LaunchAgentCache>,
     pub test_hooks: Option<Arc<PortKillTestHooks>>,
 }
 
@@ -659,6 +723,18 @@ impl Default for PortsManager {
 
 impl PortsManager {
     pub fn new(test_hooks: Option<Arc<PortKillTestHooks>>) -> Self {
+        Self::with_home_and_live_state(
+            PathBuf::new(),
+            Arc::new(RwLock::new(LivePortPolicyState::default())),
+            test_hooks,
+        )
+    }
+
+    pub fn with_home_and_live_state(
+        home: PathBuf,
+        live_policy_state: Arc<RwLock<LivePortPolicyState>>,
+        test_hooks: Option<Arc<PortKillTestHooks>>,
+    ) -> Self {
         Self {
             scan_coordinator: ScanCoordinator::new(),
             ui_snapshots: HashMap::new(),
@@ -668,8 +744,14 @@ impl PortsManager {
             rate_limits: HashMap::new(),
             active_port_kills: HashMap::new(),
             active_port_kill_owners: HashMap::new(),
+            live_policy_state,
+            launch_agent_cache: Arc::new(LaunchAgentCache::new(home)),
             test_hooks,
         }
+    }
+
+    pub fn is_port_kill_key_active(&self, key: &str) -> bool {
+        self.active_port_kills.contains_key(key)
     }
 
     fn sweep_expired(&mut self, now: Instant) {
@@ -890,8 +972,19 @@ impl PortsManager {
 
         let coord = self.scan_coordinator.clone();
         let hooks = self.test_hooks.clone();
+        let la_cache = Arc::clone(&self.launch_agent_cache);
         tokio::spawn(async move {
             let scan_res = coord.request_list_scan(include_all, refresh, hooks).await;
+            let mut policy_ctx = policy_ctx;
+            if scan_res.is_ok() {
+                let la_c = Arc::clone(&la_cache);
+                if let Ok((gen_rt, conf_exes)) =
+                    tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
+                {
+                    policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
+                    policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                }
+            }
             let _ = internal_tx.send(InternalMsg::ListDevPortsCompleted {
                 quota_key: auth.quota_key,
                 is_ui: auth.is_ui,
@@ -976,7 +1069,7 @@ impl PortsManager {
             self.cli_snapshots.insert(snapshot_id.clone(), stored);
         }
 
-        let resp = ListDevPortsResponse {
+        let mut resp = ListDevPortsResponse {
             snapshot_id,
             scanned_at_unix_ms,
             expires_at_unix_ms,
@@ -994,6 +1087,7 @@ impl PortsManager {
             groups: evaluated.iter().map(evaluated_group_to_dto).collect(),
         };
 
+        enforce_list_dev_ports_frame_budget(&mut resp);
         send_ok_reply(reply_tx, request_id, false, &resp);
     }
 
@@ -1148,6 +1242,21 @@ impl PortsManager {
         let now = Instant::now();
         self.sweep_expired(now);
 
+        if dry_run && !target_owners.is_empty() {
+            let set = canonical_owner_set(target_owners);
+            if set.is_empty() || set.len() > MAX_TARGET_OWNERS_PER_PLAN {
+                send_err_reply(
+                    reply_tx,
+                    request_id,
+                    ApiError::new(
+                        ErrorCode::ErrInvalidArgument,
+                        "target_owners must contain 1..=32 distinct owners",
+                    ),
+                );
+                return;
+            }
+        }
+
         if !auth.is_ui {
             if let Err(e) = self.check_and_charge_rate_limit(
                 &auth.quota_key,
@@ -1195,10 +1304,23 @@ impl PortsManager {
         } else if dry_run {
             let coord = self.scan_coordinator.clone();
             let hooks = self.test_hooks.clone();
+            let la_cache = Arc::clone(&self.launch_agent_cache);
             let target_owners_vec = target_owners.to_vec();
             let expect_digest = expect_risk_digest.map(str::to_string);
             tokio::spawn(async move {
                 let scan_res = coord.request_list_scan(true, true, hooks).await;
+                let mut policy_ctx = policy_ctx;
+                if let Ok((_, ref raw_scan)) = scan_res {
+                    if validate_prepare_targets(raw_scan, port, &target_owners_vec, true).is_ok() {
+                        let la_c = Arc::clone(&la_cache);
+                        if let Ok((gen_rt, conf_exes)) =
+                            tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
+                        {
+                            policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
+                            policy_ctx.confirmed_launchd_service_exes = conf_exes;
+                        }
+                    }
+                }
                 let _ = internal_tx.send(InternalMsg::PrepareDryRunScanCompleted {
                     quota_key: auth.quota_key,
                     is_ui: auth.is_ui,
@@ -1225,20 +1347,72 @@ impl PortsManager {
             return;
         };
 
-        let res = self.build_prepare_response(
-            &auth.quota_key,
-            auth.is_ui,
-            idempotency_key,
+        if let Err(e) = validate_prepare_targets(&raw_scan, port, target_owners, dry_run) {
+            send_err_reply(reply_tx, request_id, *e);
+            return;
+        }
+
+        let la_cache = Arc::clone(&self.launch_agent_cache);
+        let target_owners_vec = target_owners.to_vec();
+        let idem_key_owned = idempotency_key.map(str::to_string);
+        let expect_digest = expect_risk_digest.map(str::to_string);
+        tokio::spawn(async move {
+            let mut policy_ctx = policy_ctx;
+            let la_c = Arc::clone(&la_cache);
+            if let Ok((gen_rt, conf_exes)) =
+                tokio::task::spawn_blocking(move || la_c.get_or_refresh()).await
+            {
+                policy_ctx.launch_agent_generic_runtime_exes = gen_rt;
+                policy_ctx.confirmed_launchd_service_exes = conf_exes;
+            }
+            let _ = internal_tx.send(InternalMsg::PrepareWithSnapshotCompleted {
+                quota_key: auth.quota_key,
+                is_ui: auth.is_ui,
+                idempotency_key: idem_key_owned,
+                raw_scan,
+                port,
+                target_owners: target_owners_vec,
+                immediate_kill,
+                dry_run,
+                expect_risk_digest: expect_digest,
+                policy_ctx,
+                request_id,
+                reply_tx,
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_prepare_with_snapshot(
+        &mut self,
+        quota_key: PeerQuotaKey,
+        is_ui: bool,
+        idempotency_key: Option<String>,
+        raw_scan: Arc<ListeningPortScanResult>,
+        port: u16,
+        target_owners: Vec<PortOwnerRef>,
+        immediate_kill: bool,
+        dry_run: bool,
+        expect_risk_digest: Option<String>,
+        policy_ctx: PortPolicyContext,
+        request_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+    ) {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        match self.build_prepare_response(
+            &quota_key,
+            is_ui,
+            idempotency_key.as_deref(),
             &raw_scan,
             port,
-            target_owners,
+            &target_owners,
             immediate_kill,
             dry_run,
-            expect_risk_digest,
+            expect_risk_digest.as_deref(),
             policy_ctx,
             now,
-        );
-        match res {
+        ) {
             Ok(resp) => send_ok_reply(reply_tx, request_id, false, &resp),
             Err(e) => send_err_reply(reply_tx, request_id, *e),
         }
@@ -1300,58 +1474,7 @@ impl PortsManager {
         mut policy_ctx: PortPolicyContext,
         now: Instant,
     ) -> Result<PrepareKillPortResponse, Box<ApiError>> {
-        let Some(group) = raw_scan.groups.iter().find(|g| g.port == port) else {
-            return Err(Box::new(ApiError::new(
-                ErrorCode::ErrPortNotFound,
-                format!("no listening process found on TCP port {port}"),
-            )));
-        };
-
-        let mut all_group_owners: BTreeSet<(u32, u64)> = BTreeSet::new();
-        for sock in &group.sockets {
-            for owner in &sock.owners {
-                all_group_owners.insert((owner.pid, owner.start_abstime));
-            }
-        }
-
-        let canonical_owners: BTreeSet<(u32, u64)> = if target_owners.is_empty() {
-            if !dry_run {
-                return Err(Box::new(ApiError::new(
-                    ErrorCode::ErrInvalidArgument,
-                    "target_owners must contain 1..=32 owners when dry_run=false",
-                )));
-            }
-            if all_group_owners.len() > 1 {
-                return Err(Box::new(ApiError::new(
-                    ErrorCode::ErrPortMultiOwner,
-                    format!(
-                        "port {port} has {} listening owners; specify explicit --owner <pid>:<start_abstime>",
-                        all_group_owners.len()
-                    ),
-                )));
-            }
-            all_group_owners.clone()
-        } else {
-            let set = canonical_owner_set(target_owners);
-            if set.is_empty() || set.len() > MAX_TARGET_OWNERS_PER_PLAN {
-                return Err(Box::new(ApiError::new(
-                    ErrorCode::ErrInvalidArgument,
-                    "target_owners must contain 1..=32 distinct owners",
-                )));
-            }
-            set
-        };
-
-        for &(pid, start_abstime) in &canonical_owners {
-            if !all_group_owners.contains(&(pid, start_abstime)) {
-                return Err(Box::new(ApiError::new(
-                    ErrorCode::ErrPortOwnerChanged,
-                    format!(
-                        "owner {pid}:{start_abstime} is not listening on port {port} in snapshot"
-                    ),
-                )));
-            }
-        }
+        let canonical_owners = validate_prepare_targets(raw_scan, port, target_owners, dry_run)?;
 
         if self
             .test_hooks
@@ -1958,6 +2081,8 @@ impl PortsManager {
         // Spawn Steps 8-12 async execution under reservation.
         let coord = self.scan_coordinator.clone();
         let hooks = self.test_hooks.clone();
+        let live_policy = Arc::clone(&self.live_policy_state);
+        let la_cache = Arc::clone(&self.launch_agent_cache);
         let key_owned = key_raw.to_string();
         let allow_collateral_override = auth.is_ui;
         let caller_exe = auth.caller_exe_label;
@@ -1989,6 +2114,8 @@ impl PortsManager {
                 per_owner_consent,
                 exe_basename_by_owner,
                 policy_ctx,
+                live_policy,
+                la_cache,
                 signals_dispatched,
                 guard,
                 hooks,
@@ -2120,7 +2247,9 @@ async fn execute_reserved_port_kill(
     caller_kind_short: String,
     per_owner_consent: BTreeMap<(u32, u64), ConsentedOwnerSnapshot>,
     exe_basename_by_owner: BTreeMap<(u32, u64), String>,
-    mut policy_ctx: PortPolicyContext,
+    policy_ctx: PortPolicyContext,
+    live_policy: Arc<RwLock<LivePortPolicyState>>,
+    la_cache: Arc<LaunchAgentCache>,
     signals_dispatched: Arc<AtomicBool>,
     guard: PortKillExecutionGuard,
     hooks: Option<Arc<PortKillTestHooks>>,
@@ -2170,12 +2299,16 @@ async fn execute_reserved_port_kill(
     let reval_res = tokio::task::spawn_blocking({
         let per_owner_consent = per_owner_consent.clone();
         let policy_ctx = policy_ctx.clone();
+        let live_policy = Arc::clone(&live_policy);
+        let la_cache = Arc::clone(&la_cache);
         let hooks = hooks.clone();
         move || {
+            let live_ctx =
+                refresh_live_policy_ctx(&policy_ctx, &live_policy, &la_cache, hooks.as_deref());
             revalidate_all_owners_step8b(
                 port,
                 &per_owner_consent,
-                &policy_ctx,
+                &live_ctx,
                 allow_collateral_unknown_override,
                 hooks.as_deref(),
             )
@@ -2259,14 +2392,22 @@ async fn execute_reserved_port_kill(
             let mode_b_res = tokio::task::spawn_blocking({
                 let per_owner_consent = per_owner_consent.clone();
                 let policy_ctx = policy_ctx.clone();
+                let live_policy = Arc::clone(&live_policy);
+                let la_cache = Arc::clone(&la_cache);
                 let signals_dispatched = Arc::clone(&signals_dispatched);
                 let hooks = hooks.clone();
                 move || {
+                    let live_ctx = refresh_live_policy_ctx(
+                        &policy_ctx,
+                        &live_policy,
+                        &la_cache,
+                        hooks.as_deref(),
+                    );
                     dispatch_mode_b_immediate_sigkill(
                         port,
                         &ordered_eligible,
                         &per_owner_consent,
-                        &policy_ctx,
+                        &live_ctx,
                         allow_collateral_unknown_override,
                         &signals_dispatched,
                         hooks.as_deref(),
@@ -2317,13 +2458,21 @@ async fn execute_reserved_port_kill(
                 let kill_res = tokio::task::spawn_blocking({
                     let per_owner_consent = per_owner_consent.clone();
                     let policy_ctx = policy_ctx.clone();
+                    let live_policy = Arc::clone(&live_policy);
+                    let la_cache = Arc::clone(&la_cache);
                     let hooks = hooks.clone();
                     move || {
+                        let live_ctx = refresh_live_policy_ctx(
+                            &policy_ctx,
+                            &live_policy,
+                            &la_cache,
+                            hooks.as_deref(),
+                        );
                         dispatch_mode_a_post_grace_sigkill(
                             port,
                             &term_sent_owners,
                             &per_owner_consent,
-                            &policy_ctx,
+                            &live_ctx,
                             allow_collateral_unknown_override,
                             hooks.as_deref(),
                         )
@@ -2381,13 +2530,6 @@ async fn execute_reserved_port_kill(
         rescan1.unwrap_or_else(|_| synthetic_timeout_scan_result())
     };
 
-    if hooks
-        .as_ref()
-        .is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed))
-    {
-        policy_ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
-    }
-
     let per_owner_results: Vec<OwnerKillOutcomeDto> = per_owner_consent
         .keys()
         .map(|&owner| OwnerKillOutcomeDto {
@@ -2404,18 +2546,19 @@ async fn execute_reserved_port_kill(
         })
         .collect();
 
-    let mut resp = build_step11_kill_port_response(
-        port,
-        plan_target_rss_mb,
-        &baseline,
-        &final_scan,
-        per_owner_results,
-        &target_owners_set,
-        &policy_ctx,
-    );
-
-    // Step 12: DB CAS Terminal Commit FIRST, then secret-free audit write, then disarm guard!
+    // Step 11 response evaluation + Step 12 DB CAS Terminal Commit FIRST, then secret-free audit write, then disarm guard!
     let step12_res = tokio::task::spawn_blocking(move || {
+        let live_ctx =
+            refresh_live_policy_ctx(&policy_ctx, &live_policy, &la_cache, hooks.as_deref());
+        let mut resp = build_step11_kill_port_response(
+            port,
+            plan_target_rss_mb,
+            &baseline,
+            &final_scan,
+            per_owner_results,
+            &target_owners_set,
+            &live_ctx,
+        );
         let force_db_fail = hooks
             .as_ref()
             .is_some_and(|h| h.force_post_signal_db_commit_fail.load(Ordering::Relaxed));
@@ -2643,7 +2786,7 @@ fn revalidate_all_owners_step8b(
         );
     }
 
-    let mut ctx = enrich_policy_ctx_launch_agents(policy_ctx.clone());
+    let mut ctx = policy_ctx.clone();
     if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
         ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
     }
@@ -2798,7 +2941,7 @@ fn dispatch_mode_a_post_grace_sigkill(
     allow_collateral_unknown_override: bool,
     hooks: Option<&PortKillTestHooks>,
 ) -> Vec<((u32, u64), OwnerSignalResultDto)> {
-    let mut ctx = enrich_policy_ctx_launch_agents(policy_ctx.clone());
+    let mut ctx = policy_ctx.clone();
     if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
         ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
     }
@@ -2909,7 +3052,7 @@ fn dispatch_mode_b_immediate_sigkill(
     signals_dispatched: &AtomicBool,
     hooks: Option<&PortKillTestHooks>,
 ) -> Vec<((u32, u64), OwnerSignalResultDto)> {
-    let mut ctx = enrich_policy_ctx_launch_agents(policy_ctx.clone());
+    let mut ctx = policy_ctx.clone();
     if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
         ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
     }
@@ -3085,16 +3228,20 @@ fn revalidate_owner_before_sigkill(
             if !current_collateral.is_subset(&consented.collateral_endpoints) {
                 return PreSigkillCheck::IdentityChangedBeforeKill;
             }
-            let still_holds_consented_target =
-                all_listening_endpoints.iter().any(|(p, addr, fam)| {
-                    *p == port && consented.target_endpoints.contains(&(addr.clone(), *fam))
-                });
-            if !still_holds_consented_target {
+            let current_targets: BTreeSet<(String, IpFamily)> = all_listening_endpoints
+                .iter()
+                .filter(|(p, _, _)| *p == port)
+                .map(|(_, addr, fam)| (addr.clone(), *fam))
+                .collect();
+            if current_targets.is_empty() {
                 return if fd_truncated {
                     PreSigkillCheck::UnknownBeforeKill
                 } else {
                     PreSigkillCheck::SocketClosedBeforeKill
                 };
+            }
+            if !current_targets.is_subset(&consented.target_endpoints) {
+                return PreSigkillCheck::IdentityChangedBeforeKill;
             }
             PreSigkillCheck::ReadyForSigkill
         }
@@ -3110,8 +3257,7 @@ fn build_step11_kill_port_response(
     target_owners: &BTreeSet<(u32, u64)>,
     policy_ctx: &PortPolicyContext,
 ) -> KillPortResponse {
-    let ctx = enrich_policy_ctx_launch_agents(policy_ctx.clone());
-    let evaluated_groups = evaluate_scan_groups(final_scan, &ctx);
+    let evaluated_groups = evaluate_scan_groups(final_scan, policy_ctx);
     let remaining_sockets: Vec<DevPortSocketDto> = evaluated_groups
         .iter()
         .find(|g| g.port == port)
@@ -3338,26 +3484,7 @@ pub fn build_base_port_policy_context(
     }
 
     if let Some(bpid) = broker_pid {
-        if bpid > 1 {
-            let bstart = read_proc_start_abstime(bpid).unwrap_or(0);
-            let bexe = read_process_pidpath(bpid);
-            ctx.self_identities.push(known_identity_from_path(
-                bpid,
-                bstart,
-                bexe.as_deref(),
-                Some("dev.mcppulse.broker"),
-            ));
-            ctx.self_descendant_roots.push(PortOwnerId {
-                pid: bpid,
-                start_abstime: bstart,
-            });
-            if bstart > 0 {
-                ctx.protected_peer_roots.push(PortOwnerId {
-                    pid: bpid,
-                    start_abstime: bstart,
-                });
-            }
-        }
+        add_broker_to_policy_ctx(&mut ctx, bpid);
     }
 
     for cli_bin in allowed_cli_exes {
@@ -3391,33 +3518,218 @@ pub fn build_base_port_policy_context(
         });
     }
 
-    enrich_policy_ctx_launch_agents_from_home(home, ctx)
-}
-
-fn enrich_policy_ctx_launch_agents(mut ctx: PortPolicyContext) -> PortPolicyContext {
-    if !ctx.launch_agent_generic_runtime_exes.is_empty()
-        || !ctx.confirmed_launchd_service_exes.is_empty()
-    {
-        return ctx;
-    }
-    let sys_la = PathBuf::from("/Library/LaunchAgents");
-    let (gen_rt, conf_exes) = discover_launch_agent_hints_in_dirs(&[sys_la.as_path()]);
-    ctx.launch_agent_generic_runtime_exes.extend(gen_rt);
-    ctx.confirmed_launchd_service_exes.extend(conf_exes);
     ctx
 }
 
-fn enrich_policy_ctx_launch_agents_from_home(
-    home: &std::path::Path,
-    mut ctx: PortPolicyContext,
+fn add_broker_to_policy_ctx(ctx: &mut PortPolicyContext, bpid: u32) {
+    if bpid > 1 {
+        let bstart = read_proc_start_abstime(bpid).unwrap_or(0);
+        let bexe = read_process_pidpath(bpid);
+        ctx.self_identities.push(known_identity_from_path(
+            bpid,
+            bstart,
+            bexe.as_deref(),
+            Some("dev.mcppulse.broker"),
+        ));
+        ctx.self_descendant_roots.push(PortOwnerId {
+            pid: bpid,
+            start_abstime: bstart,
+        });
+        if bstart > 0 {
+            ctx.protected_peer_roots.push(PortOwnerId {
+                pid: bpid,
+                start_abstime: bstart,
+            });
+        }
+    }
+}
+
+fn refresh_live_policy_ctx(
+    base: &PortPolicyContext,
+    live: &RwLock<LivePortPolicyState>,
+    la_cache: &LaunchAgentCache,
+    hooks: Option<&PortKillTestHooks>,
 ) -> PortPolicyContext {
-    let user_la = home.join("Library/LaunchAgents");
-    let sys_la = PathBuf::from("/Library/LaunchAgents");
-    let (gen_rt, conf_exes) =
-        discover_launch_agent_hints_in_dirs(&[user_la.as_path(), sys_la.as_path()]);
+    let snapshot = live.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut ctx = base.clone();
+    ctx.set_user_protected_apps(snapshot.protected_apps.iter());
+    ctx.managed_mcp_roots = snapshot.managed_mcp_roots;
+    ctx.managed_registry_state = snapshot.managed_registry_state;
+
+    let prev_broker_pids: BTreeSet<u32> = ctx
+        .self_identities
+        .iter()
+        .filter(|id| id.bundle_or_signing_id.as_deref() == Some("dev.mcppulse.broker"))
+        .map(|id| id.pid)
+        .collect();
+    if !prev_broker_pids.is_empty() {
+        ctx.self_identities
+            .retain(|id| id.bundle_or_signing_id.as_deref() != Some("dev.mcppulse.broker"));
+        let self_pid = std::process::id();
+        ctx.self_descendant_roots
+            .retain(|r| r.pid == self_pid || !prev_broker_pids.contains(&r.pid));
+        ctx.protected_peer_roots
+            .retain(|r| r.pid == self_pid || !prev_broker_pids.contains(&r.pid));
+    }
+    if let Some(bpid) = snapshot.broker_pid {
+        add_broker_to_policy_ctx(&mut ctx, bpid);
+    }
+
+    for &(ui_pid, ui_start) in &snapshot.connected_ui_peers {
+        if ui_pid > 1 && ui_start > 0 {
+            let owner = PortOwnerId {
+                pid: ui_pid,
+                start_abstime: ui_start,
+            };
+            if !ctx.protected_peer_roots.contains(&owner) {
+                ctx.protected_peer_roots.push(owner);
+            }
+        }
+    }
+
+    let (gen_rt, conf_exes) = la_cache.get_or_refresh();
     ctx.launch_agent_generic_runtime_exes = gen_rt;
     ctx.confirmed_launchd_service_exes = conf_exes;
+
+    if hooks.is_some_and(|h| h.force_managed_registry_stale.load(Ordering::Relaxed)) {
+        ctx.managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
+    }
     ctx
+}
+
+fn validate_prepare_targets(
+    raw_scan: &ListeningPortScanResult,
+    port: u16,
+    target_owners: &[PortOwnerRef],
+    dry_run: bool,
+) -> Result<BTreeSet<(u32, u64)>, Box<ApiError>> {
+    let Some(group) = raw_scan.groups.iter().find(|g| g.port == port) else {
+        return Err(Box::new(ApiError::new(
+            ErrorCode::ErrPortNotFound,
+            format!("no listening process found on TCP port {port}"),
+        )));
+    };
+
+    let mut all_group_owners: BTreeSet<(u32, u64)> = BTreeSet::new();
+    for sock in &group.sockets {
+        for owner in &sock.owners {
+            all_group_owners.insert((owner.pid, owner.start_abstime));
+        }
+    }
+
+    let canonical_owners: BTreeSet<(u32, u64)> = if target_owners.is_empty() {
+        if !dry_run {
+            return Err(Box::new(ApiError::new(
+                ErrorCode::ErrInvalidArgument,
+                "target_owners must contain 1..=32 owners when dry_run=false",
+            )));
+        }
+        if all_group_owners.len() > 1 {
+            return Err(Box::new(ApiError::new(
+                ErrorCode::ErrPortMultiOwner,
+                format!(
+                    "port {port} has {} listening owners; specify explicit --owner <pid>:<start_abstime>",
+                    all_group_owners.len()
+                ),
+            )));
+        }
+        all_group_owners.clone()
+    } else {
+        let set = canonical_owner_set(target_owners);
+        if set.is_empty() || set.len() > MAX_TARGET_OWNERS_PER_PLAN {
+            return Err(Box::new(ApiError::new(
+                ErrorCode::ErrInvalidArgument,
+                "target_owners must contain 1..=32 distinct owners",
+            )));
+        }
+        set
+    };
+
+    for &(pid, start_abstime) in &canonical_owners {
+        if !all_group_owners.contains(&(pid, start_abstime)) {
+            return Err(Box::new(ApiError::new(
+                ErrorCode::ErrPortOwnerChanged,
+                format!("owner {pid}:{start_abstime} is not listening on port {port} in snapshot"),
+            )));
+        }
+    }
+
+    Ok(canonical_owners)
+}
+
+struct JsonByteCounter(usize);
+
+impl Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: serde::Serialize>(val: &T) -> usize {
+    let mut counter = JsonByteCounter(0);
+    if serde_json::to_writer(&mut counter, val).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(byte_idx);
+    }
+}
+
+pub fn enforce_list_dev_ports_frame_budget(resp: &mut ListDevPortsResponse) {
+    for group in &mut resp.groups {
+        for sock in &mut group.sockets {
+            for owner in &mut sock.owners {
+                truncate_utf8_chars(&mut owner.exe_basename, MAX_DEV_PORT_DISPLAY_STR_CHARS);
+                if let Some(ref mut app) = owner.host_app_name {
+                    truncate_utf8_chars(app, MAX_DEV_PORT_DISPLAY_STR_CHARS);
+                }
+                if let Some(ref mut bid) = owner.bundle_id {
+                    truncate_utf8_chars(bid, MAX_DEV_PORT_DISPLAY_STR_CHARS);
+                }
+            }
+        }
+    }
+
+    if serialized_json_len(resp) <= MAX_LIST_DEV_PORTS_PAYLOAD_BYTES {
+        return;
+    }
+
+    resp.verification_completeness = VerificationCompletenessDto::SameUidPartial;
+    if !resp
+        .partial_reasons
+        .contains(&PartialScanReasonDto::ListenerCapExceeded)
+    {
+        resp.partial_reasons
+            .push(PartialScanReasonDto::ListenerCapExceeded);
+    }
+
+    let all_groups = std::mem::take(&mut resp.groups);
+    let mut running_len = serialized_json_len(resp);
+    for group in all_groups {
+        let g_len = serialized_json_len(&group);
+        let sep = usize::from(!resp.groups.is_empty());
+        if running_len.saturating_add(sep).saturating_add(g_len) <= MAX_LIST_DEV_PORTS_PAYLOAD_BYTES
+        {
+            running_len = running_len.saturating_add(sep).saturating_add(g_len);
+            resp.groups.push(group);
+        } else {
+            break;
+        }
+    }
+
+    while serialized_json_len(resp) > MAX_LIST_DEV_PORTS_PAYLOAD_BYTES && !resp.groups.is_empty() {
+        resp.groups.pop();
+    }
 }
 
 fn known_identity_from_path(

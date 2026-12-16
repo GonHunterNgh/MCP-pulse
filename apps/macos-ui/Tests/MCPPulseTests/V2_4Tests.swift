@@ -791,6 +791,508 @@ final class V2_4Tests: XCTestCase {
         XCTAssertTrue(cmds.contains("kill_port"))
     }
 
+    @MainActor
+    func testPreparePortKillModalIgnoresOverlappingInitialClicksAndResetsOnError() async throws {
+        let sockPath = "/tmp/mcppulse-v24-cr1-open-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        let suite = "dev.mcppulse.tests.v24cr1open.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            portsAutoRefreshIntervalNanoseconds: 12_000_000_000,
+            isAppActiveForPortsPolling: { true },
+            peerVerifier: { _ in }
+        )
+        coord.start()
+        defer { coord.stop() }
+
+        for _ in 0..<40 {
+            if coord.isConnected && coord.supportsDevPorts { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coord.supportsDevPorts)
+
+        coord.openDashboard()
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let owner1 = PortOwnerRef(pid: 4242, startAbstime: 777)
+        let owner2 = PortOwnerRef(pid: 5151, startAbstime: 888)
+
+        await mock.armPause(.prepare)
+        await mock.setNextPreparePlanId("plan-first")
+
+        // Two rapid Stop clicks before the first RPC even hits the wire
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3000, targetOwners: [owner1], immediateKill: false)
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3001, targetOwners: [owner2], immediateKill: true)
+
+        await mock.waitUntilPaused(.prepare)
+
+        // Third Stop click while first prepare RPC is still in-flight
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3002, targetOwners: [owner2], immediateKill: true)
+        await mock.resume(.prepare)
+
+        for _ in 0..<40 {
+            if coord.portKillModal != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let cmds = await mock.recordedCommands
+        XCTAssertEqual(cmds.filter { $0 == "prepare_kill_port" }.count, 1)
+        XCTAssertEqual(coord.portKillModal?.port, 3000)
+        XCTAssertEqual(coord.portKillModal?.targetOwners, [owner1])
+        XCTAssertEqual(coord.portKillModal?.plan.planId, "plan-first")
+
+        // Verify isOpeningPortKillModal resets cleanly on error so a later open succeeds
+        coord.dismissPortKillModal()
+        await mock.setNextPrepareError(code: "ERR_PORT_OWNER_CHANGED", message: "owner drifted")
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3001, targetOwners: [owner2], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.lastErrorMessage != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNil(coord.portKillModal)
+
+        await mock.setNextPreparePlanId("plan-recovered")
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3001, targetOwners: [owner2], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.portKillModal != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(coord.portKillModal?.port, 3001)
+        XCTAssertEqual(coord.portKillModal?.plan.planId, "plan-recovered")
+    }
+
+    @MainActor
+    func testStaleRePrepareCompletionDoesNotMutateReplacementModalOnSuccessOrFailure() async throws {
+        let sockPath = "/tmp/mcppulse-v24-cr1-reprep-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        let suite = "dev.mcppulse.tests.v24cr1reprep.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            portsAutoRefreshIntervalNanoseconds: 12_000_000_000,
+            isAppActiveForPortsPolling: { true },
+            peerVerifier: { _ in }
+        )
+        coord.start()
+        defer { coord.stop() }
+
+        for _ in 0..<40 {
+            if coord.isConnected && coord.supportsDevPorts { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coord.supportsDevPorts)
+
+        coord.openDashboard()
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        func makePlan(planId: String, port: UInt16, immediateKill: Bool = false) -> KillPortPlanDto {
+            KillPortPlanDto(
+                planId: planId,
+                confirmNonce: nil,
+                port: port,
+                immediateKill: immediateKill,
+                verifiedOwners: [
+                    VerifiedPortOwnerDto(
+                        pid: 4242,
+                        startAbstime: 777,
+                        exeBasename: "node",
+                        runtimeHint: .node,
+                        rssMb: 64,
+                        targetEndpoints: [PortEndpointDto(bindAddr: "127.0.0.1", family: .ipv4, exposure: .loopback)],
+                        protection: .unprotected,
+                        protectionCompleteness: .complete,
+                        supervisorTier: .normal
+                    )
+                ],
+                aggregateProtection: .unprotected,
+                protectionCompleteness: .complete,
+                subsetLeavesRemainingOwners: false,
+                riskDigest: "0123456789abcdef",
+                targetRssMb: 64,
+                expiresAtUnixMs: nowMs + 30_000
+            )
+        }
+
+        let ownerA = PortOwnerRef(pid: 4242, startAbstime: 777)
+        let ownerB = PortOwnerRef(pid: 5151, startAbstime: 888)
+        let ownerC = PortOwnerRef(pid: 6262, startAbstime: 999)
+
+        // 1. Stale reReviewPortKillModal success after modal replacement
+        coord.portKillModal = PortKillModalState(
+            snapshotId: "snap-1",
+            port: 3000,
+            targetOwners: [ownerA],
+            immediateKill: false,
+            plan: makePlan(planId: "plan-A", port: 3000),
+            idempotencyKey: "key-A"
+        )
+        await mock.armPause(.prepare)
+        await mock.setNextPreparePlanId("plan-stale-A")
+        coord.reReviewPortKillModal()
+        await mock.waitUntilPaused(.prepare)
+
+        let modalB = PortKillModalState(
+            snapshotId: "snap-1",
+            port: 4000,
+            targetOwners: [ownerB],
+            immediateKill: false,
+            plan: makePlan(planId: "plan-B", port: 4000),
+            idempotencyKey: "key-B",
+            isPreparing: true,
+            errorMessage: nil
+        )
+        coord.portKillModal = modalB
+        await mock.resume(.prepare)
+        // Allow MainActor continuation to settle after SocketClient returns
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(coord.portKillModal?.id, modalB.id)
+        XCTAssertEqual(coord.portKillModal?.port, 4000)
+        XCTAssertEqual(coord.portKillModal?.plan.planId, "plan-B")
+        XCTAssertEqual(coord.portKillModal?.idempotencyKey, "key-B")
+        XCTAssertEqual(coord.portKillModal?.isPreparing, true)
+        XCTAssertNil(coord.portKillModal?.errorMessage)
+
+        // 2. Stale rePreparePortKillModalForImmediateKillChange failure after modal replacement
+        coord.portKillModal = PortKillModalState(
+            snapshotId: "snap-1",
+            port: 3000,
+            targetOwners: [ownerA],
+            immediateKill: true,
+            plan: makePlan(planId: "plan-A2", port: 3000, immediateKill: false),
+            idempotencyKey: "key-A2"
+        )
+        await mock.armPause(.prepare)
+        await mock.setNextPrepareError(code: "ERR_PORT_OWNER_CHANGED", message: "owner drifted")
+        coord.rePreparePortKillModalForImmediateKillChange()
+        await mock.waitUntilPaused(.prepare)
+
+        let modalC = PortKillModalState(
+            snapshotId: "snap-1",
+            port: 5000,
+            targetOwners: [ownerC],
+            immediateKill: false,
+            plan: makePlan(planId: "plan-C", port: 5000),
+            idempotencyKey: "key-C",
+            isPreparing: true,
+            errorMessage: nil
+        )
+        coord.portKillModal = modalC
+        await mock.resume(.prepare)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(coord.portKillModal?.id, modalC.id)
+        XCTAssertEqual(coord.portKillModal?.port, 5000)
+        XCTAssertEqual(coord.portKillModal?.plan.planId, "plan-C")
+        XCTAssertEqual(coord.portKillModal?.idempotencyKey, "key-C")
+        XCTAssertEqual(coord.portKillModal?.isPreparing, true)
+        XCTAssertNil(coord.portKillModal?.errorMessage)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, false)
+
+        // 3. Same-modal superseded re-prepare: earlier failure does not clobber newer re-prepare
+        coord.portKillModal = PortKillModalState(
+            snapshotId: "snap-1",
+            port: 6000,
+            targetOwners: [ownerA],
+            immediateKill: false,
+            plan: makePlan(planId: "plan-D1", port: 6000),
+            idempotencyKey: "key-D1"
+        )
+        await mock.armPause(.prepare)
+        await mock.setNextPrepareError(code: "ERR_PORT_OWNER_CHANGED", message: "stale failure")
+        coord.reReviewPortKillModal()
+        await mock.waitUntilPaused(.prepare)
+
+        coord.dashboardViewModel?.portKillModal?.immediateKill = true
+        await mock.setNextPreparePlanId("plan-D2")
+        coord.rePreparePortKillModalForImmediateKillChange()
+
+        await mock.resume(.prepare)
+        for _ in 0..<40 {
+            if coord.portKillModal?.plan.planId == "plan-D2" && !(coord.portKillModal?.isPreparing ?? true) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let rotatedKey = try XCTUnwrap(coord.portKillModal?.idempotencyKey)
+        XCTAssertNotEqual(rotatedKey, "key-D1")
+        XCTAssertEqual(coord.portKillModal?.plan.planId, "plan-D2")
+        XCTAssertEqual(coord.portKillModal?.isPreparing, false)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, false)
+        XCTAssertNil(coord.portKillModal?.errorMessage)
+    }
+
+    @MainActor
+    func testExecutePortKillCompletingAfterDismissalOrReplacementPreservesReplacementModal() async throws {
+        let sockPath = "/tmp/mcppulse-v24-cr1-exec-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        let suite = "dev.mcppulse.tests.v24cr1exec.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            portsAutoRefreshIntervalNanoseconds: 12_000_000_000,
+            isAppActiveForPortsPolling: { true },
+            peerVerifier: { _ in }
+        )
+        coord.start()
+        defer { coord.stop() }
+
+        for _ in 0..<40 {
+            if coord.isConnected && coord.supportsDevPorts { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coord.supportsDevPorts)
+
+        coord.openDashboard()
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        func makeModal(port: UInt16, planId: String, key: String) -> PortKillModalState {
+            PortKillModalState(
+                snapshotId: "snap-1",
+                port: port,
+                targetOwners: [PortOwnerRef(pid: 4242, startAbstime: 777)],
+                immediateKill: false,
+                plan: KillPortPlanDto(
+                    planId: planId,
+                    confirmNonce: nil,
+                    port: port,
+                    immediateKill: false,
+                    verifiedOwners: [
+                        VerifiedPortOwnerDto(
+                            pid: 4242,
+                            startAbstime: 777,
+                            exeBasename: "node",
+                            runtimeHint: .node,
+                            rssMb: 64,
+                            targetEndpoints: [PortEndpointDto(bindAddr: "127.0.0.1", family: .ipv4, exposure: .loopback)],
+                            protection: .unprotected,
+                            protectionCompleteness: .complete,
+                            supervisorTier: .normal
+                        )
+                    ],
+                    aggregateProtection: .unprotected,
+                    protectionCompleteness: .complete,
+                    subsetLeavesRemainingOwners: false,
+                    riskDigest: "0123456789abcdef",
+                    targetRssMb: 64,
+                    expiresAtUnixMs: nowMs + 30_000
+                ),
+                idempotencyKey: key
+            )
+        }
+
+        await mock.setKillSuccessOutcomeFreed(true)
+
+        // 1. Success after dismissal still records bannerNotice and lastPortKillOutcome
+        coord.portKillModal = makeModal(port: 3000, planId: "plan-A1", key: "key-A1")
+        await mock.armPause(.kill)
+        coord.executePortKill()
+        await mock.waitUntilPaused(.kill)
+
+        coord.dismissPortKillModal()
+        XCTAssertNil(coord.portKillModal)
+        await mock.resume(.kill)
+        for _ in 0..<40 {
+            if coord.lastPortKillOutcome != nil && coord.bannerNotice != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNil(coord.portKillModal)
+        XCTAssertEqual(coord.lastPortKillOutcome?.outcome, .freedObserved)
+        XCTAssertNotNil(coord.bannerNotice)
+
+        // 2. Success after modal replacement does NOT close replacement modal, yet records outcome
+        coord.lastPortKillOutcome = nil
+        coord.bannerNotice = nil
+        coord.portKillModal = makeModal(port: 3000, planId: "plan-A2", key: "key-A2")
+        await mock.armPause(.kill)
+        coord.executePortKill()
+        await mock.waitUntilPaused(.kill)
+
+        let replacementSuccess = makeModal(port: 4000, planId: "plan-B", key: "key-B")
+        coord.portKillModal = replacementSuccess
+        await mock.resume(.kill)
+        for _ in 0..<40 {
+            if coord.lastPortKillOutcome != nil && coord.bannerNotice != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(coord.portKillModal?.id, replacementSuccess.id)
+        XCTAssertEqual(coord.portKillModal?.port, 4000)
+        XCTAssertEqual(coord.lastPortKillOutcome?.outcome, .freedObserved)
+        XCTAssertNotNil(coord.bannerNotice)
+
+        // 3. Failure after modal replacement does NOT mutate replacement modal, yet sets lastErrorMessage
+        coord.lastErrorMessage = nil
+        coord.bannerNotice = nil
+        coord.portKillModal = makeModal(port: 3000, planId: "plan-A3", key: "key-A3")
+        await mock.setFailNextKillWithBusy(true)
+        await mock.armPause(.kill)
+        coord.executePortKill()
+        await mock.waitUntilPaused(.kill)
+
+        let replacementFailure = makeModal(port: 5000, planId: "plan-C", key: "key-C")
+        coord.portKillModal = replacementFailure
+        await mock.resume(.kill)
+        for _ in 0..<40 {
+            if coord.lastErrorMessage != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(coord.portKillModal?.id, replacementFailure.id)
+        XCTAssertNil(coord.portKillModal?.errorMessage)
+        XCTAssertNil(coord.portKillModal?.retryableErrorCode)
+        XCTAssertEqual(coord.portKillModal?.requiresReReview, false)
+        XCTAssertNotNil(coord.lastErrorMessage)
+    }
+
+    @MainActor
+    func testDetachedOrReplacedDashboardBeforeReReviewScanDoesNotPublishSnapshot() async throws {
+        let sockPath = "/tmp/mcppulse-v24-cr1-detach-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+
+        let mock = V24MockServer(socketPath: sockPath, daemonMinor: 4, daemonVersion: "2.4.0")
+        try mock.start()
+        defer { mock.stop() }
+
+        let suite = "dev.mcppulse.tests.v24cr1detach.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            portsAutoRefreshIntervalNanoseconds: 12_000_000_000,
+            isAppActiveForPortsPolling: { true },
+            peerVerifier: { _ in }
+        )
+        coord.start()
+        defer { coord.stop() }
+
+        for _ in 0..<40 {
+            if coord.isConnected && coord.supportsDevPorts { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coord.supportsDevPorts)
+
+        // Part A: Initial re-review scan when cached snapshot is missing
+        coord.openDashboard()
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(coord.cachedDevPortsCount, 1)
+
+        let target = PortOwnerRef(pid: 4242, startAbstime: 777)
+        coord.preparePortKillModal(snapshotId: "snap-1", port: 3000, targetOwners: [target], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.portKillModal != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        coord.dashboardViewModel?.devPortsSnapshot = nil
+        await mock.armPause(.listPorts)
+        await mock.setNextListDevPortsOverride(snapshotId: "snap-stale-vm1", groupCount: 2)
+        coord.reReviewPortKillModal()
+        await mock.waitUntilPaused(.listPorts)
+
+        coord.closeDashboard()
+        coord.openDashboard()
+        XCTAssertNotNil(coord.dashboardViewModel)
+        XCTAssertNil(coord.dashboardViewModel?.devPortsSnapshot)
+
+        await mock.resume(.listPorts)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertNil(coord.dashboardViewModel?.devPortsSnapshot)
+        XCTAssertNil(coord.devPortsSnapshot)
+        XCTAssertEqual(coord.cachedDevPortsCount, 1)
+        XCTAssertNil(coord.dashboardViewModel?.portKillModal)
+        XCTAssertNil(coord.lastErrorMessage)
+        let cmdsAfterPartA = await mock.recordedCommands
+        XCTAssertEqual(cmdsAfterPartA.filter { $0 == "prepare_kill_port" }.count, 1)
+
+        // Part B: Retry scan after ERR_PORT_SNAPSHOT_STALE on prepare_kill_port
+        coord.selectDashboardTab(.ports)
+        for _ in 0..<40 {
+            if coord.devPortsSnapshot != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let vm2SnapId = try XCTUnwrap(coord.devPortsSnapshot?.snapshotId)
+        coord.preparePortKillModal(snapshotId: vm2SnapId, port: 3000, targetOwners: [target], immediateKill: false)
+        for _ in 0..<40 {
+            if coord.portKillModal != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        await mock.setNextPrepareError(code: "ERR_PORT_SNAPSHOT_STALE", message: "stale")
+        await mock.armPause(.listPorts)
+        await mock.setNextListDevPortsOverride(snapshotId: "snap-stale-retry", groupCount: 3)
+        coord.reReviewPortKillModal()
+        await mock.waitUntilPaused(.listPorts)
+
+        let vm2 = try XCTUnwrap(coord.dashboardViewModel)
+        coord.closeDashboard()
+        coord.openDashboard()
+        let vm3 = try XCTUnwrap(coord.dashboardViewModel)
+        XCTAssertFalse(vm2 === vm3)
+        XCTAssertNil(coord.dashboardViewModel?.devPortsSnapshot)
+
+        await mock.resume(.listPorts)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertNil(coord.dashboardViewModel?.devPortsSnapshot)
+        XCTAssertNil(coord.devPortsSnapshot)
+        XCTAssertEqual(coord.cachedDevPortsCount, 1)
+        XCTAssertNil(coord.dashboardViewModel?.portKillModal)
+        XCTAssertNil(coord.lastErrorMessage)
+    }
+
     // MARK: - 6. 100% EN/VI L10n Parity & Zero Vietnamese Leak in EN
 
     @MainActor
@@ -947,11 +1449,29 @@ final class V2_4Tests: XCTestCase {
 
 // MARK: - V2.4 Mock Server
 
+private enum V24MockGateKind: Hashable, Sendable {
+    case listPorts
+    case prepare
+    case kill
+}
+
 private actor V24MockState {
+    struct Gate {
+        var armed = false
+        var isPaused = false
+        var resumeContinuation: CheckedContinuation<Void, Never>?
+        var waiterContinuation: CheckedContinuation<Void, Never>?
+    }
+
     var commands: [String] = []
     var killKeys: [String] = []
     var failNextKillWithBusy = false
+    var killSuccessOutcomeFreed = false
+    var nextPreparePlanId: String?
+    var nextPrepareError: (code: String, message: String)?
+    var nextListDevPortsOverride: (snapshotId: String, groupCount: Int)?
     var snapCounter = 0
+    private var gates: [V24MockGateKind: Gate] = [:]
 
     func recordCommand(_ name: String) {
         commands.append(name)
@@ -965,6 +1485,40 @@ private actor V24MockState {
         failNextKillWithBusy = value
     }
 
+    func setKillSuccessOutcomeFreed(_ value: Bool) {
+        killSuccessOutcomeFreed = value
+    }
+
+    func setNextPreparePlanId(_ value: String?) {
+        nextPreparePlanId = value
+    }
+
+    func setNextPrepareError(code: String, message: String) {
+        nextPrepareError = (code, message)
+    }
+
+    func setNextListDevPortsOverride(snapshotId: String, groupCount: Int) {
+        nextListDevPortsOverride = (snapshotId, groupCount)
+    }
+
+    func consumeNextPreparePlanId() -> String {
+        let val = nextPreparePlanId ?? "plan-live-1"
+        nextPreparePlanId = nil
+        return val
+    }
+
+    func consumeNextPrepareError() -> (code: String, message: String)? {
+        let err = nextPrepareError
+        nextPrepareError = nil
+        return err
+    }
+
+    func consumeNextListDevPortsOverride() -> (snapshotId: String, groupCount: Int)? {
+        let val = nextListDevPortsOverride
+        nextListDevPortsOverride = nil
+        return val
+    }
+
     func consumeBusyFail() -> Bool {
         let cur = failNextKillWithBusy
         failNextKillWithBusy = false
@@ -974,6 +1528,61 @@ private actor V24MockState {
     func nextSnapId() -> String {
         snapCounter += 1
         return "snap-\(snapCounter)"
+    }
+
+    func armPause(_ kind: V24MockGateKind) {
+        var gate = gates[kind] ?? Gate()
+        gate.armed = true
+        gate.isPaused = false
+        gates[kind] = gate
+    }
+
+    func pauseIfArmed(_ kind: V24MockGateKind) async {
+        guard var gate = gates[kind], gate.armed else { return }
+        gate.armed = false
+        gate.isPaused = true
+        let waiter = gate.waiterContinuation
+        gate.waiterContinuation = nil
+        gates[kind] = gate
+        waiter?.resume()
+        await withCheckedContinuation { continuation in
+            var current = gates[kind] ?? Gate()
+            current.resumeContinuation = continuation
+            gates[kind] = current
+        }
+    }
+
+    func waitUntilPaused(_ kind: V24MockGateKind) async {
+        if gates[kind]?.isPaused == true { return }
+        await withCheckedContinuation { continuation in
+            var gate = gates[kind] ?? Gate()
+            gate.waiterContinuation = continuation
+            gates[kind] = gate
+        }
+    }
+
+    func resume(_ kind: V24MockGateKind) {
+        guard var gate = gates[kind] else { return }
+        gate.isPaused = false
+        let cont = gate.resumeContinuation
+        gate.resumeContinuation = nil
+        gates[kind] = gate
+        cont?.resume()
+    }
+
+    func resumeAll() {
+        for kind in Array(gates.keys) {
+            guard var gate = gates[kind] else { continue }
+            gate.armed = false
+            gate.isPaused = false
+            let resumeCont = gate.resumeContinuation
+            let waiterCont = gate.waiterContinuation
+            gate.resumeContinuation = nil
+            gate.waiterContinuation = nil
+            gates[kind] = gate
+            resumeCont?.resume()
+            waiterCont?.resume()
+        }
     }
 }
 
@@ -995,6 +1604,34 @@ private final class V24MockServer: @unchecked Sendable {
 
     func setFailNextKillWithBusy(_ value: Bool) async {
         await state.setFailNextKillWithBusy(value)
+    }
+
+    func setKillSuccessOutcomeFreed(_ value: Bool) async {
+        await state.setKillSuccessOutcomeFreed(value)
+    }
+
+    func setNextPreparePlanId(_ value: String?) async {
+        await state.setNextPreparePlanId(value)
+    }
+
+    func setNextPrepareError(code: String, message: String) async {
+        await state.setNextPrepareError(code: code, message: message)
+    }
+
+    func setNextListDevPortsOverride(snapshotId: String, groupCount: Int) async {
+        await state.setNextListDevPortsOverride(snapshotId: snapshotId, groupCount: groupCount)
+    }
+
+    func armPause(_ kind: V24MockGateKind) async {
+        await state.armPause(kind)
+    }
+
+    func waitUntilPaused(_ kind: V24MockGateKind) async {
+        await state.waitUntilPaused(kind)
+    }
+
+    func resume(_ kind: V24MockGateKind) async {
+        await state.resume(kind)
     }
 
     init(socketPath: String, daemonMinor: Int, daemonVersion: String) {
@@ -1083,22 +1720,47 @@ private final class V24MockServer: @unchecked Sendable {
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":[]}}"#
                         case .listDevPorts:
                             await box.recordCommand("list_dev_ports")
-                            let snapId = await box.nextSnapId()
+                            await box.pauseIfArmed(.listPorts)
+                            let override = await box.consumeNextListDevPortsOverride()
+                            let snapId = if let override { override.snapshotId } else { await box.nextSnapId() }
+                            let groupCount = override?.groupCount ?? 1
+                            let groupsJson = (0..<groupCount).map { idx in
+                                """
+                                {"port":\(3000 + idx),"sockets":[{"bind_addr":"127.0.0.1","family":"ipv4","exposure":"loopback","owners":[{"pid":\(4242 + idx),"start_abstime":\(777 + idx),"ppid":1,"exe_basename":"node","rss_mb":64,"uptime_secs":30,"runtime_hint":"node","protection":"unprotected","protection_completeness":"complete","supervisor_tier":"normal","collateral_ports_count":0,"other_listening_ports":[],"other_listening_ports_truncated":false}]}],"total_rss_mb":64,"any_lan_exposed":false,"is_known_dev_port_hint":true}
+                                """
+                            }.joined(separator: ",")
                             respJson = """
-                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"snapshot_id":"\(snapId)","scanned_at_unix_ms":\(nowMs),"expires_at_unix_ms":\(nowMs + 60_000),"verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"groups":[{"port":3000,"sockets":[{"bind_addr":"127.0.0.1","family":"ipv4","exposure":"loopback","owners":[{"pid":4242,"start_abstime":777,"ppid":1,"exe_basename":"node","rss_mb":64,"uptime_secs":30,"runtime_hint":"node","protection":"unprotected","protection_completeness":"complete","supervisor_tier":"normal","collateral_ports_count":0,"other_listening_ports":[],"other_listening_ports_truncated":false}]}],"total_rss_mb":64,"any_lan_exposed":false,"is_known_dev_port_hint":true}]}}}
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"snapshot_id":"\(snapId)","scanned_at_unix_ms":\(nowMs),"expires_at_unix_ms":\(nowMs + 60_000),"verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"groups":[\(groupsJson)]}}}
                             """
-                        case .prepareKillPort(_, let port, _, let immediateKill, _, _, _):
+                        case .prepareKillPort(_, let port, let targetOwners, let immediateKill, _, _, _):
                             await box.recordCommand("prepare_kill_port")
-                            respJson = """
-                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"kind":"prepared","plan":{"plan_id":"plan-live-1","port":\(port),"immediate_kill":\(immediateKill),"verified_owners":[{"pid":4242,"start_abstime":777,"exe_basename":"node","runtime_hint":"node","rss_mb":64,"target_endpoints":[{"bind_addr":"127.0.0.1","family":"ipv4","exposure":"loopback"}],"protection":"unprotected","protection_completeness":"complete","supervisor_tier":"normal","collateral_ports_count":0,"other_listening_ports":[],"other_listening_ports_truncated":false,"protected_collateral_ports":[]}],"aggregate_protection":"unprotected","protection_completeness":"complete","subset_leaves_remaining_owners":false,"risk_digest":"0123456789abcdef","target_rss_mb":64,"expires_at_unix_ms":\(nowMs + 30_000)}}}}
-                            """
+                            await box.pauseIfArmed(.prepare)
+                            if let prepErr = await box.consumeNextPrepareError() {
+                                respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"\#(prepErr.code)","message":"\#(prepErr.message)"}}}"#
+                            } else {
+                                let planId = await box.consumeNextPreparePlanId()
+                                let owners = targetOwners.isEmpty ? [PortOwnerRef(pid: 4242, startAbstime: 777)] : targetOwners
+                                let ownersJson = owners.map { owner in
+                                    """
+                                    {"pid":\(owner.pid),"start_abstime":\(owner.startAbstime),"exe_basename":"node","runtime_hint":"node","rss_mb":64,"target_endpoints":[{"bind_addr":"127.0.0.1","family":"ipv4","exposure":"loopback"}],"protection":"unprotected","protection_completeness":"complete","supervisor_tier":"normal","collateral_ports_count":0,"other_listening_ports":[],"other_listening_ports_truncated":false,"protected_collateral_ports":[]}
+                                    """
+                                }.joined(separator: ",")
+                                respJson = """
+                                {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"kind":"prepared","plan":{"plan_id":"\(planId)","port":\(port),"immediate_kill":\(immediateKill),"verified_owners":[\(ownersJson)],"aggregate_protection":"unprotected","protection_completeness":"complete","subset_leaves_remaining_owners":false,"risk_digest":"0123456789abcdef","target_rss_mb":64,"expires_at_unix_ms":\(nowMs + 30_000)}}}}
+                                """
+                            }
                         case .killPort:
                             await box.recordCommand("kill_port")
                             if let key = req.idempotencyKey {
                                 await box.recordKillKey(key)
                             }
+                            await box.pauseIfArmed(.kill)
                             if await box.consumeBusyFail() {
                                 respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_PORT_BUSY_RETRYABLE","message":"worker busy"}}}"#
+                            } else if await box.killSuccessOutcomeFreed {
+                                respJson = """
+                                {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"port":3000,"outcome":"freed_observed","verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"respawn_suspected":false,"per_owner_results":[{"pid":4242,"start_abstime":777,"exe_basename":"node","result":"signaled_term"}],"target_rss_mb":64,"remaining_sockets":[]}}}
+                                """
                             } else {
                                 respJson = """
                                 {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"port":3000,"outcome":"new_owner_listening","verification_scope":"same_uid_processes","verification_completeness":"same_uid_complete","partial_reasons":[],"other_uid_pids_skipped":120,"respawn_suspected":true,"per_owner_results":[{"pid":4242,"start_abstime":777,"exe_basename":"node","result":"signaled_term"}],"target_rss_mb":64,"remaining_sockets":[],"persistence_warning":"idempotency_commit_failed_reconcile_required"}}}
@@ -1122,6 +1784,8 @@ private final class V24MockServer: @unchecked Sendable {
 
     func stop() {
         acceptTask?.cancel()
+        let box = state
+        Task { await box.resumeAll() }
         if listenFd >= 0 {
             Darwin.close(listenFd)
             listenFd = -1

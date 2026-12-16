@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
@@ -108,8 +108,8 @@ use std::fs::File;
 use crate::broker_supervisor::{resolve_binary_for_daemon, BrokerSupervisorHandle};
 use crate::engine_v2_3::*;
 use crate::ports_manager::{
-    build_base_port_policy_context, PeerQuotaKey, PortKillTestHooks, PortKillWorkerOutcome,
-    PortsManager,
+    build_base_port_policy_context, LivePortPolicyState, PeerQuotaKey, PortKillTestHooks,
+    PortKillWorkerOutcome, PortsManager,
 };
 use crate::reaper::{evaluate_reap_candidates, submit_reap_candidates, ReapReason};
 use crate::watcher::{ExternalConfigChange, RecentWrites};
@@ -360,6 +360,20 @@ pub enum InternalMsg {
         expect_risk_digest: Option<String>,
         policy_ctx: PortPolicyContext,
         scan_res: Result<(u64, Arc<ListeningPortScanResult>), Box<ApiError>>,
+        request_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+    },
+    PrepareWithSnapshotCompleted {
+        quota_key: PeerQuotaKey,
+        is_ui: bool,
+        idempotency_key: Option<String>,
+        raw_scan: Arc<ListeningPortScanResult>,
+        port: u16,
+        target_owners: Vec<PortOwnerRef>,
+        immediate_kill: bool,
+        dry_run: bool,
+        expect_risk_digest: Option<String>,
+        policy_ctx: PortPolicyContext,
         request_id: Uuid,
         reply_tx: Option<oneshot::Sender<ActorReply>>,
     },
@@ -648,6 +662,7 @@ struct ManagerState {
     opencode_last_sleep_freed_mb: Option<u64>,
     opencode_last_dry_run_logged_key: Option<(u32, u64)>,
     ports_manager: PortsManager,
+    live_port_policy_state: Arc<RwLock<LivePortPolicyState>>,
     connected_ui_peers: HashMap<(u32, u64), usize>,
     control_tx: mpsc::Sender<ControlEnvelope>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
@@ -749,6 +764,8 @@ pub fn spawn_actor(
         hidden_system_count: 0,
         system_processes: Vec::new(),
     };
+
+    let live_port_policy_state = Arc::new(RwLock::new(LivePortPolicyState::default()));
 
     let mut state = ManagerState {
         config: config.clone(),
@@ -856,7 +873,12 @@ pub fn spawn_actor(
         opencode_last_dry_run_note: None,
         opencode_last_sleep_freed_mb: None,
         opencode_last_dry_run_logged_key: None,
-        ports_manager: PortsManager::new(config.port_kill_test_hooks.clone()),
+        ports_manager: PortsManager::with_home_and_live_state(
+            config.home.clone(),
+            Arc::clone(&live_port_policy_state),
+            config.port_kill_test_hooks.clone(),
+        ),
+        live_port_policy_state,
         connected_ui_peers: HashMap::new(),
         control_tx: control_tx.clone(),
         internal_tx: internal_tx.clone(),
@@ -898,6 +920,7 @@ pub fn spawn_actor(
         sys_mem,
         Instant::now(),
     );
+    state.sync_live_port_policy_state();
 
     let handle = ActorHandle {
         control_tx: control_tx.clone(),
@@ -1282,6 +1305,7 @@ impl ManagerState {
         self.reload_configured_servers();
         self.seq = self.seq.saturating_add(1);
         self.rebuild_dto_snapshot();
+        self.sync_live_port_policy_state();
         let _ = self
             .event_tx
             .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
@@ -1304,6 +1328,7 @@ impl ManagerState {
                 }
                 self.observe_sleep_wake_at_tick_start();
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+                self.sync_live_port_policy_state();
                 if !self.has_fresh_ui_heartbeat() && !self.config.test_disable_native_foreground {
                     self.apply_native_foreground_result(sample.native_foreground);
                 }
@@ -1331,6 +1356,7 @@ impl ManagerState {
                     self.maybe_tick_flag_verifier(now_epoch_secs());
                 }
                 self.check_foreground_heartbeat_guard();
+                self.sync_live_port_policy_state();
 
                 let candidates = evaluate_reap_candidates(
                     &self.latest_snapshot,
@@ -2073,6 +2099,7 @@ impl ManagerState {
                 self.reload_configured_servers();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
                 let _ = self
                     .event_tx
                     .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
@@ -2132,6 +2159,7 @@ impl ManagerState {
                     self.broker_pid = Some(stats.broker_pid);
                     self.latest_pool_stats = stats;
                     self.rebuild_dto_snapshot();
+                    self.sync_live_port_policy_state();
                 }
 
                 let now_secs = now_epoch_secs();
@@ -2216,10 +2244,12 @@ impl ManagerState {
                 self.v2_kill_switch_active = true;
                 self.start_async_kill_switch_unwrap();
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
             }
             InternalMsg::DisableV2Cleared => {
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
             }
             InternalMsg::BrokerStatsUpdated { alive, pid, stats } => {
                 self.broker_alive = alive;
@@ -2228,9 +2258,11 @@ impl ManagerState {
                     self.latest_pool_stats = s;
                 }
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
             }
             InternalMsg::BrokerReportReceived(report) => {
                 self.handle_broker_report(report);
+                self.sync_live_port_policy_state();
             }
             InternalMsg::ExternalConfigChanged(ev) => {
                 if let Ok(raw) = fs::read_to_string(&ev.path) {
@@ -2245,6 +2277,7 @@ impl ManagerState {
                 self.reload_configured_servers();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
             }
             InternalMsg::UiEventConnected => {
                 self.ui_event_connected_count = self.ui_event_connected_count.saturating_add(1);
@@ -2262,6 +2295,7 @@ impl ManagerState {
                         .connected_ui_peers
                         .entry((pid, start_abstime))
                         .or_insert(0) += 1;
+                    self.sync_live_port_policy_state();
                 }
             }
             InternalMsg::UiPeerUnregistered { pid, start_abstime } => {
@@ -2270,6 +2304,7 @@ impl ManagerState {
                     if *cnt == 0 {
                         self.connected_ui_peers.remove(&(pid, start_abstime));
                     }
+                    self.sync_live_port_policy_state();
                 }
             }
             InternalMsg::ListDevPortsCompleted {
@@ -2312,6 +2347,35 @@ impl ManagerState {
                     expect_risk_digest,
                     policy_ctx,
                     scan_res,
+                    request_id,
+                    reply_tx,
+                );
+            }
+            InternalMsg::PrepareWithSnapshotCompleted {
+                quota_key,
+                is_ui,
+                idempotency_key,
+                raw_scan,
+                port,
+                target_owners,
+                immediate_kill,
+                dry_run,
+                expect_risk_digest,
+                policy_ctx,
+                request_id,
+                reply_tx,
+            } => {
+                self.ports_manager.finish_prepare_with_snapshot(
+                    quota_key,
+                    is_ui,
+                    idempotency_key,
+                    raw_scan,
+                    port,
+                    target_owners,
+                    immediate_kill,
+                    dry_run,
+                    expect_risk_digest,
+                    policy_ctx,
                     request_id,
                     reply_tx,
                 );
@@ -2466,13 +2530,14 @@ impl ManagerState {
             self.reload_configured_servers();
             self.seq = self.seq.saturating_add(1);
             self.rebuild_dto_snapshot();
+            self.sync_live_port_policy_state();
             let _ = self
                 .event_tx
                 .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
         }
     }
 
-    fn build_port_policy_context(&self, requesting_peer: &PeerContext) -> PortPolicyContext {
+    fn compute_live_port_policy_state(&self) -> LivePortPolicyState {
         let mut managed_mcp_roots: BTreeSet<(u32, u64)> = BTreeSet::new();
         let mut managed_registry_state = if self.needs_manual_review.is_some() {
             ManagedMcpRegistryState::StaleOrUnreadable
@@ -2534,7 +2599,53 @@ impl ManagerState {
             }
         }
 
-        let connected_ui_peers: Vec<(u32, u64)> = self.connected_ui_peers.keys().copied().collect();
+        LivePortPolicyState {
+            protected_apps: self.auto_reap.protected_apps.clone(),
+            managed_mcp_roots,
+            managed_registry_state,
+            broker_pid: self.broker_pid,
+            connected_ui_peers: self.connected_ui_peers.keys().copied().collect(),
+        }
+    }
+
+    fn sync_live_port_policy_state(&self) {
+        let next = self.compute_live_port_policy_state();
+        let mut guard = self
+            .live_port_policy_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+    }
+
+    fn build_port_policy_context(&self, requesting_peer: &PeerContext) -> PortPolicyContext {
+        self.build_port_policy_context_inner(requesting_peer, true)
+    }
+
+    fn build_port_policy_context_for_kill(
+        &self,
+        requesting_peer: &PeerContext,
+    ) -> PortPolicyContext {
+        self.build_port_policy_context_inner(requesting_peer, false)
+    }
+
+    fn build_port_policy_context_inner(
+        &self,
+        requesting_peer: &PeerContext,
+        include_connected_ui_peers: bool,
+    ) -> PortPolicyContext {
+        let live = self.compute_live_port_policy_state();
+        {
+            let mut guard = self
+                .live_port_policy_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = live.clone();
+        }
+        let ui_peers: &[(u32, u64)] = if include_connected_ui_peers {
+            &live.connected_ui_peers
+        } else {
+            &[]
+        };
         let allowed_cli_exes = self.config.effective_allowed_cli_exes();
         let broker_bin = resolve_binary_for_daemon(
             &self.config.home,
@@ -2546,11 +2657,11 @@ impl ManagerState {
             &self.config.home,
             &allowed_cli_exes,
             broker_bin.as_deref(),
-            self.broker_pid,
-            &connected_ui_peers,
-            managed_mcp_roots,
-            managed_registry_state,
-            &self.auto_reap.protected_apps,
+            live.broker_pid,
+            ui_peers,
+            live.managed_mcp_roots,
+            live.managed_registry_state,
+            &live.protected_apps,
             requesting_peer,
         );
         if self.ports_manager.allows_in_process_self_descendant() {
@@ -2563,7 +2674,8 @@ impl ManagerState {
     fn handle_control(&mut self, ctrl: ControlEnvelope) {
         let req_id = ctrl.request.request_id;
 
-        // Dev Ports v2.4 dedicated state machine (replay-first, zero `.await` between claim & RAM reserve).
+        // Dev Ports v2.4 dedicated state machine (replay-first, zero `.await` between claim & RAM reserve;
+        // LaunchAgent disk reads strictly deferred off-actor into spawn_blocking workers).
         match &ctrl.request.command {
             Command::ListDevPorts {
                 refresh,
@@ -2624,7 +2736,7 @@ impl ManagerState {
                 } else {
                     self.sleep_wake.boot_uuid.clone()
                 };
-                let policy_ctx = self.build_port_policy_context(&ctrl.peer);
+                let policy_ctx = self.build_port_policy_context_for_kill(&ctrl.peer);
                 self.ports_manager.handle_kill_port(
                     &self.db,
                     self.paths.state_db_path.clone(),
@@ -5322,6 +5434,7 @@ impl ManagerState {
             return;
         }
         self.v2_kill_switch_active = true;
+        self.sync_live_port_policy_state();
         // NEW-12: If another config tx is busy or manual review is set, succeed immediately
         // after writing disable-v2 and schedule unwrap reconciliation on completion.
         if self.active_tx.is_some() || self.needs_manual_review.is_some() {
@@ -6755,6 +6868,7 @@ impl ManagerState {
                     ));
                 }
                 self.rebuild_dto_snapshot();
+                self.sync_live_port_policy_state();
                 ResponsePayload::Ok(
                     serde_json::to_value(&self.auto_reap).unwrap_or(serde_json::Value::Null),
                 )
@@ -6844,6 +6958,7 @@ impl ManagerState {
                     let _ = fs::remove_file(self.paths.disable_v2_path());
                 }
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+                self.sync_live_port_policy_state();
                 if let Err(e) = save_settings(
                     &self.paths.settings_path,
                     &self.auto_reap,
@@ -7327,6 +7442,12 @@ impl ManagerState {
                 key,
                 expected_state_hash,
             } => {
+                if self.ports_manager.is_port_kill_key_active(key) {
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrTxInProgress,
+                        format!("port-kill transaction '{key}' is currently active and cannot be reconciled"),
+                    ));
+                }
                 if let Some(exp_hash) = expected_state_hash {
                     match compute_canonical_logical_db_sha256(self.db.conn()) {
                         Ok(live_hash) if &live_hash == exp_hash => {}
@@ -7342,7 +7463,7 @@ impl ManagerState {
                     }
                 }
                 let now_secs = now_epoch_secs();
-                match self.db.reconcile_legacy_idempotency(key, now_secs) {
+                match self.db.reconcile_idempotency_key(key, true, now_secs) {
                     Ok(true) => ResponsePayload::Ok(json!({
                         "reconciled": true,
                         "key": key,
@@ -11687,6 +11808,7 @@ mod tests {
         let hmac_key = HmacKey::from_bytes(salt);
         let cached_path_snapshot = load_or_default_path_snapshot(home, &db);
         let sleep_wake = SleepWakeTracker::load(&db);
+        let live_port_policy_state = Arc::new(RwLock::new(LivePortPolicyState::default()));
         ManagerState {
             config: DaemonConfig::for_home(home),
             paths,
@@ -11795,7 +11917,12 @@ mod tests {
             opencode_last_dry_run_note: None,
             opencode_last_sleep_freed_mb: None,
             opencode_last_dry_run_logged_key: None,
-            ports_manager: PortsManager::new(None),
+            ports_manager: PortsManager::with_home_and_live_state(
+                home.to_path_buf(),
+                Arc::clone(&live_port_policy_state),
+                None,
+            ),
+            live_port_policy_state,
             connected_ui_peers: HashMap::new(),
             control_tx,
             internal_tx,
