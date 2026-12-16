@@ -139,6 +139,7 @@ struct StoredPlan {
     confirm_nonce_hash: Option<String>,
     port: u16,
     immediate_kill: bool,
+    target_rss_mb: u64,
     per_owner_consent: BTreeMap<(u32, u64), ConsentedOwnerSnapshot>,
     exe_basename_by_owner: BTreeMap<(u32, u64), String>,
     created_at: Instant,
@@ -1460,6 +1461,7 @@ impl PortsManager {
             confirm_nonce_hash,
             port,
             immediate_kill,
+            target_rss_mb: eval.plan.target_rss_mb,
             per_owner_consent: eval.per_owner_consent,
             exe_basename_by_owner,
             created_at: now,
@@ -1870,6 +1872,7 @@ impl PortsManager {
         let payload_sha256 = plan.payload_sha256.clone();
         let port = plan.port;
         let immediate_kill = plan.immediate_kill;
+        let plan_target_rss_mb = plan.target_rss_mb;
         let per_owner_consent = plan.per_owner_consent.clone();
         let exe_basename_by_owner = plan.exe_basename_by_owner.clone();
 
@@ -1979,6 +1982,7 @@ impl PortsManager {
                 execution_id,
                 port,
                 immediate_kill,
+                plan_target_rss_mb,
                 allow_collateral_override,
                 caller_exe,
                 caller_kind_short,
@@ -2110,6 +2114,7 @@ async fn execute_reserved_port_kill(
     execution_id: Uuid,
     port: u16,
     immediate_kill: bool,
+    plan_target_rss_mb: u64,
     allow_collateral_unknown_override: bool,
     caller_exe: String,
     caller_kind_short: String,
@@ -2401,6 +2406,7 @@ async fn execute_reserved_port_kill(
 
     let mut resp = build_step11_kill_port_response(
         port,
+        plan_target_rss_mb,
         &baseline,
         &final_scan,
         per_owner_results,
@@ -2465,7 +2471,8 @@ async fn execute_reserved_port_kill(
                 server_name: Some(format!("port:{port}")),
                 caller_exe,
                 pid: resp.per_owner_results.first().map(|o| o.pid),
-                freed_bytes: Some(resp.target_rss_mb.saturating_mul(1_048_576)),
+                freed_bytes: (resp.outcome == KillPortOutcomeDto::FreedObserved)
+                    .then(|| resp.target_rss_mb.saturating_mul(1_048_576)),
                 outcome: format!("{:?}", resp.outcome).to_uppercase(),
                 detail: Some(format!(
                     "port={port} outcome={:?} owners={} caller={caller_kind_short}",
@@ -3096,6 +3103,7 @@ fn revalidate_owner_before_sigkill(
 
 fn build_step11_kill_port_response(
     port: u16,
+    plan_target_rss_mb: u64,
     baseline: &PreSignalBaseline,
     final_scan: &ListeningPortScanResult,
     per_owner_results: Vec<OwnerKillOutcomeDto>,
@@ -3113,7 +3121,7 @@ fn build_step11_kill_port_response(
     let mut live_owner_ids: BTreeSet<(u32, u64)> = BTreeSet::new();
     let mut live_endpoints: Vec<(u32, u64, String, IpFamily)> = Vec::new();
     let mut any_non_target_supervisor = false;
-    let mut target_rss_mb = 0u64;
+    let mut remaining_target_rss_mb = 0u64;
 
     if let Some(group) = evaluated_groups.iter().find(|g| g.port == port) {
         let mut counted_rss = BTreeSet::new();
@@ -3128,7 +3136,7 @@ fn build_step11_kill_port_response(
                     sock.family,
                 ));
                 if target_owners.contains(&id) && counted_rss.insert(id) {
-                    target_rss_mb = target_rss_mb.saturating_add(owner.rss_mb);
+                    remaining_target_rss_mb = remaining_target_rss_mb.saturating_add(owner.rss_mb);
                 }
                 if !target_owners.contains(&id)
                     && matches!(
@@ -3141,6 +3149,7 @@ fn build_step11_kill_port_response(
             }
         }
     }
+    let target_rss_mb = plan_target_rss_mb.max(remaining_target_rss_mb);
 
     let any_target_still_listening = live_owner_ids.iter().any(|id| target_owners.contains(id));
     let any_inherited_descendant = baseline.baseline_completeness

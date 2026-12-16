@@ -2025,7 +2025,7 @@ fn print_dev_ports_human(resp: &ListDevPortsResponse, compact: bool) {
 
     if resp.other_uid_pids_skipped > 0 {
         println!(
-            "Note: Same-UID scope only ({} other-UID listening PID(s) skipped).",
+            "Note: Same-UID scope only ({} other-UID PID(s) skipped).",
             resp.other_uid_pids_skipped
         );
     }
@@ -2209,7 +2209,7 @@ fn print_kill_port_response_human(resp: &KillPortResponse) {
     }
     if resp.other_uid_pids_skipped > 0 {
         println!(
-            "Note: Same-UID scope only ({} other-UID listening PID(s) skipped).",
+            "Note: Same-UID scope only ({} other-UID PID(s) skipped).",
             resp.other_uid_pids_skipped
         );
     }

@@ -694,6 +694,14 @@ async fn test_real_sockets_ipv4_ipv6_wildcard_truncation_dry_run_mode_a_and_imme
     .unwrap();
     assert_eq!(v6_kill.outcome, KillPortOutcomeDto::FreedObserved);
     assert_eq!(
+        v6_kill.target_rss_mb, v6_plan.target_rss_mb,
+        "FreedObserved must preserve pre-signal target_rss_mb rather than reporting 0MB post-exit"
+    );
+    assert!(
+        v6_kill.target_rss_mb > 0,
+        "python3 fixture should have non-zero target_rss_mb"
+    );
+    assert_eq!(
         v6_kill.verification_completeness,
         VerificationCompletenessDto::SameUidComplete
     );
