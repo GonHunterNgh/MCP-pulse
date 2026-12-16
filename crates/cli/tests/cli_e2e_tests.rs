@@ -6,10 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mcp_pulse_core::paths::AppPaths;
+use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
 use mcp_pulse_ipc::framing::{read_frame, write_frame};
 use mcp_pulse_ipc::protocol::{
-    Command, CompactStatus, KillJobAccepted, KillJobResult, KillJobState, RequestEnvelope,
-    ResponseEnvelope,
+    BindExposureDto, Command, CompactStatus, DevPortGroupDto, DevPortOwnerDto, DevPortSocketDto,
+    HandshakeReply, IpFamilyDto, KillJobAccepted, KillJobResult, KillJobState, KillPortOutcomeDto,
+    KillPortPlanDto, KillPortResponse, ListDevPortsResponse, OwnerKillOutcomeDto,
+    OwnerSignalResultDto, PartialScanReasonDto, PortEndpointDto, PrepareKillPortResponse,
+    ProtectionCompletenessDto, ProtectionTierDto, RequestEnvelope, ResponseEnvelope,
+    ResponsePayload, RuntimeHintDto, SupervisorTierDto, VerificationCompletenessDto,
+    VerifiedPortOwnerDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR, VERIFICATION_SCOPE_SAME_UID,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1354,5 +1360,801 @@ async fn test_cli_reconcile_exit_code_4_and_hashed_socket_fallback() {
 
         server_task.abort();
         let _ = fs::remove_file(&sock_path);
+    }
+}
+
+fn sample_port_owner_dto(
+    pid: u32,
+    start: u64,
+    prot: ProtectionTierDto,
+    comp: ProtectionCompletenessDto,
+) -> DevPortOwnerDto {
+    DevPortOwnerDto {
+        pid,
+        start_abstime: start,
+        ppid: 10,
+        parent_in_same_port_group: None,
+        exe_basename: "node".into(),
+        bundle_id: None,
+        host_app_name: None,
+        rss_mb: 64,
+        uptime_secs: 120,
+        runtime_hint: RuntimeHintDto::Node,
+        protection: prot,
+        protection_reason_code: (prot != ProtectionTierDto::Unprotected)
+            .then_some("protected_test".into()),
+        protection_completeness: comp,
+        supervisor_tier: SupervisorTierDto::Normal,
+        supervisor_hint_code: None,
+        collateral_ports_count: 18,
+        other_listening_ports: (4001..=4016).collect(),
+        other_listening_ports_truncated: true,
+    }
+}
+
+fn sample_verified_owner_dto(
+    pid: u32,
+    start: u64,
+    prot: ProtectionTierDto,
+    comp: ProtectionCompletenessDto,
+) -> VerifiedPortOwnerDto {
+    VerifiedPortOwnerDto {
+        pid,
+        start_abstime: start,
+        exe_basename: "node".into(),
+        bundle_id: None,
+        host_app_name: None,
+        runtime_hint: RuntimeHintDto::Node,
+        rss_mb: 64,
+        target_endpoints: vec![PortEndpointDto {
+            bind_addr: "127.0.0.1".into(),
+            family: IpFamilyDto::Ipv4,
+            exposure: BindExposureDto::Loopback,
+        }],
+        protection: prot,
+        protection_reason_code: (prot != ProtectionTierDto::Unprotected)
+            .then_some("protected_test".into()),
+        protection_completeness: comp,
+        supervisor_tier: SupervisorTierDto::Normal,
+        supervisor_hint_code: None,
+        collateral_ports_count: 18,
+        other_listening_ports: (4001..=4016).collect(),
+        other_listening_ports_truncated: true,
+        protected_collateral_ports: vec![5432],
+    }
+}
+
+fn sample_kill_port_plan_dto(
+    port: u16,
+    owners: Vec<VerifiedPortOwnerDto>,
+    prot: ProtectionTierDto,
+    comp: ProtectionCompletenessDto,
+    subset: bool,
+    prepared: bool,
+) -> KillPortPlanDto {
+    KillPortPlanDto {
+        plan_id: prepared.then_some("plan-deadbeef".into()),
+        confirm_nonce: None,
+        port,
+        immediate_kill: false,
+        verified_owners: owners,
+        aggregate_protection: prot,
+        protection_completeness: comp,
+        subset_leaves_remaining_owners: subset,
+        risk_digest: "deadbeef12345678".into(),
+        warning_code: subset.then_some("subset_leaves_remaining_owners".into()),
+        supervisor_hint_code: None,
+        target_rss_mb: 64,
+        expires_at_unix_ms: prepared.then_some(9_999_999_999_000),
+    }
+}
+
+fn sample_kill_port_response(
+    port: u16,
+    outcome: KillPortOutcomeDto,
+    comp: VerificationCompletenessDto,
+    persistence_warning: Option<&str>,
+) -> KillPortResponse {
+    KillPortResponse {
+        port,
+        outcome,
+        verification_scope: VERIFICATION_SCOPE_SAME_UID.into(),
+        verification_completeness: comp,
+        partial_reasons: if comp == VerificationCompletenessDto::SameUidPartial {
+            vec![PartialScanReasonDto::ScanTimeout]
+        } else {
+            vec![]
+        },
+        other_uid_pids_skipped: 2,
+        respawn_suspected: false,
+        per_owner_results: vec![OwnerKillOutcomeDto {
+            pid: 42100,
+            start_abstime: 987654321,
+            exe_basename: "node".into(),
+            result: OwnerSignalResultDto::SignaledKill,
+        }],
+        target_rss_mb: 64,
+        remaining_sockets: vec![],
+        persistence_warning: persistence_warning.map(str::to_string),
+        audit_warning: None,
+    }
+}
+
+async fn spawn_mock_v24_server<F>(
+    home: &Path,
+    handler: F,
+) -> (
+    PathBuf,
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<Vec<(Command, Option<String>)>>>,
+)
+where
+    F: Fn(&RequestEnvelope) -> ResponsePayload + Send + Sync + 'static,
+{
+    let sock_path = socket_path_for_home(home);
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_conn = Arc::clone(&seen_clone);
+            let handler_conn = Arc::clone(&handler);
+            tokio::spawn(async move {
+                while let Ok(frame) = read_frame(&mut stream).await {
+                    let Ok(req) = serde_json::from_slice::<RequestEnvelope>(&frame) else {
+                        break;
+                    };
+                    seen_conn
+                        .lock()
+                        .unwrap()
+                        .push((req.command.clone(), req.idempotency_key.clone()));
+                    let payload = match &req.command {
+                        Command::Handshake { .. } => ResponsePayload::Ok(
+                            serde_json::to_value(HandshakeReply {
+                                daemon_major: IPC_PROTOCOL_MAJOR,
+                                daemon_minor: IPC_PROTOCOL_MINOR,
+                                daemon_version: "2.4.0".into(),
+                                capabilities: vec!["dev_ports".into()],
+                            })
+                            .unwrap(),
+                        ),
+                        _ => handler_conn(&req),
+                    };
+                    let resp = ResponseEnvelope {
+                        request_id: req.request_id,
+                        replayed: false,
+                        payload,
+                    };
+                    if write_frame(&mut stream, &serde_json::to_vec(&resp).unwrap())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    (sock_path, task, seen)
+}
+
+#[tokio::test]
+async fn test_cli_kill_port_local_validation_exits_3_offline() {
+    let tmp = TempDir::new().unwrap();
+    for args in [
+        &["kill-port", "0"][..],
+        &[
+            "kill-port",
+            "3000",
+            "--dry-run",
+            "--yes",
+            "--owner",
+            "123:456",
+        ],
+        &["kill-port", "3000", "--yes"],
+        &["kill-port", "3000", "--owner", "badformat", "--dry-run"],
+        &["kill-port", "3000", "--owner", "1:100", "--dry-run"],
+        &[
+            "kill-port",
+            "3000",
+            "--owner",
+            "123:456",
+            "--yes",
+            "--idempotency-key",
+            "invalid key with spaces",
+        ],
+    ] {
+        let out = run_cli(tmp.path(), args).await;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected validation exit 3 for {args:?}, got {:?}, stdout={}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_cli_ports_listing_same_uid_note_strict_exit_5_and_legacy_daemon_v23_message() {
+    // 1. Complete scan with other_uid_pids_skipped > 0 prints Same-UID scope note and exits 0 (even with --strict).
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, _) = spawn_mock_v24_server(tmp.path(), |_| {
+        ResponsePayload::Ok(
+            serde_json::to_value(ListDevPortsResponse {
+                snapshot_id: "snap-1".into(),
+                scanned_at_unix_ms: 1_700_000_000_000,
+                expires_at_unix_ms: 1_700_000_060_000,
+                verification_scope: VERIFICATION_SCOPE_SAME_UID.into(),
+                verification_completeness: VerificationCompletenessDto::SameUidComplete,
+                partial_reasons: vec![],
+                other_uid_pids_skipped: 4,
+                groups: vec![DevPortGroupDto {
+                    port: 3000,
+                    sockets: vec![DevPortSocketDto {
+                        bind_addr: "127.0.0.1".into(),
+                        family: IpFamilyDto::Ipv4,
+                        exposure: BindExposureDto::Loopback,
+                        owners: vec![sample_port_owner_dto(
+                            42100,
+                            987654321,
+                            ProtectionTierDto::Unprotected,
+                            ProtectionCompletenessDto::Complete,
+                        )],
+                    }],
+                    total_rss_mb: 64,
+                    any_lan_exposed: false,
+                    is_known_dev_port_hint: true,
+                }],
+            })
+            .unwrap(),
+        )
+    })
+    .await;
+
+    let out = run_cli(tmp.path(), &["ports", "--strict"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Same-UID scope only"), "stdout={stdout}");
+    assert!(stdout.contains("42100:987654321"), "stdout={stdout}");
+
+    let out_json = run_cli(tmp.path(), &["ports", "--json", "--compact"]).await;
+    assert_eq!(out_json.status.code(), Some(0));
+    let jval: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(jval["other_uid_pids_skipped"], 4);
+    assert_eq!(jval["groups"][0]["port"], 3000);
+    task.abort();
+    let _ = fs::remove_file(&sock);
+
+    // 2. Partial scan with `--strict` exits 5; without `--strict` exits 0.
+    let tmp_p = TempDir::new().unwrap();
+    let (sock_p, task_p, _) = spawn_mock_v24_server(tmp_p.path(), |_| {
+        ResponsePayload::Ok(
+            serde_json::to_value(ListDevPortsResponse {
+                snapshot_id: "snap-p".into(),
+                scanned_at_unix_ms: 1_700_000_000_000,
+                expires_at_unix_ms: 1_700_000_060_000,
+                verification_scope: VERIFICATION_SCOPE_SAME_UID.into(),
+                verification_completeness: VerificationCompletenessDto::SameUidPartial,
+                partial_reasons: vec![PartialScanReasonDto::ScanTimeout],
+                other_uid_pids_skipped: 0,
+                groups: vec![],
+            })
+            .unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(
+        run_cli(tmp_p.path(), &["ports"]).await.status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cli(tmp_p.path(), &["ports", "--strict"])
+            .await
+            .status
+            .code(),
+        Some(5)
+    );
+    task_p.abort();
+    let _ = fs::remove_file(&sock_p);
+
+    // 3. Daemon reporting protocol v2.3 prints `"Dev Ports requires daemon v2.4+"`.
+    let tmp_v23 = TempDir::new().unwrap();
+    let sock_v23 = socket_path_for_home(tmp_v23.path());
+    fs::create_dir_all(sock_v23.parent().unwrap()).unwrap();
+    let _ = fs::remove_file(&sock_v23);
+    let listener_v23 = UnixListener::bind(&sock_v23).unwrap();
+    let task_v23 = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener_v23.accept().await else {
+            return;
+        };
+        if let Ok(frame) = read_frame(&mut stream).await {
+            let req: RequestEnvelope = serde_json::from_slice(&frame).unwrap();
+            let resp = ResponseEnvelope {
+                request_id: req.request_id,
+                replayed: false,
+                payload: ResponsePayload::Ok(
+                    serde_json::to_value(HandshakeReply {
+                        daemon_major: 2,
+                        daemon_minor: 3,
+                        daemon_version: "2.3.0".into(),
+                        capabilities: vec!["auto_wrap_safe_mode".into()],
+                    })
+                    .unwrap(),
+                ),
+            };
+            let _ = write_frame(&mut stream, &serde_json::to_vec(&resp).unwrap()).await;
+        }
+    });
+    let out_v23 = run_cli(tmp_v23.path(), &["ports", "--json"]).await;
+    assert!(!out_v23.status.success());
+    let stdout_v23 = String::from_utf8_lossy(&out_v23.stdout);
+    assert!(
+        stdout_v23.contains("Dev Ports requires daemon v2.4+"),
+        "stdout={stdout_v23}"
+    );
+    task_v23.abort();
+    let _ = fs::remove_file(&sock_v23);
+}
+
+#[tokio::test]
+async fn test_cli_kill_port_dry_run_preview_multi_owner_protected_and_collateral_unknown() {
+    // 1. Single-owner unprotected preview exits 0, shows endpoints, collateral truncation, protected collateral, and kill command.
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, _) = spawn_mock_v24_server(tmp.path(), |_| {
+        let plan = sample_kill_port_plan_dto(
+            3000,
+            vec![sample_verified_owner_dto(
+                42100,
+                987654321,
+                ProtectionTierDto::Unprotected,
+                ProtectionCompletenessDto::Complete,
+            )],
+            ProtectionTierDto::Unprotected,
+            ProtectionCompletenessDto::Complete,
+            true,
+            false,
+        );
+        ResponsePayload::Ok(
+            serde_json::to_value(PrepareKillPortResponse::Preview { plan }).unwrap(),
+        )
+    })
+    .await;
+
+    let out = run_cli(tmp.path(), &["kill-port", "3000"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("target_endpoints: [127.0.0.1:3000"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("collateral_ports_count: 18"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("truncated"), "stdout={stdout}");
+    assert!(
+        stdout.contains("protected_collateral_ports: [5432]"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("subset_leaves_remaining_owners"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "mcp-pulse kill-port 3000 --owner 42100:987654321 --expect-risk deadbeef12345678"
+        ),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("--idempotency-key "), "stdout={stdout}");
+    assert!(stdout.contains(" --yes"), "stdout={stdout}");
+    task.abort();
+    let _ = fs::remove_file(&sock);
+
+    // 2. Protected & IdentityOrRegistryUnknown dry-run exit 2 and emit NO kill command.
+    for (prot, comp) in [
+        (
+            ProtectionTierDto::ProtectedOverrideableByUi,
+            ProtectionCompletenessDto::Complete,
+        ),
+        (
+            ProtectionTierDto::Unprotected,
+            ProtectionCompletenessDto::IdentityOrRegistryUnknown,
+        ),
+    ] {
+        let tmp_p = TempDir::new().unwrap();
+        let (sock_p, task_p, _) = spawn_mock_v24_server(tmp_p.path(), move |_| {
+            let plan = sample_kill_port_plan_dto(
+                3000,
+                vec![sample_verified_owner_dto(42100, 987654321, prot, comp)],
+                prot,
+                comp,
+                false,
+                false,
+            );
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Preview { plan }).unwrap(),
+            )
+        })
+        .await;
+        let out_p = run_cli(tmp_p.path(), &["kill-port", "3000"]).await;
+        assert_eq!(out_p.status.code(), Some(2));
+        let s = String::from_utf8_lossy(&out_p.stdout);
+        assert!(
+            !s.contains("--yes"),
+            "protected dry-run must not emit kill cmd: {s}"
+        );
+        task_p.abort();
+        let _ = fs::remove_file(&sock_p);
+    }
+
+    // 3. CollateralUnknown dry-run exits 3 and emits NO kill command.
+    let tmp_cu = TempDir::new().unwrap();
+    let (sock_cu, task_cu, _) = spawn_mock_v24_server(tmp_cu.path(), |_| {
+        let plan = sample_kill_port_plan_dto(
+            3000,
+            vec![sample_verified_owner_dto(
+                42100,
+                987654321,
+                ProtectionTierDto::Unprotected,
+                ProtectionCompletenessDto::CollateralUnknown,
+            )],
+            ProtectionTierDto::Unprotected,
+            ProtectionCompletenessDto::CollateralUnknown,
+            false,
+            false,
+        );
+        ResponsePayload::Ok(
+            serde_json::to_value(PrepareKillPortResponse::Preview { plan }).unwrap(),
+        )
+    })
+    .await;
+    let out_cu = run_cli(tmp_cu.path(), &["kill-port", "3000"]).await;
+    assert_eq!(out_cu.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&out_cu.stdout).contains("--yes"));
+    task_cu.abort();
+    let _ = fs::remove_file(&sock_cu);
+
+    // 4. Multi-owner without `--owner` prints preview of ALL owners, emits NO kill cmd, exits 3.
+    let tmp_mo = TempDir::new().unwrap();
+    let (sock_mo, task_mo, _) = spawn_mock_v24_server(tmp_mo.path(), |req| match &req.command {
+        Command::PrepareKillPort { target_owners, .. } if target_owners.is_empty() => {
+            ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrPortMultiOwner,
+                "port 3000 has 2 owners",
+            ))
+        }
+        Command::ListDevPorts { .. } => ResponsePayload::Ok(
+            serde_json::to_value(ListDevPortsResponse {
+                snapshot_id: "snap-mo".into(),
+                scanned_at_unix_ms: 1_700_000_000_000,
+                expires_at_unix_ms: 1_700_000_060_000,
+                verification_scope: VERIFICATION_SCOPE_SAME_UID.into(),
+                verification_completeness: VerificationCompletenessDto::SameUidComplete,
+                partial_reasons: vec![],
+                other_uid_pids_skipped: 0,
+                groups: vec![DevPortGroupDto {
+                    port: 3000,
+                    sockets: vec![DevPortSocketDto {
+                        bind_addr: "127.0.0.1".into(),
+                        family: IpFamilyDto::Ipv4,
+                        exposure: BindExposureDto::Loopback,
+                        owners: vec![
+                            sample_port_owner_dto(
+                                101,
+                                1001,
+                                ProtectionTierDto::Unprotected,
+                                ProtectionCompletenessDto::Complete,
+                            ),
+                            sample_port_owner_dto(
+                                102,
+                                1002,
+                                ProtectionTierDto::Unprotected,
+                                ProtectionCompletenessDto::Complete,
+                            ),
+                        ],
+                    }],
+                    total_rss_mb: 128,
+                    any_lan_exposed: false,
+                    is_known_dev_port_hint: true,
+                }],
+            })
+            .unwrap(),
+        ),
+        Command::PrepareKillPort { target_owners, .. } => {
+            assert_eq!(target_owners.len(), 2);
+            let plan = sample_kill_port_plan_dto(
+                3000,
+                vec![
+                    sample_verified_owner_dto(
+                        101,
+                        1001,
+                        ProtectionTierDto::Unprotected,
+                        ProtectionCompletenessDto::Complete,
+                    ),
+                    sample_verified_owner_dto(
+                        102,
+                        1002,
+                        ProtectionTierDto::Unprotected,
+                        ProtectionCompletenessDto::Complete,
+                    ),
+                ],
+                ProtectionTierDto::Unprotected,
+                ProtectionCompletenessDto::Complete,
+                false,
+                false,
+            );
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Preview { plan }).unwrap(),
+            )
+        }
+        _ => unreachable!(),
+    })
+    .await;
+    let out_mo = run_cli(tmp_mo.path(), &["kill-port", "3000"]).await;
+    assert_eq!(out_mo.status.code(), Some(3));
+    let mo_stdout = String::from_utf8_lossy(&out_mo.stdout);
+    assert!(mo_stdout.contains("Owner 101:1001"), "stdout={mo_stdout}");
+    assert!(mo_stdout.contains("Owner 102:1002"), "stdout={mo_stdout}");
+    assert!(
+        !mo_stdout.contains("--yes"),
+        "multi-owner preview must emit NO kill command: {mo_stdout}"
+    );
+    task_mo.abort();
+    let _ = fs::remove_file(&sock_mo);
+}
+
+#[tokio::test]
+async fn test_cli_kill_port_yes_stderr_key_replay_probe_first_and_exit_codes_0_2_3_4_5_6() {
+    // 1. Direct `--yes --owner`: prints idempotency_key=<uuid> to stderr even under --json,
+    //    runs replay_probe_only FIRST before ListDevPorts, and exits 0 on FreedObserved + SameUidComplete.
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), |req| match &req.command {
+        Command::PrepareKillPort {
+            replay_probe_only: true,
+            ..
+        } => ResponsePayload::Ok(
+            serde_json::to_value(PrepareKillPortResponse::NotFoundProceed).unwrap(),
+        ),
+        Command::ListDevPorts { .. } => ResponsePayload::Ok(
+            serde_json::to_value(ListDevPortsResponse {
+                snapshot_id: "snap-exec".into(),
+                scanned_at_unix_ms: 1_700_000_000_000,
+                expires_at_unix_ms: 1_700_000_060_000,
+                verification_scope: VERIFICATION_SCOPE_SAME_UID.into(),
+                verification_completeness: VerificationCompletenessDto::SameUidComplete,
+                partial_reasons: vec![],
+                other_uid_pids_skipped: 0,
+                groups: vec![],
+            })
+            .unwrap(),
+        ),
+        Command::PrepareKillPort {
+            dry_run: false,
+            replay_probe_only: false,
+            ..
+        } => {
+            let plan = sample_kill_port_plan_dto(
+                3000,
+                vec![sample_verified_owner_dto(
+                    42100,
+                    987654321,
+                    ProtectionTierDto::Unprotected,
+                    ProtectionCompletenessDto::Complete,
+                )],
+                ProtectionTierDto::Unprotected,
+                ProtectionCompletenessDto::Complete,
+                false,
+                true,
+            );
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Prepared { plan }).unwrap(),
+            )
+        }
+        Command::KillPort { .. } => ResponsePayload::Ok(
+            serde_json::to_value(sample_kill_port_response(
+                3000,
+                KillPortOutcomeDto::FreedObserved,
+                VerificationCompletenessDto::SameUidComplete,
+                None,
+            ))
+            .unwrap(),
+        ),
+        other => panic!("unexpected cmd: {other:?}"),
+    })
+    .await;
+
+    let out = run_cli(
+        tmp.path(),
+        &[
+            "kill-port",
+            "3000",
+            "--owner",
+            "42100:987654321",
+            "--yes",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("idempotency_key=") && l.len() > 20),
+        "must print idempotency_key=<uuid> to stderr even under --json: stderr={stderr}"
+    );
+    let parsed_stdout: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed_stdout["outcome"], "freed_observed");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert!(matches!(
+        &recorded[1].0,
+        Command::PrepareKillPort {
+            replay_probe_only: true,
+            ..
+        }
+    ));
+    assert!(matches!(&recorded[2].0, Command::ListDevPorts { .. }));
+    assert!(matches!(
+        &recorded[3].0,
+        Command::PrepareKillPort {
+            replay_probe_only: false,
+            dry_run: false,
+            ..
+        }
+    ));
+    assert!(matches!(&recorded[4].0, Command::KillPort { .. }));
+    task.abort();
+    let _ = fs::remove_file(&sock);
+
+    // 2. Exit codes on replay / errors / outcomes:
+    //    0 (Replayed FreedObserved, never calls ListDevPorts), 4 (persistence_warning, Conflict, InProgress, ReconcileRequired),
+    //    5 (StillListeningSameOwner, UnverifiedPartial, FreedObserved+Partial), 6 (PortBusyRetryable), 2 (PortProtected), 3 (PortOwnerChanged).
+    let cases: Vec<(ResponsePayload, i32)> = vec![
+        (
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Replayed {
+                    response: sample_kill_port_response(
+                        3000,
+                        KillPortOutcomeDto::FreedObserved,
+                        VerificationCompletenessDto::SameUidComplete,
+                        None,
+                    ),
+                })
+                .unwrap(),
+            ),
+            0,
+        ),
+        (
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Replayed {
+                    response: sample_kill_port_response(
+                        3000,
+                        KillPortOutcomeDto::FreedObserved,
+                        VerificationCompletenessDto::SameUidComplete,
+                        Some("idempotency_commit_failed_reconcile_required"),
+                    ),
+                })
+                .unwrap(),
+            ),
+            4,
+        ),
+        (
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Replayed {
+                    response: sample_kill_port_response(
+                        3000,
+                        KillPortOutcomeDto::StillListeningSameOwner,
+                        VerificationCompletenessDto::SameUidComplete,
+                        None,
+                    ),
+                })
+                .unwrap(),
+            ),
+            5,
+        ),
+        (
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::Replayed {
+                    response: sample_kill_port_response(
+                        3000,
+                        KillPortOutcomeDto::FreedObserved,
+                        VerificationCompletenessDto::SameUidPartial,
+                        None,
+                    ),
+                })
+                .unwrap(),
+            ),
+            5,
+        ),
+        (
+            ResponsePayload::Ok(
+                serde_json::to_value(PrepareKillPortResponse::ReplayedError {
+                    error: ApiError::new(ErrorCode::ErrPortOwnerChanged, "owner changed"),
+                })
+                .unwrap(),
+            ),
+            3,
+        ),
+        (
+            ResponsePayload::Error(ApiError::new(ErrorCode::ErrPortProtected, "protected")),
+            2,
+        ),
+        (
+            ResponsePayload::Error(ApiError::new(ErrorCode::ErrIdempotencyConflict, "conflict")),
+            4,
+        ),
+        (
+            ResponsePayload::Error(ApiError::new(
+                ErrorCode::ErrTxReconcileRequired,
+                "reconcile",
+            )),
+            4,
+        ),
+        (
+            ResponsePayload::Error(ApiError::new(ErrorCode::ErrTxInProgress, "in_progress")),
+            4,
+        ),
+        (
+            ResponsePayload::Error(ApiError::new(ErrorCode::ErrPortBusyRetryable, "busy")),
+            6,
+        ),
+    ];
+
+    for (payload, expected_exit) in cases {
+        let tmp_c = TempDir::new().unwrap();
+        let payload_arc = Arc::new(payload);
+        let (sock_c, task_c, seen_c) = spawn_mock_v24_server(tmp_c.path(), move |req| {
+            assert!(
+                matches!(
+                    req.command,
+                    Command::PrepareKillPort {
+                        replay_probe_only: true,
+                        ..
+                    }
+                ),
+                "expected replay_probe_only first, got {:?}",
+                req.command
+            );
+            (*payload_arc).clone()
+        })
+        .await;
+        let out_c = run_cli(
+            tmp_c.path(),
+            &[
+                "kill-port",
+                "3000",
+                "--owner",
+                "42100:987654321",
+                "--idempotency-key",
+                "11111111-1111-4111-8111-111111111111",
+                "--yes",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(
+            out_c.status.code(),
+            Some(expected_exit),
+            "expected exit {expected_exit}, stdout={}",
+            String::from_utf8_lossy(&out_c.stdout)
+        );
+        // Must NOT issue ListDevPorts when replay_probe_only already resolved!
+        assert_eq!(seen_c.lock().unwrap().len(), 2);
+        task_c.abort();
+        let _ = fs::remove_file(&sock_c);
     }
 }

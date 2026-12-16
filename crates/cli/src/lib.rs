@@ -14,7 +14,11 @@ use mcp_pulse_core::macos::code_sign::build_info_json;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_ipc::errors::ErrorCode;
 use mcp_pulse_ipc::protocol::{
-    Command, KillJobAccepted, KillJobResult, KillJobState, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    validate_port_idempotency_key, BindExposureDto, Command, DevPortGroupDto, HandshakeReply,
+    IpFamilyDto, KillJobAccepted, KillJobResult, KillJobState, KillPortOutcomeDto, KillPortPlanDto,
+    KillPortResponse, ListDevPortsResponse, PortOwnerRef, PrepareKillPortResponse,
+    ProtectionCompletenessDto, ProtectionTierDto, RuntimeHintDto, VerificationCompletenessDto,
+    IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
 };
 use uuid::Uuid;
 
@@ -146,6 +150,37 @@ pub enum TopCommand {
         dry_run: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
+    },
+    /// Inspect same-UID listening TCP ports and owners safely
+    Ports {
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Safely preview or stop same-UID process(es) listening on a TCP port
+    KillPort {
+        port: u16,
+        #[arg(long = "owner")]
+        owners: Vec<String>,
+        #[arg(long)]
+        expect_risk: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        immediate_kill: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -795,6 +830,37 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
         TopCommand::Unwrap { all, dry_run, .. } => {
             all.then_some(Command::UnwrapAll { dry_run: *dry_run })
         }
+        TopCommand::Ports { all, refresh, .. } => Some(Command::ListDevPorts {
+            refresh: *refresh,
+            include_all: *all,
+        }),
+        TopCommand::KillPort {
+            port,
+            owners,
+            expect_risk,
+            yes,
+            dry_run,
+            immediate_kill,
+            ..
+        } => {
+            let parsed_owners = parse_owner_refs(owners).unwrap_or_default();
+            if *yes && !*dry_run && !parsed_owners.is_empty() {
+                Some(Command::KillPort {
+                    plan_id: "contract-plan".to_string(),
+                    confirm_nonce: None,
+                })
+            } else {
+                Some(Command::PrepareKillPort {
+                    snapshot_id: None,
+                    port: *port,
+                    target_owners: parsed_owners,
+                    immediate_kill: *immediate_kill,
+                    dry_run: true,
+                    replay_probe_only: false,
+                    expect_risk_digest: expect_risk.clone(),
+                })
+            }
+        }
     }
 }
 
@@ -908,6 +974,42 @@ async fn async_main(home: std::path::PathBuf, command: TopCommand) -> i32 {
                 return 1;
             }
         }
+    }
+
+    if let TopCommand::Ports {
+        compact,
+        json,
+        all,
+        refresh,
+        strict,
+    } = command
+    {
+        return handle_ports_cli(&home, compact, json, all, refresh, strict).await;
+    }
+
+    if let TopCommand::KillPort {
+        port,
+        owners,
+        expect_risk,
+        idempotency_key,
+        yes,
+        dry_run,
+        immediate_kill,
+        json,
+    } = command
+    {
+        return handle_kill_port_cli(
+            &home,
+            port,
+            owners,
+            expect_risk,
+            idempotency_key,
+            yes,
+            dry_run,
+            immediate_kill,
+            json,
+        )
+        .await;
     }
 
     let mut session = match DaemonSession::connect_or_kickstart(&home).await {
@@ -1638,7 +1740,954 @@ async fn dispatch(
             let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
             session.send(Command::UnwrapAll { dry_run }, key).await
         }
+        TopCommand::Ports { .. } | TopCommand::KillPort { .. } => {
+            unreachable!("handled before generic dispatch")
+        }
     }
+}
+
+fn parse_owner_refs(raw: &[String]) -> Result<Vec<PortOwnerRef>, String> {
+    if raw.len() > 32 {
+        return Err("at most 32 --owner flags may be specified".to_string());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((pid_str, start_str)) = item.split_once(':') else {
+            return Err(format!(
+                "invalid --owner '{item}': expected <pid>:<start_abstime>"
+            ));
+        };
+        if pid_str.is_empty() || start_str.is_empty() {
+            return Err(format!(
+                "invalid --owner '{item}': expected <pid>:<start_abstime>"
+            ));
+        }
+        let pid = pid_str
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --owner pid in '{item}'"))?;
+        if pid <= 1 {
+            return Err(format!("invalid --owner pid {pid} in '{item}'"));
+        }
+        let start_abstime = start_str
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --owner start_abstime in '{item}'"))?;
+        out.push(PortOwnerRef { pid, start_abstime });
+    }
+    Ok(out)
+}
+
+fn format_ip_family(f: IpFamilyDto) -> &'static str {
+    match f {
+        IpFamilyDto::Ipv4 => "ipv4",
+        IpFamilyDto::Ipv6 => "ipv6",
+    }
+}
+
+fn format_exposure(e: BindExposureDto) -> &'static str {
+    match e {
+        BindExposureDto::Loopback => "loopback",
+        BindExposureDto::AllInterfaces => "all_interfaces",
+        BindExposureDto::SpecificInterface => "specific_interface",
+    }
+}
+
+fn format_runtime_hint(r: RuntimeHintDto) -> &'static str {
+    match r {
+        RuntimeHintDto::Node => "node",
+        RuntimeHintDto::Bun => "bun",
+        RuntimeHintDto::Deno => "deno",
+        RuntimeHintDto::Python => "python",
+        RuntimeHintDto::Ruby => "ruby",
+        RuntimeHintDto::Java => "java",
+        RuntimeHintDto::Go => "go",
+        RuntimeHintDto::Php => "php",
+        RuntimeHintDto::Vite => "vite",
+        RuntimeHintDto::Next => "next",
+        RuntimeHintDto::Nuxt => "nuxt",
+        RuntimeHintDto::Webpack => "webpack",
+        RuntimeHintDto::Esbuild => "esbuild",
+        RuntimeHintDto::Tsx => "tsx",
+        RuntimeHintDto::Uvicorn => "uvicorn",
+        RuntimeHintDto::Gunicorn => "gunicorn",
+        RuntimeHintDto::Django => "django",
+        RuntimeHintDto::Flask => "flask",
+        RuntimeHintDto::Fastapi => "fastapi",
+        RuntimeHintDto::Rails => "rails",
+        RuntimeHintDto::Cargo => "cargo",
+        RuntimeHintDto::Spring => "spring",
+        RuntimeHintDto::Postgres => "postgres",
+        RuntimeHintDto::Mysql => "mysql",
+        RuntimeHintDto::Redis => "redis",
+        RuntimeHintDto::Mongo => "mongo",
+        RuntimeHintDto::Docker => "docker",
+        RuntimeHintDto::Chrome => "chrome",
+        RuntimeHintDto::Unknown => "unknown",
+    }
+}
+
+fn map_ports_api_error_exit_code(code: ErrorCode) -> i32 {
+    match code {
+        ErrorCode::ErrPortProtected | ErrorCode::ErrForbiddenProtectedTarget => 2,
+        ErrorCode::ErrInvalidArgument
+        | ErrorCode::ErrMissingIdempotencyKey
+        | ErrorCode::ErrPortNotFound
+        | ErrorCode::ErrPortMultiOwner
+        | ErrorCode::ErrPortSnapshotStale
+        | ErrorCode::ErrPortOwnerChanged
+        | ErrorCode::ErrPortPartialScan
+        | ErrorCode::ErrPortRateLimited => 3,
+        ErrorCode::ErrIdempotencyConflict
+        | ErrorCode::ErrIdempotencyReconcileRequired
+        | ErrorCode::ErrTxReconcileRequired
+        | ErrorCode::ErrTxInProgress => 4,
+        ErrorCode::ErrPortBusyRetryable => 6,
+        _ => 1,
+    }
+}
+
+fn map_kill_port_response_exit_code(resp: &KillPortResponse) -> i32 {
+    if resp.persistence_warning.is_some() {
+        4
+    } else if resp.outcome == KillPortOutcomeDto::FreedObserved
+        && resp.verification_completeness == VerificationCompletenessDto::SameUidComplete
+    {
+        0
+    } else {
+        5
+    }
+}
+
+fn emit_cli_error_value(json_output: bool, code: ErrorCode, message: &str) {
+    if json_output {
+        let code_val = serde_json::to_value(code)
+            .unwrap_or_else(|_| serde_json::Value::String("ERR_INTERNAL".into()));
+        println!(
+            "{}",
+            serde_json::json!({
+                "error": code_val,
+                "code": code_val,
+                "message": message,
+            })
+        );
+    } else {
+        eprintln!("{code:?}: {message}");
+    }
+}
+
+fn emit_ports_client_error(json_output: bool, err: &CliClientError) -> i32 {
+    let mut normalized_api = None;
+    let exit_code = match err {
+        CliClientError::Api(api) => {
+            if api.code == ErrorCode::ErrUnsupportedCommand {
+                let mut cloned = (**api).clone();
+                if !cloned.message.contains("Dev Ports requires daemon v2.4+") {
+                    cloned.message =
+                        format!("Dev Ports requires daemon v2.4+ ({})", cloned.message);
+                }
+                normalized_api = Some(CliClientError::Api(Box::new(cloned)));
+                1
+            } else {
+                map_ports_api_error_exit_code(api.code)
+            }
+        }
+        _ => 1,
+    };
+    let to_emit = normalized_api.as_ref().unwrap_or(err);
+    if json_output {
+        println!("{}", to_emit.to_json_value());
+    } else {
+        match to_emit {
+            CliClientError::Api(api) => {
+                eprintln!("{:?}: {}", api.code, api.message);
+                if let Some(ref hint) = api.hint {
+                    eprintln!("hint: {hint}");
+                }
+            }
+            other => {
+                let v = other.to_json_value();
+                eprintln!(
+                    "{}",
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("daemon client error")
+                );
+            }
+        }
+    }
+    exit_code
+}
+
+async fn ensure_daemon_supports_dev_ports(
+    session: &mut DaemonSession,
+    json_output: bool,
+) -> Result<(), i32> {
+    match session
+        .send(
+            Command::Handshake {
+                client_major: IPC_PROTOCOL_MAJOR,
+                client_minor: IPC_PROTOCOL_MINOR,
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            None,
+        )
+        .await
+    {
+        Ok(val) => {
+            let Ok(hs) = serde_json::from_value::<HandshakeReply>(val) else {
+                emit_cli_error_value(
+                    json_output,
+                    ErrorCode::ErrInternal,
+                    "invalid handshake reply from daemon",
+                );
+                return Err(1);
+            };
+            if hs.daemon_major != IPC_PROTOCOL_MAJOR
+                || hs.daemon_minor < 4
+                || !hs.capabilities.iter().any(|c| c == "dev_ports")
+            {
+                emit_cli_error_value(
+                    json_output,
+                    ErrorCode::ErrUnsupportedCommand,
+                    &format!(
+                        "Dev Ports requires daemon v2.4+ (connected daemon reports v{}.{})",
+                        hs.daemon_major, hs.daemon_minor
+                    ),
+                );
+                return Err(1);
+            }
+            Ok(())
+        }
+        Err(err) => Err(emit_ports_client_error(json_output, &err)),
+    }
+}
+
+fn print_dev_ports_human(resp: &ListDevPortsResponse, compact: bool) {
+    if resp.groups.is_empty() {
+        println!("No same-UID listening TCP ports matched filter.");
+    } else {
+        for group in &resp.groups {
+            let lan_badge = if group.any_lan_exposed { " [LAN]" } else { "" };
+            let dev_badge = if group.is_known_dev_port_hint {
+                " [dev]"
+            } else {
+                ""
+            };
+            if !compact {
+                println!(
+                    "PORT {}{}{} (total_rss={}MB)",
+                    group.port, lan_badge, dev_badge, group.total_rss_mb
+                );
+            }
+            for sock in &group.sockets {
+                for owner in &sock.owners {
+                    let prot_badge = match owner.protection {
+                        ProtectionTierDto::Unprotected => "",
+                        ProtectionTierDto::ProtectedOverrideableByUi => " [PROTECTED]",
+                        ProtectionTierDto::AbsoluteHardDeny => " [PROTECTED:HARD_DENY]",
+                    };
+                    if compact {
+                        println!(
+                            "{}\t{}:{}\t{}\t{}\t{}MB\t{}:{}{}",
+                            group.port,
+                            owner.pid,
+                            owner.start_abstime,
+                            owner.exe_basename,
+                            format_runtime_hint(owner.runtime_hint),
+                            owner.rss_mb,
+                            sock.bind_addr,
+                            format_exposure(sock.exposure),
+                            prot_badge
+                        );
+                    } else {
+                        println!(
+                            "  {}:{} {} (runtime={}, rss={}MB, bind={} [{}], protection={:?}{}{}, collateral_ports={})",
+                            owner.pid,
+                            owner.start_abstime,
+                            owner.exe_basename,
+                            format_runtime_hint(owner.runtime_hint),
+                            owner.rss_mb,
+                            sock.bind_addr,
+                            format_exposure(sock.exposure),
+                            owner.protection,
+                            owner
+                                .protection_reason_code
+                                .as_deref()
+                                .map(|r| format!(": {r}"))
+                                .unwrap_or_default(),
+                            prot_badge,
+                            owner.collateral_ports_count
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if resp.other_uid_pids_skipped > 0 {
+        println!(
+            "Note: Same-UID scope only ({} other-UID listening PID(s) skipped).",
+            resp.other_uid_pids_skipped
+        );
+    }
+    if resp.verification_completeness == VerificationCompletenessDto::SameUidPartial {
+        println!("Warning: SameUidPartial scan ({:?}).", resp.partial_reasons);
+    }
+}
+
+async fn handle_ports_cli(
+    home: &Path,
+    compact: bool,
+    json: bool,
+    all: bool,
+    refresh: bool,
+    strict: bool,
+) -> i32 {
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => {
+            if json {
+                println!("{}", err.to_json_value());
+            } else {
+                eprintln!("{}", err.to_json_value());
+            }
+            return 1;
+        }
+    };
+
+    if let Err(code) = ensure_daemon_supports_dev_ports(&mut session, json).await {
+        return code;
+    }
+
+    let val = match session
+        .send(
+            Command::ListDevPorts {
+                refresh,
+                include_all: all,
+            },
+            None,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_ports_client_error(json, &err),
+    };
+
+    let Ok(resp) = serde_json::from_value::<ListDevPortsResponse>(val) else {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInternal,
+            "failed to decode ListDevPortsResponse",
+        );
+        return 1;
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null)
+        );
+    } else {
+        print_dev_ports_human(&resp, compact);
+    }
+
+    if strict && resp.verification_completeness == VerificationCompletenessDto::SameUidPartial {
+        5
+    } else {
+        0
+    }
+}
+
+fn format_exact_kill_command(plan: &KillPortPlanDto, idempotency_key: &str) -> String {
+    let mut parts = vec![format!("mcp-pulse kill-port {}", plan.port)];
+    for owner in &plan.verified_owners {
+        parts.push(format!("--owner {}:{}", owner.pid, owner.start_abstime));
+    }
+    parts.push(format!("--expect-risk {}", plan.risk_digest));
+    if plan.immediate_kill {
+        parts.push("--immediate-kill".to_string());
+    }
+    parts.push(format!("--idempotency-key {idempotency_key}"));
+    parts.push("--yes".to_string());
+    parts.join(" ")
+}
+
+fn print_kill_port_plan_preview_human(plan: &KillPortPlanDto) {
+    println!(
+        "Port {} preview (total_rss={}MB, aggregate_protection={:?}, completeness={:?}, risk_digest={})",
+        plan.port,
+        plan.target_rss_mb,
+        plan.aggregate_protection,
+        plan.protection_completeness,
+        plan.risk_digest
+    );
+    if plan.immediate_kill {
+        println!("  Mode: IMMEDIATE SIGKILL (skips graceful SIGTERM + 3s grace)");
+    }
+    if plan.subset_leaves_remaining_owners {
+        println!(
+            "  WARNING: subset_leaves_remaining_owners — unselected listener(s) will remain on port {}",
+            plan.port
+        );
+    }
+    if let Some(ref w) = plan.warning_code {
+        println!("  Warning code: {w}");
+    }
+    if let Some(ref sup) = plan.supervisor_hint_code {
+        println!("  Supervisor hint: {sup}");
+    }
+    for owner in &plan.verified_owners {
+        println!(
+            "  Owner {}:{} ({}, runtime={}, rss={}MB, protection={:?}{}, completeness={:?}, supervisor={:?})",
+            owner.pid,
+            owner.start_abstime,
+            owner.exe_basename,
+            format_runtime_hint(owner.runtime_hint),
+            owner.rss_mb,
+            owner.protection,
+            owner
+                .protection_reason_code
+                .as_deref()
+                .map(|c| format!(": {c}"))
+                .unwrap_or_default(),
+            owner.protection_completeness,
+            owner.supervisor_tier
+        );
+        let endpoints: Vec<String> = owner
+            .target_endpoints
+            .iter()
+            .map(|ep| {
+                format!(
+                    "{}:{} ({}, {})",
+                    ep.bind_addr,
+                    plan.port,
+                    format_ip_family(ep.family),
+                    format_exposure(ep.exposure)
+                )
+            })
+            .collect();
+        println!("    target_endpoints: [{}]", endpoints.join(", "));
+        if owner.other_listening_ports_truncated {
+            println!(
+                "    collateral_ports_count: {} (other_listening_ports truncated; showing {:?} of {})",
+                owner.collateral_ports_count,
+                owner.other_listening_ports,
+                owner.collateral_ports_count
+            );
+        } else {
+            println!(
+                "    collateral_ports_count: {}, other_listening_ports: {:?}",
+                owner.collateral_ports_count, owner.other_listening_ports
+            );
+        }
+        if !owner.protected_collateral_ports.is_empty() {
+            println!(
+                "    protected_collateral_ports: {:?}",
+                owner.protected_collateral_ports
+            );
+        }
+    }
+}
+
+fn print_kill_port_response_human(resp: &KillPortResponse) {
+    println!(
+        "Port {}: outcome={:?}, scope={}, completeness={:?}, respawn_suspected={}, target_rss={}MB",
+        resp.port,
+        resp.outcome,
+        resp.verification_scope,
+        resp.verification_completeness,
+        resp.respawn_suspected,
+        resp.target_rss_mb
+    );
+    for owner in &resp.per_owner_results {
+        println!(
+            "  owner {}:{} ({}): {:?}",
+            owner.pid, owner.start_abstime, owner.exe_basename, owner.result
+        );
+    }
+    if !resp.remaining_sockets.is_empty() {
+        println!("  remaining_sockets: {}", resp.remaining_sockets.len());
+    }
+    if resp.other_uid_pids_skipped > 0 {
+        println!(
+            "Note: Same-UID scope only ({} other-UID listening PID(s) skipped).",
+            resp.other_uid_pids_skipped
+        );
+    }
+    if let Some(ref w) = resp.persistence_warning {
+        eprintln!("Warning (persistence_warning): {w}");
+    }
+    if let Some(ref w) = resp.audit_warning {
+        eprintln!("Warning (audit_warning): {w}");
+    }
+}
+
+fn handle_preview_response(plan: &KillPortPlanDto, json: bool) -> i32 {
+    let is_protected = plan.aggregate_protection != ProtectionTierDto::Unprotected
+        || plan.protection_completeness == ProtectionCompletenessDto::IdentityOrRegistryUnknown;
+    let is_collateral_unknown =
+        plan.protection_completeness == ProtectionCompletenessDto::CollateralUnknown;
+
+    if is_protected {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "kind": "preview",
+                    "error": "ERR_PORT_PROTECTED",
+                    "code": "ERR_PORT_PROTECTED",
+                    "message": "target port owner is protected and cannot be killed from CLI",
+                    "plan": plan,
+                })
+            );
+        } else {
+            print_kill_port_plan_preview_human(plan);
+            eprintln!("ERR_PORT_PROTECTED: target owner is protected (NO kill command emitted).");
+        }
+        return 2;
+    }
+
+    if is_collateral_unknown {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "kind": "preview",
+                    "error": "ERR_PORT_PARTIAL_SCAN",
+                    "code": "ERR_PORT_PARTIAL_SCAN",
+                    "message": "collateral listening ports could not be fully enumerated (CLI fails closed)",
+                    "plan": plan,
+                })
+            );
+        } else {
+            print_kill_port_plan_preview_human(plan);
+            eprintln!(
+                "ERR_PORT_PARTIAL_SCAN: collateral listening ports incomplete (NO kill command emitted)."
+            );
+        }
+        return 3;
+    }
+
+    let suggested_key = new_idem_key();
+    let kill_command = format_exact_kill_command(plan, &suggested_key);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": "preview",
+                "plan": plan,
+                "kill_command": kill_command,
+            })
+        );
+    } else {
+        print_kill_port_plan_preview_human(plan);
+        println!("\nRun with exact binding:\n  {kill_command}");
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_kill_port_cli(
+    home: &Path,
+    port: u16,
+    owners: Vec<String>,
+    expect_risk: Option<String>,
+    idempotency_key: Option<String>,
+    yes: bool,
+    dry_run: bool,
+    immediate_kill: bool,
+    json: bool,
+) -> i32 {
+    if port == 0 {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "port must be 1..=65535",
+        );
+        return 3;
+    }
+    if dry_run && yes {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "cannot specify both --dry-run and --yes",
+        );
+        return 3;
+    }
+    let parsed_owners = match parse_owner_refs(&owners) {
+        Ok(v) => v,
+        Err(msg) => {
+            emit_cli_error_value(json, ErrorCode::ErrInvalidArgument, &msg);
+            return 3;
+        }
+    };
+    if yes && parsed_owners.is_empty() {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "--yes requires at least one explicit --owner <pid>:<start_abstime>",
+        );
+        return 3;
+    }
+    if let Some(ref digest) = expect_risk {
+        if digest.trim().is_empty() {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInvalidArgument,
+                "--expect-risk must not be empty",
+            );
+            return 3;
+        }
+    }
+    if let Some(ref key) = idempotency_key {
+        if !validate_port_idempotency_key(key) {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInvalidArgument,
+                "invalid --idempotency-key format",
+            );
+            return 3;
+        }
+    }
+
+    let eff_key = if yes {
+        let key = idempotency_key.unwrap_or_else(new_idem_key);
+        // MUST print idempotency_key to stderr BEFORE sending RPC (even under --json).
+        eprintln!("idempotency_key={key}");
+        Some(key)
+    } else {
+        None
+    };
+
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => {
+            if json {
+                println!("{}", err.to_json_value());
+            } else {
+                eprintln!("{}", err.to_json_value());
+            }
+            return 1;
+        }
+    };
+
+    if let Err(code) = ensure_daemon_supports_dev_ports(&mut session, json).await {
+        return code;
+    }
+
+    if !yes {
+        // Dry-run path (`!yes` or explicit `--dry-run`).
+        let prep = session
+            .send(
+                Command::PrepareKillPort {
+                    snapshot_id: None,
+                    port,
+                    target_owners: parsed_owners.clone(),
+                    immediate_kill,
+                    dry_run: true,
+                    replay_probe_only: false,
+                    expect_risk_digest: expect_risk,
+                },
+                None,
+            )
+            .await;
+
+        match prep {
+            Ok(val) => match serde_json::from_value::<PrepareKillPortResponse>(val) {
+                Ok(PrepareKillPortResponse::Preview { plan }) => {
+                    return handle_preview_response(&plan, json);
+                }
+                Ok(other) => {
+                    emit_cli_error_value(
+                        json,
+                        ErrorCode::ErrInternal,
+                        &format!("unexpected prepare preview variant: {other:?}"),
+                    );
+                    return 1;
+                }
+                Err(e) => {
+                    emit_cli_error_value(
+                        json,
+                        ErrorCode::ErrInternal,
+                        &format!("failed to decode PrepareKillPortResponse: {e}"),
+                    );
+                    return 1;
+                }
+            },
+            Err(CliClientError::Api(ref api))
+                if api.code == ErrorCode::ErrPortMultiOwner && parsed_owners.is_empty() =>
+            {
+                // Multi-owner without `--owner`: inspect & display preview of ALL owners, emit NO kill command, exit 3.
+                if let Ok(list_val) = session
+                    .send(
+                        Command::ListDevPorts {
+                            refresh: true,
+                            include_all: true,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    if let Ok(list_resp) = serde_json::from_value::<ListDevPortsResponse>(list_val)
+                    {
+                        if let Some(group) = list_resp.groups.into_iter().find(|g| g.port == port) {
+                            let mut seen = std::collections::BTreeSet::new();
+                            let mut all_owners = Vec::new();
+                            for sock in &group.sockets {
+                                for o in &sock.owners {
+                                    if seen.insert((o.pid, o.start_abstime)) {
+                                        all_owners.push(PortOwnerRef {
+                                            pid: o.pid,
+                                            start_abstime: o.start_abstime,
+                                        });
+                                    }
+                                }
+                            }
+                            if !all_owners.is_empty() {
+                                if let Ok(preview_val) = session
+                                    .send(
+                                        Command::PrepareKillPort {
+                                            snapshot_id: Some(list_resp.snapshot_id),
+                                            port,
+                                            target_owners: all_owners,
+                                            immediate_kill,
+                                            dry_run: true,
+                                            replay_probe_only: false,
+                                            expect_risk_digest: None,
+                                        },
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    if let Ok(PrepareKillPortResponse::Preview { plan }) =
+                                        serde_json::from_value::<PrepareKillPortResponse>(
+                                            preview_val,
+                                        )
+                                    {
+                                        if json {
+                                            println!(
+                                                "{}",
+                                                serde_json::json!({
+                                                    "error": "ERR_PORT_MULTI_OWNER",
+                                                    "code": "ERR_PORT_MULTI_OWNER",
+                                                    "message": api.message,
+                                                    "preview": plan,
+                                                })
+                                            );
+                                        } else {
+                                            eprintln!("ERR_PORT_MULTI_OWNER: {}", api.message);
+                                            print_kill_port_plan_preview_human(&plan);
+                                        }
+                                        return 3;
+                                    }
+                                }
+                            }
+                            return emit_multi_owner_group_fallback(json, api, &group);
+                        }
+                    }
+                }
+                return emit_ports_client_error(json, &CliClientError::Api(api.clone()));
+            }
+            Err(err) => return emit_ports_client_error(json, &err),
+        }
+    }
+
+    // Direct `--yes --owner ...` path:
+    // Step 1: replay_probe_only BEFORE ListDevPorts (returns completed replay even after target died).
+    let key = eff_key.expect("eff_key present under --yes");
+    let probe_val = match session
+        .send(
+            Command::PrepareKillPort {
+                snapshot_id: None,
+                port,
+                target_owners: parsed_owners.clone(),
+                immediate_kill,
+                dry_run: false,
+                replay_probe_only: true,
+                expect_risk_digest: expect_risk.clone(),
+            },
+            Some(key.clone()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_ports_client_error(json, &err),
+    };
+
+    match serde_json::from_value::<PrepareKillPortResponse>(probe_val) {
+        Ok(PrepareKillPortResponse::Replayed { response }) => {
+            return emit_kill_port_success(&response, json);
+        }
+        Ok(PrepareKillPortResponse::ReplayedError { error }) => {
+            return emit_ports_client_error(json, &CliClientError::Api(Box::new(error)));
+        }
+        Ok(PrepareKillPortResponse::NotFoundProceed) => {}
+        Ok(other) => {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInternal,
+                &format!("unexpected replay_probe_only response: {other:?}"),
+            );
+            return 1;
+        }
+        Err(e) => {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInternal,
+                &format!("failed to decode replay_probe_only response: {e}"),
+            );
+            return 1;
+        }
+    }
+
+    // Step 2: Obtain fresh snapshot_id via ListDevPorts.
+    let list_val = match session
+        .send(
+            Command::ListDevPorts {
+                refresh: true,
+                include_all: true,
+            },
+            None,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_ports_client_error(json, &err),
+    };
+    let Ok(list_resp) = serde_json::from_value::<ListDevPortsResponse>(list_val) else {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInternal,
+            "failed to decode ListDevPortsResponse",
+        );
+        return 1;
+    };
+
+    // Step 3: PrepareKillPort(dry_run=false) binding plan to key & expect_risk_digest.
+    let prep_val = match session
+        .send(
+            Command::PrepareKillPort {
+                snapshot_id: Some(list_resp.snapshot_id),
+                port,
+                target_owners: parsed_owners,
+                immediate_kill,
+                dry_run: false,
+                replay_probe_only: false,
+                expect_risk_digest: expect_risk,
+            },
+            Some(key.clone()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_ports_client_error(json, &err),
+    };
+
+    let plan = match serde_json::from_value::<PrepareKillPortResponse>(prep_val) {
+        Ok(PrepareKillPortResponse::Replayed { response }) => {
+            return emit_kill_port_success(&response, json);
+        }
+        Ok(PrepareKillPortResponse::ReplayedError { error }) => {
+            return emit_ports_client_error(json, &CliClientError::Api(Box::new(error)));
+        }
+        Ok(PrepareKillPortResponse::Prepared { plan }) => plan,
+        Ok(other) => {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInternal,
+                &format!("unexpected prepare response: {other:?}"),
+            );
+            return 1;
+        }
+        Err(e) => {
+            emit_cli_error_value(
+                json,
+                ErrorCode::ErrInternal,
+                &format!("failed to decode PrepareKillPortResponse: {e}"),
+            );
+            return 1;
+        }
+    };
+
+    let Some(plan_id) = plan.plan_id else {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInternal,
+            "daemon returned Prepared plan without plan_id",
+        );
+        return 1;
+    };
+
+    // Step 4: Execute KillPort.
+    let kill_val = match session
+        .send(
+            Command::KillPort {
+                plan_id,
+                confirm_nonce: plan.confirm_nonce,
+            },
+            Some(key),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_ports_client_error(json, &err),
+    };
+
+    let Ok(resp) = serde_json::from_value::<KillPortResponse>(kill_val) else {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInternal,
+            "failed to decode KillPortResponse",
+        );
+        return 1;
+    };
+
+    emit_kill_port_success(&resp, json)
+}
+
+fn emit_multi_owner_group_fallback(
+    json: bool,
+    api: &mcp_pulse_ipc::errors::ApiError,
+    group: &DevPortGroupDto,
+) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "error": "ERR_PORT_MULTI_OWNER",
+                "code": "ERR_PORT_MULTI_OWNER",
+                "message": api.message,
+                "group": group,
+            })
+        );
+    } else {
+        eprintln!("ERR_PORT_MULTI_OWNER: {}", api.message);
+        for sock in &group.sockets {
+            for owner in &sock.owners {
+                println!(
+                    "  owner {}:{} ({}, bind={}:{}, protection={:?})",
+                    owner.pid,
+                    owner.start_abstime,
+                    owner.exe_basename,
+                    sock.bind_addr,
+                    group.port,
+                    owner.protection
+                );
+            }
+        }
+    }
+    3
+}
+
+fn emit_kill_port_success(resp: &KillPortResponse, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_value(resp).unwrap_or(serde_json::Value::Null)
+        );
+    } else {
+        print_kill_port_response_human(resp);
+    }
+    map_kill_port_response_exit_code(resp)
 }
 
 fn acquire_daemon_lock_exclusive_nonblocking(lock_path: &Path) -> Result<fs::File, String> {

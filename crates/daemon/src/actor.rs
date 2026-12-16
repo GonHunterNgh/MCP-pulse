@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,13 +24,15 @@ use mcp_pulse_core::config::{
 use mcp_pulse_core::fs_sync::atomic_write_0600;
 use mcp_pulse_core::macos::bundle::{identify_bundled_ai_host, resolve_bundle_executable};
 use mcp_pulse_core::macos::code_sign::{
-    clock_uptime_raw_secs, read_boot_session_uuid, STRICT_PEER_AUTH_COMPILE_TIME,
+    clock_uptime_raw_secs, read_boot_session_uuid, read_proc_start_abstime,
+    STRICT_PEER_AUTH_COMPILE_TIME,
 };
 use mcp_pulse_core::macos::fd_probe::{
     check_stdin_pipe_peer_closed, probe_capabilities, probe_process_fds,
     tree_has_established_non_loopback_tcp, FdProbeCapabilities, FdSummary, StdinPipeState,
 };
 use mcp_pulse_core::macos::foreground::{query_frontmost_foreground_app, ForegroundResult};
+use mcp_pulse_core::macos::port_probe::ListeningPortScanResult;
 use mcp_pulse_core::macos::proc_collect::{
     collect_all_processes, collect_descendant_pids, collect_process_identity_with_meta,
     collect_tree_rusage_totals, hash_args, read_process_footprint_bytes, verify_pid_identity,
@@ -67,6 +69,7 @@ use mcp_pulse_core::policy::path_probe::{
     build_deterministic_macos_path, probe_interactive_posix_shell_path,
     resolve_executable_and_interpreter, validate_path_entries,
 };
+use mcp_pulse_core::policy::port_policy::{ManagedMcpRegistryState, PortPolicyContext};
 use mcp_pulse_core::policy::profiles::{
     ProfileStore, UserProfileConfig, UserProfileEntry, UserProfileStore,
 };
@@ -88,7 +91,7 @@ use mcp_pulse_ipc::protocol::{
     CleanPlanDto, Command, CompactAppItem, CompactMcpItem, CompactStatus, DaemonEvent,
     FullSnapshotDto, HandshakeReply, KillJobAccepted, KillJobResult, KillJobState, McpEntryDto,
     McpStatusDto, MemoryPressureDto, OpenCodeAutoSleepConfigDto, PathSnapshotDto,
-    PendingClientRestartDto, PendingUnwrapRestartDto, ProfileDto, RequestEnvelope,
+    PendingClientRestartDto, PendingUnwrapRestartDto, PortOwnerRef, ProfileDto, RequestEnvelope,
     ResponseEnvelope, ResponsePayload, SyncServerResult, SyncedLinkDto, SystemMemoryDto,
     UiConfirmNonceDto, WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult,
     IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
@@ -104,6 +107,10 @@ use std::fs::File;
 
 use crate::broker_supervisor::{resolve_binary_for_daemon, BrokerSupervisorHandle};
 use crate::engine_v2_3::*;
+use crate::ports_manager::{
+    build_base_port_policy_context, PeerQuotaKey, PortKillTestHooks, PortKillWorkerOutcome,
+    PortsManager,
+};
 use crate::reaper::{evaluate_reap_candidates, submit_reap_candidates, ReapReason};
 use crate::watcher::{ExternalConfigChange, RecentWrites};
 use mcp_pulse_core::config::wal::RecoveryReport;
@@ -132,6 +139,8 @@ pub struct DaemonConfig {
     pub test_native_foreground_override: Option<ForegroundResult>,
     #[doc(hidden)]
     pub test_auto_wrap_debounce: Duration,
+    #[doc(hidden)]
+    pub port_kill_test_hooks: Option<Arc<PortKillTestHooks>>,
     pub enable_watcher: bool,
     pub enable_broker: bool,
     pub broker_bin: Option<PathBuf>,
@@ -154,6 +163,7 @@ impl DaemonConfig {
             test_disable_native_foreground: false,
             test_native_foreground_override: None,
             test_auto_wrap_debounce: Duration::from_secs(10),
+            port_kill_test_hooks: None,
             enable_watcher: true,
             enable_broker: true,
             broker_bin: None,
@@ -201,6 +211,36 @@ pub struct PeerContext {
     pub peer_exe: Option<String>,
     pub is_ui: bool,
     pub caller_kind: String,
+    pub peer_uid: u32,
+    pub peer_start_abstime: u64,
+    pub peer_exe_dev: u64,
+    pub peer_exe_ino: u64,
+    pub negotiated_major: u16,
+    pub negotiated_minor: u16,
+}
+
+impl PeerContext {
+    pub fn with_test_defaults(
+        caller: CallerKind,
+        peer_pid: u32,
+        peer_exe: Option<String>,
+        is_ui: bool,
+        caller_kind: impl Into<String>,
+    ) -> Self {
+        Self {
+            caller,
+            peer_pid,
+            peer_exe,
+            is_ui,
+            caller_kind: caller_kind.into(),
+            peer_uid: unsafe { libc::geteuid() },
+            peer_start_abstime: 0,
+            peer_exe_dev: 0,
+            peer_exe_ino: 0,
+            negotiated_major: IPC_PROTOCOL_MAJOR,
+            negotiated_minor: IPC_PROTOCOL_MINOR,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -294,6 +334,42 @@ pub enum InternalMsg {
     ExternalConfigChanged(ExternalConfigChange),
     UiEventConnected,
     UiEventDisconnected,
+    UiPeerRegistered {
+        pid: u32,
+        start_abstime: u64,
+    },
+    UiPeerUnregistered {
+        pid: u32,
+        start_abstime: u64,
+    },
+    ListDevPortsCompleted {
+        quota_key: PeerQuotaKey,
+        is_ui: bool,
+        include_all: bool,
+        policy_ctx: PortPolicyContext,
+        scan_res: Result<(u64, Arc<ListeningPortScanResult>), Box<ApiError>>,
+        request_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+    },
+    PrepareDryRunScanCompleted {
+        quota_key: PeerQuotaKey,
+        is_ui: bool,
+        port: u16,
+        target_owners: Vec<PortOwnerRef>,
+        immediate_kill: bool,
+        expect_risk_digest: Option<String>,
+        policy_ctx: PortPolicyContext,
+        scan_res: Result<(u64, Arc<ListeningPortScanResult>), Box<ApiError>>,
+        request_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+    },
+    PortKillWorkerFinished {
+        execution_id: Uuid,
+        key: String,
+        outcome: PortKillWorkerOutcome,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+        request_id: Uuid,
+    },
     QueryAutoIdlePaused(oneshot::Sender<bool>),
 }
 
@@ -571,6 +647,8 @@ struct ManagerState {
     opencode_last_dry_run_note: Option<String>,
     opencode_last_sleep_freed_mb: Option<u64>,
     opencode_last_dry_run_logged_key: Option<(u32, u64)>,
+    ports_manager: PortsManager,
+    connected_ui_peers: HashMap<(u32, u64), usize>,
     control_tx: mpsc::Sender<ControlEnvelope>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     event_tx: broadcast::Sender<DaemonEvent>,
@@ -778,6 +856,8 @@ pub fn spawn_actor(
         opencode_last_dry_run_note: None,
         opencode_last_sleep_freed_mb: None,
         opencode_last_dry_run_logged_key: None,
+        ports_manager: PortsManager::new(config.port_kill_test_hooks.clone()),
+        connected_ui_peers: HashMap::new(),
         control_tx: control_tx.clone(),
         internal_tx: internal_tx.clone(),
         event_tx: event_tx.clone(),
@@ -1269,13 +1349,13 @@ impl ManagerState {
                         &self.control_tx,
                         |req, caller, reason| ControlEnvelope {
                             request: req,
-                            peer: PeerContext {
+                            peer: PeerContext::with_test_defaults(
                                 caller,
-                                peer_pid: std::process::id(),
-                                peer_exe: Some("mcp-pulsed".to_string()),
-                                is_ui: false,
-                                caller_kind: "auto_reaper".to_string(),
-                            },
+                                std::process::id(),
+                                Some("mcp-pulsed".to_string()),
+                                false,
+                                "auto_reaper",
+                            ),
                             reap_reason: Some(reason),
                             reply_tx: None,
                         },
@@ -2176,6 +2256,81 @@ impl ManagerState {
                     self.ui_disconnected_since = Some(Instant::now());
                 }
             }
+            InternalMsg::UiPeerRegistered { pid, start_abstime } => {
+                if pid > 1 && start_abstime > 0 {
+                    *self
+                        .connected_ui_peers
+                        .entry((pid, start_abstime))
+                        .or_insert(0) += 1;
+                }
+            }
+            InternalMsg::UiPeerUnregistered { pid, start_abstime } => {
+                if let Some(cnt) = self.connected_ui_peers.get_mut(&(pid, start_abstime)) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.connected_ui_peers.remove(&(pid, start_abstime));
+                    }
+                }
+            }
+            InternalMsg::ListDevPortsCompleted {
+                quota_key,
+                is_ui,
+                include_all,
+                policy_ctx,
+                scan_res,
+                request_id,
+                reply_tx,
+            } => {
+                self.ports_manager.finish_list_dev_ports(
+                    quota_key,
+                    is_ui,
+                    include_all,
+                    policy_ctx,
+                    scan_res,
+                    request_id,
+                    reply_tx,
+                );
+            }
+            InternalMsg::PrepareDryRunScanCompleted {
+                quota_key,
+                is_ui,
+                port,
+                target_owners,
+                immediate_kill,
+                expect_risk_digest,
+                policy_ctx,
+                scan_res,
+                request_id,
+                reply_tx,
+            } => {
+                self.ports_manager.finish_prepare_dry_run_scan(
+                    quota_key,
+                    is_ui,
+                    port,
+                    target_owners,
+                    immediate_kill,
+                    expect_risk_digest,
+                    policy_ctx,
+                    scan_res,
+                    request_id,
+                    reply_tx,
+                );
+            }
+            InternalMsg::PortKillWorkerFinished {
+                execution_id,
+                key,
+                outcome,
+                reply_tx,
+                request_id,
+            } => {
+                self.ports_manager.finish_kill_port(
+                    execution_id,
+                    &key,
+                    outcome,
+                    reply_tx,
+                    request_id,
+                );
+            }
             InternalMsg::QueryAutoIdlePaused(tx) => {
                 let paused = !self.auto_reap.auto_idle_enabled || self.foreground_state_unknown;
                 let _ = tx.send(paused);
@@ -2317,8 +2472,178 @@ impl ManagerState {
         }
     }
 
+    fn build_port_policy_context(&self, requesting_peer: &PeerContext) -> PortPolicyContext {
+        let mut managed_mcp_roots: BTreeSet<(u32, u64)> = BTreeSet::new();
+        let mut managed_registry_state = if self.needs_manual_review.is_some() {
+            ManagedMcpRegistryState::StaleOrUnreadable
+        } else {
+            ManagedMcpRegistryState::Verified
+        };
+
+        match self.db.list_wrapped_servers() {
+            Ok(wrapped) => {
+                for w in &wrapped {
+                    if let (Some(pid), Some(start)) =
+                        (w.legacy_direct_pid, w.legacy_direct_start_abstime)
+                    {
+                        if pid > 1 && start > 0 {
+                            managed_mcp_roots.insert((pid, start));
+                        }
+                    }
+                }
+                if !wrapped.is_empty()
+                    && self.config.enable_broker
+                    && !self.v2_kill_switch_active
+                    && !self.broker_alive
+                {
+                    managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
+                }
+            }
+            Err(_) => {
+                managed_registry_state = ManagedMcpRegistryState::StaleOrUnreadable;
+            }
+        }
+
+        for inst in &self.latest_pool_stats.instances {
+            if let Some(pid) = inst.pid {
+                if pid > 1 {
+                    if let Some(start) = read_proc_start_abstime(pid) {
+                        if start > 0 {
+                            managed_mcp_roots.insert((pid, start));
+                        }
+                    }
+                }
+            }
+        }
+        for stub in self.connected_stubs.values() {
+            if stub.stub_pid > 1 && stub.stub_start_abstime > 0 {
+                managed_mcp_roots.insert((stub.stub_pid, stub.stub_start_abstime));
+            }
+        }
+        for mcp in &self.latest_snapshot.mcps {
+            let is_correlated_managed = mcp.client.is_some()
+                || mcp.is_shared_daemon
+                || self
+                    .latest_correlation_cache
+                    .get(&(mcp.root_pid, mcp.start_abstime))
+                    .is_some_and(|(st, _, _, _, _)| {
+                        matches!(st, CorrelationStatus::Exact | CorrelationStatus::Strong)
+                    });
+            if is_correlated_managed && mcp.root_pid > 1 && mcp.start_abstime > 0 {
+                managed_mcp_roots.insert((mcp.root_pid, mcp.start_abstime));
+            }
+        }
+
+        let connected_ui_peers: Vec<(u32, u64)> = self.connected_ui_peers.keys().copied().collect();
+        let allowed_cli_exes = self.config.effective_allowed_cli_exes();
+        let broker_bin = resolve_binary_for_daemon(
+            &self.config.home,
+            self.config.broker_bin.as_deref(),
+            "mcp-pulse-broker",
+        );
+
+        let mut ctx = build_base_port_policy_context(
+            &self.config.home,
+            &allowed_cli_exes,
+            broker_bin.as_deref(),
+            self.broker_pid,
+            &connected_ui_peers,
+            managed_mcp_roots,
+            managed_registry_state,
+            &self.auto_reap.protected_apps,
+            requesting_peer,
+        );
+        if self.ports_manager.allows_in_process_self_descendant() {
+            let self_pid = std::process::id();
+            ctx.self_descendant_roots.retain(|id| id.pid != self_pid);
+        }
+        ctx
+    }
+
     fn handle_control(&mut self, ctrl: ControlEnvelope) {
         let req_id = ctrl.request.request_id;
+
+        // Dev Ports v2.4 dedicated state machine (replay-first, zero `.await` between claim & RAM reserve).
+        match &ctrl.request.command {
+            Command::ListDevPorts {
+                refresh,
+                include_all,
+            } => {
+                let policy_ctx = self.build_port_policy_context(&ctrl.peer);
+                self.ports_manager.handle_list_dev_ports(
+                    &ctrl.peer,
+                    *refresh,
+                    *include_all,
+                    policy_ctx,
+                    self.internal_tx.clone(),
+                    req_id,
+                    ctrl.reply_tx,
+                );
+                return;
+            }
+            Command::PrepareKillPort {
+                snapshot_id,
+                port,
+                target_owners,
+                immediate_kill,
+                dry_run,
+                replay_probe_only,
+                expect_risk_digest,
+            } => {
+                let boot_uuid = if self.sleep_wake.boot_uuid.is_empty() {
+                    read_boot_session_uuid().unwrap_or_default()
+                } else {
+                    self.sleep_wake.boot_uuid.clone()
+                };
+                let policy_ctx = self.build_port_policy_context(&ctrl.peer);
+                self.ports_manager.handle_prepare_kill_port(
+                    &self.db,
+                    &boot_uuid,
+                    &ctrl.peer,
+                    ctrl.request.idempotency_key.as_deref(),
+                    snapshot_id.as_deref(),
+                    *port,
+                    target_owners,
+                    *immediate_kill,
+                    *dry_run,
+                    *replay_probe_only,
+                    expect_risk_digest.as_deref(),
+                    policy_ctx,
+                    self.internal_tx.clone(),
+                    req_id,
+                    ctrl.reply_tx,
+                );
+                return;
+            }
+            Command::KillPort {
+                plan_id,
+                confirm_nonce,
+            } => {
+                let boot_uuid = if self.sleep_wake.boot_uuid.is_empty() {
+                    read_boot_session_uuid().unwrap_or_default()
+                } else {
+                    self.sleep_wake.boot_uuid.clone()
+                };
+                let policy_ctx = self.build_port_policy_context(&ctrl.peer);
+                self.ports_manager.handle_kill_port(
+                    &self.db,
+                    self.paths.state_db_path.clone(),
+                    self.paths.audit_dir.clone(),
+                    &boot_uuid,
+                    &ctrl.peer,
+                    ctrl.request.idempotency_key.as_deref(),
+                    plan_id,
+                    confirm_nonce.as_deref(),
+                    policy_ctx,
+                    self.internal_tx.clone(),
+                    req_id,
+                    ctrl.reply_tx,
+                );
+                return;
+            }
+            _ => {}
+        }
+
         let is_mutation = ctrl.request.command.is_mutation();
         let now_secs = now_epoch_secs();
         let mut acquired_idem_key: Option<String> = None;
@@ -5068,13 +5393,13 @@ impl ManagerState {
                 idempotency_key: None,
                 command: Command::UnwrapAll { dry_run: false },
             },
-            peer: PeerContext {
-                caller: CallerKind::AutoReaper,
-                peer_pid: std::process::id(),
-                peer_exe: Some("mcp-pulsed".to_string()),
-                is_ui: false,
-                caller_kind: "auto_reaper".to_string(),
-            },
+            peer: PeerContext::with_test_defaults(
+                CallerKind::AutoReaper,
+                std::process::id(),
+                Some("mcp-pulsed".to_string()),
+                false,
+                "auto_reaper",
+            ),
             reap_reason: None,
             reply_tx: None,
         };
@@ -6575,10 +6900,20 @@ impl ManagerState {
                 }))
             }
             Command::Handshake {
-                client_major: _,
-                client_minor: _,
+                client_major,
+                client_minor,
                 client_version: _,
             } => {
+                if *client_major != IPC_PROTOCOL_MAJOR {
+                    return ResponsePayload::Error(ApiError {
+                        code: ErrorCode::ErrUnsupportedVersion,
+                        message: format!("unsupported protocol major version {client_major}"),
+                        hint: Some(format!("expected protocol major {IPC_PROTOCOL_MAJOR}")),
+                        supported_versions: Some(vec![IPC_PROTOCOL_MAJOR as u8]),
+                        conflict: None,
+                        reconcile_summary: None,
+                    });
+                }
                 let mut capabilities = vec![
                     "auto_wrap_safe_mode".to_string(),
                     "review_queue".to_string(),
@@ -6587,6 +6922,9 @@ impl ManagerState {
                     "audit_undo".to_string(),
                     "v5_idempotency_binding".to_string(),
                 ];
+                if *client_minor >= 4 {
+                    capabilities.push("dev_ports".to_string());
+                }
                 capabilities.push(if STRICT_PEER_AUTH_COMPILE_TIME {
                     "signing_mode:release-codesign".to_string()
                 } else {
@@ -7091,7 +7429,10 @@ impl ManagerState {
             | Command::ProxyRefresh { .. }
             | Command::UpdateLazyProxyConfig {
                 kill_switch: true, ..
-            } => ResponsePayload::Error(ApiError::new(
+            }
+            | Command::ListDevPorts { .. }
+            | Command::PrepareKillPort { .. }
+            | Command::KillPort { .. } => ResponsePayload::Error(ApiError::new(
                 ErrorCode::ErrInternal,
                 "unexpected command routing",
             )),
@@ -11454,6 +11795,8 @@ mod tests {
             opencode_last_dry_run_note: None,
             opencode_last_sleep_freed_mb: None,
             opencode_last_dry_run_logged_key: None,
+            ports_manager: PortsManager::new(None),
+            connected_ui_peers: HashMap::new(),
             control_tx,
             internal_tx,
             event_tx,
@@ -11489,13 +11832,13 @@ mod tests {
             session_id: ui_session,
             bundle_id: "dev.mcppulse.app".into(),
         };
-        let ui_peer = PeerContext {
-            caller: ui_caller.clone(),
-            peer_pid: 4242,
-            peer_exe: Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
-            is_ui: true,
-            caller_kind: "ui".into(),
-        };
+        let ui_peer = PeerContext::with_test_defaults(
+            ui_caller.clone(),
+            4242,
+            Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
+            true,
+            "ui",
+        );
 
         // Case 1: unprotected MCP root whose cached subtree contains an AbsoluteHardDeny descendant (`mcp-pulsed`).
         state.latest_snapshot.mcps = vec![McpGroup {
@@ -11648,13 +11991,13 @@ mod tests {
             session_id: Uuid::new_v4(),
             bundle_id: "dev.mcppulse.app".into(),
         };
-        let ui_peer = PeerContext {
-            caller: ui_caller.clone(),
-            peer_pid: 5555,
-            peer_exe: Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
-            is_ui: true,
-            caller_kind: "ui".into(),
-        };
+        let ui_peer = PeerContext::with_test_defaults(
+            ui_caller.clone(),
+            5555,
+            Some("/Applications/MCPPulse.app/Contents/MacOS/MCPPulse".into()),
+            true,
+            "ui",
+        );
 
         // Mint an expired nonce (issued at t=1_000, expired at t=1_060).
         let expired = state
@@ -12348,16 +12691,16 @@ mod tests {
     async fn test_actor_v2_settings_persistence_and_opencode_sleep_finished() {
         let tmp = TempDir::new().unwrap();
         let mut state = make_test_state(tmp.path());
-        let peer = PeerContext {
-            caller: CallerKind::CliOrAgent {
+        let peer = PeerContext::with_test_defaults(
+            CallerKind::CliOrAgent {
                 peer_pid: 123,
                 peer_exe: Some("mcp-pulse".into()),
             },
-            peer_pid: 123,
-            peer_exe: Some("mcp-pulse".into()),
-            is_ui: false,
-            caller_kind: "cli".into(),
-        };
+            123,
+            Some("mcp-pulse".into()),
+            false,
+            "cli",
+        );
 
         let (tx1, rx1) = oneshot::channel();
         state.handle_control(ControlEnvelope {
@@ -12568,16 +12911,16 @@ mod tests {
                     client: "cursor".into(),
                 },
             },
-            peer: PeerContext {
-                caller: CallerKind::UiSession {
+            peer: PeerContext::with_test_defaults(
+                CallerKind::UiSession {
                     session_id: Uuid::new_v4(),
                     bundle_id: "dev.mcppulse.app".into(),
                 },
-                peer_pid: 9999,
-                peer_exe: Some("MCPPulse".into()),
-                is_ui: true,
-                caller_kind: "ui".into(),
-            },
+                9999,
+                Some("MCPPulse".into()),
+                true,
+                "ui",
+            ),
             reap_reason: None,
             reply_tx: Some(tx),
         });
@@ -12630,16 +12973,16 @@ mod tests {
         let mut state = make_test_state(tmp.path());
         state.config.tx_watchdog_timeout = Duration::from_millis(50);
 
-        let peer = PeerContext {
-            caller: CallerKind::CliOrAgent {
+        let peer = PeerContext::with_test_defaults(
+            CallerKind::CliOrAgent {
                 peer_pid: std::process::id(),
                 peer_exe: Some("test-cli".into()),
             },
-            peer_pid: std::process::id(),
-            peer_exe: Some("test-cli".into()),
-            is_ui: false,
-            caller_kind: "cli".into(),
-        };
+            std::process::id(),
+            Some("test-cli".into()),
+            false,
+            "cli",
+        );
 
         // 1. start_async_unwrap_all sets extended deadline (+38s) so 30s drain never trips 30s watchdog.
         let (tx_u, _rx_u) = oneshot::channel();
@@ -12902,16 +13245,16 @@ mod tests {
                         cascade_links: false,
                     },
                 },
-                peer: PeerContext {
-                    caller: CallerKind::UiSession {
+                peer: PeerContext::with_test_defaults(
+                    CallerKind::UiSession {
                         bundle_id: "dev.mcppulse.app".into(),
                         session_id: Uuid::new_v4(),
                     },
-                    peer_pid: std::process::id(),
-                    peer_exe: None,
-                    is_ui: true,
-                    caller_kind: "ui".into(),
-                },
+                    std::process::id(),
+                    None,
+                    true,
+                    "ui",
+                ),
                 reap_reason: None,
                 reply_tx: Some(tx_unw),
             },
