@@ -451,6 +451,56 @@ public struct L10n: Sendable {
                 "This background helper version does not support that command.",
                 "Phiên bản trình nền hiện tại chưa hỗ trợ lệnh này."
             )
+        case .errInvalidArgument:
+            return t(
+                "Invalid request arguments\(suffix)",
+                "Tham số yêu cầu không hợp lệ\(suffix)"
+            )
+        case .errIdempotencyConflict:
+            return t(
+                "Idempotency key conflicts with another port operation. Re-review before retrying.",
+                "Khóa an toàn idempotency bị xung đột với một thao tác cổng khác. Hãy xem lại trước khi thử lại."
+            )
+        case .errPortSnapshotStale:
+            return t(
+                "Port snapshot expired or belongs to another session. Refresh Ports and review again.",
+                "Dữ liệu danh sách cổng đã cũ hoặc hết hạn. Hãy làm mới tab Cổng Dev và kiểm tra lại."
+            )
+        case .errPortOwnerChanged:
+            return t(
+                "Process ownership, protection, or listening endpoints changed before stopping. Please re-review.",
+                "Tiến trình chủ, mức bảo vệ hoặc địa chỉ nghe trên cổng đã thay đổi trước khi dừng. Vui lòng xem lại."
+            )
+        case .errPortMultiOwner:
+            return t(
+                "Multiple processes are listening on this port. Select specific owners to stop.",
+                "Nhiều tiến trình đang cùng nghe trên cổng này. Hãy chọn chính xác tiến trình muốn dừng."
+            )
+        case .errPortProtected:
+            return t(
+                "Target process is protected and cannot be stopped with the current authorization\(suffix)",
+                "Tiến trình mục tiêu đang được bảo vệ và không thể dừng với quyền hiện tại\(suffix)"
+            )
+        case .errPortNotFound:
+            return t(
+                "No matching listening process was found on that port.",
+                "Không tìm thấy tiến trình đang nghe phù hợp trên cổng này."
+            )
+        case .errPortPartialScan:
+            return t(
+                "Port scan was incomplete and could not verify all collateral sockets safely.",
+                "Quá trình quét cổng chưa đầy đủ nên chưa thể xác minh an toàn các cổng liên đới."
+            )
+        case .errPortRateLimited:
+            return t(
+                "Too many Dev Ports requests in a short period. Wait a moment and retry.",
+                "Quá nhiều yêu cầu Cổng Dev trong thời gian ngắn. Vui lòng đợi một lát rồi thử lại."
+            )
+        case .errPortBusyRetryable:
+            return t(
+                "Background helper is temporarily busy verifying sockets. You can safely retry with the same confirmation.",
+                "Trình nền đang tạm bận xác minh socket. Bạn có thể bấm thử lại an toàn với cùng phiên xác nhận này."
+            )
         case .unknown(let raw):
             if fallback.isEmpty {
                 return t("Unknown error (\(raw))", "Lỗi không xác định (\(raw))")
@@ -575,6 +625,7 @@ public struct L10n: Sendable {
         case .apps: return t("Apps", "Ứng dụng")
         case .profiles: return t("Settings", "Cài đặt")
         case .audit: return t("Audit Log", "Nhật ký")
+        case .ports: return t("Ports", "Cổng Dev")
         }
     }
 
@@ -1547,8 +1598,8 @@ public struct L10n: Sendable {
 
     public func handshakeMinorCompatibilityNotice(daemonVersion: String) -> String {
         t(
-            "Connected to older v\(daemonVersion) helper in compatibility mode — some v2.3 controls may be unavailable.",
-            "Đang kết nối trình nền cũ v\(daemonVersion) ở chế độ tương thích — một số tính năng v2.3 có thể chưa khả dụng."
+            "Connected to older v\(daemonVersion) helper in compatibility mode — some v2.4 controls may be unavailable.",
+            "Đang kết nối trình nền cũ v\(daemonVersion) ở chế độ tương thích — một số tính năng v2.4 có thể chưa khả dụng."
         )
     }
 
@@ -1878,5 +1929,540 @@ public struct L10n: Sendable {
     public var shareAlreadySyncedTag: String { t("Already synced", "Đã đồng bộ") }
     public var shareConflictPromptTitle: String {
         t("Conflict on target host", "Phát hiện trùng tên trên ứng dụng đích")
+    }
+
+    // MARK: - v2.4 Dev Ports Tab, Safe URL Builder & Frozen Kill Sheet
+
+    public var menuDevPortsLink: String {
+        t("Dev Ports", "Cổng Dev")
+    }
+    public func menuDevPortsCachedCount(_ count: Int) -> String {
+        let formatted = formatInt(count)
+        return t("\(formatted) active", "\(formatted) cổng")
+    }
+    public func a11yMenuDevPortsLink(cachedCount: Int?) -> String {
+        if let cachedCount {
+            return t(
+                "Open Dev Ports tab (\(formatInt(cachedCount)) cached ports)",
+                "Mở tab Cổng Dev (đang lưu \(formatInt(cachedCount)) cổng)"
+            )
+        }
+        return t("Open Dev Ports tab", "Mở tab Cổng Dev")
+    }
+
+    public var portsRequiresDaemonV24Title: String {
+        t("Dev Ports requires daemon v2.4+", "Cổng Dev yêu cầu trình nền v2.4+")
+    }
+    public func portsRequiresDaemonV24Body(daemonVersion: String) -> String {
+        let ver = daemonVersion.isEmpty ? "v2.3" : "v\(daemonVersion)"
+        return t(
+            "Your background helper is currently running \(ver). Upgrade the helper to inspect and safely stop listening TCP dev ports.",
+            "Trình nền hiện đang chạy phiên bản \(ver). Hãy cập nhật trình nền để xem và dừng an toàn các cổng TCP đang lắng nghe."
+        )
+    }
+    public var portsUpgradeHelperCTA: String {
+        t("Upgrade Background Helper", "Cập nhật Trình nền")
+    }
+
+    public var portsSearchPlaceholder: String {
+        t("Search port, process, runtime, or bind IP...", "Tìm cổng, tiến trình, runtime hoặc IP nghe...")
+    }
+    public var portsFilterDevDebug: String {
+        t("Dev & Debug", "Dev & Debug")
+    }
+    public var portsFilterAllListening: String {
+        t("Show All Listening", "Hiện tất cả cổng nghe")
+    }
+    public var portsRefreshButton: String {
+        t("Refresh", "Làm mới")
+    }
+    public var portsLoadingText: String {
+        t("Scanning your listening TCP ports...", "Đang quét các cổng TCP đang lắng nghe...")
+    }
+    public var portsEmptyTitle: String {
+        t("No matching listening ports", "Không có cổng đang lắng nghe phù hợp")
+    }
+    public var portsEmptyDevFiltered: String {
+        t(
+            "No dev or debug TCP ports matched your current filter. Toggle \"Show All Listening\" to inspect all your user processes.",
+            "Không tìm thấy cổng dev/debug nào khớp bộ lọc. Bật \"Hiện tất cả cổng nghe\" để xem toàn bộ cổng của bạn."
+        )
+    }
+    public var portsEmptyInitial: String {
+        t("Click Refresh to scan your user listening TCP ports.", "Nhấn Làm mới để quét các cổng TCP của người dùng hiện tại.")
+    }
+    public func portsGroupCount(_ count: Int) -> String {
+        let formatted = formatInt(count)
+        if language == .en {
+            return count == 1 ? "\(formatted) port" : "\(formatted) ports"
+        }
+        return "\(formatted) cổng"
+    }
+    public func portsScopeCaption(otherUidSkipped: Int) -> String {
+        t(
+            "Scope: Same-UID processes only · \(formatInt(otherUidSkipped)) root/other-UID PIDs skipped",
+            "Phạm vi: Chỉ tiến trình cùng UID · Đã bỏ qua \(formatInt(otherUidSkipped)) PID của root/UID khác"
+        )
+    }
+    public func portsPartialScanBanner(reasons: [PartialScanReasonDto]) -> String {
+        if reasons.isEmpty {
+            return t(
+                "Partial scan: some same-user processes could not be fully inspected.",
+                "Quét chưa đầy đủ: một số tiến trình cùng người dùng không thể kiểm tra trọn vẹn."
+            )
+        }
+        let reasonList = reasons.map { partialScanReasonLabel($0) }.joined(separator: ", ")
+        return t(
+            "Partial scan (\(reasonList)): socket visibility may be incomplete.",
+            "Quét chưa đầy đủ (\(reasonList)): danh sách cổng có thể còn thiếu."
+        )
+    }
+    public func partialScanReasonLabel(_ reason: PartialScanReasonDto) -> String {
+        switch reason {
+        case .sameUidEperm:
+            return t("permission denied on a process", "từ chối quyền ở một tiến trình")
+        case .fdCapExceeded:
+            return t("file descriptor limit reached", "vượt ngưỡng số lượng FD")
+        case .listenerCapExceeded:
+            return t("listener cap reached", "vượt ngưỡng số lượng cổng nghe")
+        case .scanTimeout:
+            return t("scan timed out", "hết thời gian quét")
+        case .processExitedDuringScan:
+            return t("process exited during scan", "tiến trình thoát khi đang quét")
+        case .unknown(let raw):
+            return raw
+        }
+    }
+    public var portsKnownDevHintBadge: String {
+        t("Dev Port", "Cổng Dev")
+    }
+    public func portExposureBadge(_ exposure: BindExposureDto) -> String {
+        switch exposure {
+        case .loopback:
+            return t("Loopback", "Nội bộ (Loopback)")
+        case .allInterfaces:
+            return t("LAN Exposed (All)", "Mở mạng LAN (Tất cả)")
+        case .specificInterface:
+            return t("LAN Exposed", "Mở mạng LAN")
+        case .unknown(let raw):
+            return raw.isEmpty ? t("Unknown", "Không rõ") : raw
+        }
+    }
+    public var portsLanExposedGroupBadge: String {
+        t("LAN Exposed", "Mở mạng LAN")
+    }
+    public var portsOpenInBrowserButton: String {
+        t("Open in Browser", "Mở trình duyệt")
+    }
+    public func a11yOpenInBrowser(urlString: String, port: UInt16) -> String {
+        t(
+            "Open \(urlString) for port \(port) in default browser",
+            "Mở \(urlString) cho cổng \(port) bằng trình duyệt mặc định"
+        )
+    }
+    public func portUptime(_ seconds: UInt64) -> String {
+        if seconds < 60 {
+            return t("\(seconds)s", "\(seconds) giây")
+        }
+        if seconds < 3600 {
+            let mins = seconds / 60
+            return t("\(mins)m", "\(mins) phút")
+        }
+        let hours = seconds / 3600
+        let mins = (seconds % 3600) / 60
+        if mins == 0 {
+            return t("\(hours)h", "\(hours) giờ")
+        }
+        return t("\(hours)h \(mins)m", "\(hours) giờ \(mins) phút")
+    }
+    public func portParentInGroupBadge(parentPid: UInt32) -> String {
+        t("Child of PID \(parentPid)", "Con của PID \(parentPid)")
+    }
+    public func portStopOwnerButton() -> String {
+        t("Stop", "Dừng")
+    }
+    public func a11yStopPortOwner(exe: String, pid: UInt32, port: UInt16) -> String {
+        t(
+            "Stop \(exe) PID \(pid) listening on port \(port)",
+            "Dừng \(exe) PID \(pid) đang nghe trên cổng \(port)"
+        )
+    }
+    public func portStopAllOwnersButton(count: Int) -> String {
+        t("Stop all \(formatInt(count)) owners", "Dừng cả \(formatInt(count)) tiến trình")
+    }
+    public func a11yStopAllPortOwners(count: Int, port: UInt16) -> String {
+        t(
+            "Stop all \(formatInt(count)) processes listening on port \(port)",
+            "Dừng tất cả \(formatInt(count)) tiến trình đang nghe trên cổng \(port)"
+        )
+    }
+    public var portHardDeniedTooltip: String {
+        t(
+            "Protected system, self, or Managed MCP process — cannot be stopped here.",
+            "Tiến trình hệ thống, tự bảo vệ hoặc MCP được quản lý — không thể dừng tại đây."
+        )
+    }
+    public var portGroupHardDeniedTooltip: String {
+        t(
+            "One or more owners on this port are hard-protected and cannot be stopped together.",
+            "Có ít nhất một tiến trình trên cổng này bị khóa cứng nên không thể dừng hàng loạt."
+        )
+    }
+
+    public func portRuntimeHintLabel(_ hint: RuntimeHintDto) -> String {
+        switch hint {
+        case .node: return "Node"
+        case .bun: return "Bun"
+        case .deno: return "Deno"
+        case .python: return "Python"
+        case .ruby: return "Ruby"
+        case .java: return "Java"
+        case .go: return "Go"
+        case .php: return "PHP"
+        case .vite: return "Vite"
+        case .next: return "Next.js"
+        case .nuxt: return "Nuxt"
+        case .webpack: return "Webpack"
+        case .esbuild: return "esbuild"
+        case .tsx: return "tsx"
+        case .uvicorn: return "Uvicorn"
+        case .gunicorn: return "Gunicorn"
+        case .django: return "Django"
+        case .flask: return "Flask"
+        case .fastapi: return "FastAPI"
+        case .rails: return "Rails"
+        case .cargo: return "Cargo"
+        case .spring: return "Spring"
+        case .postgres: return "PostgreSQL"
+        case .mysql: return "MySQL"
+        case .redis: return "Redis"
+        case .mongo: return "MongoDB"
+        case .docker: return "Docker"
+        case .chrome: return "Chrome"
+        case .unknown: return t("Process", "Tiến trình")
+        case .other(let raw): return raw
+        }
+    }
+
+    public func portProtectionBadge(_ tier: ProtectionTierDto) -> String {
+        switch tier {
+        case .absoluteHardDeny:
+            return t("Hard Protected", "Khóa cứng")
+        case .protectedOverrideableByUi:
+            return t("Protected", "Được bảo vệ")
+        case .unprotected:
+            return t("Dev / Unprotected", "Tiến trình Dev")
+        case .unknown(let raw):
+            return raw.isEmpty ? t("Unknown", "Không rõ") : raw
+        }
+    }
+
+    public func portProtectionCompletenessBadge(_ completeness: ProtectionCompletenessDto) -> String {
+        switch completeness {
+        case .complete:
+            return t("Verified", "Đã xác minh")
+        case .collateralUnknown:
+            return t("Collateral Unknown", "Chưa rõ cổng liên đới")
+        case .identityOrRegistryUnknown:
+            return t("Unverified Identity", "Chưa xác minh danh tính")
+        case .unknown(let raw):
+            return raw.isEmpty ? t("Unknown", "Không rõ") : raw
+        }
+    }
+
+    public func portSupervisorBadge(_ tier: SupervisorTierDto) -> String? {
+        switch tier {
+        case .normal:
+            return nil
+        case .orphanDevCandidate:
+            return t("Orphan Dev (ppid 1)", "Tiến trình nền dev (ppid 1)")
+        case .suspectedSupervisor:
+            return t("Suspected Service", "Nghi ngờ dịch vụ nền")
+        case .confirmedSupervisor:
+            return t("Managed Service", "Dịch vụ hệ thống")
+        case .unknown(let raw):
+            return raw.isEmpty ? nil : raw
+        }
+    }
+
+    public func portOtherListeningPortsSummary(displayed: [UInt16], totalCount: Int, truncated: Bool) -> String {
+        let portList = displayed.map { ":\($0)" }.joined(separator: ", ")
+        if truncated || totalCount > displayed.count {
+            return t(
+                "Other listening ports (\(formatInt(totalCount)) total — showing \(displayed.count)): \(portList)",
+                "Các cổng khác đang nghe (tổng \(formatInt(totalCount)) — hiển thị \(displayed.count)): \(portList)"
+            )
+        }
+        return t(
+            "Other listening ports (\(formatInt(totalCount))): \(portList)",
+            "Các cổng khác đang nghe (\(formatInt(totalCount))): \(portList)"
+        )
+    }
+
+    // MARK: - Frozen Port Kill Confirmation Sheet
+
+    public func portKillSheetTitle(port: UInt16) -> String {
+        t("Review Stop Process on :\(port)", "Kiểm tra trước khi dừng cổng :\(port)")
+    }
+    public func portKillPlanExpiresIn(_ seconds: Int) -> String {
+        t("Snapshot locked · expires in \(max(0, seconds))s", "Bản kiểm tra đã khóa · hết hạn sau \(max(0, seconds))s")
+    }
+    public var portKillPlanExpiredBanner: String {
+        t(
+            "This frozen safety review has expired. Confirm is locked until you explicitly Re-Review live state.",
+            "Bản kiểm tra an toàn đã hết hạn. Nút xác nhận đã bị khóa cho đến khi bạn bấm Kiểm tra lại."
+        )
+    }
+    public var portKillReReviewButton: String {
+        t("Re-Review", "Kiểm tra lại")
+    }
+    public var portKillRePrepareButton: String {
+        t("Re-Prepare Plan", "Chuẩn bị lại kế hoạch")
+    }
+    public var portKillImmediateToggle: String {
+        t("Immediate SIGKILL (skip graceful SIGTERM)", "Gửi SIGKILL ngay lập tức (bỏ qua SIGTERM)")
+    }
+    public var portKillImmediateWarning: String {
+        t(
+            "Immediate SIGKILL skips graceful shutdown (SIGTERM) and terminates immediately without cleanup hooks.",
+            "Chế độ SIGKILL ngay bỏ qua bước tắt êm (SIGTERM) và kết thúc tiến trình tức thì không chờ dọn dẹp."
+        )
+    }
+    public var portKillImmediateChangedNotice: String {
+        t(
+            "Shutdown mode changed. Re-Prepare the plan because immediate_kill is cryptographically locked into the review nonce.",
+            "Chế độ dừng vừa thay đổi. Hãy bấm Chuẩn bị lại kế hoạch vì tùy chọn SIGKILL ngay được khóa vào mã xác nhận."
+        )
+    }
+    public var portKillHardBlockedBanner: String {
+        t(
+            "Blocked by safety policy: one or more selected processes are hard-protected or could not verify identity/registry.",
+            "Bị chặn bởi chính sách an toàn: có tiến trình thuộc diện khóa cứng hoặc chưa xác minh được danh tính/sổ đăng ký."
+        )
+    }
+    public var portKillCollateralUnknownBanner: String {
+        t(
+            "Collateral listening ports could not be fully enumerated for one or more owners. Stopping may close unverified listeners.",
+            "Không thể liệt kê đầy đủ các cổng liên đới của tiến trình. Dừng tiến trình có thể ảnh hưởng tới cổng chưa xác minh."
+        )
+    }
+    public func portKillSubsetWarningBanner(port: UInt16) -> String {
+        t(
+            "Partial selection: other owners remain on :\(port), so this port will NOT be completely freed.",
+            "Chọn một phần: vẫn còn tiến trình khác giữ cổng :\(port), nên cổng này sẽ CHƯA được giải phóng hoàn toàn."
+        )
+    }
+    public var portKillTargetEndpointsLabel: String {
+        t("Target listening endpoints:", "Các địa chỉ đang nghe mục tiêu:")
+    }
+    public func portKillCollateralHeader(totalCount: Int) -> String {
+        t(
+            "Collateral listening ports on same process: \(formatInt(totalCount))",
+            "Cổng liên đới trên cùng tiến trình: \(formatInt(totalCount))"
+        )
+    }
+    public func portKillProtectedCollateralAlert(_ ports: [UInt16]) -> String {
+        let list = ports.map { ":\($0)" }.joined(separator: ", ")
+        return t(
+            "Protected collateral ports affected: \(list)",
+            "Cảnh báo cổng liên đới được bảo vệ bị ảnh hưởng: \(list)"
+        )
+    }
+    public func portKillTruncationNotice(shown: Int, total: Int) -> String {
+        t(
+            "Display truncated to \(shown) of \(formatInt(total)) collateral ports.",
+            "Danh sách hiển thị rút gọn còn \(shown)/\(formatInt(total)) cổng liên đới."
+        )
+    }
+    public func portKillConsequenceNotice(for owner: VerifiedPortOwnerDto, warningCode: String?) -> String? {
+        if owner.protectionReasonCode == "managed_mcp_use_mcp_tab" {
+            return t(
+                "This is a Managed MCP server — stop or sleep it from the MCP Servers tab instead.",
+                "Đây là MCP server đang được quản lý — hãy dừng hoặc cho ngủ từ tab MCP & AI."
+            )
+        }
+        let exeLower = owner.exeBasename.lowercased()
+        let bundleLower = (owner.bundleId ?? "").lowercased()
+        if owner.runtimeHint == .chrome
+            || owner.protectionReasonCode == "browser_or_debug_port"
+            || exeLower.contains("chrome")
+            || exeLower.contains("safari")
+            || exeLower.contains("firefox")
+            || exeLower.contains("arc")
+            || exeLower.contains("brave")
+            || bundleLower.contains("chrome")
+        {
+            return t(
+                "Stopping this browser process closes your active browser session and open tabs.",
+                "Dừng tiến trình trình duyệt này sẽ đóng phiên trình duyệt và toàn bộ tab đang mở."
+            )
+        }
+        if owner.supervisorHintCode == "use_docker_stop" || owner.runtimeHint == .docker {
+            return t(
+                "Container/VM runtime — prefer `docker stop <container>` instead of killing the host daemon.",
+                "Trình chạy Container/VM — nên dùng `docker stop <container>` thay vì dừng tiến trình máy chủ."
+            )
+        }
+        if owner.supervisorHintCode == "use_brew_services_stop"
+            || owner.runtimeHint == .postgres
+            || owner.runtimeHint == .mysql
+            || owner.runtimeHint == .redis
+            || owner.runtimeHint == .mongo
+        {
+            return t(
+                "Database service — stopping abruptly risks uncommitted writes. Prefer `brew services stop`.",
+                "Dịch vụ cơ sở dữ liệu — dừng đột ngột có thể mất dữ liệu chưa ghi. Nên dùng `brew services stop`."
+            )
+        }
+        if owner.supervisorHintCode == "use_launchctl_bootout" || owner.supervisorTier == .confirmedSupervisor {
+            return t(
+                "Managed launchd/system service — it may automatically respawn. Prefer `launchctl bootout`.",
+                "Dịch vụ được quản lý bởi launchd — tiến trình có thể tự bật lại. Nên dùng `launchctl bootout`."
+            )
+        }
+        if owner.protection == .protectedOverrideableByUi {
+            return t(
+                "Protected app, IDE, or terminal session — stopping this process will terminate active workspaces.",
+                "Ứng dụng, IDE hoặc phiên terminal được bảo vệ — dừng tiến trình này sẽ đóng các phiên đang làm việc."
+            )
+        }
+        if owner.supervisorTier == .suspectedSupervisor || warningCode == "suspected_supervisor" {
+            return t(
+                "Detached background process (ppid 1) without terminal — verify it is safe to stop.",
+                "Tiến trình nền tách khỏi terminal (ppid 1) — hãy kiểm tra kỹ trước khi dừng."
+            )
+        }
+        return nil
+    }
+    public func portKillConfirmButton(count: Int, port: UInt16) -> String {
+        if language == .en {
+            let noun = count == 1 ? "process" : "processes"
+            return "Kill \(formatInt(count)) \(noun) on :\(port)"
+        }
+        return "Dừng \(formatInt(count)) tiến trình trên :\(port)"
+    }
+    public func a11yPortKillConfirmButton(count: Int, port: UInt16) -> String {
+        portKillConfirmButton(count: count, port: port)
+    }
+    public var portKillRetrySameKeyHint: String {
+        t(
+            "Your frozen confirmation and safety key are preserved — click Kill again to retry.",
+            "Bản xác nhận và khóa an toàn vẫn được giữ nguyên — bạn có thể bấm lại để thử lại."
+        )
+    }
+
+    // MARK: - Port Kill Outcomes & Warnings
+
+    public func portKillOutcomeTitle(_ outcome: KillPortOutcomeDto) -> String {
+        switch outcome {
+        case .freedObserved:
+            return t("Port Freed", "Đã giải phóng cổng")
+        case .stillListeningSameOwner:
+            return t("Port Still Listening (Same Owner)", "Cổng vẫn đang nghe (cùng tiến trình)")
+        case .inheritedSocketOwner:
+            return t("Socket Inherited by Child Process", "Socket được tiến trình con kế thừa")
+        case .partiallyFreed:
+            return t("Port Partially Freed", "Cổng chỉ được giải phóng một phần")
+        case .newOwnerListening:
+            return t("New Process Now Listening", "Có tiến trình mới đang nghe thay thế")
+        case .unverifiedPartial:
+            return t("Stopped — Post-Kill Scan Incomplete", "Đã gửi lệnh dừng — chưa quét hết sau dừng")
+        case .unknown(let raw):
+            return t("Outcome: \(raw)", "Kết quả: \(raw)")
+        }
+    }
+
+    public func portKillOutcomeBannerText(_ response: KillPortResponse) -> String {
+        var parts: [String] = []
+        switch response.outcome {
+        case .freedObserved:
+            parts.append(
+                t(
+                    "Port :\(response.port) freed (target RSS ~\(formatMemoryMB(response.targetRssMb))).",
+                    "Đã giải phóng cổng :\(response.port) (RAM mục tiêu ~\(formatMemoryMB(response.targetRssMb)))."
+                )
+            )
+        case .stillListeningSameOwner:
+            parts.append(
+                t(
+                    "Port :\(response.port) is still held by the targeted process.",
+                    "Cổng :\(response.port) vẫn đang bị giữ bởi tiến trình mục tiêu."
+                )
+            )
+        case .inheritedSocketOwner:
+            parts.append(
+                t(
+                    "Target stopped, but a child process inherited the listening socket on :\(response.port) (not auto-killed).",
+                    "Tiến trình mục tiêu đã dừng, nhưng tiến trình con kế thừa socket trên :\(response.port) (không tự động diệt)."
+                )
+            )
+        case .partiallyFreed:
+            parts.append(
+                t(
+                    "Targeted owner(s) stopped, but other listeners remain active on :\(response.port).",
+                    "Đã dừng mục tiêu đã chọn, nhưng vẫn còn tiến trình khác đang nghe trên :\(response.port)."
+                )
+            )
+        case .newOwnerListening:
+            if response.respawnSuspected {
+                parts.append(
+                    t(
+                        "A new process is listening on :\(response.port) — auto-respawn suspected.",
+                        "Có tiến trình mới đang nghe trên :\(response.port) — nghi ngờ dịch vụ tự khởi động lại."
+                    )
+                )
+            } else {
+                parts.append(
+                    t(
+                        "Target stopped, and a new process is now listening on :\(response.port).",
+                        "Đã dừng mục tiêu, nhưng có tiến trình mới đang nghe trên :\(response.port)."
+                    )
+                )
+            }
+        case .unverifiedPartial:
+            parts.append(
+                t(
+                    "Signals sent for :\(response.port), but post-kill verification was incomplete (same-UID partial scan).",
+                    "Đã gửi tín hiệu dừng :\(response.port), nhưng bước xác minh sau dừng chưa đầy đủ (quét cục bộ bị thiếu)."
+                )
+            )
+        case .unknown(let raw):
+            parts.append(t("Port :\(response.port) outcome: \(raw).", "Kết quả cổng :\(response.port): \(raw)."))
+        }
+
+        if response.respawnSuspected && response.outcome != .newOwnerListening {
+            parts.append(t("Auto-respawn suspected.", "Nghi ngờ tự khởi động lại."))
+        }
+        if let persistenceWarning = response.persistenceWarning, !persistenceWarning.isEmpty {
+            parts.append(
+                t(
+                    "Idempotency persistence warning (\(persistenceWarning)) — future retries require reconciliation.",
+                    "Cảnh báo lưu khóa an toàn (\(persistenceWarning)) — lần thử lại sau cần đối soát."
+                )
+            )
+        }
+        if let auditWarning = response.auditWarning, !auditWarning.isEmpty {
+            parts.append(
+                t(
+                    "Audit log warning (\(auditWarning)).",
+                    "Cảnh báo ghi nhật ký (\(auditWarning))."
+                )
+            )
+        }
+        return parts.joined(separator: " ")
+    }
+
+    public func portOwnerSignalResultLabel(_ result: OwnerSignalResultDto) -> String {
+        switch result {
+        case .signaledTerm: return t("Sent SIGTERM", "Đã gửi SIGTERM")
+        case .signaledKill: return t("Sent SIGKILL", "Đã gửi SIGKILL")
+        case .alreadyExited: return t("Already exited", "Đã thoát sẵn")
+        case .permissionDenied: return t("Permission denied", "Không đủ quyền")
+        case .skippedAfterAbort: return t("Skipped after error", "Bỏ qua sau khi lỗi")
+        case .socketClosedBeforeKill: return t("Socket closed before kill", "Đã đóng cổng trước khi diệt")
+        case .unknownBeforeKill: return t("Skipped (incomplete probe)", "Bỏ qua (chưa xác minh đủ)")
+        case .identityChangedBeforeKill: return t("Skipped (identity changed)", "Bỏ qua (đổi tiến trình)")
+        case .unknown(let raw): return raw
+        }
     }
 }

@@ -92,6 +92,25 @@ struct DashboardView: View {
         ) { modal in
             KillConfirmationSheet(coordinator: coordinator, modal: modal)
         }
+        .sheet(
+            item: Binding(
+                get: { coordinator.dashboardViewModel?.portKillModal },
+                set: { newValue in
+                    if newValue == nil {
+                        coordinator.dismissPortKillModal()
+                    } else {
+                        coordinator.dashboardViewModel?.portKillModal = newValue
+                    }
+                }
+            )
+        ) { modal in
+            PortKillConfirmationSheet(coordinator: coordinator, modal: modal)
+        }
+        .onChange(of: coordinator.dashboardViewModel?.selectedTab) { _, newTab in
+            if let newTab {
+                coordinator.handleSelectedTabChange(newTab)
+            }
+        }
         .confirmationDialog(
             coordinator.pendingCascadeUnwrap.map { l10n.unwrapCascadeDialogTitle(server: $0.server) } ?? "",
             isPresented: Binding(
@@ -203,6 +222,9 @@ struct DashboardView: View {
                 Button {
                     coordinator.refreshSnapshot()
                     coordinator.refreshAudit()
+                    if coordinator.dashboardViewModel?.selectedTab == .ports {
+                        coordinator.refreshDevPorts(refresh: true)
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -281,6 +303,8 @@ struct DashboardView: View {
             ProfilesAutoTabView(coordinator: coordinator)
         case .audit:
             AuditTabView(coordinator: coordinator, vm: vm)
+        case .ports:
+            PortsTabView(coordinator: coordinator, vm: vm)
         }
     }
 }
@@ -672,5 +696,384 @@ private struct KillConfirmationSheet: View {
             return typed != modal.expectedConfirmationPhrase
         }
         return false
+    }
+}
+
+// MARK: - Frozen Dev Port Kill Confirmation Sheet
+
+private struct PortKillConfirmationSheet: View {
+    @Bindable var coordinator: AppCoordinator
+    let modal: PortKillModalState
+
+    private var l10n: L10n { coordinator.l10n }
+    private var liveModal: PortKillModalState {
+        coordinator.dashboardViewModel?.portKillModal ?? modal
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let current = liveModal
+            let plan = current.plan
+            let isExpired = current.isExpired(at: context.date)
+            let remainingSecs = current.remainingSeconds(at: context.date)
+
+            VStack(alignment: .leading, spacing: 12) {
+                headerView(plan: plan, isExpired: isExpired, remainingSecs: remainingSecs)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        bannersView(current: current, plan: plan, isExpired: isExpired)
+
+                        ForEach(plan.verifiedOwners) { owner in
+                            ownerBreakdownCard(owner: owner, warningCode: plan.warningCode)
+                        }
+
+                        immediateKillCard(current: current, plan: plan)
+
+                        if current.requiresTypedConfirmation
+                            && !current.isHardBlocked
+                            && !isExpired
+                            && !current.needsRePrepareForImmediateKillChange
+                            && !current.requiresReReview
+                        {
+                            typedConfirmationCard(current: current)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: 420)
+
+                if let errorMessage = current.errorMessage {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if current.retryableErrorCode != nil {
+                            Text(l10n.portKillRetrySameKeyHint)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
+                footerView(current: current, plan: plan, isExpired: isExpired, now: context.date)
+            }
+            .padding(20)
+            .frame(width: 560)
+        }
+    }
+
+    private func headerView(plan: KillPortPlanDto, isExpired: Bool, remainingSecs: Int?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: liveModal.isHardBlocked ? "lock.octagon.fill" : "exclamationmark.shield.fill")
+                .foregroundStyle(liveModal.isHardBlocked || plan.protectionCompleteness == .collateralUnknown ? .red : .orange)
+                .font(.title2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(l10n.portKillSheetTitle(port: plan.port))
+                    .font(.headline)
+                HStack(spacing: 8) {
+                    Text("Risk: \(plan.riskDigest)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(l10n.formatMemoryMB(plan.targetRssMb))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                }
+            }
+
+            Spacer()
+
+            if let remainingSecs {
+                Text(isExpired ? l10n.portKillReReviewButton : l10n.portKillPlanExpiresIn(remainingSecs))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((isExpired ? Color.red : Color.secondary).opacity(0.15))
+                    .foregroundStyle(isExpired ? .red : .secondary)
+                    .clipShape(Capsule())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bannersView(current: PortKillModalState, plan: KillPortPlanDto, isExpired: Bool) -> some View {
+        if current.isHardBlocked {
+            sheetBanner(
+                text: l10n.portKillHardBlockedBanner,
+                icon: "lock.fill",
+                color: .red
+            )
+        }
+
+        if isExpired {
+            HStack(spacing: 8) {
+                Image(systemName: "clock.badge.exclamationmark.fill")
+                    .foregroundStyle(.red)
+                Text(l10n.portKillPlanExpiredBanner)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(l10n.portKillReReviewButton) {
+                    coordinator.reReviewPortKillModal()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(current.isPreparing || current.isSubmitting)
+            }
+            .padding(10)
+            .background(Color.red.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+
+        if plan.subsetLeavesRemainingOwners {
+            sheetBanner(
+                text: l10n.portKillSubsetWarningBanner(port: plan.port),
+                icon: "exclamationmark.triangle.fill",
+                color: .orange
+            )
+        }
+
+        if plan.protectionCompleteness == .collateralUnknown {
+            sheetBanner(
+                text: l10n.portKillCollateralUnknownBanner,
+                icon: "exclamationmark.octagon.fill",
+                color: .red
+            )
+        }
+    }
+
+    private func ownerBreakdownCard(owner: VerifiedPortOwnerDto, warningCode: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(owner.hostAppName ?? owner.exeBasename)
+                    .font(.subheadline.weight(.semibold))
+                if owner.hostAppName != nil && owner.hostAppName != owner.exeBasename {
+                    Text("(\(owner.exeBasename))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                sheetTag(l10n.portRuntimeHintLabel(owner.runtimeHint), color: .blue)
+                sheetTag(l10n.portProtectionBadge(owner.protection), color: owner.protection == .unprotected ? .green : (owner.protection == .absoluteHardDeny ? .red : .orange))
+                if owner.protectionCompleteness != .complete {
+                    sheetTag(l10n.portProtectionCompletenessBadge(owner.protectionCompleteness), color: .red)
+                }
+                Spacer()
+                Text("PID \(owner.pid) · \(l10n.formatMemoryMB(owner.rssMb))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if !owner.targetEndpoints.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.portKillTargetEndpointsLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(owner.targetEndpoints) { endpoint in
+                            Text("\(endpoint.bindAddr) (\(endpoint.family.rawValue.uppercased()) · \(l10n.portExposureBadge(endpoint.exposure)))")
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+
+            if let consequence = l10n.portKillConsequenceNotice(for: owner, warningCode: warningCode) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(consequence)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            if owner.collateralPortsCount > 0 || !owner.otherListeningPorts.isEmpty || !owner.protectedCollateralPorts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.portKillCollateralHeader(totalCount: owner.collateralPortsCount))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    if !owner.protectedCollateralPorts.isEmpty {
+                        Text(l10n.portKillProtectedCollateralAlert(owner.protectedCollateralPorts))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+
+                    if !owner.otherListeningPorts.isEmpty {
+                        let protectedSet = Set(owner.protectedCollateralPorts)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 4)], alignment: .leading, spacing: 4) {
+                            ForEach(owner.otherListeningPorts, id: \.self) { collateralPort in
+                                let isProtectedCollateral = protectedSet.contains(collateralPort)
+                                Text(":\(collateralPort)")
+                                    .font(.caption2.monospaced().weight(isProtectedCollateral ? .bold : .regular))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((isProtectedCollateral ? Color.red : Color.secondary).opacity(isProtectedCollateral ? 0.18 : 0.12))
+                                    .foregroundStyle(isProtectedCollateral ? .red : .primary)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+
+                    if owner.otherListeningPortsTruncated || owner.collateralPortsCount > owner.otherListeningPorts.count {
+                        Text(l10n.portKillTruncationNotice(shown: owner.otherListeningPorts.count, total: owner.collateralPortsCount))
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+        )
+    }
+
+    private func immediateKillCard(current: PortKillModalState, plan: KillPortPlanDto) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+                l10n.portKillImmediateToggle,
+                isOn: Binding(
+                    get: { coordinator.dashboardViewModel?.portKillModal?.immediateKill ?? current.immediateKill },
+                    set: { coordinator.dashboardViewModel?.portKillModal?.immediateKill = $0 }
+                )
+            )
+            .font(.caption.weight(.medium))
+            .disabled(current.isPreparing || current.isSubmitting)
+
+            if current.immediateKill || plan.immediateKill {
+                sheetBanner(
+                    text: l10n.portKillImmediateWarning,
+                    icon: "bolt.trianglebadge.exclamationmark.fill",
+                    color: .red
+                )
+            }
+
+            if current.needsRePrepareForImmediateKillChange {
+                HStack(spacing: 8) {
+                    Text(l10n.portKillImmediateChangedNotice)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(l10n.portKillRePrepareButton) {
+                        coordinator.rePreparePortKillModalForImmediateKillChange()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(current.isPreparing || current.isSubmitting)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func typedConfirmationCard(current: PortKillModalState) -> some View {
+        GroupBox(l10n.killProtectedGroupTitle) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.killTypePhrasePrompt(l10n.killConfirmPhrase))
+                    .font(.caption)
+                TextField(
+                    l10n.killConfirmPhrase,
+                    text: Binding(
+                        get: { coordinator.dashboardViewModel?.portKillModal?.typedConfirmation ?? current.typedConfirmation },
+                        set: { coordinator.dashboardViewModel?.portKillModal?.typedConfirmation = $0 }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    private func footerView(
+        current: PortKillModalState,
+        plan: KillPortPlanDto,
+        isExpired: Bool,
+        now: Date
+    ) -> some View {
+        HStack {
+            Button(l10n.cancel) {
+                coordinator.dismissPortKillModal()
+            }
+            .keyboardShortcut(.cancelAction)
+
+            Spacer()
+
+            if current.isPreparing || current.isSubmitting {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if isExpired || current.requiresReReview {
+                Button(l10n.portKillReReviewButton) {
+                    coordinator.reReviewPortKillModal()
+                }
+                .buttonStyle(.bordered)
+                .disabled(current.isPreparing || current.isSubmitting)
+            } else if current.needsRePrepareForImmediateKillChange {
+                Button(l10n.portKillRePrepareButton) {
+                    coordinator.rePreparePortKillModalForImmediateKillChange()
+                }
+                .buttonStyle(.bordered)
+                .disabled(current.isPreparing || current.isSubmitting)
+            }
+
+            let confirmTitle = l10n.portKillConfirmButton(count: plan.verifiedOwners.count, port: plan.port)
+            Button(confirmTitle, role: .destructive) {
+                coordinator.executePortKill()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(!current.canConfirm(at: now, expectedPhrase: l10n.killConfirmPhrase))
+            .accessibilityLabel(l10n.a11yPortKillConfirmButton(count: plan.verifiedOwners.count, port: plan.port))
+        }
+    }
+
+    private func sheetBanner(text: String, icon: String, color: Color) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(8)
+        .background(color.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func sheetTag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.15))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
     }
 }

@@ -123,6 +123,16 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
     case errIdempotencyReconcileRequired
     case errTxReconcileRequired
     case errUnsupportedCommand
+    case errInvalidArgument
+    case errIdempotencyConflict
+    case errPortSnapshotStale
+    case errPortOwnerChanged
+    case errPortMultiOwner
+    case errPortProtected
+    case errPortNotFound
+    case errPortPartialScan
+    case errPortRateLimited
+    case errPortBusyRetryable
     case unknown(String)
 
     public init(wireValue: String) {
@@ -162,6 +172,16 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
         case "ERR_IDEMPOTENCY_RECONCILE_REQUIRED": self = .errIdempotencyReconcileRequired
         case "ERR_TX_RECONCILE_REQUIRED": self = .errTxReconcileRequired
         case "ERR_UNSUPPORTED_COMMAND": self = .errUnsupportedCommand
+        case "ERR_INVALID_ARGUMENT": self = .errInvalidArgument
+        case "ERR_IDEMPOTENCY_CONFLICT": self = .errIdempotencyConflict
+        case "ERR_PORT_SNAPSHOT_STALE": self = .errPortSnapshotStale
+        case "ERR_PORT_OWNER_CHANGED": self = .errPortOwnerChanged
+        case "ERR_PORT_MULTI_OWNER": self = .errPortMultiOwner
+        case "ERR_PORT_PROTECTED": self = .errPortProtected
+        case "ERR_PORT_NOT_FOUND": self = .errPortNotFound
+        case "ERR_PORT_PARTIAL_SCAN": self = .errPortPartialScan
+        case "ERR_PORT_RATE_LIMITED": self = .errPortRateLimited
+        case "ERR_PORT_BUSY_RETRYABLE": self = .errPortBusyRetryable
         default: self = .unknown(wireValue)
         }
     }
@@ -207,6 +227,16 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
         case .errIdempotencyReconcileRequired: return "ERR_IDEMPOTENCY_RECONCILE_REQUIRED"
         case .errTxReconcileRequired: return "ERR_TX_RECONCILE_REQUIRED"
         case .errUnsupportedCommand: return "ERR_UNSUPPORTED_COMMAND"
+        case .errInvalidArgument: return "ERR_INVALID_ARGUMENT"
+        case .errIdempotencyConflict: return "ERR_IDEMPOTENCY_CONFLICT"
+        case .errPortSnapshotStale: return "ERR_PORT_SNAPSHOT_STALE"
+        case .errPortOwnerChanged: return "ERR_PORT_OWNER_CHANGED"
+        case .errPortMultiOwner: return "ERR_PORT_MULTI_OWNER"
+        case .errPortProtected: return "ERR_PORT_PROTECTED"
+        case .errPortNotFound: return "ERR_PORT_NOT_FOUND"
+        case .errPortPartialScan: return "ERR_PORT_PARTIAL_SCAN"
+        case .errPortRateLimited: return "ERR_PORT_RATE_LIMITED"
+        case .errPortBusyRetryable: return "ERR_PORT_BUSY_RETRYABLE"
         case .unknown(let raw): return raw
         }
     }
@@ -415,6 +445,23 @@ public enum Command: Sendable, Codable, Equatable {
         expectedSha256: String? = nil,
         dryRun: Bool = false
     )
+    case listDevPorts(
+        refresh: Bool = false,
+        includeAll: Bool = false
+    )
+    case prepareKillPort(
+        snapshotId: String? = nil,
+        port: UInt16,
+        targetOwners: [PortOwnerRef] = [],
+        immediateKill: Bool = false,
+        dryRun: Bool = false,
+        replayProbeOnly: Bool = false,
+        expectRiskDigest: String? = nil
+    )
+    case killPort(
+        planId: String,
+        confirmNonce: String? = nil
+    )
 
     public var isMutation: Bool {
         switch self {
@@ -446,7 +493,8 @@ public enum Command: Sendable, Codable, Equatable {
              .reResolveWrappedBinary,
              .setServerAutoSleepEligible,
              .refreshPathSnapshot,
-             .reconcileLegacyIdempotency:
+             .reconcileLegacyIdempotency,
+             .killPort:
             return true
         case .status,
              .listMcps,
@@ -459,7 +507,9 @@ public enum Command: Sendable, Codable, Equatable {
              .listProfiles,
              .getAudit,
              .proxyList,
-             .handshake:
+             .handshake,
+             .listDevPorts,
+             .prepareKillPort:
             return false
         }
     }
@@ -525,6 +575,15 @@ public enum Command: Sendable, Codable, Equatable {
         case expectedStateHash = "expected_state_hash"
         case txId = "tx_id"
         case expectedSha256 = "expected_sha256"
+        case refresh
+        case includeAll = "include_all"
+        case snapshotId = "snapshot_id"
+        case port
+        case targetOwners = "target_owners"
+        case immediateKill = "immediate_kill"
+        case replayProbeOnly = "replay_probe_only"
+        case expectRiskDigest = "expect_risk_digest"
+        case planId = "plan_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -730,6 +789,26 @@ public enum Command: Sendable, Codable, Equatable {
                 txId: try c.decode(String.self, forKey: .txId),
                 expectedSha256: try c.decodeIfPresent(String.self, forKey: .expectedSha256),
                 dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+            )
+        case "list_dev_ports":
+            self = .listDevPorts(
+                refresh: try c.decodeIfPresent(Bool.self, forKey: .refresh) ?? false,
+                includeAll: try c.decodeIfPresent(Bool.self, forKey: .includeAll) ?? false
+            )
+        case "prepare_kill_port":
+            self = .prepareKillPort(
+                snapshotId: try c.decodeIfPresent(String.self, forKey: .snapshotId),
+                port: try c.decode(UInt16.self, forKey: .port),
+                targetOwners: try c.decodeIfPresent([PortOwnerRef].self, forKey: .targetOwners) ?? [],
+                immediateKill: try c.decodeIfPresent(Bool.self, forKey: .immediateKill) ?? false,
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false,
+                replayProbeOnly: try c.decodeIfPresent(Bool.self, forKey: .replayProbeOnly) ?? false,
+                expectRiskDigest: try c.decodeIfPresent(String.self, forKey: .expectRiskDigest)
+            )
+        case "kill_port":
+            self = .killPort(
+                planId: try c.decode(String.self, forKey: .planId),
+                confirmNonce: try c.decodeIfPresent(String.self, forKey: .confirmNonce)
             )
         default:
             throw DecodingError.dataCorruptedError(
@@ -957,6 +1036,31 @@ public enum Command: Sendable, Codable, Equatable {
             try c.encode(txId, forKey: .txId)
             try c.encodeIfPresent(expectedSha256, forKey: .expectedSha256)
             try c.encode(dryRun, forKey: .dryRun)
+        case .listDevPorts(let refresh, let includeAll):
+            try c.encode("list_dev_ports", forKey: .type)
+            try c.encode(refresh, forKey: .refresh)
+            try c.encode(includeAll, forKey: .includeAll)
+        case .prepareKillPort(
+            let snapshotId,
+            let port,
+            let targetOwners,
+            let immediateKill,
+            let dryRun,
+            let replayProbeOnly,
+            let expectRiskDigest
+        ):
+            try c.encode("prepare_kill_port", forKey: .type)
+            try c.encodeIfPresent(snapshotId, forKey: .snapshotId)
+            try c.encode(port, forKey: .port)
+            try c.encode(targetOwners, forKey: .targetOwners)
+            try c.encode(immediateKill, forKey: .immediateKill)
+            try c.encode(dryRun, forKey: .dryRun)
+            try c.encode(replayProbeOnly, forKey: .replayProbeOnly)
+            try c.encodeIfPresent(expectRiskDigest, forKey: .expectRiskDigest)
+        case .killPort(let planId, let confirmNonce):
+            try c.encode("kill_port", forKey: .type)
+            try c.encode(planId, forKey: .planId)
+            try c.encodeIfPresent(confirmNonce, forKey: .confirmNonce)
         }
     }
 }
@@ -3500,5 +3604,1181 @@ public struct AuditRecordDto: Sendable, Codable, Equatable, Identifiable {
         try c.encode(callerKind, forKey: .callerKind)
         try c.encode(canUndo, forKey: .canUndo)
         try c.encodeIfPresent(undoTargetSha256, forKey: .undoTargetSha256)
+    }
+}
+
+// MARK: - IPC v2.4 — Dev Ports Manager (crates/ipc/src/protocol.rs)
+
+public enum PortIdempotencyKeyValidator {
+    public static func isValid(_ key: String) -> Bool {
+        let bytes = Array(key.utf8)
+        guard !bytes.isEmpty && bytes.count <= 128 else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x2E // '.'
+                || b == 0x5F // '_'
+                || b == 0x3A // ':'
+                || b == 0x2D // '-'
+        }
+    }
+}
+
+public struct PortOwnerRef: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let pid: UInt32
+    public let startAbstime: UInt64
+
+    public var id: String { "\(pid):\(startAbstime)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case pid
+        case startAbstime = "start_abstime"
+    }
+
+    public init(pid: UInt32, startAbstime: UInt64) {
+        self.pid = pid
+        self.startAbstime = startAbstime
+    }
+}
+
+public enum IpFamilyDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case ipv4
+    case ipv6
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "ipv4": self = .ipv4
+        case "ipv6": self = .ipv6
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .ipv4: return "ipv4"
+        case .ipv6: return "ipv6"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum BindExposureDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case loopback
+    case allInterfaces
+    case specificInterface
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "loopback": self = .loopback
+        case "all_interfaces": self = .allInterfaces
+        case "specific_interface": self = .specificInterface
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .loopback: return "loopback"
+        case .allInterfaces: return "all_interfaces"
+        case .specificInterface: return "specific_interface"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum VerificationCompletenessDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case sameUidComplete
+    case sameUidPartial
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "same_uid_complete": self = .sameUidComplete
+        case "same_uid_partial": self = .sameUidPartial
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .sameUidComplete: return "same_uid_complete"
+        case .sameUidPartial: return "same_uid_partial"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum PartialScanReasonDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case sameUidEperm
+    case fdCapExceeded
+    case listenerCapExceeded
+    case scanTimeout
+    case processExitedDuringScan
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "same_uid_eperm": self = .sameUidEperm
+        case "fd_cap_exceeded": self = .fdCapExceeded
+        case "listener_cap_exceeded": self = .listenerCapExceeded
+        case "scan_timeout": self = .scanTimeout
+        case "process_exited_during_scan": self = .processExitedDuringScan
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .sameUidEperm: return "same_uid_eperm"
+        case .fdCapExceeded: return "fd_cap_exceeded"
+        case .listenerCapExceeded: return "listener_cap_exceeded"
+        case .scanTimeout: return "scan_timeout"
+        case .processExitedDuringScan: return "process_exited_during_scan"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum ProtectionTierDto: RawRepresentable, Sendable, Codable, Equatable, Hashable, Comparable {
+    case absoluteHardDeny
+    case protectedOverrideableByUi
+    case unprotected
+    case unknown(String)
+
+    public var severity: UInt8 {
+        switch self {
+        case .unprotected: return 0
+        case .protectedOverrideableByUi: return 1
+        case .absoluteHardDeny: return 2
+        case .unknown: return 3
+        }
+    }
+
+    public var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.severity < rhs.severity
+    }
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "absolute_hard_deny": self = .absoluteHardDeny
+        case "protected_overrideable_by_ui": self = .protectedOverrideableByUi
+        case "unprotected": self = .unprotected
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .absoluteHardDeny: return "absolute_hard_deny"
+        case .protectedOverrideableByUi: return "protected_overrideable_by_ui"
+        case .unprotected: return "unprotected"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum ProtectionCompletenessDto: RawRepresentable, Sendable, Codable, Equatable, Hashable, Comparable {
+    case complete
+    case collateralUnknown
+    case identityOrRegistryUnknown
+    case unknown(String)
+
+    public var severity: UInt8 {
+        switch self {
+        case .complete: return 0
+        case .collateralUnknown: return 1
+        case .identityOrRegistryUnknown: return 2
+        case .unknown: return 3
+        }
+    }
+
+    public var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.severity < rhs.severity
+    }
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "complete": self = .complete
+        case "collateral_unknown": self = .collateralUnknown
+        case "identity_or_registry_unknown": self = .identityOrRegistryUnknown
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .complete: return "complete"
+        case .collateralUnknown: return "collateral_unknown"
+        case .identityOrRegistryUnknown: return "identity_or_registry_unknown"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum SupervisorTierDto: RawRepresentable, Sendable, Codable, Equatable, Hashable, Comparable {
+    case confirmedSupervisor
+    case suspectedSupervisor
+    case orphanDevCandidate
+    case normal
+    case unknown(String)
+
+    public var severity: UInt8 {
+        switch self {
+        case .normal: return 0
+        case .orphanDevCandidate: return 1
+        case .suspectedSupervisor: return 2
+        case .confirmedSupervisor: return 3
+        case .unknown: return 4
+        }
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.severity < rhs.severity
+    }
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "confirmed_supervisor": self = .confirmedSupervisor
+        case "suspected_supervisor": self = .suspectedSupervisor
+        case "orphan_dev_candidate": self = .orphanDevCandidate
+        case "normal": self = .normal
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .confirmedSupervisor: return "confirmed_supervisor"
+        case .suspectedSupervisor: return "suspected_supervisor"
+        case .orphanDevCandidate: return "orphan_dev_candidate"
+        case .normal: return "normal"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum RuntimeHintDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case node
+    case bun
+    case deno
+    case python
+    case ruby
+    case java
+    case go
+    case php
+    case vite
+    case next
+    case nuxt
+    case webpack
+    case esbuild
+    case tsx
+    case uvicorn
+    case gunicorn
+    case django
+    case flask
+    case fastapi
+    case rails
+    case cargo
+    case spring
+    case postgres
+    case mysql
+    case redis
+    case mongo
+    case docker
+    case chrome
+    case unknown
+    case other(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "node": self = .node
+        case "bun": self = .bun
+        case "deno": self = .deno
+        case "python": self = .python
+        case "ruby": self = .ruby
+        case "java": self = .java
+        case "go": self = .go
+        case "php": self = .php
+        case "vite": self = .vite
+        case "next": self = .next
+        case "nuxt": self = .nuxt
+        case "webpack": self = .webpack
+        case "esbuild": self = .esbuild
+        case "tsx": self = .tsx
+        case "uvicorn": self = .uvicorn
+        case "gunicorn": self = .gunicorn
+        case "django": self = .django
+        case "flask": self = .flask
+        case "fastapi": self = .fastapi
+        case "rails": self = .rails
+        case "cargo": self = .cargo
+        case "spring": self = .spring
+        case "postgres": self = .postgres
+        case "mysql": self = .mysql
+        case "redis": self = .redis
+        case "mongo": self = .mongo
+        case "docker": self = .docker
+        case "chrome": self = .chrome
+        case "unknown": self = .unknown
+        default: self = .other(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .node: return "node"
+        case .bun: return "bun"
+        case .deno: return "deno"
+        case .python: return "python"
+        case .ruby: return "ruby"
+        case .java: return "java"
+        case .go: return "go"
+        case .php: return "php"
+        case .vite: return "vite"
+        case .next: return "next"
+        case .nuxt: return "nuxt"
+        case .webpack: return "webpack"
+        case .esbuild: return "esbuild"
+        case .tsx: return "tsx"
+        case .uvicorn: return "uvicorn"
+        case .gunicorn: return "gunicorn"
+        case .django: return "django"
+        case .flask: return "flask"
+        case .fastapi: return "fastapi"
+        case .rails: return "rails"
+        case .cargo: return "cargo"
+        case .spring: return "spring"
+        case .postgres: return "postgres"
+        case .mysql: return "mysql"
+        case .redis: return "redis"
+        case .mongo: return "mongo"
+        case .docker: return "docker"
+        case .chrome: return "chrome"
+        case .unknown: return "unknown"
+        case .other(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct PortEndpointDto: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let bindAddr: String
+    public let family: IpFamilyDto
+    public let exposure: BindExposureDto
+
+    public var id: String { "\(bindAddr):\(family.rawValue)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case bindAddr = "bind_addr"
+        case family
+        case exposure
+    }
+
+    public init(bindAddr: String, family: IpFamilyDto, exposure: BindExposureDto) {
+        self.bindAddr = bindAddr
+        self.family = family
+        self.exposure = exposure
+    }
+}
+
+public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
+    public let pid: UInt32
+    public let startAbstime: UInt64
+    public let ppid: UInt32
+    public let parentInSamePortGroup: UInt32?
+    public let exeBasename: String
+    public let bundleId: String?
+    public let hostAppName: String?
+    public let rssMb: UInt64
+    public let uptimeSecs: UInt64
+    public let runtimeHint: RuntimeHintDto
+    public let protection: ProtectionTierDto
+    public let protectionReasonCode: String?
+    public let protectionCompleteness: ProtectionCompletenessDto
+    public let supervisorTier: SupervisorTierDto
+    public let supervisorHintCode: String?
+    public let collateralPortsCount: Int
+    public let otherListeningPorts: [UInt16]
+    public let otherListeningPortsTruncated: Bool
+
+    public var id: String { "\(pid):\(startAbstime)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case pid
+        case startAbstime = "start_abstime"
+        case ppid
+        case parentInSamePortGroup = "parent_in_same_port_group"
+        case exeBasename = "exe_basename"
+        case bundleId = "bundle_id"
+        case hostAppName = "host_app_name"
+        case rssMb = "rss_mb"
+        case uptimeSecs = "uptime_secs"
+        case runtimeHint = "runtime_hint"
+        case protection
+        case protectionReasonCode = "protection_reason_code"
+        case protectionCompleteness = "protection_completeness"
+        case supervisorTier = "supervisor_tier"
+        case supervisorHintCode = "supervisor_hint_code"
+        case collateralPortsCount = "collateral_ports_count"
+        case otherListeningPorts = "other_listening_ports"
+        case otherListeningPortsTruncated = "other_listening_ports_truncated"
+    }
+
+    public init(
+        pid: UInt32,
+        startAbstime: UInt64,
+        ppid: UInt32,
+        parentInSamePortGroup: UInt32? = nil,
+        exeBasename: String,
+        bundleId: String? = nil,
+        hostAppName: String? = nil,
+        rssMb: UInt64,
+        uptimeSecs: UInt64,
+        runtimeHint: RuntimeHintDto,
+        protection: ProtectionTierDto,
+        protectionReasonCode: String? = nil,
+        protectionCompleteness: ProtectionCompletenessDto,
+        supervisorTier: SupervisorTierDto,
+        supervisorHintCode: String? = nil,
+        collateralPortsCount: Int = 0,
+        otherListeningPorts: [UInt16] = [],
+        otherListeningPortsTruncated: Bool = false
+    ) {
+        self.pid = pid
+        self.startAbstime = startAbstime
+        self.ppid = ppid
+        self.parentInSamePortGroup = parentInSamePortGroup
+        self.exeBasename = exeBasename
+        self.bundleId = bundleId
+        self.hostAppName = hostAppName
+        self.rssMb = rssMb
+        self.uptimeSecs = uptimeSecs
+        self.runtimeHint = runtimeHint
+        self.protection = protection
+        self.protectionReasonCode = protectionReasonCode
+        self.protectionCompleteness = protectionCompleteness
+        self.supervisorTier = supervisorTier
+        self.supervisorHintCode = supervisorHintCode
+        self.collateralPortsCount = collateralPortsCount
+        self.otherListeningPorts = otherListeningPorts
+        self.otherListeningPortsTruncated = otherListeningPortsTruncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(UInt32.self, forKey: .pid)
+        startAbstime = try c.decode(UInt64.self, forKey: .startAbstime)
+        ppid = try c.decode(UInt32.self, forKey: .ppid)
+        parentInSamePortGroup = try c.decodeIfPresent(UInt32.self, forKey: .parentInSamePortGroup)
+        exeBasename = try c.decode(String.self, forKey: .exeBasename)
+        bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId)
+        hostAppName = try c.decodeIfPresent(String.self, forKey: .hostAppName)
+        rssMb = try c.decode(UInt64.self, forKey: .rssMb)
+        uptimeSecs = try c.decode(UInt64.self, forKey: .uptimeSecs)
+        runtimeHint = try c.decode(RuntimeHintDto.self, forKey: .runtimeHint)
+        protection = try c.decode(ProtectionTierDto.self, forKey: .protection)
+        protectionReasonCode = try c.decodeIfPresent(String.self, forKey: .protectionReasonCode)
+        protectionCompleteness = try c.decode(ProtectionCompletenessDto.self, forKey: .protectionCompleteness)
+        supervisorTier = try c.decode(SupervisorTierDto.self, forKey: .supervisorTier)
+        supervisorHintCode = try c.decodeIfPresent(String.self, forKey: .supervisorHintCode)
+        collateralPortsCount = try c.decode(Int.self, forKey: .collateralPortsCount)
+        otherListeningPorts = try c.decodeIfPresent([UInt16].self, forKey: .otherListeningPorts) ?? []
+        otherListeningPortsTruncated = try c.decodeIfPresent(Bool.self, forKey: .otherListeningPortsTruncated) ?? false
+    }
+}
+
+public struct DevPortSocketDto: Sendable, Codable, Equatable, Identifiable {
+    public let bindAddr: String
+    public let family: IpFamilyDto
+    public let exposure: BindExposureDto
+    public let owners: [DevPortOwnerDto]
+
+    public var id: String { "\(bindAddr):\(family.rawValue)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case bindAddr = "bind_addr"
+        case family
+        case exposure
+        case owners
+    }
+
+    public init(
+        bindAddr: String,
+        family: IpFamilyDto,
+        exposure: BindExposureDto,
+        owners: [DevPortOwnerDto] = []
+    ) {
+        self.bindAddr = bindAddr
+        self.family = family
+        self.exposure = exposure
+        self.owners = owners
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bindAddr = try c.decode(String.self, forKey: .bindAddr)
+        family = try c.decode(IpFamilyDto.self, forKey: .family)
+        exposure = try c.decode(BindExposureDto.self, forKey: .exposure)
+        owners = try c.decodeIfPresent([DevPortOwnerDto].self, forKey: .owners) ?? []
+    }
+}
+
+public struct DevPortGroupDto: Sendable, Codable, Equatable, Identifiable {
+    public let port: UInt16
+    public let sockets: [DevPortSocketDto]
+    public let totalRssMb: UInt64
+    public let anyLanExposed: Bool
+    public let isKnownDevPortHint: Bool
+
+    public var id: UInt16 { port }
+
+    public enum CodingKeys: String, CodingKey {
+        case port
+        case sockets
+        case totalRssMb = "total_rss_mb"
+        case anyLanExposed = "any_lan_exposed"
+        case isKnownDevPortHint = "is_known_dev_port_hint"
+    }
+
+    public init(
+        port: UInt16,
+        sockets: [DevPortSocketDto] = [],
+        totalRssMb: UInt64,
+        anyLanExposed: Bool,
+        isKnownDevPortHint: Bool
+    ) {
+        self.port = port
+        self.sockets = sockets
+        self.totalRssMb = totalRssMb
+        self.anyLanExposed = anyLanExposed
+        self.isKnownDevPortHint = isKnownDevPortHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        port = try c.decode(UInt16.self, forKey: .port)
+        sockets = try c.decodeIfPresent([DevPortSocketDto].self, forKey: .sockets) ?? []
+        totalRssMb = try c.decode(UInt64.self, forKey: .totalRssMb)
+        anyLanExposed = try c.decode(Bool.self, forKey: .anyLanExposed)
+        isKnownDevPortHint = try c.decode(Bool.self, forKey: .isKnownDevPortHint)
+    }
+}
+
+public struct ListDevPortsResponse: Sendable, Codable, Equatable {
+    public let snapshotId: String
+    public let scannedAtUnixMs: UInt64
+    public let expiresAtUnixMs: UInt64
+    public let verificationScope: String
+    public let verificationCompleteness: VerificationCompletenessDto
+    public let partialReasons: [PartialScanReasonDto]
+    public let otherUidPidsSkipped: Int
+    public let groups: [DevPortGroupDto]
+
+    public enum CodingKeys: String, CodingKey {
+        case snapshotId = "snapshot_id"
+        case scannedAtUnixMs = "scanned_at_unix_ms"
+        case expiresAtUnixMs = "expires_at_unix_ms"
+        case verificationScope = "verification_scope"
+        case verificationCompleteness = "verification_completeness"
+        case partialReasons = "partial_reasons"
+        case otherUidPidsSkipped = "other_uid_pids_skipped"
+        case groups
+    }
+
+    public init(
+        snapshotId: String,
+        scannedAtUnixMs: UInt64,
+        expiresAtUnixMs: UInt64,
+        verificationScope: String = "same_uid_processes",
+        verificationCompleteness: VerificationCompletenessDto,
+        partialReasons: [PartialScanReasonDto] = [],
+        otherUidPidsSkipped: Int = 0,
+        groups: [DevPortGroupDto] = []
+    ) {
+        self.snapshotId = snapshotId
+        self.scannedAtUnixMs = scannedAtUnixMs
+        self.expiresAtUnixMs = expiresAtUnixMs
+        self.verificationScope = verificationScope
+        self.verificationCompleteness = verificationCompleteness
+        self.partialReasons = partialReasons
+        self.otherUidPidsSkipped = otherUidPidsSkipped
+        self.groups = groups
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        snapshotId = try c.decode(String.self, forKey: .snapshotId)
+        scannedAtUnixMs = try c.decode(UInt64.self, forKey: .scannedAtUnixMs)
+        expiresAtUnixMs = try c.decode(UInt64.self, forKey: .expiresAtUnixMs)
+        verificationScope = try c.decode(String.self, forKey: .verificationScope)
+        verificationCompleteness = try c.decode(VerificationCompletenessDto.self, forKey: .verificationCompleteness)
+        partialReasons = try c.decodeIfPresent([PartialScanReasonDto].self, forKey: .partialReasons) ?? []
+        otherUidPidsSkipped = try c.decode(Int.self, forKey: .otherUidPidsSkipped)
+        groups = try c.decodeIfPresent([DevPortGroupDto].self, forKey: .groups) ?? []
+    }
+}
+
+public struct VerifiedPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
+    public let pid: UInt32
+    public let startAbstime: UInt64
+    public let exeBasename: String
+    public let bundleId: String?
+    public let hostAppName: String?
+    public let runtimeHint: RuntimeHintDto
+    public let rssMb: UInt64
+    public let targetEndpoints: [PortEndpointDto]
+    public let protection: ProtectionTierDto
+    public let protectionReasonCode: String?
+    public let protectionCompleteness: ProtectionCompletenessDto
+    public let supervisorTier: SupervisorTierDto
+    public let supervisorHintCode: String?
+    public let collateralPortsCount: Int
+    public let otherListeningPorts: [UInt16]
+    public let otherListeningPortsTruncated: Bool
+    public let protectedCollateralPorts: [UInt16]
+
+    public var id: String { "\(pid):\(startAbstime)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case pid
+        case startAbstime = "start_abstime"
+        case exeBasename = "exe_basename"
+        case bundleId = "bundle_id"
+        case hostAppName = "host_app_name"
+        case runtimeHint = "runtime_hint"
+        case rssMb = "rss_mb"
+        case targetEndpoints = "target_endpoints"
+        case protection
+        case protectionReasonCode = "protection_reason_code"
+        case protectionCompleteness = "protection_completeness"
+        case supervisorTier = "supervisor_tier"
+        case supervisorHintCode = "supervisor_hint_code"
+        case collateralPortsCount = "collateral_ports_count"
+        case otherListeningPorts = "other_listening_ports"
+        case otherListeningPortsTruncated = "other_listening_ports_truncated"
+        case protectedCollateralPorts = "protected_collateral_ports"
+    }
+
+    public init(
+        pid: UInt32,
+        startAbstime: UInt64,
+        exeBasename: String,
+        bundleId: String? = nil,
+        hostAppName: String? = nil,
+        runtimeHint: RuntimeHintDto,
+        rssMb: UInt64,
+        targetEndpoints: [PortEndpointDto] = [],
+        protection: ProtectionTierDto,
+        protectionReasonCode: String? = nil,
+        protectionCompleteness: ProtectionCompletenessDto,
+        supervisorTier: SupervisorTierDto,
+        supervisorHintCode: String? = nil,
+        collateralPortsCount: Int = 0,
+        otherListeningPorts: [UInt16] = [],
+        otherListeningPortsTruncated: Bool = false,
+        protectedCollateralPorts: [UInt16] = []
+    ) {
+        self.pid = pid
+        self.startAbstime = startAbstime
+        self.exeBasename = exeBasename
+        self.bundleId = bundleId
+        self.hostAppName = hostAppName
+        self.runtimeHint = runtimeHint
+        self.rssMb = rssMb
+        self.targetEndpoints = targetEndpoints
+        self.protection = protection
+        self.protectionReasonCode = protectionReasonCode
+        self.protectionCompleteness = protectionCompleteness
+        self.supervisorTier = supervisorTier
+        self.supervisorHintCode = supervisorHintCode
+        self.collateralPortsCount = collateralPortsCount
+        self.otherListeningPorts = otherListeningPorts
+        self.otherListeningPortsTruncated = otherListeningPortsTruncated
+        self.protectedCollateralPorts = protectedCollateralPorts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(UInt32.self, forKey: .pid)
+        startAbstime = try c.decode(UInt64.self, forKey: .startAbstime)
+        exeBasename = try c.decode(String.self, forKey: .exeBasename)
+        bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId)
+        hostAppName = try c.decodeIfPresent(String.self, forKey: .hostAppName)
+        runtimeHint = try c.decode(RuntimeHintDto.self, forKey: .runtimeHint)
+        rssMb = try c.decode(UInt64.self, forKey: .rssMb)
+        targetEndpoints = try c.decodeIfPresent([PortEndpointDto].self, forKey: .targetEndpoints) ?? []
+        protection = try c.decode(ProtectionTierDto.self, forKey: .protection)
+        protectionReasonCode = try c.decodeIfPresent(String.self, forKey: .protectionReasonCode)
+        protectionCompleteness = try c.decode(ProtectionCompletenessDto.self, forKey: .protectionCompleteness)
+        supervisorTier = try c.decode(SupervisorTierDto.self, forKey: .supervisorTier)
+        supervisorHintCode = try c.decodeIfPresent(String.self, forKey: .supervisorHintCode)
+        collateralPortsCount = try c.decode(Int.self, forKey: .collateralPortsCount)
+        otherListeningPorts = try c.decodeIfPresent([UInt16].self, forKey: .otherListeningPorts) ?? []
+        otherListeningPortsTruncated = try c.decodeIfPresent(Bool.self, forKey: .otherListeningPortsTruncated) ?? false
+        protectedCollateralPorts = try c.decodeIfPresent([UInt16].self, forKey: .protectedCollateralPorts) ?? []
+    }
+}
+
+public struct KillPortPlanDto: Sendable, Codable, Equatable {
+    public let planId: String?
+    public let confirmNonce: String?
+    public let port: UInt16
+    public let immediateKill: Bool
+    public let verifiedOwners: [VerifiedPortOwnerDto]
+    public let aggregateProtection: ProtectionTierDto
+    public let protectionCompleteness: ProtectionCompletenessDto
+    public let subsetLeavesRemainingOwners: Bool
+    public let riskDigest: String
+    public let warningCode: String?
+    public let supervisorHintCode: String?
+    public let targetRssMb: UInt64
+    public let expiresAtUnixMs: UInt64?
+
+    public enum CodingKeys: String, CodingKey {
+        case planId = "plan_id"
+        case confirmNonce = "confirm_nonce"
+        case port
+        case immediateKill = "immediate_kill"
+        case verifiedOwners = "verified_owners"
+        case aggregateProtection = "aggregate_protection"
+        case protectionCompleteness = "protection_completeness"
+        case subsetLeavesRemainingOwners = "subset_leaves_remaining_owners"
+        case riskDigest = "risk_digest"
+        case warningCode = "warning_code"
+        case supervisorHintCode = "supervisor_hint_code"
+        case targetRssMb = "target_rss_mb"
+        case expiresAtUnixMs = "expires_at_unix_ms"
+    }
+
+    public init(
+        planId: String? = nil,
+        confirmNonce: String? = nil,
+        port: UInt16,
+        immediateKill: Bool = false,
+        verifiedOwners: [VerifiedPortOwnerDto] = [],
+        aggregateProtection: ProtectionTierDto,
+        protectionCompleteness: ProtectionCompletenessDto,
+        subsetLeavesRemainingOwners: Bool = false,
+        riskDigest: String,
+        warningCode: String? = nil,
+        supervisorHintCode: String? = nil,
+        targetRssMb: UInt64,
+        expiresAtUnixMs: UInt64? = nil
+    ) {
+        self.planId = planId
+        self.confirmNonce = confirmNonce
+        self.port = port
+        self.immediateKill = immediateKill
+        self.verifiedOwners = verifiedOwners
+        self.aggregateProtection = aggregateProtection
+        self.protectionCompleteness = protectionCompleteness
+        self.subsetLeavesRemainingOwners = subsetLeavesRemainingOwners
+        self.riskDigest = riskDigest
+        self.warningCode = warningCode
+        self.supervisorHintCode = supervisorHintCode
+        self.targetRssMb = targetRssMb
+        self.expiresAtUnixMs = expiresAtUnixMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        planId = try c.decodeIfPresent(String.self, forKey: .planId)
+        confirmNonce = try c.decodeIfPresent(String.self, forKey: .confirmNonce)
+        port = try c.decode(UInt16.self, forKey: .port)
+        immediateKill = try c.decode(Bool.self, forKey: .immediateKill)
+        verifiedOwners = try c.decodeIfPresent([VerifiedPortOwnerDto].self, forKey: .verifiedOwners) ?? []
+        aggregateProtection = try c.decode(ProtectionTierDto.self, forKey: .aggregateProtection)
+        protectionCompleteness = try c.decode(ProtectionCompletenessDto.self, forKey: .protectionCompleteness)
+        subsetLeavesRemainingOwners = try c.decode(Bool.self, forKey: .subsetLeavesRemainingOwners)
+        riskDigest = try c.decode(String.self, forKey: .riskDigest)
+        warningCode = try c.decodeIfPresent(String.self, forKey: .warningCode)
+        supervisorHintCode = try c.decodeIfPresent(String.self, forKey: .supervisorHintCode)
+        targetRssMb = try c.decode(UInt64.self, forKey: .targetRssMb)
+        expiresAtUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .expiresAtUnixMs)
+    }
+}
+
+public enum OwnerSignalResultDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case signaledTerm
+    case signaledKill
+    case alreadyExited
+    case permissionDenied
+    case skippedAfterAbort
+    case socketClosedBeforeKill
+    case unknownBeforeKill
+    case identityChangedBeforeKill
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "signaled_term": self = .signaledTerm
+        case "signaled_kill": self = .signaledKill
+        case "already_exited": self = .alreadyExited
+        case "permission_denied": self = .permissionDenied
+        case "skipped_after_abort": self = .skippedAfterAbort
+        case "socket_closed_before_kill": self = .socketClosedBeforeKill
+        case "unknown_before_kill": self = .unknownBeforeKill
+        case "identity_changed_before_kill": self = .identityChangedBeforeKill
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .signaledTerm: return "signaled_term"
+        case .signaledKill: return "signaled_kill"
+        case .alreadyExited: return "already_exited"
+        case .permissionDenied: return "permission_denied"
+        case .skippedAfterAbort: return "skipped_after_abort"
+        case .socketClosedBeforeKill: return "socket_closed_before_kill"
+        case .unknownBeforeKill: return "unknown_before_kill"
+        case .identityChangedBeforeKill: return "identity_changed_before_kill"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct OwnerKillOutcomeDto: Sendable, Codable, Equatable, Identifiable {
+    public let pid: UInt32
+    public let startAbstime: UInt64
+    public let exeBasename: String
+    public let result: OwnerSignalResultDto
+
+    public var id: String { "\(pid):\(startAbstime)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case pid
+        case startAbstime = "start_abstime"
+        case exeBasename = "exe_basename"
+        case result
+    }
+
+    public init(
+        pid: UInt32,
+        startAbstime: UInt64,
+        exeBasename: String,
+        result: OwnerSignalResultDto
+    ) {
+        self.pid = pid
+        self.startAbstime = startAbstime
+        self.exeBasename = exeBasename
+        self.result = result
+    }
+}
+
+public enum KillPortOutcomeDto: RawRepresentable, Sendable, Codable, Equatable, Hashable {
+    case freedObserved
+    case stillListeningSameOwner
+    case inheritedSocketOwner
+    case partiallyFreed
+    case newOwnerListening
+    case unverifiedPartial
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "freed_observed": self = .freedObserved
+        case "still_listening_same_owner": self = .stillListeningSameOwner
+        case "inherited_socket_owner": self = .inheritedSocketOwner
+        case "partially_freed": self = .partiallyFreed
+        case "new_owner_listening": self = .newOwnerListening
+        case "unverified_partial": self = .unverifiedPartial
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .freedObserved: return "freed_observed"
+        case .stillListeningSameOwner: return "still_listening_same_owner"
+        case .inheritedSocketOwner: return "inherited_socket_owner"
+        case .partiallyFreed: return "partially_freed"
+        case .newOwnerListening: return "new_owner_listening"
+        case .unverifiedPartial: return "unverified_partial"
+        case .unknown(let raw): return raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(wireValue: try container.decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public struct KillPortResponse: Sendable, Codable, Equatable {
+    public let port: UInt16
+    public let outcome: KillPortOutcomeDto
+    public let verificationScope: String
+    public let verificationCompleteness: VerificationCompletenessDto
+    public let partialReasons: [PartialScanReasonDto]
+    public let otherUidPidsSkipped: Int
+    public let respawnSuspected: Bool
+    public let perOwnerResults: [OwnerKillOutcomeDto]
+    public let targetRssMb: UInt64
+    public let remainingSockets: [DevPortSocketDto]
+    public let persistenceWarning: String?
+    public let auditWarning: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case port
+        case outcome
+        case verificationScope = "verification_scope"
+        case verificationCompleteness = "verification_completeness"
+        case partialReasons = "partial_reasons"
+        case otherUidPidsSkipped = "other_uid_pids_skipped"
+        case respawnSuspected = "respawn_suspected"
+        case perOwnerResults = "per_owner_results"
+        case targetRssMb = "target_rss_mb"
+        case remainingSockets = "remaining_sockets"
+        case persistenceWarning = "persistence_warning"
+        case auditWarning = "audit_warning"
+    }
+
+    public init(
+        port: UInt16,
+        outcome: KillPortOutcomeDto,
+        verificationScope: String = "same_uid_processes",
+        verificationCompleteness: VerificationCompletenessDto,
+        partialReasons: [PartialScanReasonDto] = [],
+        otherUidPidsSkipped: Int = 0,
+        respawnSuspected: Bool = false,
+        perOwnerResults: [OwnerKillOutcomeDto] = [],
+        targetRssMb: UInt64,
+        remainingSockets: [DevPortSocketDto] = [],
+        persistenceWarning: String? = nil,
+        auditWarning: String? = nil
+    ) {
+        self.port = port
+        self.outcome = outcome
+        self.verificationScope = verificationScope
+        self.verificationCompleteness = verificationCompleteness
+        self.partialReasons = partialReasons
+        self.otherUidPidsSkipped = otherUidPidsSkipped
+        self.respawnSuspected = respawnSuspected
+        self.perOwnerResults = perOwnerResults
+        self.targetRssMb = targetRssMb
+        self.remainingSockets = remainingSockets
+        self.persistenceWarning = persistenceWarning
+        self.auditWarning = auditWarning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        port = try c.decode(UInt16.self, forKey: .port)
+        outcome = try c.decode(KillPortOutcomeDto.self, forKey: .outcome)
+        verificationScope = try c.decode(String.self, forKey: .verificationScope)
+        verificationCompleteness = try c.decode(VerificationCompletenessDto.self, forKey: .verificationCompleteness)
+        partialReasons = try c.decodeIfPresent([PartialScanReasonDto].self, forKey: .partialReasons) ?? []
+        otherUidPidsSkipped = try c.decode(Int.self, forKey: .otherUidPidsSkipped)
+        respawnSuspected = try c.decode(Bool.self, forKey: .respawnSuspected)
+        perOwnerResults = try c.decodeIfPresent([OwnerKillOutcomeDto].self, forKey: .perOwnerResults) ?? []
+        targetRssMb = try c.decode(UInt64.self, forKey: .targetRssMb)
+        remainingSockets = try c.decodeIfPresent([DevPortSocketDto].self, forKey: .remainingSockets) ?? []
+        persistenceWarning = try c.decodeIfPresent(String.self, forKey: .persistenceWarning)
+        auditWarning = try c.decodeIfPresent(String.self, forKey: .auditWarning)
+    }
+}
+
+public enum PrepareKillPortResponse: Sendable, Codable, Equatable {
+    case replayed(response: KillPortResponse)
+    case replayedError(error: ApiError)
+    case notFoundProceed
+    case preview(plan: KillPortPlanDto)
+    case prepared(plan: KillPortPlanDto)
+    case unknown(String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case response
+        case error
+        case plan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "replayed":
+            self = .replayed(response: try c.decode(KillPortResponse.self, forKey: .response))
+        case "replayed_error":
+            self = .replayedError(error: try c.decode(ApiError.self, forKey: .error))
+        case "not_found_proceed":
+            self = .notFoundProceed
+        case "preview":
+            self = .preview(plan: try c.decode(KillPortPlanDto.self, forKey: .plan))
+        case "prepared":
+            self = .prepared(plan: try c.decode(KillPortPlanDto.self, forKey: .plan))
+        default:
+            self = .unknown(kind)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .replayed(let response):
+            try c.encode("replayed", forKey: .kind)
+            try c.encode(response, forKey: .response)
+        case .replayedError(let error):
+            try c.encode("replayed_error", forKey: .kind)
+            try c.encode(error, forKey: .error)
+        case .notFoundProceed:
+            try c.encode("not_found_proceed", forKey: .kind)
+        case .preview(let plan):
+            try c.encode("preview", forKey: .kind)
+            try c.encode(plan, forKey: .plan)
+        case .prepared(let plan):
+            try c.encode("prepared", forKey: .kind)
+            try c.encode(plan, forKey: .plan)
+        case .unknown(let raw):
+            try c.encode(raw, forKey: .kind)
+        }
     }
 }

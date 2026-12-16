@@ -36,6 +36,10 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            devPortsDeepLinkSection
+
+            Divider()
+
             footerSection
         }
         .padding(14)
@@ -429,6 +433,34 @@ struct MenuBarPopoverView: View {
                 }
             }
         }
+    }
+
+    private var devPortsDeepLinkSection: some View {
+        Button {
+            coordinator.openPortsTab()
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: "dashboard")
+            dismiss()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "network")
+                Text(l10n.menuDevPortsLink)
+                    .font(.caption.weight(.medium))
+                Spacer()
+                if let count = coordinator.cachedDevPortsCount {
+                    Text(l10n.menuDevPortsCachedCount(count))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "arrow.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityLabel(l10n.a11yMenuDevPortsLink(cachedCount: coordinator.cachedDevPortsCount))
     }
 
     private var footerSection: some View {
