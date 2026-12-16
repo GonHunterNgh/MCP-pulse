@@ -1,21 +1,68 @@
+<!-- section:header-badges -->
 # MCP Pulse (Tiếng Việt)
 
 [English (README.md)](README.md) · [Chính sách Bảo mật](SECURITY.md) · [Đóng góp](CONTRIBUTING.md) · [Giấy phép MIT](LICENSE)
 
-**Trung tâm kiểm soát RAM & MCP native cho macOS (Apple Silicon)**, gồm daemon **Rust** single-writer (`mcp-pulsed`), broker cô lập dữ liệu (`mcp-pulse-broker`), CLI & stdio stub không Tokio (`mcp-pulse`), và ứng dụng Menu Bar + Dashboard **SwiftUI** (`MCPPulse.app`).
+[![Release v2.4.0](https://img.shields.io/badge/release-v2.4.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.4.0)
+[![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#hỗ-trợ-nền-tảng)
+[![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#tổng-quan-kiến-trúc)
+[![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+**Trung tâm kiểm soát MCP, RAM ứng dụng & Dev Ports native cho macOS (Apple Silicon)**, gồm daemon **Rust** single-writer (`mcp-pulsed`), broker cô lập dữ liệu (`mcp-pulse-broker`), CLI siêu tiết kiệm token / stdio stub không Tokio (`mcp-pulse`), và ứng dụng Menu Bar + Dashboard 5 tab **SwiftUI** (`MCPPulse.app`).
 
 ---
 
-## Tính năng cốt lõi (v2.3.0)
+<!-- section:platform-support -->
+## Hỗ trợ Nền tảng
 
-- **0 MB RAM khi MCP rảnh (Start on Demand):** `mcp-pulse-broker` + `mcp-pulse proxy` trả `initialize` và `tools/list` trong `<50 ms` từ cache `0600` (`Tools: N (cached)`), chỉ bật server thật khi có `tools/call` đầu tiên và tự cho ngủ lại sau 10 phút rảnh (kiểm tra 4 tín hiệu) mà không làm đứt kết nối với IDE.
-- **Nhận diện đúng Host cha tới 16 cấp `.app` Bundle ID:** Đọc `CFBundleIdentifier` từ `Info.plist` bao ngoài để phân biệt chuẩn tiến trình thuộc `Cursor`, `Windsurf`, `OpenCode`, `Antigravity`, `Claude`, `Codex`, `VS Code`... kèm gom nhóm trùng lặp 2 tầng và gắn cờ workspace đã xóa (`stale_cwd`).
-- **Hỗ trợ 9 AI Client an toàn (WAL 2 pha + `F_FULLFSYNC`):** Bảo toàn comment/formatting khi sửa config, tự động phát hiện và loại trừ **Remote MCP** (`sse`, `http`, `streamable-http`, `ws`) khỏi wrap/auto-reap.
-- **Trải nghiệm Day-1 thân thiện (EN mặc định / VI chuyển tức thì):** Cài đặt ngôn ngữ dễ hiểu, nút **Dùng cấu hình khuyến nghị** kèm bảng diff `cũ → mới` trước khi lưu, banner nhắc khởi động lại từng app sau khi wrap, hướng dẫn 3 bước lần đầu, và màn hình chặn rõ ràng khi Helper chưa chạy.
-- **100% Local, 0 Telemetry, 0 Đọc/Log Secret:** Không gửi dữ liệu ra ngoài. Giá trị `env`/`headers` nhạy cảm không bao giờ đi qua IPC, `--compact` CLI, `manifest_cache`, hay file log.
+MCP Pulse gọi trực tiếp các API nhân macOS trên Apple Silicon (`libproc`, `proc_pid_rusage`, `PROC_PIDFDSOCKETINFO`, `audit_token_t` / `LOCAL_PEERTOKEN`, `launchd`, và SwiftUI 6). Dự án không hứa hẹn roadmap đa nền tảng.
+
+| Nền tảng | Kiến trúc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| **macOS 14+ (Sonoma / Sequoia)** | Apple Silicon (`arm64`) | **Hỗ trợ chính thức** | Mục tiêu build, CI (`macos-latest` ARM64) và bản phát hành chính. |
+| **macOS (Intel)** | `x86_64` | **Không hỗ trợ / chưa kiểm thử** | Không build, không kiểm chứng và không phát hành cho máy Mac Intel. |
+| **Windows** | `x86_64` / `arm64` | **Không hỗ trợ** | Không tương thích kiến trúc kernel macOS và LaunchAgent. |
+| **Linux** | `x86_64` / `arm64` | **Không hỗ trợ** | Không áp dụng; không có kế hoạch port sang Linux. |
 
 ---
 
+<!-- section:why-mcp-pulse -->
+## Tại sao dùng MCP Pulse?
+
+Khi chạy đồng thời nhiều IDE/agent AI (`Cursor`, `Windsurf`, `Claude Desktop`, `Claude Code`, `VS Code`, `Codex`, `OpenCode`, `Antigravity`, `Hermes`), hàng loạt tiến trình MCP Node/Python trùng lặp (`filesystem`, `github`, `playwright`...) và các dev server bỏ quên tiếp tục ngốn hàng GB RAM cũng như chiếm giữ các cổng localhost.
+
+### Hai Trụ cột Cốt lõi
+
+1. **Trung tâm điều khiển MCP & Lazy Proxy (`mcp-pulse-broker` + WAL 9 client):** Trả lời `initialize` và `tools/list` trong `<50 ms` từ manifest cache `0600`, chỉ đánh thức server thật ở lần gọi `tools/call` đầu tiên, tự ngủ khi rảnh (`5–120` phút) mà không làm đứt kết nối IDE, và cập nhật config an toàn qua WAL 2 pha `F_FULLFSYNC` + khóa CAS.
+2. **Kiểm soát RAM macOS & Dev Ports (`MCPPulse.app` + `mcp-pulse ports`):** Đo RAM tiến trình thật với nhận diện `.app` Bundle ID tới 16 cấp cha, đồng thời bổ sung **Dev Ports Manager** chạy theo yêu cầu (0 polling nền), hiển thị đầy đủ cổng hệ lụy, mở URL loopback an toàn qua **Open in Browser**, và dừng cổng theo mô hình 2 pha gắn chặt định danh tiến trình.
+
+### Ai nên dùng / Ai không cần?
+
+| Nhóm người dùng | Độ phù hợp | Lý do |
+|---|---|---|
+| **Lập trình viên & Power User AI trên Apple Silicon** | **Rất phù hợp** | Dùng từ 2 IDE/agent AI trở lên (`Cursor`, `Claude Code`, `Codex`, `OpenCode`...) cùng nhiều dev server cục bộ (`vite`, `next`, `uvicorn`, Docker, DB) và cần quản lý tập trung RAM, config và cổng mạng. |
+| **Người dùng macOS phổ thông / 1 client / không dùng ARM64** | **Không cần thiết** | Nếu bạn chỉ bật 1 MCP server trên 1 ứng dụng, ít khi đụng trần RAM hay xung đột port, hoặc đang dùng Intel Mac / Windows / Linux, Activity Monitor hoặc chỉnh file config trực tiếp sẽ gọn nhẹ hơn. |
+
+---
+
+<!-- section:features -->
+## Tính năng (`v2.3.0` + `v2.4.0`)
+
+- **0 MB RAM MCP khi rảnh & Đồng bộ đa Client:** `mcp-pulse-broker` mặc định cô lập từng phiên (`LAZY_ONLY_NO_SHARE`) và hỗ trợ bật tùy chọn `SHARED_GLOBAL` (`proxy sync` / `unsync`), tự động loại trừ Remote MCP (`sse`, `http`, `streamable-http`, `ws`) khỏi wrap và auto-reap.
+- **Auto-Wrap Safe Mode + Review Queue + Tạm dừng 24h:** Bật riêng từng client (`auto_wrap != auto_share`), chỉ tự động wrap vào `LAZY_ONLY_NO_SHARE` khi thỏa mãn allowlist chặt (Mach-O độc lập + cờ an toàn + env Tier-1). Script, runner (`npx`/`uvx`), env tùy chỉnh và trường hợp mơ hồ đi qua **Review Queue** duyệt 1 chạm (`review list|approve|reject`) gắn `config_hmac`, `binary_sha256` và `approved_arg_hashes_json`, kèm chống vòng lặp tự ghi, circuit breaker và `auto-wrap-pause-24h` toàn cục hoặc từng client.
+- **LaunchAgent Live `PATH` Snapshot & `spawn_clean`:** Quét `PATH` chuẩn macOS (kèm tùy chọn probe `<shell> -l -c` không tương tác) lưu vào `daemon_meta['user_path_snapshot']`, đồng bộ xuống LaunchAgent plist và đẩy trực tiếp tới `mcp-pulse-broker` qua `broker-ctl.sock`. Mọi tiến trình con đều khởi chạy qua `spawn_clean` có quét `FD_CLOEXEC`, ánh xạ FD đích và cô lập `setpgid(0, 0)`.
+- **Định danh 3 tầng & Tương quan `0..100`:** Dùng khóa `hmac.key` quyền `0600` tách miền (`mcpp.v5.id`, `mcpp.v5.cfg`, `mcpp.v5.args`, `mcpp.v5.manifest`), giữ nguyên trạng thái `CwdState::Unknown`, và chấm điểm `0..100` (`Exact >= 90`, `Strong 60..89`, `Ambiguous < 60` hoặc cách top-2 `<= 10` điểm) để loại bỏ thẻ trùng và chặn hành động tự động rủi ro.
+- **Daemon Auto-Idle (`5..120` phút) + Grace sau khi Sleep-Wake:** Chạy 24/7 kể cả khi đóng giao diện UI trong dải `5..=120` phút. So sánh `CLOCK_UPTIME_RAW` với `CLOCK_MONOTONIC_RAW` ở mỗi tick để phát hiện nhảy đồng hồ `> 30s`, kích hoạt thời gian ân hạn `120s` sau khi thức dậy và đẩy live sang `mcp-pulse-broker`, kèm tùy chọn `opencode-cli serve` Auto-Sleep (mặc định dry-run).
+- **SQLite v5 Online Backup 3 kết nối:** Nâng cấp schema nguyên tử giữ `BEGIN IMMEDIATE` trên `Connection A`, đọc từ `Connection B`, và sao lưu có giới hạn sang file `O_EXCL` `0600` cố định (`Connection C`), kiểm chứng bằng fingerprint cấu trúc schema, Canonical Logical-Content SHA-256 và `foreign_key_check` / `integrity_check` trước `COMMIT`.
+- **Dev Ports Manager (`v2.4.0`):**
+  - **Khám phá TCP `LISTEN` 0 polling nền:** Dùng trực tiếp `proc_listallpids` + `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (không spawn `lsof`; `0` lượt quét nền khi đóng tab `Ports`; UI chỉ tự làm mới `>= 10s` khi tab đang hiển thị và cửa sổ đang active).
+  - **Quy trình Dừng Cổng 2 Pha Gắn Quyền (`Capability-Bound`):** `ListDevPorts` (`snapshot_id` 60s gắn với caller) → `PrepareKillPort` (ảnh chụp rủi ro từng chủ sở hữu + `risk_digest` chuẩn hóa) → `KillPort` (idempotency replay-first bền vững trên SQLite v5 `idempotency_cache`, khóa reservation trước khi phát tín hiệu, `PreSignalBaseline` + kiểm tra lại bước 8b ngay trước `kill(2)`, hỗ trợ `SIGTERM → 3s → SIGKILL` hoặc `--immediate-kill`, và xác minh sau khi dừng).
+  - **Mở Trình duyệt Từng Endpoint & Hộp thoại Xác nhận Đóng băng:** `PortUrlBuilder` chuẩn hóa `0.0.0.0 → http://127.0.0.1:<port>`, `:: → http://[::1]:<port>`, giữ nguyên IP loopback cụ thể (`127.0.0.2`, `::1`), ẩn nút mở trên IP LAN. `KillConfirmationSheet` khóa nguyên trạng kết quả `PrepareKillPort` (đầy đủ `target_endpoints`, tổng `collateral_ports_count` không cắt xén, cảnh báo `subset_leaves_remaining_owners`) và khóa nút xác nhận khi hết hạn cho tới khi bấm Đánh giá lại.
+- **Giao diện 100% EN / VI & VoiceOver:** Dashboard SwiftUI 5 tab (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`) và Menu Bar popover (chỉ có nút nhảy tới tab `Ports`, không đặt nút kill dễ bấm nhầm trong popover) chuyển đổi tức thì giữa Tiếng Anh và Tiếng Việt.
+
+---
+
+<!-- section:supported-clients -->
 ## Bảng hỗ trợ 9 AI Client
 
 | Client | Đường dẫn Config toàn cục | Định dạng | Chiến lược Tắt | Bọc Lazy Proxy |
@@ -23,29 +70,39 @@
 | **Cursor** | `~/.cursor/mcp.json` | JSONC | `StashAndRemove` | Chỉ Stdio (`Remote` loại trừ) |
 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | JSONC | `StashAndRemove` | Chỉ Stdio (`Remote` loại trừ) |
 | **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` | JSON | `StashAndRemove` | Chỉ Stdio |
-| **Claude Code** | `~/.claude.json` | JSON | `StashAndRemove` | Chỉ Stdio |
+| **Claude Code** | `~/.claude.json` (+ đọc chỉ-xem `projects[...].mcpServers`) | JSON | `StashAndRemove` | Chỉ Stdio (mục toàn cục) |
 | **VS Code** | `~/Library/Application Support/Code/User/mcp.json` | JSON | `StashAndRemove` (giữ `inputs`) | Chỉ Stdio |
 | **Codex** | `~/.codex/config.toml` | TOML | `StashAndRemove` (`toml_edit`) | Chỉ Stdio |
-| **OpenCode** | `~/.config/opencode/opencode.jsonc` / `.json` | JSONC / JSON | `enabled: false` gốc | Chỉ Stdio (Array-form) |
+| **OpenCode** | `~/.config/opencode/opencode.jsonc` / `.json` | JSONC / JSON | `enabled: false` gốc (hỗ trợ cả `mcp.<name>` và `mcp.servers.<name>`) | Chỉ Stdio (Array-form) |
 | **Antigravity** | `~/.gemini/config/mcp_config.json` | JSON | `StashAndRemove` | Chỉ Stdio |
-| **Hermes** | `~/.hermes/config.yaml` | YAML | Bật/tắt `enabled` tại chỗ | **`NO_WRAP_V2`** (chỉ bật/tắt an toàn) |
+| **Hermes** | `~/.hermes/config.yaml` | YAML | Bật/tắt `enabled` tại chỗ | **`NO_WRAP_V2`** / **`NO_SYNC_V2`** (chỉ bật/tắt an toàn) |
+
+> **Lưu ý:** Config cấp project (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`, `~/.claude.json -> projects[...].mcpServers`) không bao giờ bị sửa đổi, và MCP Pulse không tự ý quét `$HOME` để tìm file project.
 
 ---
 
-## So sánh trung thực với các công cụ khác
+<!-- section:comparison -->
+## So sánh Trung thực với Các Công cụ Khác
 
-- **`Moor` / `lazy-mcp`:** Tập trung vào proxy/lazy-loading cross-platform ở tầng MCP protocol, không theo dõi RAM macOS theo `.app` bundle hay quản lý file config của 9 IDE/agent nội bộ qua WAL.
-- **`mcp-gate`:** Tập trung làm gateway kiểm soát chính sách/xác thực truy cập MCP, không phải trình quản lý RAM và cấu hình máy trạm macOS.
-- **MCP Pulse:** Thiết kế riêng cho macOS Apple Silicon để vừa giám sát RAM tiến trình thật (`proc_pid_rusage`), dọn tiến trình mồ côi an toàn theo denylist, vừa bọc/gỡ Lazy Proxy có thể hoàn tác trên 9 client cục bộ.
+| Công cụ | Trọng tâm chính | RAM macOS, `.app` & Dev Ports native | Quản lý Config 9 Client + WAL | Lazy Broker + Stdio Stub | UI Menu Bar & CLI gọn nhẹ |
+|---|---|---|---|---|---|
+| **MCP Pulse** | Trung tâm kiểm soát MCP, RAM & Dev Ports trên macOS | Có (`proc_pid_rusage`, bundle ID 16 cấp, `libproc` `TSI_S_LISTEN`) | Có (JSONC/TOML/YAML + `F_FULLFSYNC` WAL + Auto-Wrap Safe Mode) | Có (broker cô lập + stub không Tokio) | Có (SwiftUI 5 tab + `status`/`ports --compact`) |
+| **Moor** | Proxy/multiplexer MCP đa nền tảng | Không | Tập trung định tuyến proxy, không quản lý WAL đa IDE | Có (proxy multiplexing) | Thiên về CLI/proxy |
+| **lazy-mcp** | Tải lười tool/schema theo nhu cầu | Không | Tập trung tải lười tool MCP | Có (lazy tool loading) | Thiên về CLI/proxy |
+| **mcp-gate** | MCP gateway, chính sách & proxy xác thực | Không | Luật gateway, không quản lý config IDE nội bộ | Gateway proxy | Thiên về gateway/server |
+
+**Tóm lại:** Chọn `Moor`, `lazy-mcp`, hoặc `mcp-gate` nếu bạn cần giải pháp đa nền tảng hoặc gateway phía server. Chọn **MCP Pulse** nếu bạn lập trình trên macOS Apple Silicon với nhiều AI IDE/agent và dev server nội bộ cần kiểm soát tập trung RAM, cấu hình, lazy proxy và cổng mạng.
 
 ---
 
-## Cài đặt & Hướng dẫn Gatekeeper trên macOS 15+
+<!-- section:installation -->
+## Cài đặt & Hướng dẫn Gatekeeper trên macOS 14+ / 15+
 
-Bản dựng cộng đồng dùng **ad-hoc signing** (chưa công chứng Apple Developer ID). Có 2 cách cài:
+Bản dựng cộng đồng dùng **ad-hoc signing** (chưa công chứng Apple Developer ID). Bạn có 2 cách cài:
 
 ### Cách 1: Build từ mã nguồn (Khuyên dùng cho dev — Không vướng Gatekeeper)
-Yêu cầu Xcode Command Line Tools (Swift 6.0+) và Rust (`cargo`):
+
+Yêu cầu Xcode Command Line Tools (Swift 6.0+) và Rust (`cargo`).
 
 ```bash
 git clone https://github.com/GonHunterNgh/MCP-pulse.git
@@ -54,40 +111,183 @@ cd MCP-pulse
 open ~/Applications/MCPPulse.app
 ```
 
+Binary tự biên dịch trên máy không bị gắn cờ `com.apple.quarantine`, nên Gatekeeper sẽ không chặn `MCPPulse.app` hay các LaunchAgent chạy nền.
+
 ### Cách 2: Tải gói `.zip` dựng sẵn (macOS 15+ Gatekeeper)
-1. Tải `MCPPulse-v2.3.0-macos-arm64.zip` và `SHA256SUMS.txt` từ mục [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
-2. Kiểm tra checksum (**lưu ý trung thực:** `SHA256SUMS.txt` chỉ là mã kiểm tra toàn vẹn file, **không** phải chữ ký mật mã hay Apple Notarization):
+
+1. Tải `MCPPulse-v2.4.0-macos-arm64.zip` và `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+2. Kiểm tra checksum (**lưu ý trung thực:** `SHA256SUMS.txt` chỉ kiểm tra toàn vẹn tệp, **không** phải chữ ký mật mã hay Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Giải nén (nhấp đúp trong Finder hoặc chạy `ditto -x -k MCPPulse-v2.3.0-macos-arm64.zip .`) và kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`) — **không** mở trực tiếp từ `~/Downloads` để tránh macOS App Translocation.
-4. **TRƯỚC KHI mở lần đầu**, xóa cờ quarantine bằng Terminal:
+3. Giải nén (`ditto -x -k MCPPulse-v2.4.0-macos-arm64.zip .` hoặc nhấp đúp trong Finder) rồi kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`). **Không** chạy trực tiếp từ `~/Downloads` vì macOS App Translocation đẩy app vào đường dẫn ngẫu nhiên chỉ-đọc khiến `HelperInstaller` từ chối cài đặt.
+4. **TRƯỚC KHI mở lần đầu**, gỡ cờ quarantine trong Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app
    ```
-   *(Trên macOS 15+, các LaunchAgent chạy nền như `mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse` **không** có hộp thoại "Open Anyway" trong System Settings; nếu còn quarantine chúng sẽ bị hệ điều hành kill ngay với mã `137`.)*
-5. Mở `/Applications/MCPPulse.app` và bấm cài Background Helper.
+5. Mở `/Applications/MCPPulse.app` và cài đặt/khởi chạy Background Helper.
 
-> **Tuyệt đối không** dùng `sudo spctl --master-disable` hay chạy MCP Pulse bằng `sudo`.
+> **Vì sao bắt buộc chạy `xattr` trên macOS 15+:** Ngay cả khi bạn bấm *System Settings → Privacy & Security → Open Anyway* cho file `.app`, các **LaunchAgent chạy nền** (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`) **không** có hộp thoại "Open Anyway" nên sẽ bị hệ điều hành kết thúc ngay (`SIGKILL` / mã thoát `137`) nếu còn cờ quarantine.
+>
+> **Tuyệt đối không** dùng `sudo spctl --master-disable` hay chạy MCP Pulse với `sudo`.
 
 ---
 
+<!-- section:cli-reference -->
+## Tham chiếu nhanh CLI
+
+Mọi lệnh CLI giao tiếp với `mcp-pulsed` qua Unix domain socket (trừ `daemon install|uninstall|start|stop|status|resolve-quarantine` và stdio stub `proxy` không Tokio) và trả về đầu ra JSON/compact không chứa secret.
+
+### Theo dõi, Dọn dẹp & Dev Ports
+
+```bash
+mcp-pulse status --compact                   # Tóm tắt RAM & MCP tiết kiệm token (hỗ trợ --json)
+mcp-pulse list --compact                     # Danh sách MCP đang chạy/trùng/mồ côi (--fields, --since-seq, --limit)
+mcp-pulse apps --compact --limit 10          # Nhóm RAM theo từng .app người dùng (--include-system)
+mcp-pulse snapshot                           # Toàn bộ snapshot JSON từ daemon
+
+# Dev Ports Manager (v2.4.0)
+mcp-pulse ports --compact                    # Cổng TCP dev/đáng chú ý đang LISTEN (--all, --refresh, --json, --strict)
+mcp-pulse kill-port 3000                     # Mặc định dry-run xem trước (in --owner & --expect-risk)
+mcp-pulse kill-port 3000 \
+  --owner 42100:987654321 \
+  --expect-risk a1b2c3d4e5f60718 \
+  --idempotency-key <uuid> \
+  --yes                                      # Chạy SIGTERM -> 3s -> SIGKILL (--immediate-kill bỏ qua SIGTERM)
+
+# Dọn tiến trình MCP & mồ côi
+mcp-pulse kill <pid> --start <abstime> --dry-run
+mcp-pulse clean --orphans --plan             # Tạo kế hoạch dry-run (--plan-hash; có alias --dry-run)
+mcp-pulse clean --orphans --apply --plan-hash <HASH>
+```
+
+#### Cờ & Mã thoát của `mcp-pulse kill-port`
+
+- `mcp-pulse kill-port <port> [--owner <pid>:<start_abstime> ...] [--expect-risk <digest>] [--idempotency-key <key>] [--yes] [--dry-run] [--immediate-kill] [--json]`
+- Khi không truyền `--yes`, `kill-port` luôn chạy ở chế độ xem trước (dry-run). Truyền đồng thời `--dry-run` và `--yes`, hoặc truyền `--yes` mà thiếu `--owner <pid>:<start_abstime>`, sẽ báo lỗi kiểm tra đầu vào ngay lập tức.
+- Nếu bỏ qua `--idempotency-key` khi dùng `--yes`, `mcp-pulse` tự sinh UUIDv4 và in `idempotency_key=<uuid>` ra `stderr` **trước** khi gửi RPC (kể cả khi bật `--json`) để bạn retry an toàn sau khi tiến trình gốc đã thoát.
+
+| Mã thoát | Ý nghĩa |
+|---|---|
+| `0` | `FreedObserved` với `SameUidComplete` và không có `persistence_warning`, hoặc dry-run hợp lệ trên mục không bảo vệ (`ports` bình thường). |
+| `2` | `PortProtected` (mục được bảo vệ, dry-run trên mục bảo vệ, hoặc `IdentityOrRegistryUnknown` fail-closed). |
+| `3` | Lỗi tham số CLI, `PortNotFound`, `PortMultiOwner` (nhiều chủ sở hữu mà thiếu `--owner`), `PortSnapshotStale`, `PortOwnerChanged` (hoặc lệch `--expect-risk`), `PortPartialScan` (`CollateralUnknown` từ CLI), `PortRateLimited`. |
+| `4` | `ERR_IDEMPOTENCY_CONFLICT`, `ERR_IDEMPOTENCY_RECONCILE_REQUIRED`, `ERR_TX_RECONCILE_REQUIRED`, `ERR_TX_IN_PROGRESS`, hoặc có `persistence_warning` sau tín hiệu. |
+| `5` | Kết quả sau tín hiệu chưa giải phóng được cổng (`StillListeningSameOwner`, `InheritedSocketOwner`, `PartiallyFreed`, `NewOwnerListening`, `UnverifiedPartial`), hoặc `ports --strict` gặp `SameUidPartial`. |
+| `6` | `PortBusyRetryable` (bận DB/worker quét tạm thời trước khi gửi tín hiệu; có thể thử lại an toàn bằng đúng `--idempotency-key` đó). |
+
+### Config, Lazy Proxy, Profile, Review, Audit & Daemon
+
+```bash
+# Điều khiển Config 9 Client qua WAL
+mcp-pulse mcp list
+mcp-pulse mcp disable cursor context7 --dry-run
+mcp-pulse mcp enable cursor context7 --dry-run
+mcp-pulse mcp dismiss-restart cursor
+
+# Lazy Proxy & Đồng bộ Đa Client
+mcp-pulse proxy list                         # Trạng thái Shared Pool & khóa (alias: `proxy status`)
+mcp-pulse proxy wrap cursor context7 --dry-run
+mcp-pulse proxy wrap-all --targets claude-desktop,cursor --dry-run
+mcp-pulse proxy sync cursor context7 --to antigravity,opencode_jsonc --dry-run
+mcp-pulse proxy unsync cursor__context7 antigravity context7 --dry-run
+mcp-pulse proxy unwrap cursor context7 --cascade-links --dry-run
+mcp-pulse proxy break-lock cursor__context7
+mcp-pulse proxy wake <server_id>             # Ngoài ra còn: sleep, refresh
+mcp-pulse proxy re-resolve cursor context7   # Cập nhật lại hash sau khi nâng cấp binary/runtime
+mcp-pulse proxy auto-sleep cursor context7 --eligible true
+mcp-pulse unwrap --all --dry-run
+
+# Hàng đợi Review Auto-Wrap, Chính sách, Profile, Audit & Daemon
+mcp-pulse review list
+mcp-pulse review approve <instance_key> --expected-hmac <hmac>
+mcp-pulse review reject <instance_key> --expected-hmac <hmac>
+
+mcp-pulse config auto-reap --auto-clean-orphans true --auto-idle-enabled false --idle-minutes 30 --protected-apps Cursor,Claude
+mcp-pulse config opencode-sleep --enabled true --idle-minutes 15 --dry-run
+mcp-pulse config lazy-proxy --idle-minutes 10
+mcp-pulse config auto-wrap --client cursor --enabled true
+mcp-pulse config auto-wrap-pause-24h --client cursor
+
+mcp-pulse profile list
+mcp-pulse profile save "my-setup" --description "Daily stack"
+mcp-pulse profile apply memory_saver --dry-run
+mcp-pulse profile delete "my-setup"
+
+mcp-pulse audit list --limit 20
+mcp-pulse audit undo <tx_id> --expected-sha256 <sha256> --dry-run
+
+mcp-pulse daemon status                      # Ngoài ra còn: install, uninstall, start, stop, handshake
+mcp-pulse daemon refresh-path --probe-shell
+mcp-pulse daemon reconcile-idempotency <key>
+mcp-pulse daemon resolve-quarantine --confirm
+mcp-pulse daemon job-status <job_uuid>
+```
+
+---
+
+<!-- section:safety-model -->
+## Mô hình An toàn & Đe dọa
+
+Xem chi tiết hai chế độ ký và toàn bộ bất biến bảo mật tại [SECURITY.md](SECURITY.md):
+
+- **`adhoc-oss` so với `release-codesign`:** Bản cộng đồng/tự build dùng ad-hoc signing và vận hành theo mô hình **công cụ cục bộ cùng UID** (`same-UID trust`: bảo vệ theo chiều sâu và chống ghi nhầm, không phải ranh giới mật mã trước tiến trình độc hại chạy cùng UID). Bật `--features release-codesign` sẽ khóa Team ID lúc biên dịch, ép `strict_peer_auth = true`, tự kiểm tra chữ ký khi khởi động và qua cổng hậu kiểm `spctl` + hardened runtime.
+- **Bảo vệ 3 tầng theo định danh cho Dev Ports (Tính lại tại thời điểm Kill):**
+  1. **`AbsoluteHardDeny` (Cấm tuyệt đối ở cả CLI và UI):** `pid <= 1`, `uid != geteuid()` (kể cả `uid == 0`/root), `/System/*`, `/usr/libexec/*`, tự bảo vệ (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`, `MCPPulse.app`), tiến trình cha/con của daemon/broker/client kết nối, các MCP server đang được quản lý cùng tiến trình con, và `IdentityOrRegistryUnknown` fail-closed (registry lỗi/cũ, cây cha lỗi/vòng lặp, không đọc được định danh file thực thi — **không caller nào được vượt qua**).
+  2. **`ProtectedOverrideableByUi` (CLI luôn từ chối với `ERR_PORT_PROTECTED`; UI bắt buộc `ConfirmNonce` dùng một lần + thông báo hậu quả cụ thể):** Các AI host được bảo vệ, IDE/language server, trình duyệt (`Chrome`, `Edge`, `Safari`, `Firefox`, `Arc`, `Brave` — gồm cả cổng debug `:9222`), container/VM (`Docker Desktop`, `OrbStack`, `Colima`), cơ sở dữ liệu (`postgres`, `mysqld`, `mariadbd`, `mongod`, `redis-server`, `valkey-server`...), terminal/shell, dịch vụ `ConfirmedSupervisor` (`launchd`/Homebrew), và cổng hệ thống `< 1024` (đánh giá trên cả cổng mục tiêu lẫn toàn bộ cổng hệ lụy không cắt xén).
+  3. **`Unprotected`:** Runtime dev của người dùng (`node`, `bun`, `deno`, `python`, `ruby`, `java`, `go`, `php`...) không thuộc hai tầng trên và có `protection_completeness == Complete`.
+- **Đảm bảo Zero-Secret DTO:** `mcp-pulse`, `mcp-pulsed` và `mcp-pulse-broker` không bao giờ phát `argv`, `env`, `cwd` đầy đủ, đường dẫn script LaunchAgent hay token/nonce thô qua IPC, CLI `--json`/`--compact`, `server_manifests`, `idempotency_cache`, hoặc `audit-*.jsonl`. `runtime_hint` chỉ dùng enum danh sách tĩnh đóng kín.
+- **Phạm vi hiển thị `same_uid_processes`:** Dev Ports chỉ thăm dò các tiến trình chạy dưới `uid == geteuid()`; tiến trình `root` hoặc UID khác bị bỏ qua hoàn toàn và được đếm vào `other_uid_pids_skipped`.
+- **Công bố trung thực giới hạn TOCTOU `pidfd` trên macOS:** Khác với `pidfd_send_signal` trên Linux, macOS không có syscall `kill(2)` nguyên tử theo file descriptor. Vẫn tồn tại một cửa sổ TOCTOU cỡ micro-giây giữa bước tái xác thực `(pid, start_abstime, exe_dev, exe_ino)` + socket cuối cùng và lệnh `kill(2)` (được thu hẹp tối đa ngay trước khi phát tín hiệu, không tuyên bố bằng 0).
+
+---
+
+<!-- section:architecture -->
+## Tổng quan Kiến trúc
+
+- `crates/ipc`: Framing nhị phân có tiền tố độ dài v1 (`pulse.sock`, giao thức IPC `2.4` thương lượng tương thích `2.3 ↔ 2.4`) và Chunked Binary Framing v2 (`broker.sock`, `broker-ctl.sock`, RAII `BytePermit` 256 MiB).
+- `crates/core`: Thu thập thông số macOS (`proc_pid_rusage`, `host_statistics64`, `PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`, `KERN_PROCARGS2`, `LOCAL_PEERTOKEN`), nhận diện `.app` Bundle ID 16 cấp, bảng kiểm tra Remote MCP, adapter 9 client không mất dữ liệu, WAL 2 pha `F_FULLFSYNC`, **SQLite v5** Online Backup 3 kết nối + CAS `idempotency_cache`, `spawn_clean`, chính sách cổng Dev Ports, và `OpenCodeSleepGuard`.
+- `crates/broker` (`mcp-pulse-broker`): Data Plane cô lập lỗi phục vụ `server_manifests` `0600` xác thực HMAC, thực thi cô lập `LAZY_ONLY_NO_SHARE` / `SHARED_GLOBAL`, cập nhật `PATH` trực tiếp và đồng bộ grace sau thức dậy.
+- `crates/daemon` (`mcp-pulsed`): Control Plane single-writer (`state.db` SQLite v5), trình giám sát LaunchAgent, bộ điều phối quét/dừng Dev Ports có giới hạn tải, bộ dọn tiến trình mồ côi theo epoch, và trình theo dõi kill-switch `250 ms`.
+- `crates/cli` (`mcp-pulse`): CLI chỉ giao tiếp qua socket (`status`, `ports`, `kill-port`...) và stdio stub `mcp-pulse proxy` không Tokio (`std::thread` + `libc::poll`).
+- `apps/macos-ui` (`MCPPulse.app`): Ứng dụng Swift 6 / SwiftUI native gồm Menu Bar và Dashboard 5 tab (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`), `PortUrlBuilder`, `HelperInstaller` nguyên tử và `L10n` EN/VI tức thì.
+
+---
+
+<!-- section:troubleshooting-faq -->
+## Xử lý Sự cố & Hỏi đáp (FAQ)
+
+- **Socket `TIME_WAIT` khác gì với cổng đang `LISTEN`?** `mcp-pulse ports` chỉ quét các socket TCP trạng thái `LISTEN` (`TSI_S_LISTEN`). Sau khi dừng server, các kết nối khách `TIME_WAIT` còn sót có thể hiện tạm thời trong `lsof`/`netstat`; nhân macOS sẽ tự thu hồi và `kill-port` không can thiệp vào socket `ESTABLISHED` hay `TIME_WAIT`.
+- **Tiến trình tự khởi động lại ngay sau khi kill (`Respawned` / `NewOwnerListening`):** Nếu tiến trình được quản lý bởi `launchd` (`KeepAlive`), `nodemon`, `vite --watch`, Docker hay Homebrew service, `kill-port` báo `NewOwnerListening` (mã thoát `5`) và cờ `respawn_suspected` sau 1 vòng kiểm tra chứ không lặp vô hạn. Hãy dừng từ supervisor gốc bằng `launchctl bootout`, `brew services stop`, hoặc `docker stop`.
+- **CLI từ chối mục được bảo vệ (`ERR_PORT_PROTECTED`, mã thoát `2`):** CLI không được phép dừng các mục `AbsoluteHardDeny`, `IdentityOrRegistryUnknown`, hoặc `ProtectedOverrideableByUi` (như Chrome `:9222`, Docker, database, IDE, AI host). Với nhóm `ProtectedOverrideableByUi`, hãy mở tab **Ports** trong `MCPPulse.app` để xác nhận rủi ro và dùng `ConfirmNonce` một lần.
+- **Giới hạn `Same-UID` / quét chưa đủ (`SameUidPartial`, `CollateralUnknown`, `UnverifiedPartial`):** Cổng do `root` (`uid == 0`) hoặc người dùng khác nắm giữ nằm ngoài phạm vi điều khiển userland (`other_uid_pids_skipped`). Nếu tiến trình cùng UID trả `EPERM`, vượt `4096` FD, tổng listener vượt `1024`, hoặc quá `2000 ms`, độ đầy đủ sẽ hạ xuống `SameUidPartial` (CLI thoát mã `3` trước tín hiệu hoặc `5` với `ports --strict` / `UnverifiedPartial` sau tín hiệu).
+- **macOS 15+ Gatekeeper giết tiến trình (`SIGKILL`, mã thoát `137`):** Các helper dựng sẵn trong `.zip` (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`) vẫn giữ cờ quarantine nếu bạn mở app trước khi gỡ thuộc tính mở rộng. Hãy chạy `xattr -dr com.apple.quarantine /Applications/MCPPulse.app` hoặc tự build qua `./scripts/install-local.sh` (tuyệt đối không dùng `sudo spctl --master-disable`).
+
+---
+
+<!-- section:kill-switch-uninstall -->
 ## Kill-Switch & Gỡ cài đặt sạch
 
-- **Kill-Switch khẩn cấp (gỡ mọi proxy về chạy trực tiếp):**
+### Kill-Switch khẩn cấp toàn cục
+
+Để lập tức hoàn nguyên mọi MCP server đã bọc về lệnh chạy trực tiếp ban đầu:
+
+```bash
+touch ~/.config/mcp-pulse/disable-v2
+# hoặc gọi trực tiếp qua CLI:
+mcp-pulse unwrap --all
+```
+
+`mcp-pulsed` kiểm tra `~/.config/mcp-pulse/disable-v2` mỗi **250 ms** (và kiểm tra đồng bộ tại điểm giao dịch wrap/sync) để gỡ toàn bộ wrapper an toàn. Xóa tệp `disable-v2` trước khi bật lại tính năng bọc theo nhu cầu.
+
+### Gỡ cài đặt hoàn toàn
+
+- **Qua UI (Khuyên dùng):** Mở **Settings → Uninstall Background Helper**. MCP Pulse bắt buộc chạy `unwrap --all` thành công **trước** khi dừng daemon hay xóa file thực thi — nếu bất kỳ config client nào phục hồi thất bại, quá trình gỡ sẽ dừng lại để IDE không giữ cấu hình `mcp-pulse proxy` bị treo.
+- **Qua CLI:**
   ```bash
-  touch ~/.config/mcp-pulse/disable-v2
-  # hoặc chạy trực tiếp:
   mcp-pulse unwrap --all
+  mcp-pulse daemon uninstall
+  rm -f ~/.local/bin/mcp-pulse ~/.local/bin/mcp-pulsed ~/.local/bin/mcp-pulse-broker
+  rm -rf /Applications/MCPPulse.app ~/Applications/MCPPulse.app
   ```
-  `mcp-pulsed` kiểm tra file `disable-v2` mỗi **250 ms** và gỡ toàn bộ wrapper ngay lập tức.
-- **Gỡ cài đặt hoàn toàn:**
-  - Qua UI (**khuyên dùng**): **Settings → Uninstall Background Helper** (luôn chạy `unwrap --all` bắt buộc trước; nếu có server lỗi unwrap sẽ dừng lại để không làm hỏng config IDE).
-  - Qua CLI:
-    ```bash
-    mcp-pulse unwrap --all
-    mcp-pulse daemon uninstall
-    rm -f ~/.local/bin/mcp-pulse ~/.local/bin/mcp-pulsed ~/.local/bin/mcp-pulse-broker
-    rm -rf /Applications/MCPPulse.app ~/Applications/MCPPulse.app
-    ```
-  - Thư mục backup `~/.local/share/mcp-pulse/backups/` được giữ lại để an toàn; có thể xóa tay `~/.config/mcp-pulse` và `~/.local/share/mcp-pulse` nếu muốn xóa sạch toàn bộ.
+  Thư mục backup `~/.local/share/mcp-pulse/backups/` được giữ lại mặc định để đảm bảo an toàn; bạn có thể xóa tay `~/.config/mcp-pulse` và `~/.local/share/mcp-pulse` nếu muốn xóa sạch toàn bộ trạng thái.

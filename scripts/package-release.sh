@@ -152,10 +152,30 @@ verify_bundle_tree() {
     "$bundle/Contents/Helpers/mcp-pulse"
   )
 
+  local archs file_info
   for bin in "${required_bins[@]}"; do
     if [[ ! -x "$bin" ]]; then
       echo "ERROR: Missing or non-executable binary in bundle: $bin" >&2
       exit 1
+    fi
+    archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+    if [[ -n "$archs" ]]; then
+      case " $archs " in
+        *" arm64 "*) ;;
+        *)
+          echo "ERROR: Expected arm64 binary for $bin (got lipo -archs='$archs')" >&2
+          exit 1
+          ;;
+      esac
+    else
+      file_info="$(file -b "$bin" 2>/dev/null || true)"
+      case "$file_info" in
+        *Mach-O*arm64*) ;;
+        *)
+          echo "ERROR: Expected arm64 Mach-O binary for $bin (got '$file_info')" >&2
+          exit 1
+          ;;
+      esac
     fi
   done
 

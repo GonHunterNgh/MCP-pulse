@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+tone_instructions: >-
+  Automatically match the language of the Pull Request (reply in Vietnamese
+  for Vietnamese PRs, and in English for English PRs). Keep reviews concise,
+  technical, and grounded in senior-engineer rigor.
+reviews:
+  request_changes_workflow: true
+  high_level_summary: true
+  auto_review:
+    enabled: true
+    drafts: false
+knowledge_base:
+  code_guidelines:
+    enabled: true
