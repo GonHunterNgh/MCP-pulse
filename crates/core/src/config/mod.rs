@@ -778,7 +778,9 @@ pub fn detect_project_level_configs(live_mcps: &[LiveMcpHint]) -> Vec<ProjectLev
     ];
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut visited_dirs: HashSet<&Path> = HashSet::new();
+    let mut visited_min_depth: std::collections::HashMap<&Path, usize> =
+        std::collections::HashMap::new();
+    let mut probed_dirs: HashSet<&Path> = HashSet::new();
     let mut seen_paths = HashSet::new();
     let mut hints = Vec::new();
 
@@ -797,21 +799,27 @@ pub fn detect_project_level_configs(live_mcps: &[LiveMcpHint]) -> Vec<ProjectLev
                     break;
                 }
             }
-            if !visited_dirs.insert(cur) {
+            if visited_min_depth
+                .get(cur)
+                .is_some_and(|&prev_depth| prev_depth <= depth)
+            {
                 break;
             }
+            visited_min_depth.insert(cur, depth);
 
-            for &(rel, kind) in PROJECT_REL_PATHS {
-                let candidate = cur.join(rel);
-                if candidate.is_file() && seen_paths.insert(candidate.clone()) {
-                    let server_names = extract_project_server_names(&candidate, kind);
-                    hints.push(ProjectLevelConfigHint {
-                        path: candidate,
-                        kind,
-                        read_only: true,
-                        badge_vi: "Cấu hình theo dự án".to_string(),
-                        server_names,
-                    });
+            if probed_dirs.insert(cur) {
+                for &(rel, kind) in PROJECT_REL_PATHS {
+                    let candidate = cur.join(rel);
+                    if candidate.is_file() && seen_paths.insert(candidate.clone()) {
+                        let server_names = extract_project_server_names(&candidate, kind);
+                        hints.push(ProjectLevelConfigHint {
+                            path: candidate,
+                            kind,
+                            read_only: true,
+                            badge_vi: "Cấu hình theo dự án".to_string(),
+                            server_names,
+                        });
+                    }
                 }
             }
 

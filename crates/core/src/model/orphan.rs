@@ -82,6 +82,27 @@ struct LineageEntry {
     first_seen_ppid: u32,
     latest_ppid: u32,
     last_seen_seq: u64,
+    sig_hash: u64,
+}
+
+fn host_signature_input_hash(proc: &RawProcess) -> u64 {
+    // Fast FNV-1a 64-bit hash over the fields `match_host_signature` inspects so we
+    // re-evaluate on delayed args or `exec` without re-scanning unchanged processes.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(proc.comm.as_bytes());
+    feed(proc.exe_path.as_bytes());
+    for a in &proc.args {
+        feed(a.as_bytes());
+    }
+    h
 }
 
 const PATH_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -204,17 +225,30 @@ impl LineageTracker {
         self.path_cache.clear();
     }
 
+    /// Resolves `path` via `std::fs::canonicalize` using the bounded 30s TTL path cache.
+    pub fn canonicalize_path_cached(&mut self, path: &str) -> String {
+        self.path_cache.canonicalize_or_keep(path)
+    }
+
     pub fn observe(&mut self, procs: &[RawProcess]) {
         self.seq = self.seq.saturating_add(1);
         let cur_seq = self.seq;
 
         for proc in procs {
             let key = (proc.pid, proc.start_abstime);
+            let sig_hash = host_signature_input_hash(proc);
             self.latest_by_pid.insert(proc.pid, proc.start_abstime);
             match self.entries.get_mut(&key) {
                 Some(entry) => {
                     entry.latest_ppid = proc.ppid;
                     entry.last_seen_seq = cur_seq;
+                    if entry.sig_hash != sig_hash {
+                        entry.sig_hash = sig_hash;
+                        if let Some(host_sig) = crate::model::classifier::match_host_signature(proc)
+                        {
+                            self.host_hints.insert(key, host_sig);
+                        }
+                    }
                 }
                 None => {
                     if let Some(host_sig) = crate::model::classifier::match_host_signature(proc) {
@@ -226,6 +260,7 @@ impl LineageTracker {
                             first_seen_ppid: proc.ppid,
                             latest_ppid: proc.ppid,
                             last_seen_seq: cur_seq,
+                            sig_hash,
                         },
                     );
                 }

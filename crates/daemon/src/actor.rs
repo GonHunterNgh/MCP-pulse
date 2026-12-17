@@ -34,8 +34,9 @@ use mcp_pulse_core::macos::fd_probe::{
 use mcp_pulse_core::macos::foreground::{query_frontmost_foreground_app, ForegroundResult};
 use mcp_pulse_core::macos::port_probe::ListeningPortScanResult;
 use mcp_pulse_core::macos::proc_collect::{
-    collect_all_processes, collect_process_identity_with_meta, collect_tree_rusage_totals,
-    hash_args, read_process_footprint_bytes, verify_pid_identity, ProcessIdentity, RawProcess,
+    collect_all_processes, collect_descendants_via_proc_listchildpids,
+    collect_process_identity_with_meta, collect_tree_rusage_totals, hash_args,
+    read_process_footprint_bytes, verify_pid_identity, ProcessIdentity, RawProcess,
     TreeRusageTotals,
 };
 use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
@@ -47,7 +48,7 @@ use mcp_pulse_core::model::classifier::{
     CorrelationStatus, ProcessCorrelationInput, SafetyClass,
 };
 use mcp_pulse_core::model::fingerprint::{
-    compute_fingerprint, compute_logical_fingerprint, load_or_create_salt, CwdState,
+    compute_fingerprint_precanonical, compute_logical_fingerprint, load_or_create_salt, CwdState,
 };
 use mcp_pulse_core::model::orphan::{
     evaluate_orphan_with_provenance, ActivitySample, LineageTracker, OrphanObservationTracker,
@@ -476,6 +477,7 @@ pub struct TelemetrySample {
     pub fds_by_pid: HashMap<u32, FdSummary>,
     pub tree_probes: HashMap<(u32, u64), ProcessTreeProbe>,
     pub native_foreground: ForegroundResult,
+    pub native_foreground_is_fresh: bool,
     pub preclassified: Option<ClassifiedSnapshot>,
     pub lineage: Option<LineageTracker>,
     pub collected_at: Instant,
@@ -1134,15 +1136,30 @@ impl ManagerState {
         let disable_native_fg = self.config.test_disable_native_foreground;
         let native_override = self.config.test_native_foreground_override.clone();
         const NATIVE_FG_POLL_INTERVAL: Duration = Duration::from_secs(10);
+        let any_approaching_idle = self.auto_reap.auto_idle_enabled
+            && self.latest_idle_verdicts.values().any(|v| {
+                matches!(v, UnmanagedIdleVerdict::IdleReady { .. })
+                    || matches!(
+                        v,
+                        UnmanagedIdleVerdict::Warming {
+                            idle_elapsed_secs,
+                            required_secs,
+                            ..
+                        } if required_secs.saturating_sub(*idle_elapsed_secs) <= 15
+                    )
+            });
         let should_query_native_fg = need_native_fg
             && !disable_native_fg
             && (native_override.is_some()
+                || any_approaching_idle
                 || self
                     .last_native_fg_at
                     .is_none_or(|t| t.elapsed() >= NATIVE_FG_POLL_INTERVAL));
         if should_query_native_fg && native_override.is_none() {
             self.last_native_fg_at = Some(Instant::now());
         }
+        let native_foreground_is_fresh =
+            !need_native_fg || disable_native_fg || should_query_native_fg;
         let cached_native_fg = self.last_native_fg_result.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1227,6 +1244,7 @@ impl ManagerState {
                     fds_by_pid,
                     tree_probes,
                     native_foreground,
+                    native_foreground_is_fresh,
                     preclassified: Some(snap),
                     lineage: Some(lineage),
                     collected_at: Instant::now(),
@@ -1249,6 +1267,7 @@ impl ManagerState {
                     fds_by_pid: HashMap::new(),
                     tree_probes: HashMap::new(),
                     native_foreground,
+                    native_foreground_is_fresh,
                     preclassified: None,
                     lineage: Some(lineage),
                     collected_at: Instant::now(),
@@ -1441,6 +1460,7 @@ impl ManagerState {
                         sample.sys_mem,
                         sample.collected_at,
                         sample.preclassified,
+                        sample.native_foreground_is_fresh,
                     );
                     let serve_fds = find_opencode_serve_pid(&self.latest_raw_procs)
                         .and_then(|pid| sample.fds_by_pid.get(&pid));
@@ -2629,11 +2649,16 @@ impl ManagerState {
                         );
                     }
                 }
-                AutoWrapPassOutcome::Processed { wrapped } => {
+                AutoWrapPassOutcome::Processed {
+                    wrapped,
+                    db_changed,
+                } => {
                     if !wrapped.is_empty() {
                         for out in wrapped {
                             self.record_wrap_outcome_side_effects(&out);
                         }
+                        any_changed = true;
+                    } else if db_changed {
                         any_changed = true;
                     }
                 }
@@ -6453,59 +6478,70 @@ impl ManagerState {
                 self.broker_alive = true;
                 self.broker_pid = Some(stats.broker_pid);
                 let mut restart_cleared = false;
+                let mut sync_failed = false;
                 for (sid, &stub_ver) in &stats.active_stub_config_versions {
-                    if let Ok(Some(rec)) = self.db.get_wrapped_server(sid) {
-                        if (rec.host_was_running_at_wrap || !rec.restart_banner_dismissed)
-                            && stub_ver >= rec.wrapped_config_version
-                            && self
-                                .db
-                                .clear_restart_required_for_server(sid)
-                                .unwrap_or(false)
-                        {
-                            restart_cleared = true;
-                        }
-                        if stub_ver >= rec.wrapped_config_version
-                            && !matches!(
-                                rec.restart_state.as_str(),
-                                "stub_active" | "duplicate_active" | "restore_failed"
-                            )
-                        {
-                            let next_state = if rec.legacy_direct_pid.is_some()
-                                && rec.legacy_direct_start_abstime.is_some()
-                                && self.latest_raw_procs.iter().any(|p| {
-                                    Some(p.pid) == rec.legacy_direct_pid
-                                        && Some(p.start_abstime) == rec.legacy_direct_start_abstime
-                                }) {
-                                "duplicate_active"
-                            } else {
-                                "stub_active"
-                            };
-                            if self
-                                .db
-                                .set_wrapped_restart_state(sid, next_state)
-                                .unwrap_or(false)
+                    match self.db.get_wrapped_server(sid) {
+                        Ok(Some(rec)) => {
+                            if (rec.host_was_running_at_wrap || !rec.restart_banner_dismissed)
+                                && stub_ver >= rec.wrapped_config_version
                             {
-                                restart_cleared = true;
+                                match self.db.clear_restart_required_for_server(sid) {
+                                    Ok(true) => restart_cleared = true,
+                                    Ok(false) => {}
+                                    Err(_) => sync_failed = true,
+                                }
+                            }
+                            if stub_ver >= rec.wrapped_config_version
+                                && !matches!(
+                                    rec.restart_state.as_str(),
+                                    "stub_active" | "duplicate_active" | "restore_failed"
+                                )
+                            {
+                                let next_state = if rec.legacy_direct_pid.is_some()
+                                    && rec.legacy_direct_start_abstime.is_some()
+                                    && self.latest_raw_procs.iter().any(|p| {
+                                        Some(p.pid) == rec.legacy_direct_pid
+                                            && Some(p.start_abstime)
+                                                == rec.legacy_direct_start_abstime
+                                    }) {
+                                    "duplicate_active"
+                                } else {
+                                    "stub_active"
+                                };
+                                match self.db.set_wrapped_restart_state(sid, next_state) {
+                                    Ok(true) => restart_cleared = true,
+                                    Ok(false) => {}
+                                    Err(_) => sync_failed = true,
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => sync_failed = true,
+                    }
+                }
+                match self.db.list_wrapped_servers() {
+                    Ok(all_wrapped) => {
+                        for w in all_wrapped {
+                            let stub_count = stats
+                                .active_stub_config_versions
+                                .get(&w.server_id)
+                                .copied()
+                                .unwrap_or(0);
+                            if w.unwrapping_tombstone && stub_count == 0 {
+                                match self
+                                    .db
+                                    .set_wrapped_unwrapping_tombstone(&w.server_id, false)
+                                {
+                                    Ok(true) => restart_cleared = true,
+                                    Ok(false) => {}
+                                    Err(_) => sync_failed = true,
+                                }
                             }
                         }
                     }
+                    Err(_) => sync_failed = true,
                 }
-                if let Ok(all_wrapped) = self.db.list_wrapped_servers() {
-                    for w in all_wrapped {
-                        let stub_count = stats
-                            .active_stub_config_versions
-                            .get(&w.server_id)
-                            .copied()
-                            .unwrap_or(0);
-                        if w.unwrapping_tombstone && stub_count == 0 {
-                            let _ = self
-                                .db
-                                .set_wrapped_unwrapping_tombstone(&w.server_id, false);
-                            restart_cleared = true;
-                        }
-                    }
-                }
-                self.wrapped_restart_sync_dirty = false;
+                self.wrapped_restart_sync_dirty = sync_failed;
                 let tools_meta_changed = self.latest_pool_stats.instances.len()
                     != stats.instances.len()
                     || self.latest_pool_stats.active_stub_config_versions
@@ -7475,6 +7511,9 @@ impl ManagerState {
                 if let Some(ref sup) = self.broker_supervisor {
                     sup.trigger_invalidate(rec.server_id.clone(), rec.wrapped_config_version);
                 }
+                self.binary_health_cache
+                    .retain(|(sid, _, _), _| sid != &rec.server_id);
+                self.lineage.clear_path_cache();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -7523,6 +7562,9 @@ impl ManagerState {
                 if let Some(ref sup) = self.broker_supervisor {
                     sup.trigger_invalidate(rec.server_id.clone(), rec.wrapped_config_version);
                 }
+                self.binary_health_cache
+                    .retain(|(sid, _, _), _| sid != &rec.server_id);
+                self.lineage.clear_path_cache();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -9419,9 +9461,11 @@ impl ManagerState {
             sys_mem,
             collected_at,
             None,
+            true,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_snapshot_with_preclassified(
         &mut self,
         procs: Vec<RawProcess>,
@@ -9430,6 +9474,7 @@ impl ManagerState {
         sys_mem: SystemMemory,
         collected_at: Instant,
         preclassified: Option<ClassifiedSnapshot>,
+        native_foreground_is_fresh: bool,
     ) {
         let elapsed_ns = self
             .prev_collected_at
@@ -9587,7 +9632,8 @@ impl ManagerState {
                         (TreeRusageTotals::default(), c_pids, false, stdin_st)
                     };
 
-                let idle_verdict = self.idle_tracker.observe_tick(
+                let sampled_child_set: HashSet<u32> = child_pids.iter().copied().collect();
+                let mut idle_verdict = self.idle_tracker.observe_tick(
                     mcp.root_pid,
                     mcp.start_abstime,
                     self.auto_reap.idle_minutes,
@@ -9605,6 +9651,42 @@ impl ManagerState {
                         host_pids: host_pids.clone(),
                     },
                 );
+                if let UnmanagedIdleVerdict::IdleReady {
+                    idle_since_uptime_secs,
+                    idle_elapsed_secs,
+                    required_secs,
+                } = idle_verdict
+                {
+                    if !native_foreground_is_fresh {
+                        // Never accept IdleReady on a stale cached foreground observation;
+                        // force a fresh foreground query on the very next poll.
+                        self.last_native_fg_at = None;
+                        idle_verdict = UnmanagedIdleVerdict::Warming {
+                            idle_since_uptime_secs: Some(idle_since_uptime_secs),
+                            idle_elapsed_secs,
+                            required_secs,
+                        };
+                    } else {
+                        // Re-verify live descendants right before accepting IdleReady so a
+                        // child spawned after `collect_all_processes()` cannot be missed.
+                        let live_children =
+                            collect_descendants_via_proc_listchildpids(mcp.root_pid);
+                        let has_new_child = live_children
+                            .iter()
+                            .any(|pid| !sampled_child_set.contains(pid));
+                        if has_new_child
+                            || (!live_children.is_empty()
+                                && tree_has_established_non_loopback_tcp(
+                                    mcp.root_pid,
+                                    &live_children,
+                                ))
+                        {
+                            idle_verdict = UnmanagedIdleVerdict::Vetoed {
+                                reason: "descendant_changed_before_idle_ready",
+                            };
+                        }
+                    }
+                }
                 self.latest_idle_verdicts.insert(key, idle_verdict);
 
                 let mut live_host = None;
@@ -9866,7 +9948,9 @@ impl ManagerState {
         if let Some(cached) = entry.by_server.get(server_name) {
             return cached.clone();
         }
-        let parsed = extract_config_env_pairs(home, client, server_name);
+        let Ok(parsed) = extract_config_env_pairs_checked(home, client, server_name) else {
+            return Vec::new();
+        };
         if entry.by_server.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
             entry.by_server.clear();
         }
@@ -10047,10 +10131,6 @@ impl ManagerState {
                 let mut servers = Vec::with_capacity(parsed.len());
                 let mut metas = Vec::with_capacity(parsed.len());
                 for s in parsed {
-                    let expected_fingerprint = s
-                        .command
-                        .as_ref()
-                        .map(|cmd| compute_fingerprint(cmd, &s.args, None, &[], &self.salt));
                     let mut env_refs = s.env_refs.clone();
                     env_refs.sort();
                     let safety_class =
@@ -10073,7 +10153,7 @@ impl ManagerState {
                         url: s.url,
                         enabled: s.enabled,
                         project_level: false,
-                        expected_fingerprint,
+                        expected_fingerprint: None,
                     });
                 }
                 self.parsed_client_configs_cache.insert(
@@ -10093,8 +10173,19 @@ impl ManagerState {
                     parsed_meta.insert((loc.client, name.clone()), meta.clone());
                 }
                 for cfg in &cached.servers {
-                    client_entries.push(cfg.clone());
-                    all.push(cfg.clone());
+                    let mut entry = cfg.clone();
+                    entry.expected_fingerprint = entry.command.as_ref().map(|cmd| {
+                        let canon_cmd = self.lineage.canonicalize_path_cached(cmd);
+                        compute_fingerprint_precanonical(
+                            &canon_cmd,
+                            &entry.args,
+                            None,
+                            &[],
+                            &self.salt,
+                        )
+                    });
+                    client_entries.push(entry.clone());
+                    all.push(entry);
                 }
             }
         }

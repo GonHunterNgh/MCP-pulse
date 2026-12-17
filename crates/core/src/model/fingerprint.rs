@@ -348,7 +348,7 @@ pub fn compute_fingerprint(
 
 /// Same as `compute_fingerprint` when the caller has already canonicalized `canonical_exe`
 /// (avoids redundant `std::fs::canonicalize` syscalls in hot process-classification loops).
-pub(crate) fn compute_fingerprint_precanonical(
+pub fn compute_fingerprint_precanonical(
     canonical_exe: &str,
     args: &[String],
     cwd: Option<&str>,

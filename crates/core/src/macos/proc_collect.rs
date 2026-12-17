@@ -394,8 +394,12 @@ fn collect_one_process(
     // PROC_PIDVNODEPATHINFO for other UIDs; skip those guaranteed-failing syscalls.
     let can_inspect_priv = my_uid == 0 || bsd.pbi_uid == my_uid;
     let (args, env_pairs_redacted_handle, cwd) = if can_inspect_priv {
-        // Apple SIP-protected system daemons/agents never need env-var secret scanning.
-        let parse_env = !exe_path.starts_with("/System/")
+        // Skip full env-var secret scanning only for SIP-protected macOS daemons/apps,
+        // keeping `/System/Library/Frameworks/*` interpreters (e.g. Ruby) parsed so
+        // `MCP_TRANSPORT` and other classification env vars are never dropped.
+        let parse_env = !exe_path.starts_with("/System/Library/CoreServices/")
+            && !exe_path.starts_with("/System/Library/PrivateFrameworks/")
+            && !exe_path.starts_with("/System/Applications/")
             && !exe_path.starts_with("/usr/libexec/")
             && !exe_path.starts_with("/usr/sbin/");
         let (args, env) = read_procargs2(pid, procargs_buf, parse_env);

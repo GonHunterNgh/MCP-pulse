@@ -252,6 +252,9 @@ pub fn spawn_config_watcher(
                         let changed = prev_hash != cur_hash;
                         last_known_hashes.insert(p.clone(), cur_hash.clone());
                         if !changed {
+                            if let Some(ref sha) = cur_hash {
+                                let _ = recent_writes.consume_recent_self_write(&p, sha);
+                            }
                             continue;
                         }
                         if let Some(ref sha) = cur_hash {
