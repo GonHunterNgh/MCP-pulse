@@ -478,6 +478,7 @@ pub struct TelemetrySample {
     pub tree_probes: HashMap<(u32, u64), ProcessTreeProbe>,
     pub native_foreground: ForegroundResult,
     pub native_foreground_is_fresh: bool,
+    pub path_cache_epoch: u64,
     pub preclassified: Option<ClassifiedSnapshot>,
     pub lineage: Option<LineageTracker>,
     pub collected_at: Instant,
@@ -679,6 +680,7 @@ struct ManagerState {
     binary_health_cache: HashMap<(String, String, Option<String>), (Instant, String)>,
     tools_count_cache: HashMap<String, (Instant, Option<u32>)>,
     wrapped_restart_sync_dirty: bool,
+    path_cache_epoch: u64,
     last_flag_rearm_at: Option<Instant>,
     last_heartbeat_at: Option<Instant>,
     last_native_fg_at: Option<Instant>,
@@ -900,6 +902,7 @@ pub fn spawn_actor(
         binary_health_cache: HashMap::new(),
         tools_count_cache: HashMap::new(),
         wrapped_restart_sync_dirty: true,
+        path_cache_epoch: 0,
         last_flag_rearm_at: None,
         last_heartbeat_at: None,
         last_native_fg_at: None,
@@ -987,11 +990,14 @@ pub fn spawn_actor(
             .min(Duration::from_millis(500))
             .max(Duration::from_millis(25));
         let mut heartbeat_guard_tick = tokio::time::interval(silence_check_period);
+        heartbeat_guard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let watchdog_period = (config.tx_watchdog_timeout / 4)
             .min(Duration::from_millis(250))
             .max(Duration::from_millis(25));
         let mut tx_watchdog_tick = tokio::time::interval(watchdog_period);
+        tx_watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut auto_wrap_tick = tokio::time::interval(Duration::from_millis(100));
+        auto_wrap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let need_heartbeat_guard = state.last_heartbeat_at.is_some()
@@ -1130,6 +1136,7 @@ impl ManagerState {
         let tx = self.internal_tx.clone();
         let configured = self.latest_configured.clone();
         let mut lineage = std::mem::take(&mut self.lineage);
+        let path_cache_epoch = self.path_cache_epoch;
         let fd_caps = self.fd_caps;
         let salt = self.salt;
         let need_native_fg = !self.has_fresh_ui_heartbeat();
@@ -1245,6 +1252,7 @@ impl ManagerState {
                     tree_probes,
                     native_foreground,
                     native_foreground_is_fresh,
+                    path_cache_epoch,
                     preclassified: Some(snap),
                     lineage: Some(lineage),
                     collected_at: Instant::now(),
@@ -1268,6 +1276,7 @@ impl ManagerState {
                     tree_probes: HashMap::new(),
                     native_foreground,
                     native_foreground_is_fresh,
+                    path_cache_epoch,
                     preclassified: None,
                     lineage: Some(lineage),
                     collected_at: Instant::now(),
@@ -1442,9 +1451,18 @@ impl ManagerState {
         match msg {
             InternalMsg::TelemetryCollected(sample) => {
                 self.telemetry_in_flight = false;
+                let invalidated_in_flight = sample.path_cache_epoch != self.path_cache_epoch;
                 if let Some(lineage) = sample.lineage {
                     self.lineage = lineage;
+                    if invalidated_in_flight {
+                        self.lineage.clear_path_cache();
+                    }
                 }
+                let preclassified = if invalidated_in_flight {
+                    None
+                } else {
+                    sample.preclassified
+                };
                 self.observe_sleep_wake_at_tick_start();
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
                 self.sync_live_port_policy_state();
@@ -1459,7 +1477,7 @@ impl ManagerState {
                         &sample.tree_probes,
                         sample.sys_mem,
                         sample.collected_at,
-                        sample.preclassified,
+                        preclassified,
                         sample.native_foreground_is_fresh,
                     );
                     let serve_fds = find_opencode_serve_pid(&self.latest_raw_procs)
@@ -2304,7 +2322,7 @@ impl ManagerState {
             InternalMsg::PathSnapshotRefreshed { dto } => {
                 self.cached_path_snapshot = dto.clone();
                 self.binary_health_cache.clear();
-                self.lineage.clear_path_cache();
+                self.clear_lineage_path_cache();
                 let path_joined = dto.entries.join(":");
                 let _ = persist_path_snapshot(&self.db, &dto, now_epoch_secs());
                 if let Some(ref sup) = self.broker_supervisor {
@@ -7513,7 +7531,7 @@ impl ManagerState {
                 }
                 self.binary_health_cache
                     .retain(|(sid, _, _), _| sid != &rec.server_id);
-                self.lineage.clear_path_cache();
+                self.clear_lineage_path_cache();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -7564,7 +7582,7 @@ impl ManagerState {
                 }
                 self.binary_health_cache
                     .retain(|(sid, _, _), _| sid != &rec.server_id);
-                self.lineage.clear_path_cache();
+                self.clear_lineage_path_cache();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -7596,7 +7614,7 @@ impl ManagerState {
                 }
                 self.cached_path_snapshot = dto.clone();
                 self.binary_health_cache.clear();
-                self.lineage.clear_path_cache();
+                self.clear_lineage_path_cache();
                 if let Some(ref sup) = self.broker_supervisor {
                     let sup_c = sup.clone();
                     let path_env = dto.entries.join(":");
@@ -7626,7 +7644,7 @@ impl ManagerState {
                 }
                 self.cached_path_snapshot = dto.clone();
                 self.binary_health_cache.clear();
-                self.lineage.clear_path_cache();
+                self.clear_lineage_path_cache();
                 if let Some(ref sup) = self.broker_supervisor {
                     let sup_c = sup.clone();
                     let path_env = dto.entries.join(":");
@@ -9898,6 +9916,11 @@ impl ManagerState {
         cleared_any
     }
 
+    fn clear_lineage_path_cache(&mut self) {
+        self.path_cache_epoch = self.path_cache_epoch.wrapping_add(1);
+        self.lineage.clear_path_cache();
+    }
+
     fn invalidate_snapshot_caches(&mut self) {
         self.config_env_cache.clear();
         self.parsed_client_configs_cache.clear();
@@ -9906,7 +9929,7 @@ impl ManagerState {
         self.binary_health_cache.clear();
         self.tools_count_cache.clear();
         self.wrapped_restart_sync_dirty = true;
-        self.lineage.clear_path_cache();
+        self.clear_lineage_path_cache();
     }
 
     fn read_file_meta_stamp(path: &Path) -> Option<FileMetaStamp> {
@@ -12403,6 +12426,7 @@ mod tests {
             binary_health_cache: HashMap::new(),
             tools_count_cache: HashMap::new(),
             wrapped_restart_sync_dirty: true,
+            path_cache_epoch: 0,
             last_flag_rearm_at: None,
             last_heartbeat_at: None,
             last_native_fg_at: None,

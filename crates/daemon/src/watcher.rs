@@ -194,6 +194,7 @@ pub fn spawn_config_watcher(
         let mut watcher = watcher;
         let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut new_client_poll = tokio::time::interval(NEW_CLIENT_POLL_INTERVAL);
         new_client_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         new_client_poll.tick().await;
