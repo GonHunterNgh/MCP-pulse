@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,7 @@ use crate::macos::fd_probe::{FdProbeCapabilities, FdSummary, StdinPipeState};
 use crate::macos::foreground::ForegroundResult;
 use crate::macos::proc_collect::{RawProcess, TreeRusageTotals};
 use crate::model::McpTransport;
+use crate::policy::path_probe::resolve_executable_and_interpreter_paths_only;
 use crate::storage::state_db::OrphanObservationRecord;
 
 pub const ORPHAN_IDLE_SAMPLES_REQUIRED: usize = 5;
@@ -31,11 +33,18 @@ pub struct ActivitySample {
 }
 
 impl ActivitySample {
-    pub fn from_process_delta(prev: &RawProcess, curr: &RawProcess, elapsed_ns: u64) -> Self {
+    pub fn from_counters(
+        prev_user_time_ns: u64,
+        prev_sys_time_ns: u64,
+        prev_disk_read_bytes: u64,
+        prev_disk_write_bytes: u64,
+        curr: &RawProcess,
+        elapsed_ns: u64,
+    ) -> Self {
         let cpu_ns = curr
             .user_time_ns
-            .saturating_sub(prev.user_time_ns)
-            .saturating_add(curr.sys_time_ns.saturating_sub(prev.sys_time_ns));
+            .saturating_sub(prev_user_time_ns)
+            .saturating_add(curr.sys_time_ns.saturating_sub(prev_sys_time_ns));
         let cpu_pct = if elapsed_ns > 0 {
             (cpu_ns as f64 / elapsed_ns as f64) * 100.0
         } else {
@@ -43,12 +52,23 @@ impl ActivitySample {
         };
         let disk_io_delta_bytes = curr
             .disk_read_bytes
-            .saturating_sub(prev.disk_read_bytes)
-            .saturating_add(curr.disk_write_bytes.saturating_sub(prev.disk_write_bytes));
+            .saturating_sub(prev_disk_read_bytes)
+            .saturating_add(curr.disk_write_bytes.saturating_sub(prev_disk_write_bytes));
         Self {
             cpu_pct,
             disk_io_delta_bytes,
         }
+    }
+
+    pub fn from_process_delta(prev: &RawProcess, curr: &RawProcess, elapsed_ns: u64) -> Self {
+        Self::from_counters(
+            prev.user_time_ns,
+            prev.sys_time_ns,
+            prev.disk_read_bytes,
+            prev.disk_write_bytes,
+            curr,
+            elapsed_ns,
+        )
     }
 
     pub fn is_idle(&self) -> bool {
@@ -62,6 +82,129 @@ struct LineageEntry {
     first_seen_ppid: u32,
     latest_ppid: u32,
     last_seen_seq: u64,
+    sig_hash: u64,
+    last_host_probe_seq: u64,
+}
+
+fn host_signature_input_hash(proc: &RawProcess) -> u64 {
+    // Fast FNV-1a 64-bit hash over the fields `match_host_signature` inspects so we
+    // re-evaluate on delayed args or `exec` without re-scanning unchanged processes.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(proc.comm.as_bytes());
+    feed(proc.exe_path.as_bytes());
+    for a in &proc.args {
+        feed(a.as_bytes());
+    }
+    h
+}
+
+const PATH_CACHE_TTL: Duration = Duration::from_secs(30);
+const CANON_CACHE_MAX_ENTRIES: usize = 2048;
+const EXEC_PATHS_CACHE_MAX_ENTRIES: usize = 512;
+
+type ExecPathsResult = std::result::Result<(String, Option<String>), String>;
+
+/// Bounded TTL cache for expensive `std::fs::canonicalize` (`realpath`) and
+/// `resolve_executable_and_interpreter_paths_only` (`open` + shebang + `realpath`) calls
+/// during 2-second daemon telemetry classification ticks.
+///
+/// Lives on `LineageTracker` so each test gets an isolated cache with zero global state.
+#[derive(Debug, Default)]
+pub(crate) struct PathResolutionCache {
+    canon_cache: HashMap<String, (Instant, String)>,
+    exec_empty_path_cache: HashMap<String, (Instant, ExecPathsResult)>,
+    exec_with_path_cache: HashMap<(String, Vec<String>), (Instant, ExecPathsResult)>,
+}
+
+impl PathResolutionCache {
+    pub(crate) fn clear(&mut self) {
+        self.canon_cache.clear();
+        self.exec_empty_path_cache.clear();
+        self.exec_with_path_cache.clear();
+    }
+
+    pub(crate) fn canonicalize_or_keep(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let now = Instant::now();
+        if let Some((ts, cached)) = self.canon_cache.get(trimmed) {
+            if now.duration_since(*ts) < PATH_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+        let resolved = std::fs::canonicalize(trimmed)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string());
+        if !self.canon_cache.contains_key(trimmed)
+            && self.canon_cache.len() >= CANON_CACHE_MAX_ENTRIES
+        {
+            self.canon_cache
+                .retain(|_, (ts, _)| now.duration_since(*ts) < PATH_CACHE_TTL);
+            if self.canon_cache.len() >= CANON_CACHE_MAX_ENTRIES {
+                self.canon_cache.clear();
+            }
+        }
+        self.canon_cache
+            .insert(trimmed.to_string(), (now, resolved.clone()));
+        resolved
+    }
+
+    pub(crate) fn resolve_exec_paths_only(
+        &mut self,
+        command: &str,
+        path_entries: &[String],
+    ) -> ExecPathsResult {
+        let now = Instant::now();
+        if path_entries.is_empty() {
+            if let Some((ts, cached)) = self.exec_empty_path_cache.get(command) {
+                if now.duration_since(*ts) < PATH_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+            let res = resolve_executable_and_interpreter_paths_only(command, path_entries);
+            if !self.exec_empty_path_cache.contains_key(command)
+                && self.exec_empty_path_cache.len() >= EXEC_PATHS_CACHE_MAX_ENTRIES
+            {
+                self.exec_empty_path_cache
+                    .retain(|_, (ts, _)| now.duration_since(*ts) < PATH_CACHE_TTL);
+                if self.exec_empty_path_cache.len() >= EXEC_PATHS_CACHE_MAX_ENTRIES {
+                    self.exec_empty_path_cache.clear();
+                }
+            }
+            self.exec_empty_path_cache
+                .insert(command.to_string(), (now, res.clone()));
+            return res;
+        }
+
+        let key = (command.to_string(), path_entries.to_vec());
+        if let Some((ts, cached)) = self.exec_with_path_cache.get(&key) {
+            if now.duration_since(*ts) < PATH_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+        let res = resolve_executable_and_interpreter_paths_only(command, path_entries);
+        if !self.exec_with_path_cache.contains_key(&key)
+            && self.exec_with_path_cache.len() >= EXEC_PATHS_CACHE_MAX_ENTRIES
+        {
+            self.exec_with_path_cache
+                .retain(|_, (ts, _)| now.duration_since(*ts) < PATH_CACHE_TTL);
+            if self.exec_with_path_cache.len() >= EXEC_PATHS_CACHE_MAX_ENTRIES {
+                self.exec_with_path_cache.clear();
+            }
+        }
+        self.exec_with_path_cache.insert(key, (now, res.clone()));
+        res
+    }
 }
 
 #[derive(Debug, Default)]
@@ -70,11 +213,22 @@ pub struct LineageTracker {
     latest_by_pid: HashMap<u32, u64>,
     host_hints: HashMap<(u32, u64), &'static str>,
     seq: u64,
+    pub(crate) path_cache: PathResolutionCache,
 }
 
 impl LineageTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears cached filesystem path/executable resolutions (e.g. after PATH or config changes).
+    pub fn clear_path_cache(&mut self) {
+        self.path_cache.clear();
+    }
+
+    /// Resolves `path` via `std::fs::canonicalize` using the bounded 30s TTL path cache.
+    pub fn canonicalize_path_cached(&mut self, path: &str) -> String {
+        self.path_cache.canonicalize_or_keep(path)
     }
 
     pub fn observe(&mut self, procs: &[RawProcess]) {
@@ -83,21 +237,41 @@ impl LineageTracker {
 
         for proc in procs {
             let key = (proc.pid, proc.start_abstime);
+            let sig_hash = host_signature_input_hash(proc);
             self.latest_by_pid.insert(proc.pid, proc.start_abstime);
-            if let Some(host_sig) = crate::model::classifier::match_host_signature(proc) {
-                self.host_hints.insert(key, host_sig);
+            match self.entries.get_mut(&key) {
+                Some(entry) => {
+                    entry.latest_ppid = proc.ppid;
+                    entry.last_seen_seq = cur_seq;
+                    let sig_changed = entry.sig_hash != sig_hash;
+                    let periodic_bundle_retry = !self.host_hints.contains_key(&key)
+                        && (proc.exe_path.contains(".app/") || proc.exe_path.ends_with(".app"))
+                        && cur_seq.saturating_sub(entry.last_host_probe_seq) >= 10;
+                    if sig_changed || periodic_bundle_retry {
+                        entry.sig_hash = sig_hash;
+                        entry.last_host_probe_seq = cur_seq;
+                        if let Some(host_sig) = crate::model::classifier::match_host_signature(proc)
+                        {
+                            self.host_hints.insert(key, host_sig);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(host_sig) = crate::model::classifier::match_host_signature(proc) {
+                        self.host_hints.insert(key, host_sig);
+                    }
+                    self.entries.insert(
+                        key,
+                        LineageEntry {
+                            first_seen_ppid: proc.ppid,
+                            latest_ppid: proc.ppid,
+                            last_seen_seq: cur_seq,
+                            sig_hash,
+                            last_host_probe_seq: cur_seq,
+                        },
+                    );
+                }
             }
-            self.entries
-                .entry(key)
-                .and_modify(|e| {
-                    e.latest_ppid = proc.ppid;
-                    e.last_seen_seq = cur_seq;
-                })
-                .or_insert(LineageEntry {
-                    first_seen_ppid: proc.ppid,
-                    latest_ppid: proc.ppid,
-                    last_seen_seq: cur_seq,
-                });
         }
 
         // Prune very old dead entries so memory remains bounded across long uptime
@@ -470,6 +644,12 @@ impl UnmanagedIdleTracker {
     pub fn retain_live(&mut self, live_keys: &[(u32, u64)]) {
         let live: BTreeSet<(u32, u64)> = live_keys.iter().copied().collect();
         self.states.retain(|k, _| live.contains(k));
+    }
+
+    pub fn reset_idle_window(&mut self, pid: u32, start_abstime: u64) {
+        if let Some(st) = self.states.get_mut(&(pid, start_abstime)) {
+            st.idle_since_uptime_secs = None;
+        }
     }
 
     pub fn observe_tick(

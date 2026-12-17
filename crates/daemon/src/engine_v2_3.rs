@@ -255,18 +255,16 @@ pub fn compute_clean_plan_hash_v2(items: &[(u32, u64, &str, &ReapReason)]) -> St
     hex::encode(Sha256::digest(canon_str.as_bytes()))
 }
 
-pub fn extract_config_env_pairs(
+pub fn extract_config_env_pairs_checked(
     home: &Path,
     client: ClientId,
     server_name: &str,
-) -> Vec<(String, String)> {
+) -> std::io::Result<Vec<(String, String)>> {
     if client == ClientId::Hermes {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let path = client.default_config_path(home);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
+    let raw = fs::read_to_string(&path)?;
     let Ok(patch) = adapter_for(client).patch_replace_server_node(
         &raw,
         server_name,
@@ -274,10 +272,18 @@ pub fn extract_config_env_pairs(
         "mcp-pulse",
         "inspect",
     ) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     use secrecy::ExposeSecret;
-    parse_original_env_json_pairs(patch.original_env_json.expose_secret()).unwrap_or_default()
+    Ok(parse_original_env_json_pairs(patch.original_env_json.expose_secret()).unwrap_or_default())
+}
+
+pub fn extract_config_env_pairs(
+    home: &Path,
+    client: ClientId,
+    server_name: &str,
+) -> Vec<(String, String)> {
+    extract_config_env_pairs_checked(home, client, server_name).unwrap_or_default()
 }
 
 pub fn config_cwd_state(cfg: &ConfiguredServer) -> CwdState {
@@ -753,7 +759,10 @@ pub fn build_review_queue_dtos(db: &StateDb) -> Vec<ReviewQueueItemDto> {
 
 pub enum AutoWrapPassOutcome {
     RetryParseLater,
-    Processed { wrapped: Vec<WrapOutcome> },
+    Processed {
+        wrapped: Vec<WrapOutcome>,
+        db_changed: bool,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,22 +786,26 @@ pub fn run_auto_wrap_pass_for_client(
     if client == ClientId::Hermes || check_kill_switch_file(paths) {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     }
     if is_auto_wrap_globally_paused(db, boot_uuid, uptime_secs, now_secs).is_some() {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     }
 
     let Some(mut policy) = db.get_auto_wrap_policy(client).ok().flatten() else {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     };
     if !policy.enabled || policy.circuit_broken_reason.is_some() {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     }
     let client_paused = match (
@@ -807,6 +820,7 @@ pub fn run_auto_wrap_pass_for_client(
     if client_paused {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     }
 
@@ -814,11 +828,13 @@ pub fn run_auto_wrap_pass_for_client(
     if !cfg_path.is_file() {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     }
     let Ok(raw) = fs::read_to_string(&cfg_path) else {
         return AutoWrapPassOutcome::Processed {
             wrapped: Vec::new(),
+            db_changed: false,
         };
     };
     let parsed_list = match adapter_for(client).list_servers(&raw) {
@@ -854,6 +870,7 @@ pub fn run_auto_wrap_pass_for_client(
         .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
         .unwrap_or(1);
     let mut wrapped_outcomes = Vec::new();
+    let mut db_changed = false;
 
     for (idx, parsed) in parsed_list.into_iter().enumerate() {
         let server_name = parsed.name.clone();
@@ -863,7 +880,9 @@ pub fn run_auto_wrap_pass_for_client(
         let is_synced_stub = synced_targets.contains(&(client, server_name.clone()));
 
         if already_wrapped || is_synced_stub || !parsed.enabled {
-            let _ = db.delete_review_queue_item(&instance_key);
+            if db.delete_review_queue_item(&instance_key).unwrap_or(false) {
+                db_changed = true;
+            }
             continue;
         }
 
@@ -994,6 +1013,7 @@ pub fn run_auto_wrap_pass_for_client(
                         }
                         policy.updated_at = now_secs;
                         let _ = db.upsert_auto_wrap_policy(&policy);
+                        db_changed = true;
                     }
                 }
             }
@@ -1005,33 +1025,43 @@ pub fn run_auto_wrap_pass_for_client(
                     serde_json::to_string(&reason_codes).unwrap_or_else(|_| "[]".to_string());
                 let preview_json =
                     serde_json::to_string(&redacted_preview).unwrap_or_else(|_| "{}".to_string());
-                let created_at = db
-                    .get_review_queue_item(&instance_key)
-                    .ok()
-                    .flatten()
-                    .map(|r| r.created_at)
-                    .unwrap_or(now_secs);
-                let _ = db.upsert_review_queue_item(&ReviewQueueRecord {
-                    instance_key,
-                    client,
-                    server_name,
-                    config_path: cfg_path.display().to_string(),
-                    config_hmac: cfg_hmac,
-                    hmac_epoch,
-                    reason_codes_json,
-                    redacted_preview_json: preview_json,
-                    created_at,
-                    updated_at: now_secs,
+                let existing = db.get_review_queue_item(&instance_key).ok().flatten();
+                let changed_item = existing.as_ref().is_none_or(|r| {
+                    r.config_hmac != cfg_hmac
+                        || r.reason_codes_json != reason_codes_json
+                        || r.redacted_preview_json != preview_json
                 });
+                let created_at = existing.map(|r| r.created_at).unwrap_or(now_secs);
+                if db
+                    .upsert_review_queue_item(&ReviewQueueRecord {
+                        instance_key,
+                        client,
+                        server_name,
+                        config_path: cfg_path.display().to_string(),
+                        config_hmac: cfg_hmac,
+                        hmac_epoch,
+                        reason_codes_json,
+                        redacted_preview_json: preview_json,
+                        created_at,
+                        updated_at: now_secs,
+                    })
+                    .is_ok()
+                    && changed_item
+                {
+                    db_changed = true;
+                }
             }
             AutoWrapClassification::Excluded { .. } => {
-                let _ = db.delete_review_queue_item(&instance_key);
+                if db.delete_review_queue_item(&instance_key).unwrap_or(false) {
+                    db_changed = true;
+                }
             }
         }
     }
 
     AutoWrapPassOutcome::Processed {
         wrapped: wrapped_outcomes,
+        db_changed,
     }
 }
 

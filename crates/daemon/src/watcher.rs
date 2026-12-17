@@ -194,6 +194,7 @@ pub fn spawn_config_watcher(
         let mut watcher = watcher;
         let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut new_client_poll = tokio::time::interval(NEW_CLIENT_POLL_INTERVAL);
         new_client_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         new_client_poll.tick().await;
@@ -234,10 +235,7 @@ pub fn spawn_config_watcher(
                         true,
                     );
                 }
-                _ = tick.tick() => {
-                    if pending.is_empty() {
-                        continue;
-                    }
+                _ = tick.tick(), if !pending.is_empty() => {
                     let now = Instant::now();
                     let ready: Vec<PathBuf> = pending
                         .iter()
@@ -251,7 +249,15 @@ pub fn spawn_config_watcher(
                             continue;
                         };
                         let cur_hash = if p.is_file() { sha256_file_hex(&p) } else { None };
+                        let prev_hash = last_known_hashes.get(&p).cloned().flatten();
+                        let changed = prev_hash != cur_hash;
                         last_known_hashes.insert(p.clone(), cur_hash.clone());
+                        if !changed {
+                            if let Some(ref sha) = cur_hash {
+                                let _ = recent_writes.consume_recent_self_write(&p, sha);
+                            }
+                            continue;
+                        }
                         if let Some(ref sha) = cur_hash {
                             if recent_writes.consume_recent_self_write(&p, sha) {
                                 continue;

@@ -473,7 +473,7 @@ pub fn is_protected_ai_host_fields(exe_path: &str, comm: &str, args: &[String]) 
     }
 
     // Cursor & Windsurf app + helper/renderer processes (bundle-ID + canonical trusted path)
-    if crate::macos::bundle::identify_bundled_ai_host(exe_path).is_some() {
+    if crate::macos::bundle::identify_bundled_ai_host_for_protection(exe_path).is_some() {
         return true;
     }
     if exe_path.is_empty()

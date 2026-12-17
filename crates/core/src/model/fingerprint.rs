@@ -343,6 +343,18 @@ pub fn compute_fingerprint(
     salt: &[u8; 32],
 ) -> String {
     let canonical_exe = canonicalize_or_keep(exe_realpath);
+    compute_fingerprint_precanonical(&canonical_exe, args, cwd, env_pairs, salt)
+}
+
+/// Same as `compute_fingerprint` when the caller has already canonicalized `canonical_exe`
+/// (avoids redundant `std::fs::canonicalize` syscalls in hot process-classification loops).
+pub fn compute_fingerprint_precanonical(
+    canonical_exe: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    env_pairs: &[(String, SecretString)],
+    salt: &[u8; 32],
+) -> String {
     let normalized_args = args.join("\x1f");
     let cwd_norm = cwd.unwrap_or("");
 
@@ -380,6 +392,16 @@ pub fn compute_logical_fingerprint(
 ) -> String {
     let stripped_args = strip_cwd_flags(args);
     compute_fingerprint(exe_realpath, &stripped_args, None, env_pairs, salt)
+}
+
+pub(crate) fn compute_logical_fingerprint_precanonical(
+    canonical_exe: &str,
+    args: &[String],
+    env_pairs: &[(String, SecretString)],
+    salt: &[u8; 32],
+) -> String {
+    let stripped_args = strip_cwd_flags(args);
+    compute_fingerprint_precanonical(canonical_exe, &stripped_args, None, env_pairs, salt)
 }
 
 /// Computes a salted digest over secret environment variables ONLY (for Share Test #6).

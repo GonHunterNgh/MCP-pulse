@@ -45,6 +45,7 @@ pub struct ProcessIdentity {
 
 pub fn collect_all_processes() -> Result<Vec<RawProcess>> {
     let pids = list_all_pids()?;
+    let my_uid = unsafe { libc::geteuid() };
     let argmax = query_argmax();
     let mut procargs_buf = vec![0u8; argmax];
     let mut result = Vec::with_capacity(pids.len());
@@ -53,7 +54,7 @@ pub fn collect_all_processes() -> Result<Vec<RawProcess>> {
         if pid <= 0 {
             continue;
         }
-        if let Some(proc_info) = collect_one_process(pid, &mut procargs_buf) {
+        if let Some(proc_info) = collect_one_process(pid, my_uid, &mut procargs_buf) {
             result.push(proc_info);
         }
     }
@@ -348,7 +349,11 @@ pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     out
 }
 
-fn collect_one_process(pid: libc::pid_t, procargs_buf: &mut Vec<u8>) -> Option<RawProcess> {
+fn collect_one_process(
+    pid: libc::pid_t,
+    my_uid: libc::uid_t,
+    procargs_buf: &mut Vec<u8>,
+) -> Option<RawProcess> {
     let bsd = read_bsdinfo(pid)?;
 
     let (
@@ -385,13 +390,29 @@ fn collect_one_process(pid: libc::pid_t, procargs_buf: &mut Vec<u8>) -> Option<R
 
     let comm = crate::macos::c_char_array_to_string(&bsd.pbi_comm);
     let mut exe_path = read_pidpath(pid);
-    let (args, env_pairs_redacted_handle) = read_procargs2(pid, procargs_buf, true);
-    if exe_path.is_empty() {
-        if let Some(arg0) = args.first() {
-            exe_path = arg0.clone();
+    // On macOS, non-root callers always receive EPERM from KERN_PROCARGS2 and
+    // PROC_PIDVNODEPATHINFO for other UIDs; skip those guaranteed-failing syscalls.
+    let can_inspect_priv = my_uid == 0 || bsd.pbi_uid == my_uid;
+    let (args, env_pairs_redacted_handle, cwd) = if can_inspect_priv {
+        // Skip full env-var secret scanning only for SIP-protected macOS daemons/apps,
+        // keeping `/System/Library/Frameworks/*` interpreters (e.g. Ruby) parsed so
+        // `MCP_TRANSPORT` and other classification env vars are never dropped.
+        let parse_env = !exe_path.starts_with("/System/Library/CoreServices/")
+            && !exe_path.starts_with("/System/Library/PrivateFrameworks/")
+            && !exe_path.starts_with("/System/Applications/")
+            && !exe_path.starts_with("/usr/libexec/")
+            && !exe_path.starts_with("/usr/sbin/");
+        let (args, env) = read_procargs2(pid, procargs_buf, parse_env);
+        if exe_path.is_empty() {
+            if let Some(arg0) = args.first() {
+                exe_path = arg0.clone();
+            }
         }
-    }
-    let cwd = read_cwd(pid);
+        let cwd = read_cwd(pid);
+        (args, env, cwd)
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
     const PROC_FLAG_CTTY: u32 = 0x40;
     const PROC_FLAG_CONTROLT: u32 = 0x80;
     let has_controlling_tty = (bsd.pbi_flags & (PROC_FLAG_CTTY | PROC_FLAG_CONTROLT)) != 0

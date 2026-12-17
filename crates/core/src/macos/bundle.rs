@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::macos::code_sign::static_signing_identifier;
 use crate::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
@@ -88,40 +88,109 @@ pub fn resolve_bundle_executable(bundle_or_plist: &Path) -> Option<String> {
     }
 }
 
+const IDENTIFIED_HOST_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type IdentifiedHostCacheMap = HashMap<String, (Instant, Option<&'static str>)>;
+
+fn global_identified_host_cache() -> &'static Mutex<IdentifiedHostCacheMap> {
+    static CACHE: OnceLock<Mutex<IdentifiedHostCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Identifies bundled AI hosts (`Cursor`, `Windsurf`, `Orca`, `ChatGPT`/`Codex`) from an `.app`
 /// executable path (or signed executable) using `CFBundleIdentifier` / code-signing identifier
-/// (cached by `(app_root, plist_mtime)`), with canonical path fallback ONLY when `Info.plist` is
-/// unreadable and the canonical path starts with `/Applications/{...}` or `~/Applications/{...}`.
+/// (cached by `exe_path` for 30s and by `(app_root, plist_mtime)`), with canonical path fallback
+/// ONLY when `Info.plist` is unreadable and the canonical path starts with `/Applications/{...}`
+/// or `~/Applications/{...}`.
 pub fn identify_bundled_ai_host(exe_path: &str) -> Option<&'static str> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    {
+        let cache = global_identified_host_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, cached)) = cache.get(exe_path) {
+            if now.duration_since(*ts) < IDENTIFIED_HOST_CACHE_TTL {
+                return *cached;
+            }
+        }
+    }
+    let (computed, cacheable) = identify_bundled_ai_host_uncached(exe_path);
+    if cacheable {
+        let mut cache = global_identified_host_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(exe_path) && cache.len() >= MAX_CACHE_ENTRIES {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < IDENTIFIED_HOST_CACHE_TTL);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(exe_path.to_string(), (now, computed));
+    }
+    computed
+}
+
+/// Fail-closed host identification for kill/denylist protection checks: reuses positive
+/// cache hits and deterministic non-bundle misses, but re-verifies any cached negative
+/// `.app` bundle lookup fresh so a transient metadata failure never weakens protection.
+pub fn identify_bundled_ai_host_for_protection(exe_path: &str) -> Option<&'static str> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    if let Some(host) = identify_bundled_ai_host(exe_path) {
+        return Some(host);
+    }
+    if !exe_path.contains(".app/") && !exe_path.ends_with(".app") {
+        return None;
+    }
+    let (fresh, cacheable) = identify_bundled_ai_host_uncached(exe_path);
+    if fresh.is_some() && cacheable {
+        let mut cache = global_identified_host_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(exe_path.to_string(), (Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn identify_bundled_ai_host_uncached(exe_path: &str) -> (Option<&'static str>, bool) {
     if !exe_path.contains(".app/") && !exe_path.ends_with(".app") {
         let p = Path::new(exe_path);
         if p.is_file() {
             if let Some(id) = static_signing_identifier(p) {
-                return map_bundle_id_to_host(&id);
+                return (map_bundle_id_to_host(&id), true);
             }
         }
-        return None;
+        return (None, true);
     }
-    let canon_app_root = canonical_outermost_app_root(exe_path)?;
+    let Some(canon_app_root) = canonical_outermost_app_root(exe_path) else {
+        return (None, false);
+    };
     match lookup_bundle_plist_cached(&canon_app_root) {
         BundlePlistLookup::Parsed(info) => {
             if let Some(host) = info.bundle_id.as_deref().and_then(map_bundle_id_to_host) {
-                return Some(host);
+                return (Some(host), true);
             }
             if let Some(id) = static_signing_identifier(&canon_app_root) {
-                return map_bundle_id_to_host(&id);
+                return (map_bundle_id_to_host(&id), true);
             }
-            None
+            (None, true)
         }
         BundlePlistLookup::Unreadable => {
             if let Some(id) = static_signing_identifier(&canon_app_root)
                 .or_else(|| static_signing_identifier(Path::new(exe_path)))
             {
                 if let Some(host) = map_bundle_id_to_host(&id) {
-                    return Some(host);
+                    return (Some(host), true);
                 }
             }
-            trusted_unreadable_fallback(&canon_app_root)
+            let fallback = trusted_unreadable_fallback(&canon_app_root);
+            // Never negatively cache unreadable bundle metadata so protection fails closed
+            // once the plist becomes readable again.
+            (fallback, fallback.is_some())
         }
     }
 }

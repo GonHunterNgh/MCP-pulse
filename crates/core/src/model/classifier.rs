@@ -9,17 +9,16 @@ use crate::macos::fd_probe::{FdProbeCapabilities, FdSummary};
 use crate::macos::proc_collect::RawProcess;
 use crate::model::catalog_vi::describe_server;
 use crate::model::fingerprint::{
-    compute_fingerprint, compute_logical_fingerprint, is_generic_stem, normalize_server_stem,
-    CwdState,
+    compute_fingerprint_precanonical, compute_logical_fingerprint_precanonical, is_generic_stem,
+    normalize_server_stem, CwdState,
 };
-use crate::model::orphan::{LineageTracker, OrphanVerdict};
+use crate::model::orphan::{LineageTracker, OrphanVerdict, PathResolutionCache};
 pub use crate::model::ClassifyOptions;
 use crate::model::{
     AiHostGroup, ClassifiedProcess, ClassifiedSnapshot, ConfiguredServer, McpGroup, McpStatus,
     McpTransport, UserAppGroup,
 };
 use crate::policy::denylist::is_protected_ai_host_fields;
-use crate::policy::path_probe::resolve_executable_and_interpreter_paths_only;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,27 +230,59 @@ pub fn classify_snapshot_with_options(
         is_shared_daemon: bool,
     }
 
+    // Precompute resolved executable/interpreter paths, canonical CWDs, stems, and semantic args
+    // ONCE per snapshot (backed by `lineage.path_cache`), eliminating the O(procs × configs)
+    // `realpath` / `open` syscall storm on 2-second daemon ticks.
+    let prepared_configs: Vec<PreparedConfigCandidate<'_>> = configured
+        .iter()
+        .enumerate()
+        .map(|(idx, cfg)| {
+            PreparedConfigCandidate::from_configured(idx, cfg, &mut lineage.path_cache)
+        })
+        .collect();
+
+    let any_expected_fp = configured.iter().any(|c| c.expected_fingerprint.is_some());
     let mut raw_candidates: Vec<McpRootCandidate<'_>> = Vec::new();
     for proc in procs {
         if is_mcp_pulse_self(proc) || is_ai_host_or_wrapper(proc) || is_chromium_family(proc) {
             continue;
         }
-        let fp = compute_fingerprint(
-            &proc.exe_path,
-            &proc.args,
-            proc.cwd.as_deref(),
-            &proc.env_pairs_redacted_handle,
-            &options.salt,
-        );
-        let logical_fp = compute_logical_fingerprint(
-            &proc.exe_path,
-            &proc.args,
-            &proc.env_pairs_redacted_handle,
-            &options.salt,
-        );
+        let proc_canon_exe = lineage.path_cache.canonicalize_or_keep(&proc.exe_path);
+        let fp_precomputed = any_expected_fp.then(|| {
+            compute_fingerprint_precanonical(
+                &proc_canon_exe,
+                &proc.args,
+                proc.cwd.as_deref(),
+                &proc.env_pairs_redacted_handle,
+                &options.salt,
+            )
+        });
         let real_host = resolve_real_host(proc, &by_pid, lineage);
 
-        if let Some(cfg) = match_configured_server(proc, &fp, &real_host, configured) {
+        if let Some(cfg) = match_configured_server_prepared(
+            proc,
+            &proc_canon_exe,
+            fp_precomputed.as_deref(),
+            &real_host,
+            configured,
+            &prepared_configs,
+            &mut lineage.path_cache,
+        ) {
+            let fp = fp_precomputed.unwrap_or_else(|| {
+                compute_fingerprint_precanonical(
+                    &proc_canon_exe,
+                    &proc.args,
+                    proc.cwd.as_deref(),
+                    &proc.env_pairs_redacted_handle,
+                    &options.salt,
+                )
+            });
+            let logical_fp = compute_logical_fingerprint_precanonical(
+                &proc_canon_exe,
+                &proc.args,
+                &proc.env_pairs_redacted_handle,
+                &options.salt,
+            );
             let transport = infer_transport(proc, Some(cfg));
             let shared = is_shared_daemon_name(&cfg.server_name, proc);
             raw_candidates.push(McpRootCandidate {
@@ -265,6 +296,21 @@ pub fn classify_snapshot_with_options(
                 is_shared_daemon: shared,
             });
         } else if let Some(heuristic_name) = detect_heuristic_mcp_name(proc) {
+            let fp = fp_precomputed.unwrap_or_else(|| {
+                compute_fingerprint_precanonical(
+                    &proc_canon_exe,
+                    &proc.args,
+                    proc.cwd.as_deref(),
+                    &proc.env_pairs_redacted_handle,
+                    &options.salt,
+                )
+            });
+            let logical_fp = compute_logical_fingerprint_precanonical(
+                &proc_canon_exe,
+                &proc.args,
+                &proc.env_pairs_redacted_handle,
+                &options.salt,
+            );
             let transport = infer_transport(proc, None);
             let shared = is_shared_daemon_name(&heuristic_name, proc);
             raw_candidates.push(McpRootCandidate {
@@ -677,12 +723,148 @@ pub fn score_process_to_config(
     input: &ProcessCorrelationInput<'_>,
     candidates: &[CorrelationConfigCandidate],
 ) -> CorrelationDecision {
-    let proc_cwd = derive_proc_cwd_state(input.proc);
+    let mut local_cache = PathResolutionCache::default();
+    score_process_to_config_with_cache(input, candidates, &mut local_cache)
+}
+
+/// Same deterministic scorer as `score_process_to_config`, reusing `lineage`'s bounded TTL path cache.
+pub fn score_process_to_config_with_lineage(
+    input: &ProcessCorrelationInput<'_>,
+    candidates: &[CorrelationConfigCandidate],
+    lineage: &mut LineageTracker,
+) -> CorrelationDecision {
+    score_process_to_config_with_cache(input, candidates, &mut lineage.path_cache)
+}
+
+struct PreparedProcessIdentity {
+    canon_exe: String,
+    exe_base: String,
+    interp_canon: Option<String>,
+}
+
+impl PreparedProcessIdentity {
+    fn from_input(input: &ProcessCorrelationInput<'_>, cache: &mut PathResolutionCache) -> Self {
+        let canon_exe = input
+            .resolved_exe_path
+            .map(|p| cache.canonicalize_or_keep(p))
+            .unwrap_or_else(|| cache.canonicalize_or_keep(&input.proc.exe_path));
+        let exe_base = file_name_lower(&canon_exe);
+        let interp_canon = input
+            .resolved_interpreter_path
+            .map(|p| cache.canonicalize_or_keep(p));
+        Self {
+            canon_exe,
+            exe_base,
+            interp_canon,
+        }
+    }
+}
+
+struct PreparedConfigCandidate<'a> {
+    idx: usize,
+    client: ClientId,
+    server_name: &'a str,
+    expected_fingerprint: Option<&'a str>,
+    has_non_tier1_env: bool,
+    cfg_cmd: Option<&'a str>,
+    cfg_cmd_base: String,
+    cfg_canon_exe: String,
+    cfg_interp_canon: Option<String>,
+    cfg_resolved_on_disk: bool,
+    cfg_cwd_canon: CwdState,
+    cfg_stems: HashSet<String>,
+    args_empty: bool,
+    semantic_cfg_args: Vec<(&'a str, Option<String>)>,
+}
+
+impl<'a> PreparedConfigCandidate<'a> {
+    fn from_configured(
+        idx: usize,
+        cfg: &'a ConfiguredServer,
+        cache: &mut PathResolutionCache,
+    ) -> Self {
+        let cfg_cwd_canon = extract_cwd_flag_from_args(&cfg.args)
+            .map(|p| CwdState::Known(cache.canonicalize_or_keep(&p)))
+            .unwrap_or_else(|| {
+                if cfg.project_level {
+                    CwdState::Unknown
+                } else {
+                    CwdState::Global
+                }
+            });
+        let cfg_cmd = cfg
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (cfg_cmd_base, cfg_canon_exe, cfg_interp_canon, cfg_resolved_on_disk) =
+            if let Some(cmd) = cfg_cmd {
+                let base = file_name_lower(cmd);
+                let mut canon = if cmd.contains('/') {
+                    cache.canonicalize_or_keep(cmd)
+                } else {
+                    cmd.to_string()
+                };
+                let mut interp = None;
+                let mut resolved_on_disk = false;
+                if cmd.contains('/') {
+                    if let Ok((rc, ri)) = cache.resolve_exec_paths_only(cmd, &[]) {
+                        canon = rc;
+                        interp = ri;
+                        resolved_on_disk = true;
+                    }
+                }
+                (base, canon, interp, resolved_on_disk)
+            } else {
+                (String::new(), String::new(), None, false)
+            };
+
+        let cfg_stems = build_cfg_stems(&cfg.server_name);
+        let semantic_cfg_args = cfg
+            .args
+            .iter()
+            .filter(|a| !matches!(a.as_str(), "-y" | "--yes" | "dlx" | "--from"))
+            .map(|a| {
+                let canon = if a.contains('/') {
+                    Some(cache.canonicalize_or_keep(a))
+                } else {
+                    None
+                };
+                (a.as_str(), canon)
+            })
+            .collect();
+
+        Self {
+            idx,
+            client: cfg.client,
+            server_name: cfg.server_name.as_str(),
+            expected_fingerprint: cfg.expected_fingerprint.as_deref(),
+            has_non_tier1_env: false,
+            cfg_cmd,
+            cfg_cmd_base,
+            cfg_canon_exe,
+            cfg_interp_canon,
+            cfg_resolved_on_disk,
+            cfg_cwd_canon,
+            cfg_stems,
+            args_empty: cfg.args.is_empty(),
+            semantic_cfg_args,
+        }
+    }
+}
+
+fn score_process_to_config_with_cache(
+    input: &ProcessCorrelationInput<'_>,
+    candidates: &[CorrelationConfigCandidate],
+    cache: &mut PathResolutionCache,
+) -> CorrelationDecision {
+    let proc_id = PreparedProcessIdentity::from_input(input, cache);
     let proc_stems = extract_process_stems(input.proc);
+    let mut proc_cwd_lazy: Option<CwdState> = None;
 
     let mut scored: Vec<CandidateCorrelationScore> = Vec::new();
     for cfg in candidates {
-        let exe_args_matched = exe_args_and_env_match(input, cfg);
+        let exe_args_matched = exe_args_and_env_match(input, &proc_id, cfg, cache);
         let name_matched = cfg_matches_any_stem(cfg, &proc_stems);
 
         // Unrelated configs that match neither exe/args nor server/package name do not enter tie races.
@@ -690,12 +872,14 @@ pub fn score_process_to_config(
             continue;
         }
 
+        let proc_cwd =
+            proc_cwd_lazy.get_or_insert_with(|| derive_proc_cwd_state_cached(input.proc, cache));
         let cfg_cwd = match &cfg.cwd_state {
-            CwdState::Known(p) => CwdState::Known(canonicalize_path_or_keep(p)),
+            CwdState::Known(p) => CwdState::Known(cache.canonicalize_or_keep(p)),
             CwdState::Global => CwdState::Global,
             CwdState::Unknown => CwdState::Unknown,
         };
-        let (cwd_pts, cwd_matched) = score_cwd_pair(&proc_cwd, &cfg_cwd);
+        let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cfg_cwd);
         let host_matched =
             input.real_host != "Unknown" && real_host_matches_client(input.real_host, cfg.client);
         let host_pts = if host_matched { 20 } else { 0 };
@@ -725,6 +909,12 @@ pub fn score_process_to_config(
         });
     }
 
+    finalize_correlation_decision(scored)
+}
+
+fn finalize_correlation_decision(
+    mut scored: Vec<CandidateCorrelationScore>,
+) -> CorrelationDecision {
     scored.sort_by(|a, b| {
         b.clamped_score
             .cmp(&a.clamped_score)
@@ -795,11 +985,11 @@ fn score_cwd_pair(proc_cwd: &CwdState, cfg_cwd: &CwdState) -> (i32, bool) {
     }
 }
 
-fn derive_proc_cwd_state(proc: &RawProcess) -> CwdState {
+fn derive_proc_cwd_state_cached(proc: &RawProcess, cache: &mut PathResolutionCache) -> CwdState {
     match proc.cwd.as_deref().map(str::trim) {
         None | Some("") => CwdState::Unknown,
         Some("/") => CwdState::Global,
-        Some(p) => CwdState::Known(canonicalize_path_or_keep(p)),
+        Some(p) => CwdState::Known(cache.canonicalize_or_keep(p)),
     }
 }
 
@@ -826,7 +1016,9 @@ fn extract_cwd_flag_from_args(args: &[String]) -> Option<String> {
 
 fn exe_args_and_env_match(
     input: &ProcessCorrelationInput<'_>,
+    proc_id: &PreparedProcessIdentity,
     cfg: &CorrelationConfigCandidate,
+    cache: &mut PathResolutionCache,
 ) -> bool {
     if input.env_readable {
         if let (Some(efp), Some(pfp)) = (
@@ -860,17 +1052,8 @@ fn exe_args_and_env_match(
         return false;
     };
 
-    let proc_canon_exe = input
-        .resolved_exe_path
-        .map(canonicalize_path_or_keep)
-        .unwrap_or_else(|| canonicalize_path_or_keep(&input.proc.exe_path));
-    let proc_exe_base = file_name_lower(&proc_canon_exe);
-    let proc_interp_canon = input
-        .resolved_interpreter_path
-        .map(canonicalize_path_or_keep);
-
     let mut cfg_canon_exe = if cfg_cmd.contains('/') {
-        canonicalize_path_or_keep(cfg_cmd)
+        cache.canonicalize_or_keep(cfg_cmd)
     } else {
         cfg_cmd.to_string()
     };
@@ -879,7 +1062,7 @@ fn exe_args_and_env_match(
 
     if !input.path_entries.is_empty() || cfg_cmd.contains('/') {
         if let Ok((resolved_canon, resolved_interp)) =
-            resolve_executable_and_interpreter_paths_only(cfg_cmd, input.path_entries)
+            cache.resolve_exec_paths_only(cfg_cmd, input.path_entries)
         {
             cfg_canon_exe = resolved_canon;
             cfg_interp_canon = resolved_interp;
@@ -888,28 +1071,76 @@ fn exe_args_and_env_match(
     }
 
     let cfg_cmd_base = file_name_lower(cfg_cmd);
-    let exe_direct_match = proc_canon_exe == cfg_canon_exe
+    let exe_direct_match = proc_id.canon_exe == cfg_canon_exe
         || cfg_interp_canon
             .as_deref()
-            .is_some_and(|ci| ci == proc_canon_exe)
-        || proc_interp_canon
+            .is_some_and(|ci| ci == proc_id.canon_exe)
+        || proc_id
+            .interp_canon
             .as_deref()
             .is_some_and(|pi| pi == cfg_canon_exe)
         || (!cfg_cmd.contains('/')
             && !cfg_resolved_on_disk
             && input.path_entries.is_empty()
             && !cfg_cmd_base.is_empty()
-            && cfg_cmd_base == proc_exe_base);
+            && cfg_cmd_base == proc_id.exe_base);
 
     let runner_bridge_match = !exe_direct_match
-        && is_package_runner_for_runtime(&cfg_cmd_base, &proc_exe_base)
+        && is_package_runner_for_runtime(&cfg_cmd_base, &proc_id.exe_base)
         && !cfg.args.is_empty();
 
     if !exe_direct_match && !runner_bridge_match {
         return false;
     }
 
-    semantic_args_match(input.proc, cfg_cmd, &cfg.args, runner_bridge_match)
+    semantic_args_match(input.proc, cfg_cmd, &cfg.args, runner_bridge_match, cache)
+}
+
+fn exe_args_match_prepared(
+    proc: &RawProcess,
+    fp: Option<&str>,
+    env_readable: bool,
+    proc_id: &PreparedProcessIdentity,
+    cfg: &PreparedConfigCandidate<'_>,
+    cache: &mut PathResolutionCache,
+) -> bool {
+    if env_readable {
+        if let (Some(efp), Some(pfp)) = (cfg.expected_fingerprint, fp) {
+            if efp != pfp {
+                return false;
+            }
+        }
+    }
+
+    let Some(cfg_cmd) = cfg.cfg_cmd else {
+        return false;
+    };
+
+    let exe_direct_match = proc_id.canon_exe == cfg.cfg_canon_exe
+        || cfg
+            .cfg_interp_canon
+            .as_deref()
+            .is_some_and(|ci| ci == proc_id.canon_exe)
+        || (!cfg_cmd.contains('/')
+            && !cfg.cfg_resolved_on_disk
+            && !cfg.cfg_cmd_base.is_empty()
+            && cfg.cfg_cmd_base == proc_id.exe_base);
+
+    let runner_bridge_match = !exe_direct_match
+        && is_package_runner_for_runtime(&cfg.cfg_cmd_base, &proc_id.exe_base)
+        && !cfg.args_empty;
+
+    if !exe_direct_match && !runner_bridge_match {
+        return false;
+    }
+
+    semantic_args_match_prepared(
+        proc,
+        cfg_cmd,
+        &cfg.semantic_cfg_args,
+        runner_bridge_match,
+        cache,
+    )
 }
 
 fn is_package_runner_for_runtime(runner_base: &str, runtime_base: &str) -> bool {
@@ -926,6 +1157,7 @@ fn semantic_args_match(
     cfg_cmd: &str,
     cfg_args: &[String],
     runner_bridge: bool,
+    cache: &mut PathResolutionCache,
 ) -> bool {
     let proc_tail = strip_leading_argv0(&proc.args, &proc.exe_path, cfg_cmd);
 
@@ -942,7 +1174,7 @@ fn semantic_args_match(
     for ca in &semantic_cfg_args {
         let matched = proc_tail
             .iter()
-            .any(|pa| arg_semantically_equals(pa, ca, runner_bridge));
+            .any(|pa| arg_semantically_equals(pa, ca, None, runner_bridge, cache));
         if !matched {
             return false;
         }
@@ -953,7 +1185,43 @@ fn semantic_args_match(
         if is_entrypoint_arg(pa)
             && !semantic_cfg_args
                 .iter()
-                .any(|ca| arg_semantically_equals(pa, ca, runner_bridge))
+                .any(|ca| arg_semantically_equals(pa, ca, None, runner_bridge, cache))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn semantic_args_match_prepared(
+    proc: &RawProcess,
+    cfg_cmd: &str,
+    semantic_cfg_args: &[(&str, Option<String>)],
+    runner_bridge: bool,
+    cache: &mut PathResolutionCache,
+) -> bool {
+    let proc_tail = strip_leading_argv0(&proc.args, &proc.exe_path, cfg_cmd);
+
+    if semantic_cfg_args.is_empty() {
+        let proc_has_script_arg = proc_tail.iter().any(|a| is_entrypoint_arg(a));
+        return !proc_has_script_arg;
+    }
+
+    for (ca, ca_canon) in semantic_cfg_args {
+        let matched = proc_tail
+            .iter()
+            .any(|pa| arg_semantically_equals(pa, ca, ca_canon.as_deref(), runner_bridge, cache));
+        if !matched {
+            return false;
+        }
+    }
+
+    for pa in proc_tail {
+        if is_entrypoint_arg(pa)
+            && !semantic_cfg_args.iter().any(|(ca, ca_canon)| {
+                arg_semantically_equals(pa, ca, ca_canon.as_deref(), runner_bridge, cache)
+            })
         {
             return false;
         }
@@ -992,13 +1260,26 @@ fn is_entrypoint_arg(arg: &str) -> bool {
         || lower.ends_with(".sh")
 }
 
-fn arg_semantically_equals(proc_arg: &str, cfg_arg: &str, runner_bridge: bool) -> bool {
+fn arg_semantically_equals(
+    proc_arg: &str,
+    cfg_arg: &str,
+    cfg_arg_canon: Option<&str>,
+    runner_bridge: bool,
+    cache: &mut PathResolutionCache,
+) -> bool {
     if proc_arg == cfg_arg {
         return true;
     }
     if proc_arg.contains('/') && cfg_arg.contains('/') {
-        let cp = canonicalize_path_or_keep(proc_arg);
-        let cc = canonicalize_path_or_keep(cfg_arg);
+        let cp = cache.canonicalize_or_keep(proc_arg);
+        let cc_owned;
+        let cc = match cfg_arg_canon {
+            Some(c) => c,
+            None => {
+                cc_owned = cache.canonicalize_or_keep(cfg_arg);
+                cc_owned.as_str()
+            }
+        };
         if cp == cc {
             return true;
         }
@@ -1046,18 +1327,20 @@ fn extract_process_stems(proc: &RawProcess) -> HashSet<String> {
     stems
 }
 
-fn cfg_matches_any_stem(cfg: &CorrelationConfigCandidate, proc_stems: &HashSet<String>) -> bool {
+fn build_cfg_stems(server_name: &str) -> HashSet<String> {
     let mut cfg_stems = HashSet::new();
-    let mut push_cfg = |raw: &str| {
-        if let Some(stem) = normalize_server_stem(raw) {
-            cfg_stems.insert(stem);
-        }
-        let simple = simple_name_norm(raw);
-        if !simple.is_empty() && !is_generic_stem(&simple) && !raw.trim().starts_with('-') {
-            cfg_stems.insert(simple);
-        }
-    };
-    push_cfg(&cfg.server_name);
+    if let Some(stem) = normalize_server_stem(server_name) {
+        cfg_stems.insert(stem);
+    }
+    let simple = simple_name_norm(server_name);
+    if !simple.is_empty() && !is_generic_stem(&simple) && !server_name.trim().starts_with('-') {
+        cfg_stems.insert(simple);
+    }
+    cfg_stems
+}
+
+fn cfg_matches_any_stem(cfg: &CorrelationConfigCandidate, proc_stems: &HashSet<String>) -> bool {
+    let cfg_stems = build_cfg_stems(&cfg.server_name);
     cfg_stems.iter().any(|cs| proc_stems.contains(cs))
 }
 
@@ -1093,45 +1376,122 @@ fn canonicalize_path_or_keep(raw: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
-fn match_configured_server<'a>(
+fn match_configured_server_prepared<'a>(
     proc: &RawProcess,
-    fp: &str,
+    proc_canon_exe: &str,
+    fp: Option<&str>,
     real_host: &str,
     configured: &'a [ConfiguredServer],
+    prepared: &[PreparedConfigCandidate<'a>],
+    cache: &mut PathResolutionCache,
 ) -> Option<&'a ConfiguredServer> {
-    let filter_by_host = |c: &&ConfiguredServer| {
-        real_host == "Unknown" || real_host_matches_client(real_host, c.client)
-    };
+    let filter_by_host =
+        |client: ClientId| real_host == "Unknown" || real_host_matches_client(real_host, client);
 
     // 1. Exact fingerprint match wins unconditionally (scoped to real_host if known).
-    if let Some(exact) = configured
-        .iter()
-        .filter(filter_by_host)
-        .find(|c| c.expected_fingerprint.as_deref() == Some(fp))
-    {
-        return Some(exact);
+    if let Some(pfp) = fp {
+        if let Some(exact) = configured
+            .iter()
+            .filter(|c| filter_by_host(c.client))
+            .find(|c| c.expected_fingerprint.as_deref() == Some(pfp))
+        {
+            return Some(exact);
+        }
     }
 
-    // 2. Deterministic 0..100 correlation scorer (scoped to real_host when known).
-    let scoped: Vec<(usize, CorrelationConfigCandidate)> = configured
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| filter_by_host(c))
-        .map(|(idx, c)| (idx, CorrelationConfigCandidate::from(c)))
-        .collect();
-    if scoped.is_empty() {
+    // 2. Deterministic 0..100 correlation scorer using precomputed candidates + bounded path cache.
+    if !prepared.iter().any(|p| filter_by_host(p.client)) {
         return None;
     }
 
-    let cands: Vec<CorrelationConfigCandidate> = scoped.iter().map(|(_, c)| c.clone()).collect();
-    let mut input = ProcessCorrelationInput::from_raw(proc, real_host);
-    input.process_fingerprint = Some(fp);
-    let decision = score_process_to_config(&input, &cands);
-    match (decision.status, decision.winner) {
-        (CorrelationStatus::Exact | CorrelationStatus::Strong, Some(winner)) => scoped
-            .into_iter()
-            .find(|(_, c)| c.client == winner.client && c.server_name == winner.server_name)
-            .map(|(idx, _)| &configured[idx]),
+    let env_readable = !proc.env_pairs_redacted_handle.is_empty();
+    let proc_exe_base = file_name_lower(proc_canon_exe);
+    let proc_id = PreparedProcessIdentity {
+        canon_exe: proc_canon_exe.to_string(),
+        exe_base: proc_exe_base,
+        interp_canon: None,
+    };
+    let proc_stems = extract_process_stems(proc);
+    let mut proc_cwd_lazy: Option<CwdState> = None;
+
+    let mut scored: Vec<(usize, CandidateCorrelationScore)> = Vec::new();
+    for cand in prepared {
+        if !filter_by_host(cand.client) {
+            continue;
+        }
+        let exe_args_matched =
+            exe_args_match_prepared(proc, fp, env_readable, &proc_id, cand, cache);
+        let name_matched = cand.cfg_stems.iter().any(|cs| proc_stems.contains(cs));
+        if !exe_args_matched && !name_matched {
+            continue;
+        }
+
+        let proc_cwd =
+            proc_cwd_lazy.get_or_insert_with(|| derive_proc_cwd_state_cached(proc, cache));
+        let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cand.cfg_cwd_canon);
+        let host_matched =
+            real_host != "Unknown" && real_host_matches_client(real_host, cand.client);
+        let host_pts = if host_matched { 20 } else { 0 };
+        let exe_pts = if exe_args_matched { 45 } else { 0 };
+        let name_pts = if name_matched { 10 } else { 0 };
+
+        let raw_score = exe_pts + cwd_pts + host_pts + name_pts;
+        let mut clamped = raw_score.clamp(0, 100) as u8;
+        let mut capped_by_unreadable_env = false;
+        if !env_readable && cand.has_non_tier1_env {
+            if clamped > 89 {
+                clamped = 89;
+            }
+            capped_by_unreadable_env = true;
+        }
+
+        scored.push((
+            cand.idx,
+            CandidateCorrelationScore {
+                client: cand.client,
+                server_name: cand.server_name.to_string(),
+                score: raw_score,
+                clamped_score: clamped,
+                exe_args_matched,
+                cwd_matched,
+                host_matched,
+                name_matched,
+                capped_by_unreadable_env,
+            },
+        ));
+    }
+
+    if scored.is_empty() {
+        return None;
+    }
+
+    scored.sort_by(|(_, a), (_, b)| {
+        b.clamped_score
+            .cmp(&a.clamped_score)
+            .then_with(|| b.exe_args_matched.cmp(&a.exe_args_matched))
+            .then_with(|| b.host_matched.cmp(&a.host_matched))
+            .then_with(|| b.cwd_matched.cmp(&a.cwd_matched))
+            .then_with(|| a.client.slug().cmp(b.client.slug()))
+            .then_with(|| a.server_name.cmp(&b.server_name))
+    });
+
+    let (winner_idx, top1) = &scored[0];
+    if top1.clamped_score == 0 {
+        return None;
+    }
+    let status = if let Some((_, second)) = scored.get(1) {
+        if second.clamped_score > 0 && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
+        {
+            CorrelationStatus::Ambiguous
+        } else {
+            band_for_winner(top1)
+        }
+    } else {
+        band_for_winner(top1)
+    };
+
+    match status {
+        CorrelationStatus::Exact | CorrelationStatus::Strong => Some(&configured[*winner_idx]),
         _ => None,
     }
 }
