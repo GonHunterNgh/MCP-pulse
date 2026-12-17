@@ -83,6 +83,7 @@ struct LineageEntry {
     latest_ppid: u32,
     last_seen_seq: u64,
     sig_hash: u64,
+    last_host_probe_seq: u64,
 }
 
 fn host_signature_input_hash(proc: &RawProcess) -> u64 {
@@ -242,8 +243,13 @@ impl LineageTracker {
                 Some(entry) => {
                     entry.latest_ppid = proc.ppid;
                     entry.last_seen_seq = cur_seq;
-                    if entry.sig_hash != sig_hash {
+                    let sig_changed = entry.sig_hash != sig_hash;
+                    let periodic_bundle_retry = !self.host_hints.contains_key(&key)
+                        && (proc.exe_path.contains(".app/") || proc.exe_path.ends_with(".app"))
+                        && cur_seq.saturating_sub(entry.last_host_probe_seq) >= 10;
+                    if sig_changed || periodic_bundle_retry {
                         entry.sig_hash = sig_hash;
+                        entry.last_host_probe_seq = cur_seq;
                         if let Some(host_sig) = crate::model::classifier::match_host_signature(proc)
                         {
                             self.host_hints.insert(key, host_sig);
@@ -261,6 +267,7 @@ impl LineageTracker {
                             latest_ppid: proc.ppid,
                             last_seen_seq: cur_seq,
                             sig_hash,
+                            last_host_probe_seq: cur_seq,
                         },
                     );
                 }
@@ -637,6 +644,12 @@ impl UnmanagedIdleTracker {
     pub fn retain_live(&mut self, live_keys: &[(u32, u64)]) {
         let live: BTreeSet<(u32, u64)> = live_keys.iter().copied().collect();
         self.states.retain(|k, _| live.contains(k));
+    }
+
+    pub fn reset_idle_window(&mut self, pid: u32, start_abstime: u64) {
+        if let Some(st) = self.states.get_mut(&(pid, start_abstime)) {
+            st.idle_since_uptime_secs = None;
+        }
     }
 
     pub fn observe_tick(

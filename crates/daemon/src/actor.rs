@@ -9699,6 +9699,8 @@ impl ManagerState {
                                     &live_children,
                                 ))
                         {
+                            self.idle_tracker
+                                .reset_idle_window(mcp.root_pid, mcp.start_abstime);
                             idle_verdict = UnmanagedIdleVerdict::Vetoed {
                                 reason: "descendant_changed_before_idle_ready",
                             };
