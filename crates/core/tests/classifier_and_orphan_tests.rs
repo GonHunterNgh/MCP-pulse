@@ -1004,3 +1004,132 @@ fn test_classifier_bfs_excludes_self_system_and_ai_hosts_from_mcp_children() {
     assert!(snap.ai_hosts.iter().any(|h| h.root_pid == 1007));
     assert!(snap.ai_hosts.iter().any(|h| h.root_pid == 1008));
 }
+
+#[test]
+fn test_classify_snapshot_reuses_lineage_path_cache_and_invalidates_cleanly() {
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let real_bin_a = tmp.path().join("mcp-alpha-bin");
+    let real_bin_b = tmp.path().join("mcp-beta-bin");
+    std::fs::write(&real_bin_a, b"#!/bin/sh\necho a\n").unwrap();
+    std::fs::write(&real_bin_b, b"#!/bin/sh\necho b\n").unwrap();
+    let link_cmd = tmp.path().join("active-mcp-link");
+    symlink(&real_bin_a, &link_cmd).unwrap();
+
+    let mut configured: Vec<ConfiguredServer> = (0..25)
+        .map(|i| ConfiguredServer {
+            client: ClientId::Cursor,
+            server_name: format!("srv-{i}"),
+            enabled: true,
+            command: Some(format!("/nonexistent/bin/fake-mcp-{i}")),
+            args: vec![format!("--id={i}")],
+            url: None,
+            project_level: false,
+            expected_fingerprint: None,
+        })
+        .collect();
+    configured.push(ConfiguredServer {
+        client: ClientId::Cursor,
+        server_name: "symlinked-srv".into(),
+        enabled: true,
+        command: Some(link_cmd.display().to_string()),
+        args: vec!["--serve".into()],
+        url: None,
+        project_level: false,
+        expected_fingerprint: None,
+    });
+
+    let mut procs: Vec<RawProcess> = (2000..2400)
+        .map(|pid| RawProcess {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            uid: 501,
+            start_abstime: u64::from(pid) * 10,
+            comm: "worker".into(),
+            exe_path: "/usr/bin/true".into(),
+            args: vec!["/usr/bin/true".into()],
+            cwd: Some("/tmp".into()),
+            phys_footprint_bytes: 2 * 1024 * 1024,
+            resident_bytes: 2 * 1024 * 1024,
+            user_time_ns: 0,
+            sys_time_ns: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            has_controlling_tty: false,
+            env_pairs_redacted_handle: vec![],
+        })
+        .collect();
+
+    let canon_a = std::fs::canonicalize(&real_bin_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_b = std::fs::canonicalize(&real_bin_b)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    procs.push(RawProcess {
+        pid: 9001,
+        ppid: 1,
+        pgid: 9001,
+        uid: 501,
+        start_abstime: 90010,
+        comm: "mcp-alpha-bin".into(),
+        exe_path: canon_a,
+        args: vec!["mcp-alpha-bin".into(), "--serve".into()],
+        cwd: Some("/".into()),
+        phys_footprint_bytes: 10 * 1024 * 1024,
+        resident_bytes: 10 * 1024 * 1024,
+        user_time_ns: 0,
+        sys_time_ns: 0,
+        disk_read_bytes: 0,
+        disk_write_bytes: 0,
+        has_controlling_tty: false,
+        env_pairs_redacted_handle: vec![],
+    });
+
+    let mut lineage = LineageTracker::new();
+    let caps = FdProbeCapabilities {
+        pipe_eof_supported: true,
+        socket_state_supported: true,
+    };
+    let opts = ClassifyOptions {
+        salt: [7u8; 32],
+        include_system: true,
+    };
+
+    // Cold tick populates LineageTracker's bounded path cache.
+    let snap1 = classify_snapshot_with_options(&procs, &configured, &mut lineage, caps, opts);
+    assert!(
+        snap1
+            .mcps
+            .iter()
+            .any(|m| m.root_pid == 9001 && m.server_name == "symlinked-srv"),
+        "symlinked configured command must match canonical running exe"
+    );
+
+    // Warm tick reuses cached canonicalizations & precomputed configs.
+    let snap2 = classify_snapshot_with_options(&procs, &configured, &mut lineage, caps, opts);
+    assert_eq!(snap2.mcps.len(), snap1.mcps.len());
+
+    // Retarget symlink -> real_bin_b and explicitly clear path cache -> must match pid 9002 on canon_b.
+    std::fs::remove_file(&link_cmd).unwrap();
+    symlink(&real_bin_b, &link_cmd).unwrap();
+    lineage.clear_path_cache();
+    procs.last_mut().unwrap().pid = 9002;
+    procs.last_mut().unwrap().comm = "mcp-beta-bin".into();
+    procs.last_mut().unwrap().exe_path = canon_b;
+    procs.last_mut().unwrap().args = vec!["mcp-beta-bin".into(), "--serve".into()];
+
+    let snap3 = classify_snapshot_with_options(&procs, &configured, &mut lineage, caps, opts);
+    assert!(
+        snap3
+            .mcps
+            .iter()
+            .any(|m| m.root_pid == 9002 && m.server_name == "symlinked-srv"),
+        "clear_path_cache() must invalidate symlink targets immediately"
+    );
+}

@@ -778,6 +778,7 @@ pub fn detect_project_level_configs(live_mcps: &[LiveMcpHint]) -> Vec<ProjectLev
     ];
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut visited_dirs: HashSet<&Path> = HashSet::new();
     let mut seen_paths = HashSet::new();
     let mut hints = Vec::new();
 
@@ -795,6 +796,9 @@ pub fn detect_project_level_configs(live_mcps: &[LiveMcpHint]) -> Vec<ProjectLev
                 if cur == h.as_path() {
                     break;
                 }
+            }
+            if !visited_dirs.insert(cur) {
+                break;
             }
 
             for &(rel, kind) in PROJECT_REL_PATHS {

@@ -34,17 +34,17 @@ use mcp_pulse_core::macos::fd_probe::{
 use mcp_pulse_core::macos::foreground::{query_frontmost_foreground_app, ForegroundResult};
 use mcp_pulse_core::macos::port_probe::ListeningPortScanResult;
 use mcp_pulse_core::macos::proc_collect::{
-    collect_all_processes, collect_descendant_pids, collect_process_identity_with_meta,
-    collect_tree_rusage_totals, hash_args, read_process_footprint_bytes, verify_pid_identity,
-    ProcessIdentity, RawProcess, TreeRusageTotals,
+    collect_all_processes, collect_process_identity_with_meta, collect_tree_rusage_totals,
+    hash_args, read_process_footprint_bytes, verify_pid_identity, ProcessIdentity, RawProcess,
+    TreeRusageTotals,
 };
 use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::macos::sys_memory::{read_system_memory, MemoryPressure, SystemMemory};
 use mcp_pulse_core::model::catalog_vi::{describe_server, describe_server_en};
 use mcp_pulse_core::model::classifier::{
     classify_safety_class, classify_snapshot_with_options, extract_outermost_app_bundle,
-    match_host_signature, score_process_to_config, CorrelationConfigCandidate, CorrelationStatus,
-    ProcessCorrelationInput, SafetyClass,
+    match_host_signature, score_process_to_config_with_lineage, CorrelationConfigCandidate,
+    CorrelationStatus, ProcessCorrelationInput, SafetyClass,
 };
 use mcp_pulse_core::model::fingerprint::{
     compute_fingerprint, compute_logical_fingerprint, load_or_create_salt, CwdState,
@@ -573,6 +573,36 @@ struct PendingAutoWrapBatch {
     parse_retries: u8,
 }
 
+const BINARY_HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
+const TOOLS_COUNT_CACHE_TTL: Duration = Duration::from_secs(15);
+const PROJECT_HINTS_CACHE_TTL: Duration = Duration::from_secs(15);
+const SNAPSHOT_HELPER_CACHE_MAX_ENTRIES: usize = 256;
+const BACKGROUND_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+type FileMetaStamp = (u64, u64, u64, i64, i64, i64, i64);
+type StashedServersCache = (Instant, Option<FileMetaStamp>, Vec<(ClientId, String)>);
+
+#[derive(Debug, Clone, Copy)]
+struct PrevProcCounters {
+    user_time_ns: u64,
+    sys_time_ns: u64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
+}
+
+#[derive(Default)]
+struct ConfigEnvFileCache {
+    stamp: Option<FileMetaStamp>,
+    by_server: HashMap<String, Vec<(String, String)>>,
+}
+
+struct CachedClientServers {
+    path: PathBuf,
+    stamp: Option<FileMetaStamp>,
+    servers: Vec<ConfiguredServer>,
+    parsed_meta: Vec<(String, ParsedServerMeta)>,
+}
+
 struct ConfiguredCache {
     all: Vec<ConfiguredServer>,
     parsed_meta: HashMap<(ClientId, String), ParsedServerMeta>,
@@ -627,7 +657,7 @@ struct ManagerState {
     kill_server_keys: HashMap<(u32, u64), String>,
     kill_semaphore: Arc<Semaphore>,
     seq: u64,
-    prev_raw_procs: HashMap<(u32, u64), RawProcess>,
+    prev_proc_counters: HashMap<(u32, u64), PrevProcCounters>,
     prev_collected_at: Option<Instant>,
     latest_raw_procs: Vec<RawProcess>,
     latest_activity: HashMap<(u32, u64), ActivitySample>,
@@ -640,8 +670,17 @@ struct ManagerState {
     latest_project_hints: Vec<ProjectLevelConfigHint>,
     latest_full_dto: FullSnapshotDto,
     bundle_id_cache: HashMap<PathBuf, Option<String>>,
+    config_env_cache: HashMap<ClientId, ConfigEnvFileCache>,
+    parsed_client_configs_cache: HashMap<ClientId, CachedClientServers>,
+    stashed_servers_cache: Option<StashedServersCache>,
+    project_hints_cache: Option<(Instant, Vec<String>, Vec<ProjectLevelConfigHint>)>,
+    binary_health_cache: HashMap<(String, String, Option<String>), (Instant, String)>,
+    tools_count_cache: HashMap<String, (Instant, Option<u32>)>,
+    wrapped_restart_sync_dirty: bool,
     last_flag_rearm_at: Option<Instant>,
     last_heartbeat_at: Option<Instant>,
+    last_native_fg_at: Option<Instant>,
+    last_native_fg_result: ForegroundResult,
     foreground_bundle_id: Option<String>,
     foreground_pid: Option<u32>,
     ui_event_connected_count: usize,
@@ -804,7 +843,7 @@ pub fn spawn_actor(
         kill_server_keys: HashMap::new(),
         kill_semaphore: Arc::new(Semaphore::new(KILL_CONCURRENCY_LIMIT)),
         seq: 0,
-        prev_raw_procs: HashMap::new(),
+        prev_proc_counters: HashMap::new(),
         prev_collected_at: None,
         latest_raw_procs: Vec::new(),
         latest_activity: HashMap::new(),
@@ -852,8 +891,17 @@ pub fn spawn_actor(
             pending_unwrap_restarts: Vec::new(),
         },
         bundle_id_cache: HashMap::new(),
+        config_env_cache: HashMap::new(),
+        parsed_client_configs_cache: HashMap::new(),
+        stashed_servers_cache: None,
+        project_hints_cache: None,
+        binary_health_cache: HashMap::new(),
+        tools_count_cache: HashMap::new(),
+        wrapped_restart_sync_dirty: true,
         last_flag_rearm_at: None,
         last_heartbeat_at: None,
+        last_native_fg_at: None,
+        last_native_fg_result: ForegroundResult::Unknown,
         foreground_bundle_id: None,
         foreground_pid: None,
         ui_event_connected_count: 0,
@@ -931,7 +979,8 @@ pub fn spawn_actor(
 
     let join = tokio::spawn(async move {
         let _lock_guard = init.lock_file;
-        let mut telemetry_tick = tokio::time::interval(config.telemetry_interval);
+        let telemetry_sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(telemetry_sleep);
         let silence_check_period = (config.heartbeat_silence_timeout / 2)
             .min(Duration::from_millis(500))
             .max(Duration::from_millis(25));
@@ -943,6 +992,8 @@ pub fn spawn_actor(
         let mut auto_wrap_tick = tokio::time::interval(Duration::from_millis(100));
 
         loop {
+            let need_heartbeat_guard = state.last_heartbeat_at.is_some()
+                || (state.config.test_disable_native_foreground && !state.foreground_state_unknown);
             tokio::select! {
                 biased;
 
@@ -954,22 +1005,38 @@ pub fn spawn_actor(
                     let _ = hb.reply_tx.send(resp);
                 }
                 Some(internal) = internal_rx.recv() => {
+                    let was_ui_idle = state.ui_event_connected_count == 0;
                     state.handle_internal(internal);
+                    if was_ui_idle && state.ui_event_connected_count > 0 {
+                        telemetry_sleep.as_mut().reset(tokio::time::Instant::now());
+                    }
                 }
                 Some(ctrl) = control_rx.recv() => {
                     state.handle_control(ctrl);
                 }
-                _ = tx_watchdog_tick.tick() => {
+                _ = tx_watchdog_tick.tick(), if state.active_tx.is_some() => {
                     state.check_active_tx_watchdog();
                 }
-                _ = heartbeat_guard_tick.tick() => {
+                _ = heartbeat_guard_tick.tick(), if need_heartbeat_guard => {
                     state.check_foreground_heartbeat_guard();
                 }
                 _ = auto_wrap_tick.tick(), if !state.pending_auto_wrap.is_empty() => {
                     state.process_due_auto_wrap_batches();
                 }
-                _ = telemetry_tick.tick() => {
+                _ = &mut telemetry_sleep => {
                     state.trigger_telemetry_poll();
+                    let next_delay = if config.telemetry_interval >= Duration::from_secs(2)
+                        && state.ui_event_connected_count == 0
+                        && state.active_tx.is_none()
+                        && state.prev_collected_at.is_some()
+                    {
+                        config.telemetry_interval.max(BACKGROUND_TELEMETRY_INTERVAL)
+                    } else {
+                        config.telemetry_interval
+                    };
+                    telemetry_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + next_delay);
                 }
             }
         }
@@ -1066,14 +1133,27 @@ impl ManagerState {
         let need_native_fg = !self.has_fresh_ui_heartbeat();
         let disable_native_fg = self.config.test_disable_native_foreground;
         let native_override = self.config.test_native_foreground_override.clone();
+        const NATIVE_FG_POLL_INTERVAL: Duration = Duration::from_secs(10);
+        let should_query_native_fg = need_native_fg
+            && !disable_native_fg
+            && (native_override.is_some()
+                || self
+                    .last_native_fg_at
+                    .is_none_or(|t| t.elapsed() >= NATIVE_FG_POLL_INTERVAL));
+        if should_query_native_fg && native_override.is_none() {
+            self.last_native_fg_at = Some(Instant::now());
+        }
+        let cached_native_fg = self.last_native_fg_result.clone();
 
         tokio::task::spawn_blocking(move || {
             let native_foreground = if !need_native_fg || disable_native_fg {
                 ForegroundResult::Unknown
             } else if let Some(ov) = native_override {
                 ov
-            } else {
+            } else if should_query_native_fg {
                 query_frontmost_foreground_app()
+            } else {
+                cached_native_fg
             };
 
             let sys_mem = read_system_memory();
@@ -1089,6 +1169,12 @@ impl ManagerState {
                         include_system: true,
                     },
                 );
+                let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+                for p in &procs {
+                    if p.ppid > 0 && p.pid != p.ppid {
+                        children_by_ppid.entry(p.ppid).or_default().push(p.pid);
+                    }
+                }
                 let mut fds_by_pid = HashMap::new();
                 let mut tree_probes = HashMap::new();
                 for mcp in &snap.mcps {
@@ -1097,7 +1183,21 @@ impl ManagerState {
                     if let Ok(fd_summary) = probe_process_fds(pid) {
                         fds_by_pid.insert(pid, fd_summary);
                     }
-                    let child_pids = collect_descendant_pids(pid);
+                    let mut child_pids = Vec::new();
+                    let mut visited = HashSet::new();
+                    visited.insert(pid);
+                    let mut queue = std::collections::VecDeque::new();
+                    queue.push_back(pid);
+                    while let Some(cur) = queue.pop_front() {
+                        if let Some(kids) = children_by_ppid.get(&cur) {
+                            for &kid in kids {
+                                if visited.insert(kid) {
+                                    child_pids.push(kid);
+                                    queue.push_back(kid);
+                                }
+                            }
+                        }
+                    }
                     let tree_totals = collect_tree_rusage_totals(pid, &child_pids);
                     let has_non_loopback_tcp =
                         tree_has_established_non_loopback_tcp(pid, &child_pids);
@@ -1330,6 +1430,7 @@ impl ManagerState {
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
                 self.sync_live_port_policy_state();
                 if !self.has_fresh_ui_heartbeat() && !self.config.test_disable_native_foreground {
+                    self.last_native_fg_result = sample.native_foreground.clone();
                     self.apply_native_foreground_result(sample.native_foreground);
                 }
                 if !sample.procs.is_empty() {
@@ -2158,6 +2259,7 @@ impl ManagerState {
                     self.broker_alive = true;
                     self.broker_pid = Some(stats.broker_pid);
                     self.latest_pool_stats = stats;
+                    self.tools_count_cache.clear();
                     self.rebuild_dto_snapshot();
                     self.sync_live_port_policy_state();
                 }
@@ -2181,6 +2283,8 @@ impl ManagerState {
             }
             InternalMsg::PathSnapshotRefreshed { dto } => {
                 self.cached_path_snapshot = dto.clone();
+                self.binary_health_cache.clear();
+                self.lineage.clear_path_cache();
                 let path_joined = dto.entries.join(":");
                 let _ = persist_path_snapshot(&self.db, &dto, now_epoch_secs());
                 if let Some(ref sup) = self.broker_supervisor {
@@ -2255,14 +2359,22 @@ impl ManagerState {
                 self.broker_alive = alive;
                 self.broker_pid = pid;
                 if let Some(s) = stats {
+                    if self.latest_pool_stats.instances.len() != s.instances.len()
+                        || self.latest_pool_stats.active_stub_config_versions
+                            != s.active_stub_config_versions
+                    {
+                        self.tools_count_cache.clear();
+                    }
                     self.latest_pool_stats = s;
                 }
                 self.rebuild_dto_snapshot();
                 self.sync_live_port_policy_state();
             }
             InternalMsg::BrokerReportReceived(report) => {
-                self.handle_broker_report(report);
-                self.sync_live_port_policy_state();
+                let changed = self.handle_broker_report(report);
+                if changed {
+                    self.sync_live_port_policy_state();
+                }
             }
             InternalMsg::ExternalConfigChanged(ev) => {
                 if let Ok(raw) = fs::read_to_string(&ev.path) {
@@ -2518,10 +2630,12 @@ impl ManagerState {
                     }
                 }
                 AutoWrapPassOutcome::Processed { wrapped } => {
-                    for out in wrapped {
-                        self.record_wrap_outcome_side_effects(&out);
+                    if !wrapped.is_empty() {
+                        for out in wrapped {
+                            self.record_wrap_outcome_side_effects(&out);
+                        }
+                        any_changed = true;
                     }
-                    any_changed = true;
                 }
             }
         }
@@ -6257,7 +6371,7 @@ impl ManagerState {
         server_ids
     }
 
-    fn handle_broker_report(&mut self, report: BrokerReport) {
+    fn handle_broker_report(&mut self, report: BrokerReport) -> bool {
         match report {
             BrokerReport::ManifestCaptured {
                 server_id,
@@ -6279,6 +6393,7 @@ impl ManagerState {
                 server_info_json,
                 instructions,
             } => {
+                self.tools_count_cache.clear();
                 let parsed_tools_count = serde_json::from_str::<serde_json::Value>(&tools_json)
                     .ok()
                     .and_then(|v| v.as_array().and_then(|a| u32::try_from(a.len()).ok()));
@@ -6326,8 +6441,15 @@ impl ManagerState {
                     }
                 }
                 self.rebuild_dto_snapshot();
+                true
             }
             BrokerReport::PoolMetricsSnapshot(stats) => {
+                let stats_changed = self.latest_pool_stats != stats
+                    || !self.broker_alive
+                    || self.broker_pid != Some(stats.broker_pid);
+                if !stats_changed && !self.wrapped_restart_sync_dirty {
+                    return false;
+                }
                 self.broker_alive = true;
                 self.broker_pid = Some(stats.broker_pid);
                 let mut restart_cleared = false;
@@ -6383,7 +6505,25 @@ impl ManagerState {
                         }
                     }
                 }
-                let changed = restart_cleared || self.latest_pool_stats != stats;
+                self.wrapped_restart_sync_dirty = false;
+                let tools_meta_changed = self.latest_pool_stats.instances.len()
+                    != stats.instances.len()
+                    || self.latest_pool_stats.active_stub_config_versions
+                        != stats.active_stub_config_versions
+                    || self
+                        .latest_pool_stats
+                        .instances
+                        .iter()
+                        .zip(stats.instances.iter())
+                        .any(|(a, b)| {
+                            a.server_id != b.server_id
+                                || a.manifest_cached != b.manifest_cached
+                                || a.tools_count != b.tools_count
+                        });
+                if tools_meta_changed {
+                    self.tools_count_cache.clear();
+                }
+                let changed = restart_cleared || stats_changed;
                 self.latest_pool_stats = stats;
                 if changed {
                     self.seq = self.seq.saturating_add(1);
@@ -6391,9 +6531,8 @@ impl ManagerState {
                     let _ = self
                         .event_tx
                         .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                } else {
-                    self.rebuild_dto_snapshot();
                 }
+                changed
             }
             BrokerReport::DeShareNotice { server_id, reason } => {
                 tracing::warn!(server_id = %server_id, reason = %reason, "broker de-shared server");
@@ -6421,6 +6560,7 @@ impl ManagerState {
                     reason,
                 });
                 self.rebuild_dto_snapshot();
+                true
             }
             BrokerReport::ServerUnhealthy {
                 server_id,
@@ -6449,6 +6589,7 @@ impl ManagerState {
                         "crash_count={crash_count} retry_after_secs={retry_after_secs}"
                     )),
                 });
+                false
             }
             BrokerReport::StubConnected {
                 server_id,
@@ -6461,6 +6602,8 @@ impl ManagerState {
                 broker_epoch,
             } => {
                 self.broker_alive = true;
+                self.wrapped_restart_sync_dirty = true;
+                self.tools_count_cache.clear();
                 let prev_ver = self
                     .connected_stubs
                     .get(&server_id)
@@ -6539,6 +6682,7 @@ impl ManagerState {
                         .event_tx
                         .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
                 }
+                true
             }
             BrokerReport::SharedIneligibleDetected { server_id, reason } => {
                 tracing::warn!(server_id = %server_id, reason = %reason, "marking server shared_eligible=0");
@@ -6573,6 +6717,7 @@ impl ManagerState {
                 let _ = self
                     .event_tx
                     .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                true
             }
             BrokerReport::AutoSleepEligibilityProbed {
                 server_id,
@@ -6591,6 +6736,7 @@ impl ManagerState {
                 let _ = self
                     .event_tx
                     .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                true
             }
         }
     }
@@ -7407,6 +7553,8 @@ impl ManagerState {
                     return ResponsePayload::Error(map_core_err(e));
                 }
                 self.cached_path_snapshot = dto.clone();
+                self.binary_health_cache.clear();
+                self.lineage.clear_path_cache();
                 if let Some(ref sup) = self.broker_supervisor {
                     let sup_c = sup.clone();
                     let path_env = dto.entries.join(":");
@@ -7435,6 +7583,8 @@ impl ManagerState {
                     return ResponsePayload::Error(map_core_err(e));
                 }
                 self.cached_path_snapshot = dto.clone();
+                self.binary_health_cache.clear();
+                self.lineage.clear_path_cache();
                 if let Some(ref sup) = self.broker_supervisor {
                     let sup_c = sup.clone();
                     let path_env = dto.entries.join(":");
@@ -9298,13 +9448,28 @@ impl ManagerState {
             live_pids.insert(p.pid);
             live_keys.insert(key);
             live_key_vec.push(key);
-            if let Some(prev) = self.prev_raw_procs.get(&key) {
-                let sample = ActivitySample::from_process_delta(prev, p, elapsed_ns);
+            if let Some(prev) = self.prev_proc_counters.get(&key) {
+                let sample = ActivitySample::from_counters(
+                    prev.user_time_ns,
+                    prev.sys_time_ns,
+                    prev.disk_read_bytes,
+                    prev.disk_write_bytes,
+                    p,
+                    elapsed_ns,
+                );
                 self.latest_activity.insert(key, sample);
             }
-            next_prev_map.insert(key, p.clone());
+            next_prev_map.insert(
+                key,
+                PrevProcCounters {
+                    user_time_ns: p.user_time_ns,
+                    sys_time_ns: p.sys_time_ns,
+                    disk_read_bytes: p.disk_read_bytes,
+                    disk_write_bytes: p.disk_write_bytes,
+                },
+            );
         }
-        self.prev_raw_procs = next_prev_map;
+        self.prev_proc_counters = next_prev_map;
         self.prev_collected_at = Some(collected_at);
         self.idle_tracker.retain_live(&live_key_vec);
         self.latest_idle_verdicts
@@ -9367,12 +9532,17 @@ impl ManagerState {
 
         let has_unattributed = snap.mcps.iter().any(|m| m.client.is_none());
         let corr_candidates: Vec<CorrelationConfigCandidate> = if has_unattributed {
-            self.latest_configured
+            let mut checked_stamps: HashMap<ClientId, Option<FileMetaStamp>> = HashMap::new();
+            let configured_snapshot = self.latest_configured.clone();
+            configured_snapshot
                 .iter()
                 .map(|cfg| {
                     let mut cand = CorrelationConfigCandidate::from(cfg);
-                    let env_pairs =
-                        extract_config_env_pairs(&self.config.home, cfg.client, &cfg.server_name);
+                    let env_pairs = self.get_config_env_pairs_cached(
+                        cfg.client,
+                        &cfg.server_name,
+                        &mut checked_stamps,
+                    );
                     cand.has_non_tier1_env = env_pairs
                         .iter()
                         .any(|(k, v)| !mcp_pulse_core::policy::auto_wrap::is_tier1_env_kv(k, v));
@@ -9509,7 +9679,7 @@ impl ManagerState {
                 if mcp.client.is_none() && !corr_candidates.is_empty() {
                     let framework_interp =
                         resolve_macos_framework_trampoline_exe(&raw_proc.exe_path);
-                    let decision = score_process_to_config(
+                    let decision = score_process_to_config_with_lineage(
                         &ProcessCorrelationInput {
                             proc: raw_proc,
                             real_host: &mcp.real_host,
@@ -9521,6 +9691,7 @@ impl ManagerState {
                             process_fingerprint: None,
                         },
                         &corr_candidates,
+                        &mut self.lineage,
                     );
                     let score = decision.winner.as_ref().map(|w| w.clamped_score);
                     let w_client = decision.winner.as_ref().map(|w| w.client);
@@ -9604,7 +9775,10 @@ impl ManagerState {
     }
 
     fn reload_configured_servers(&mut self) {
-        let cfg_cache = self.load_configured_servers(&self.latest_raw_procs);
+        self.invalidate_snapshot_caches();
+        let procs = std::mem::take(&mut self.latest_raw_procs);
+        let cfg_cache = self.load_configured_servers(&procs);
+        self.latest_raw_procs = procs;
         for (client, list) in cfg_cache.parsed_by_client {
             self.last_known_servers_by_client.insert(client, list);
         }
@@ -9642,16 +9816,147 @@ impl ManagerState {
         cleared_any
     }
 
-    fn resolve_tools_count(&self, server_id: Option<&str>) -> Option<u32> {
+    fn invalidate_snapshot_caches(&mut self) {
+        self.config_env_cache.clear();
+        self.parsed_client_configs_cache.clear();
+        self.stashed_servers_cache = None;
+        self.project_hints_cache = None;
+        self.binary_health_cache.clear();
+        self.tools_count_cache.clear();
+        self.wrapped_restart_sync_dirty = true;
+        self.lineage.clear_path_cache();
+    }
+
+    fn read_file_meta_stamp(path: &Path) -> Option<FileMetaStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+
+    fn get_config_env_pairs_with_cache(
+        home: &Path,
+        cache: &mut HashMap<ClientId, ConfigEnvFileCache>,
+        client: ClientId,
+        server_name: &str,
+        checked_stamps: &mut HashMap<ClientId, Option<FileMetaStamp>>,
+    ) -> Vec<(String, String)> {
+        if client == ClientId::Hermes {
+            return Vec::new();
+        }
+        let stamp = *checked_stamps.entry(client).or_insert_with(|| {
+            let path = client.default_config_path(home);
+            Self::read_file_meta_stamp(&path)
+        });
+        let entry = cache.entry(client).or_default();
+        if entry.stamp != stamp {
+            entry.stamp = stamp;
+            entry.by_server.clear();
+        }
+        if stamp.is_none() {
+            return Vec::new();
+        }
+        if let Some(cached) = entry.by_server.get(server_name) {
+            return cached.clone();
+        }
+        let parsed = extract_config_env_pairs(home, client, server_name);
+        if entry.by_server.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
+            entry.by_server.clear();
+        }
+        entry
+            .by_server
+            .insert(server_name.to_string(), parsed.clone());
+        parsed
+    }
+
+    fn get_config_env_pairs_cached(
+        &mut self,
+        client: ClientId,
+        server_name: &str,
+        checked_stamps: &mut HashMap<ClientId, Option<FileMetaStamp>>,
+    ) -> Vec<(String, String)> {
+        Self::get_config_env_pairs_with_cache(
+            &self.config.home,
+            &mut self.config_env_cache,
+            client,
+            server_name,
+            checked_stamps,
+        )
+    }
+
+    fn compute_binary_health_with_cache(
+        cache: &mut HashMap<(String, String, Option<String>), (Instant, String)>,
+        wrapped: Option<&WrappedServerRecord>,
+        path_entries: &[String],
+    ) -> String {
+        let Some(rec) = wrapped else {
+            return "ok".to_string();
+        };
+        if rec.binary_sha256.is_none() {
+            return "ok".to_string();
+        }
+        let key = (
+            rec.server_id.clone(),
+            rec.original_command_json.clone(),
+            rec.binary_sha256.clone(),
+        );
+        let now = Instant::now();
+        if let Some((ts, cached)) = cache.get(&key) {
+            if now.duration_since(*ts) < BINARY_HEALTH_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+        let health = compute_binary_health(Some(rec), path_entries);
+        if !cache.contains_key(&key) && cache.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < BINARY_HEALTH_CACHE_TTL);
+            if cache.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (now, health.clone()));
+        health
+    }
+
+    fn resolve_tools_count_with_cache(
+        paths: &AppPaths,
+        db: &StateDb,
+        cache: &mut HashMap<String, (Instant, Option<u32>)>,
+        server_id: Option<&str>,
+    ) -> Option<u32> {
         let sid = server_id?;
-        if let Ok(cache_path) = self.paths.manifest_cache_path(sid) {
+        let now = Instant::now();
+        if let Some((ts, cached)) = cache.get(sid) {
+            if now.duration_since(*ts) < TOOLS_COUNT_CACHE_TTL {
+                return *cached;
+            }
+        }
+        let count = Self::resolve_tools_count_uncached(paths, db, sid);
+        if !cache.contains_key(sid) && cache.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < TOOLS_COUNT_CACHE_TTL);
+            if cache.len() >= SNAPSHOT_HELPER_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(sid.to_string(), (now, count));
+        count
+    }
+
+    fn resolve_tools_count_uncached(paths: &AppPaths, db: &StateDb, sid: &str) -> Option<u32> {
+        if let Ok(cache_path) = paths.manifest_cache_path(sid) {
             if let Ok(Some(disk)) = read_manifest_validated(&cache_path, None, None) {
                 if let Some(arr) = disk.tools.as_array() {
                     return Some(arr.len() as u32);
                 }
             }
         }
-        if let Ok(Some(rec)) = self.db.get_manifest(sid, None) {
+        if let Ok(Some(rec)) = db.get_manifest(sid, None) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&rec.tools_json) {
                 if let Some(arr) = val.as_array() {
                     return Some(arr.len() as u32);
@@ -9714,88 +10019,149 @@ impl ManagerState {
         }
     }
 
-    fn load_configured_servers(&self, procs: &[RawProcess]) -> ConfiguredCache {
+    fn load_configured_servers(&mut self, procs: &[RawProcess]) -> ConfiguredCache {
         let mut all = Vec::new();
         let mut parsed_meta: HashMap<(ClientId, String), ParsedServerMeta> = HashMap::new();
         let mut parsed_by_client: HashMap<ClientId, Vec<ConfiguredServer>> = HashMap::new();
 
         for loc in discover_client_configs(&self.config.home) {
             if !loc.exists {
+                self.parsed_client_configs_cache.remove(&loc.client);
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&loc.path) else {
-                continue;
-            };
-            let adapter = adapter_for(loc.client);
-            let Ok(parsed) = adapter.list_servers(&raw) else {
-                continue;
-            };
-            let client_entries = parsed_by_client.entry(loc.client).or_default();
-            for s in parsed {
-                let expected_fingerprint = s
-                    .command
-                    .as_ref()
-                    .map(|cmd| compute_fingerprint(cmd, &s.args, None, &[], &self.salt));
-                let mut env_refs = s.env_refs.clone();
-                env_refs.sort();
-                let safety_class =
-                    classify_safety_class(&s.name, s.command.as_deref(), &s.args, &env_refs);
-                parsed_meta.insert(
-                    (loc.client, s.name.clone()),
-                    ParsedServerMeta {
-                        transport: s.transport,
-                        wrappable: s.wrappable,
-                        has_env: s.has_env,
-                        env_refs,
-                        safety_class,
+            let stamp = Self::read_file_meta_stamp(&loc.path);
+            let cache_hit = self
+                .parsed_client_configs_cache
+                .get(&loc.client)
+                .is_some_and(|c| c.path == loc.path && c.stamp == stamp && stamp.is_some());
+            if !cache_hit {
+                let Ok(raw) = fs::read_to_string(&loc.path) else {
+                    self.parsed_client_configs_cache.remove(&loc.client);
+                    continue;
+                };
+                let adapter = adapter_for(loc.client);
+                let Ok(parsed) = adapter.list_servers(&raw) else {
+                    self.parsed_client_configs_cache.remove(&loc.client);
+                    continue;
+                };
+                let mut servers = Vec::with_capacity(parsed.len());
+                let mut metas = Vec::with_capacity(parsed.len());
+                for s in parsed {
+                    let expected_fingerprint = s
+                        .command
+                        .as_ref()
+                        .map(|cmd| compute_fingerprint(cmd, &s.args, None, &[], &self.salt));
+                    let mut env_refs = s.env_refs.clone();
+                    env_refs.sort();
+                    let safety_class =
+                        classify_safety_class(&s.name, s.command.as_deref(), &s.args, &env_refs);
+                    metas.push((
+                        s.name.clone(),
+                        ParsedServerMeta {
+                            transport: s.transport,
+                            wrappable: s.wrappable,
+                            has_env: s.has_env,
+                            env_refs,
+                            safety_class,
+                        },
+                    ));
+                    servers.push(ConfiguredServer {
+                        client: loc.client,
+                        server_name: s.name,
+                        command: s.command,
+                        args: s.args,
+                        url: s.url,
+                        enabled: s.enabled,
+                        project_level: false,
+                        expected_fingerprint,
+                    });
+                }
+                self.parsed_client_configs_cache.insert(
+                    loc.client,
+                    CachedClientServers {
+                        path: loc.path,
+                        stamp,
+                        servers,
+                        parsed_meta: metas,
                     },
                 );
-                let cfg = ConfiguredServer {
-                    client: loc.client,
-                    server_name: s.name,
-                    command: s.command,
-                    args: s.args,
-                    url: s.url,
-                    enabled: s.enabled,
-                    project_level: false,
-                    expected_fingerprint,
-                };
-                client_entries.push(cfg.clone());
-                all.push(cfg);
             }
-        }
 
-        // Also include stashed disabled servers so UI can toggle them back ON!
-        if let Ok(stashed) = self.stash.list_stashed() {
-            for (client, server_name) in stashed {
-                if !all
-                    .iter()
-                    .any(|c| c.client == client && c.server_name == server_name)
-                {
-                    all.push(ConfiguredServer {
-                        client,
-                        server_name,
-                        command: None,
-                        args: Vec::new(),
-                        url: None,
-                        enabled: false,
-                        project_level: false,
-                        expected_fingerprint: None,
-                    });
+            if let Some(cached) = self.parsed_client_configs_cache.get(&loc.client) {
+                let client_entries = parsed_by_client.entry(loc.client).or_default();
+                for (name, meta) in &cached.parsed_meta {
+                    parsed_meta.insert((loc.client, name.clone()), meta.clone());
+                }
+                for cfg in &cached.servers {
+                    client_entries.push(cfg.clone());
+                    all.push(cfg.clone());
                 }
             }
         }
 
-        let live_hints: Vec<LiveMcpHint> = procs
+        // Also include stashed disabled servers so UI can toggle them back ON!
+        let stash_stamp = Self::read_file_meta_stamp(self.stash.stash_dir_path());
+        let stashed_list = match &self.stashed_servers_cache {
+            Some((cached_at, cached_stamp, entries))
+                if cached_at.elapsed() < PROJECT_HINTS_CACHE_TTL
+                    && *cached_stamp == stash_stamp =>
+            {
+                entries.clone()
+            }
+            _ => {
+                let fresh = self.stash.list_stashed().unwrap_or_default();
+                self.stashed_servers_cache = Some((Instant::now(), stash_stamp, fresh.clone()));
+                fresh
+            }
+        };
+        for (client, server_name) in stashed_list {
+            if !all
+                .iter()
+                .any(|c| c.client == client && c.server_name == server_name)
+            {
+                all.push(ConfiguredServer {
+                    client,
+                    server_name,
+                    command: None,
+                    args: Vec::new(),
+                    url: None,
+                    enabled: false,
+                    project_level: false,
+                    expected_fingerprint: None,
+                });
+            }
+        }
+
+        let mut unique_cwds: Vec<String> = procs
             .iter()
             .filter_map(|p| {
-                p.cwd.as_ref().map(|cwd| LiveMcpHint {
-                    server_name: p.comm.clone(),
-                    cwd: Some(cwd.clone()),
-                })
+                p.cwd
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string)
             })
             .collect();
-        let project_hints = detect_project_level_configs(&live_hints);
+        unique_cwds.sort_unstable();
+        unique_cwds.dedup();
+        let project_hints = match &self.project_hints_cache {
+            Some((cached_at, cached_cwds, hints))
+                if cached_at.elapsed() < PROJECT_HINTS_CACHE_TTL && *cached_cwds == unique_cwds =>
+            {
+                hints.clone()
+            }
+            _ => {
+                let live_hints: Vec<LiveMcpHint> = unique_cwds
+                    .iter()
+                    .map(|cwd| LiveMcpHint {
+                        server_name: String::new(),
+                        cwd: Some(cwd.clone()),
+                    })
+                    .collect();
+                let fresh = detect_project_level_configs(&live_hints);
+                self.project_hints_cache = Some((Instant::now(), unique_cwds, fresh.clone()));
+                fresh
+            }
+        };
 
         ConfiguredCache {
             all,
@@ -9882,6 +10248,7 @@ impl ManagerState {
         let uptime_secs = clock_uptime_raw_secs();
         let now_secs = now_epoch_secs();
         let now_ms = now_unix_ms() as i64;
+        let mut checked_env_stamps: HashMap<ClientId, Option<FileMetaStamp>> = HashMap::new();
 
         for m in &self.latest_snapshot.mcps {
             let pool_match = pool_by_pid.get(&m.root_pid).copied();
@@ -9998,7 +10365,12 @@ impl ManagerState {
                 matched_cfg.and_then(|c| c.command.as_deref()).unwrap_or(""),
                 matched_cfg.map(|c| c.args.as_slice()).unwrap_or(&[]),
             );
-            let tools_count = self.resolve_tools_count(server_id.as_deref());
+            let tools_count = Self::resolve_tools_count_with_cache(
+                &self.paths,
+                &self.db,
+                &mut self.tools_count_cache,
+                server_id.as_deref(),
+            );
             let tools_cached =
                 tools_count.is_some() && proxy_state != ProxyInstanceStateDto::Active;
             let restart_required = wrapped_rec.is_some_and(|w| w.host_was_running_at_wrap);
@@ -10035,7 +10407,15 @@ impl ManagerState {
             let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
 
             let env_pairs = effective_client
-                .map(|c| extract_config_env_pairs(&self.config.home, c, &effective_server_name))
+                .map(|c| {
+                    Self::get_config_env_pairs_with_cache(
+                        &self.config.home,
+                        &mut self.config_env_cache,
+                        c,
+                        &effective_server_name,
+                        &mut checked_env_stamps,
+                    )
+                })
                 .unwrap_or_default();
             let cwd_state = matched_cfg.map(config_cwd_state).unwrap_or_else(|| {
                 m.cwd
@@ -10054,8 +10434,11 @@ impl ManagerState {
             );
             let (restart_action_kind, restart_target_bundle_id) =
                 compute_restart_action(effective_client);
-            let binary_health =
-                compute_binary_health(wrapped_rec, &self.cached_path_snapshot.entries);
+            let binary_health = Self::compute_binary_health_with_cache(
+                &mut self.binary_health_cache,
+                wrapped_rec,
+                &self.cached_path_snapshot.entries,
+            );
             let active_stub_count: u32 = server_id
                 .as_deref()
                 .map(|sid| {
@@ -10235,7 +10618,12 @@ impl ManagerState {
                 .as_deref()
                 .map(|cmd| compute_logical_fingerprint(cmd, &cfg.args, &[], &self.salt))
                 .unwrap_or_default();
-            let tools_count = self.resolve_tools_count(Some(sid.as_str()));
+            let tools_count = Self::resolve_tools_count_with_cache(
+                &self.paths,
+                &self.db,
+                &mut self.tools_count_cache,
+                Some(sid.as_str()),
+            );
             let tools_cached =
                 tools_count.is_some() && proxy_state != ProxyInstanceStateDto::Active;
             let restart_required = wrapped_rec.is_some_and(|w| w.host_was_running_at_wrap);
@@ -10265,8 +10653,13 @@ impl ManagerState {
                 .get(sid.as_str())
                 .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()));
             let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
-            let env_pairs =
-                extract_config_env_pairs(&self.config.home, cfg.client, &cfg.server_name);
+            let env_pairs = Self::get_config_env_pairs_with_cache(
+                &self.config.home,
+                &mut self.config_env_cache,
+                cfg.client,
+                &cfg.server_name,
+                &mut checked_env_stamps,
+            );
             let cwd_state = config_cwd_state(cfg);
             let (logical_id, cross_client_group) = compute_logical_and_group(
                 &self.hmac_key,
@@ -10279,8 +10672,11 @@ impl ManagerState {
             );
             let (restart_action_kind, restart_target_bundle_id) =
                 compute_restart_action(Some(cfg.client));
-            let binary_health =
-                compute_binary_health(wrapped_rec, &self.cached_path_snapshot.entries);
+            let binary_health = Self::compute_binary_health_with_cache(
+                &mut self.binary_health_cache,
+                wrapped_rec,
+                &self.cached_path_snapshot.entries,
+            );
             let active_stub_count: u32 = {
                 let from_pool: usize = pool_by_server_id
                     .get(sid.as_str())
@@ -11867,7 +12263,7 @@ mod tests {
             kill_server_keys: HashMap::new(),
             kill_semaphore: Arc::new(Semaphore::new(KILL_CONCURRENCY_LIMIT)),
             seq: 0,
-            prev_raw_procs: HashMap::new(),
+            prev_proc_counters: HashMap::new(),
             prev_collected_at: None,
             latest_raw_procs: Vec::new(),
             latest_activity: HashMap::new(),
@@ -11909,8 +12305,17 @@ mod tests {
                 pending_unwrap_restarts: Vec::new(),
             },
             bundle_id_cache: HashMap::new(),
+            config_env_cache: HashMap::new(),
+            parsed_client_configs_cache: HashMap::new(),
+            stashed_servers_cache: None,
+            project_hints_cache: None,
+            binary_health_cache: HashMap::new(),
+            tools_count_cache: HashMap::new(),
+            wrapped_restart_sync_dirty: true,
             last_flag_rearm_at: None,
             last_heartbeat_at: None,
+            last_native_fg_at: None,
+            last_native_fg_result: ForegroundResult::Unknown,
             foreground_bundle_id: None,
             foreground_pid: None,
             ui_event_connected_count: 0,
@@ -13409,5 +13814,128 @@ mod tests {
             unw_resp.payload,
             ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrConfigConflict
         ));
+    }
+
+    #[test]
+    fn test_config_env_cache_reuses_stamp_and_invalidates_on_file_change() {
+        let tmp = TempDir::new().unwrap();
+        let cursor_dir = tmp.path().join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let cfg_path = cursor_dir.join("mcp.json");
+        fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["demo"],"env":{"FOO":"one"}}}}"#,
+        )
+        .unwrap();
+
+        let mut cache: HashMap<ClientId, ConfigEnvFileCache> = HashMap::new();
+        let mut stamps1 = HashMap::new();
+        let pairs1 = ManagerState::get_config_env_pairs_with_cache(
+            tmp.path(),
+            &mut cache,
+            ClientId::Cursor,
+            "demo",
+            &mut stamps1,
+        );
+        assert_eq!(pairs1, vec![("FOO".to_string(), "one".to_string())]);
+        assert!(cache
+            .get(&ClientId::Cursor)
+            .unwrap()
+            .by_server
+            .contains_key("demo"));
+
+        // Second lookup on unchanged file hits in-memory cache.
+        let mut stamps2 = HashMap::new();
+        let pairs2 = ManagerState::get_config_env_pairs_with_cache(
+            tmp.path(),
+            &mut cache,
+            ClientId::Cursor,
+            "demo",
+            &mut stamps2,
+        );
+        assert_eq!(pairs2, pairs1);
+
+        // Mutating file size/content changes FileMetaStamp -> cache invalidates immediately.
+        fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["demo"],"env":{"FOO":"updated_value"}}}}"#,
+        )
+        .unwrap();
+        let mut stamps3 = HashMap::new();
+        let pairs3 = ManagerState::get_config_env_pairs_with_cache(
+            tmp.path(),
+            &mut cache,
+            ClientId::Cursor,
+            "demo",
+            &mut stamps3,
+        );
+        assert_eq!(
+            pairs3,
+            vec![("FOO".to_string(), "updated_value".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_noop_pool_metrics_snapshot_preserves_seq_and_tools_cache() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+        let stats = BrokerPoolStatsDto {
+            broker_pid: 4242,
+            broker_epoch: "epoch-1".to_string(),
+            broker_self_mb: 12,
+            ..BrokerPoolStatsDto::default()
+        };
+
+        // First report populates broker state and advances seq once.
+        let changed1 = state.handle_broker_report(BrokerReport::PoolMetricsSnapshot(stats.clone()));
+        assert!(changed1);
+        let seq_after_first = state.seq;
+        state
+            .tools_count_cache
+            .insert("cursor:demo".to_string(), (Instant::now(), Some(7)));
+
+        // Identical heartbeat report must be a strict no-op: no seq bump and cache preserved.
+        let changed2 = state.handle_broker_report(BrokerReport::PoolMetricsSnapshot(stats));
+        assert!(!changed2);
+        assert_eq!(state.seq, seq_after_first);
+        assert_eq!(
+            state.tools_count_cache.get("cursor:demo").map(|(_, c)| *c),
+            Some(Some(7))
+        );
+    }
+
+    #[test]
+    fn test_load_configured_servers_caches_unchanged_files_and_reloads_on_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let cursor_dir = tmp.path().join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let cfg_path = cursor_dir.join("mcp.json");
+        fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"alpha":{"command":"node","args":["a.js"]}}}"#,
+        )
+        .unwrap();
+
+        let mut state = make_test_state(tmp.path());
+        let first = state.load_configured_servers(&[]);
+        assert_eq!(first.all.len(), 1);
+        assert_eq!(first.all[0].server_name, "alpha");
+        assert!(state
+            .parsed_client_configs_cache
+            .contains_key(&ClientId::Cursor));
+
+        // Second call with unchanged file reuses cache cleanly.
+        let second = state.load_configured_servers(&[]);
+        assert_eq!(second.all.len(), 1);
+        assert_eq!(second.all[0].server_name, "alpha");
+
+        // Mutating file size/content immediately invalidates cache and loads new server.
+        fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"alpha":{"command":"node","args":["a.js"]},"beta":{"command":"python3","args":["b.py"]}}}"#,
+        )
+        .unwrap();
+        let third = state.load_configured_servers(&[]);
+        assert_eq!(third.all.len(), 2);
     }
 }

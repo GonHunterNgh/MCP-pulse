@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::macos::code_sign::static_signing_identifier;
 use crate::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
@@ -88,11 +88,52 @@ pub fn resolve_bundle_executable(bundle_or_plist: &Path) -> Option<String> {
     }
 }
 
+const IDENTIFIED_HOST_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type IdentifiedHostCacheMap = HashMap<String, (Instant, Option<&'static str>)>;
+
+fn global_identified_host_cache() -> &'static Mutex<IdentifiedHostCacheMap> {
+    static CACHE: OnceLock<Mutex<IdentifiedHostCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Identifies bundled AI hosts (`Cursor`, `Windsurf`, `Orca`, `ChatGPT`/`Codex`) from an `.app`
 /// executable path (or signed executable) using `CFBundleIdentifier` / code-signing identifier
-/// (cached by `(app_root, plist_mtime)`), with canonical path fallback ONLY when `Info.plist` is
-/// unreadable and the canonical path starts with `/Applications/{...}` or `~/Applications/{...}`.
+/// (cached by `exe_path` for 30s and by `(app_root, plist_mtime)`), with canonical path fallback
+/// ONLY when `Info.plist` is unreadable and the canonical path starts with `/Applications/{...}`
+/// or `~/Applications/{...}`.
 pub fn identify_bundled_ai_host(exe_path: &str) -> Option<&'static str> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    {
+        let cache = global_identified_host_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, cached)) = cache.get(exe_path) {
+            if now.duration_since(*ts) < IDENTIFIED_HOST_CACHE_TTL {
+                return *cached;
+            }
+        }
+    }
+    let computed = identify_bundled_ai_host_uncached(exe_path);
+    {
+        let mut cache = global_identified_host_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(exe_path) && cache.len() >= MAX_CACHE_ENTRIES {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < IDENTIFIED_HOST_CACHE_TTL);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(exe_path.to_string(), (now, computed));
+    }
+    computed
+}
+
+fn identify_bundled_ai_host_uncached(exe_path: &str) -> Option<&'static str> {
     if !exe_path.contains(".app/") && !exe_path.ends_with(".app") {
         let p = Path::new(exe_path);
         if p.is_file() {

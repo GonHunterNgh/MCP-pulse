@@ -114,6 +114,7 @@ pub struct OpenCodeSleepGuard {
     prev_samples: HashMap<(u32, u64), ProcActivitySnapshot>,
     idle_since_epoch_secs: Option<u64>,
     first_confirm_at: Option<u64>,
+    exe_base_cache: HashMap<String, (std::time::Instant, String)>,
 }
 
 impl OpenCodeSleepGuard {
@@ -163,9 +164,13 @@ impl OpenCodeSleepGuard {
         }
 
         // Condition 2: Resolved `opencode` / `opencode-cli` + semantic `serve` arg, no ctty, non-shell parent.
-        let Some(serve) = find_opencode_sidecar_serve(procs) else {
+        let Some(serve) = find_opencode_sidecar_serve_cached(procs, &mut self.exe_base_cache)
+        else {
             self.reset_idle();
-            if let Some(non_svc) = procs.iter().find(|p| is_non_serve_opencode_cli(p)) {
+            if let Some(non_svc) = procs
+                .iter()
+                .find(|p| is_non_serve_opencode_cli_cached(p, &mut self.exe_base_cache))
+            {
                 return OpenCodeSleepDecision::Blocked(OpenCodeSleepBlockReason::NonServiceArgs {
                     pid: non_svc.pid,
                 });
@@ -592,23 +597,14 @@ fn is_bridge_process(proc: &RawProcess) -> bool {
             .any(|a| a.to_ascii_lowercase().contains("opencode_bridge"))
 }
 
-fn is_opencode_executable(proc: &RawProcess) -> bool {
+fn is_opencode_executable_with_cache(
+    proc: &RawProcess,
+    cache: Option<&mut HashMap<String, (std::time::Instant, String)>>,
+) -> bool {
     if is_opencode_app(proc) || is_bridge_process(proc) {
         return false;
     }
     let exe_base = file_name_lower(&proc.exe_path);
-    let resolved_base = if !proc.exe_path.is_empty() {
-        std::fs::canonicalize(&proc.exe_path)
-            .ok()
-            .and_then(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     let comm_lower = proc.comm.to_ascii_lowercase();
     let arg0_base = proc
         .args
@@ -616,10 +612,63 @@ fn is_opencode_executable(proc: &RawProcess) -> bool {
         .map(|a| file_name_lower(a))
         .unwrap_or_default();
 
-    matches!(exe_base.as_str(), "opencode" | "opencode-cli")
-        || matches!(resolved_base.as_str(), "opencode" | "opencode-cli")
+    if matches!(exe_base.as_str(), "opencode" | "opencode-cli")
         || matches!(comm_lower.as_str(), "opencode" | "opencode-cli")
         || matches!(arg0_base.as_str(), "opencode" | "opencode-cli")
+    {
+        return true;
+    }
+
+    if proc.exe_path.is_empty()
+        || proc.exe_path.starts_with("/System/")
+        || proc.exe_path.starts_with("/usr/libexec/")
+        || proc.exe_path.starts_with("/usr/sbin/")
+    {
+        return false;
+    }
+
+    let resolved_base = if let Some(cache) = cache {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        if let Some((ts, cached)) = cache.get(&proc.exe_path) {
+            if now.duration_since(*ts) < TTL {
+                cached.clone()
+            } else {
+                let fresh = resolve_exe_basename(&proc.exe_path);
+                cache.insert(proc.exe_path.clone(), (now, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = resolve_exe_basename(&proc.exe_path);
+            if cache.len() >= 1024 {
+                cache.retain(|_, (ts, _)| now.duration_since(*ts) < TTL);
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+            }
+            cache.insert(proc.exe_path.clone(), (now, fresh.clone()));
+            fresh
+        }
+    } else {
+        resolve_exe_basename(&proc.exe_path)
+    };
+
+    matches!(resolved_base.as_str(), "opencode" | "opencode-cli")
+}
+
+fn resolve_exe_basename(exe_path: &str) -> String {
+    std::fs::canonicalize(exe_path)
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .unwrap_or_default()
+}
+
+fn is_opencode_executable(proc: &RawProcess) -> bool {
+    is_opencode_executable_with_cache(proc, None)
 }
 
 fn has_semantic_serve_subcommand(proc: &RawProcess) -> bool {
@@ -664,18 +713,36 @@ fn has_semantic_serve_subcommand(proc: &RawProcess) -> bool {
 /// matches resolved executable (`opencode` / `opencode-cli`) + semantic `serve` subcommand,
 /// excluding `OpenCode.app` and `opencode_bridge.py`.
 pub fn is_opencode_sidecar_serve(proc: &RawProcess) -> bool {
-    is_opencode_executable(proc) && has_semantic_serve_subcommand(proc)
+    has_semantic_serve_subcommand(proc) && is_opencode_executable(proc)
 }
 
-fn is_non_serve_opencode_cli(proc: &RawProcess) -> bool {
-    if is_opencode_app(proc) || is_bridge_process(proc) || is_opencode_sidecar_serve(proc) {
+fn is_opencode_sidecar_serve_cached(
+    proc: &RawProcess,
+    cache: &mut HashMap<String, (std::time::Instant, String)>,
+) -> bool {
+    has_semantic_serve_subcommand(proc) && is_opencode_executable_with_cache(proc, Some(cache))
+}
+
+fn is_non_serve_opencode_cli_cached(
+    proc: &RawProcess,
+    cache: &mut HashMap<String, (std::time::Instant, String)>,
+) -> bool {
+    if is_opencode_app(proc)
+        || is_bridge_process(proc)
+        || is_opencode_sidecar_serve_cached(proc, cache)
+    {
         return false;
     }
-    is_opencode_executable(proc) && !proc.args.is_empty()
+    !proc.args.is_empty() && is_opencode_executable_with_cache(proc, Some(cache))
 }
 
-fn find_opencode_sidecar_serve(procs: &[RawProcess]) -> Option<&RawProcess> {
-    procs.iter().find(|p| is_opencode_sidecar_serve(p))
+fn find_opencode_sidecar_serve_cached<'a>(
+    procs: &'a [RawProcess],
+    cache: &mut HashMap<String, (std::time::Instant, String)>,
+) -> Option<&'a RawProcess> {
+    procs
+        .iter()
+        .find(|p| is_opencode_sidecar_serve_cached(p, cache))
 }
 
 fn is_bridge_or_interactive_cli(proc: &RawProcess) -> bool {

@@ -234,10 +234,7 @@ pub fn spawn_config_watcher(
                         true,
                     );
                 }
-                _ = tick.tick() => {
-                    if pending.is_empty() {
-                        continue;
-                    }
+                _ = tick.tick(), if !pending.is_empty() => {
                     let now = Instant::now();
                     let ready: Vec<PathBuf> = pending
                         .iter()
@@ -251,7 +248,12 @@ pub fn spawn_config_watcher(
                             continue;
                         };
                         let cur_hash = if p.is_file() { sha256_file_hex(&p) } else { None };
+                        let prev_hash = last_known_hashes.get(&p).cloned().flatten();
+                        let changed = prev_hash != cur_hash;
                         last_known_hashes.insert(p.clone(), cur_hash.clone());
+                        if !changed {
+                            continue;
+                        }
                         if let Some(ref sha) = cur_hash {
                             if recent_writes.consume_recent_self_write(&p, sha) {
                                 continue;
