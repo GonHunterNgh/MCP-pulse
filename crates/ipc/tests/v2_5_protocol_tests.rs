@@ -116,6 +116,15 @@ fn v2_5_commands_round_trip_defaults_and_is_mutation_truth_table() {
             Command::SetToolPinStrictBlock {
                 server_id: "cursor__context7".into(),
                 strict_block: true,
+                reload_only: false,
+            },
+            true,
+        ),
+        (
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__context7".into(),
+                strict_block: true,
+                reload_only: true,
             },
             true,
         ),
@@ -186,6 +195,19 @@ fn v2_5_commands_round_trip_defaults_and_is_mutation_truth_table() {
             mode: None,
             set_tools: vec![],
             reset: false,
+        }
+    );
+
+    let min_strict: Command = serde_json::from_str(
+        r#"{"type":"set_tool_pin_strict_block","server_id":"s1","strict_block":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        min_strict,
+        Command::SetToolPinStrictBlock {
+            server_id: "s1".into(),
+            strict_block: true,
+            reload_only: false,
         }
     );
 

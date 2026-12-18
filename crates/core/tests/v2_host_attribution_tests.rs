@@ -1207,4 +1207,110 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
     assert_eq!(find2(3501).client, Some(ClientId::VsCode));
     assert_eq!(find2(3502).client, Some(ClientId::Cline));
     assert_eq!(find2(3503).client, Some(ClientId::Cline));
+
+    // Round 5: Configured VS Code extension roots (`--extensions-dir`, `VSCODE_EXTENSIONS`,
+    // `--user-data-dir`) MUST be recognized on the actual host ancestry while generic workspace
+    // `extensions/<id>` paths still stay attributed to native VS Code!
+    let vscode_custom_ext_host = make_proc(
+        3600,
+        1,
+        3600,
+        "Electron",
+        "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+        &[
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            "--extensions-dir=/opt/company/extensions",
+            "--user-data-dir",
+            "/opt/company/userdata",
+        ],
+        Some("/home/dev"),
+        vec![],
+        300_000_000,
+    );
+    let cline_under_flag_root = make_proc(
+        3601,
+        3600,
+        3601,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/opt/company/extensions/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let cline_under_userdata_root = make_proc(
+        3602,
+        3600,
+        3602,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/opt/company/userdata/User/globalStorage/saoudrizwan.claude-dev/settings"),
+        vec![],
+        20_000_000,
+    );
+    let workspace_still_native = make_proc(
+        3603,
+        3600,
+        3603,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/home/dev/project/extensions/saoudrizwan.claude-dev"),
+        vec![],
+        20_000_000,
+    );
+    let cline_under_env_root = make_proc(
+        3604,
+        3500,
+        3604,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/opt/env-ext/saoudrizwan.claude-dev-4.0.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![("VSCODE_EXTENSIONS", "/opt/env-ext")],
+        20_000_000,
+    );
+    let vscode_default_host_for_env = make_proc(
+        3500,
+        1,
+        3500,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        Some("/home/dev"),
+        vec![],
+        200_000_000,
+    );
+    let mut lineage3 = LineageTracker::new();
+    let snap3 = classify_snapshot_with_options(
+        &[
+            vscode_custom_ext_host,
+            vscode_default_host_for_env,
+            cline_under_flag_root,
+            cline_under_userdata_root,
+            workspace_still_native,
+            cline_under_env_root,
+        ],
+        &configured,
+        &mut lineage3,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x79u8; 32],
+            include_system: false,
+        },
+    );
+    let find3 = |pid: u32| snap3.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find3(3601).client, Some(ClientId::Cline));
+    assert_eq!(find3(3602).client, Some(ClientId::Cline));
+    assert_eq!(find3(3603).client, Some(ClientId::VsCode));
+    assert_eq!(find3(3604).client, Some(ClientId::Cline));
 }

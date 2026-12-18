@@ -1112,6 +1112,7 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
             } => Some(Command::SetToolPinStrictBlock {
                 server_id: server_id.clone(),
                 strict_block: *enabled,
+                reload_only: false,
             }),
         },
         TopCommand::Keychain { action } => match action {
@@ -2405,6 +2406,7 @@ async fn handle_tools_cli(home: &Path, action: ToolsSubcommand) -> i32 {
                     Command::SetToolPinStrictBlock {
                         server_id: server_id.clone(),
                         strict_block: enabled,
+                        reload_only: false,
                     },
                     key,
                 )
@@ -2417,8 +2419,8 @@ async fn handle_tools_cli(home: &Path, action: ToolsSubcommand) -> i32 {
                 println!("{val}");
             } else {
                 println!(
-                    "Updated strict rug-pull blocking for {server_id}: {}",
-                    if enabled { "enabled" } else { "disabled" }
+                    "{}",
+                    v2_5::format_strict_block_update_human(&server_id, enabled, &val)
                 );
             }
             0
@@ -2483,7 +2485,14 @@ async fn handle_keychain_bind_cli(
     } else {
         println!(
             "{}",
-            v2_5::format_keychain_bind_human(&client, &server, &trimmed_env, &trimmed_ref, dry_run)
+            v2_5::format_keychain_bind_human(
+                &client,
+                &server,
+                &trimmed_env,
+                &trimmed_ref,
+                dry_run,
+                &val,
+            )
         );
     }
     0

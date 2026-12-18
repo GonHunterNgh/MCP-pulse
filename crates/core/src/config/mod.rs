@@ -778,7 +778,7 @@ fn classify_remote_subtype(
 ) -> RemoteTransportSubtype {
     for explicit in [type_norm, transport_norm].into_iter().flatten() {
         match explicit {
-            "streamable-http" | "streamable_http" | "streamablehttp" => {
+            "http" | "streamable-http" | "streamable_http" | "streamablehttp" => {
                 return RemoteTransportSubtype::StreamableHttp;
             }
             "sse" => return RemoteTransportSubtype::SseDeprecated,
@@ -787,7 +787,14 @@ fn classify_remote_subtype(
         }
     }
     match select_first_nonblank_url_with_field(url, server_url, http_url) {
-        Some((UrlFieldKind::HttpUrl, _)) => RemoteTransportSubtype::StreamableHttp,
+        Some((UrlFieldKind::HttpUrl | UrlFieldKind::ServerUrl, winning_url)) => {
+            let lower = winning_url.to_ascii_lowercase();
+            if lower.starts_with("ws://") || lower.starts_with("wss://") {
+                RemoteTransportSubtype::WebSocket
+            } else {
+                RemoteTransportSubtype::StreamableHttp
+            }
+        }
         Some((_, winning_url)) => infer_remote_subtype_from_url(Some(&winning_url)),
         None => RemoteTransportSubtype::HttpGeneric,
     }

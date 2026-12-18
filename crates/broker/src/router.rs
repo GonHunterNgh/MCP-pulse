@@ -5760,6 +5760,9 @@ async fn finalize_server_discover_probe_response(
                     return Ok(DiscoverProbeOutcome::Superseded);
                 }
                 Err(CaptureManifestError::Failed(_)) => {
+                    if core.manifest_generation(server_id) != capture_gen {
+                        return Ok(DiscoverProbeOutcome::Superseded);
+                    }
                     // Preserve current-generation `-32601` even if fallback `tools/list` failed or
                     // hit the remaining discover deadline.
                     return Ok(DiscoverProbeOutcome::Unsupported(None));

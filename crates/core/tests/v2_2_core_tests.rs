@@ -1140,6 +1140,7 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         wrap_server_id: None,
         sync_link_id: Some("link-intent-1".into()),
         previous_remote_links: Vec::new(),
+        staged_path: None,
         staged_dev: None,
         staged_ino: None,
     };
@@ -1235,6 +1236,7 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         wrap_server_id: None,
         sync_link_id: Some("link-tr-1".into()),
         previous_remote_links: Vec::new(),
+        staged_path: None,
         staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&cur_after_meta)),
         staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&cur_after_meta)),
     };

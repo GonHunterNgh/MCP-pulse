@@ -681,6 +681,7 @@ pub fn format_server_tools_human(resp: &ServerToolsResponseDto, compact: bool) -
 }
 
 pub fn format_tool_policy_update_human(server_id: &str, val: &serde_json::Value) -> String {
+    let broker_unconfirmed_warning = "\nWarning: saved in state DB, but live broker policy reload was not confirmed (broker offline or unreachable); a still-running broker may retain its previous cached policy until reloaded.";
     if let Ok(resp) = serde_json::from_value::<ServerToolsResponseDto>(val.clone()) {
         if !resp.server_id.is_empty() || !resp.mode.is_empty() || !resp.tools.is_empty() {
             let sid = if resp.server_id.is_empty() {
@@ -700,13 +701,46 @@ pub fn format_tool_policy_update_human(server_id: &str, val: &serde_json::Value)
             } else {
                 resp.token_grade.as_str()
             };
-            return format!(
+            let mut out = format!(
                 "Updated tool policy for {sid}: mode={mode}, tools={enabled}/{total}, tokens=~{}/{} (saved ~{}, grade {grade})",
                 resp.enabled_tokens, resp.raw_tokens, resp.saved_tokens
             );
+            if resp.broker_applied == Some(false) {
+                out.push_str(broker_unconfirmed_warning);
+            }
+            return out;
         }
     }
-    format!("Updated tool policy for {server_id}: {val}")
+    let mut out = format!("Updated tool policy for {server_id}: {val}");
+    if val
+        .get("broker_applied")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        out.push_str(broker_unconfirmed_warning);
+    }
+    out
+}
+
+pub fn format_strict_block_update_human(
+    server_id: &str,
+    enabled: bool,
+    val: &serde_json::Value,
+) -> String {
+    let mut out = format!(
+        "Updated strict rug-pull blocking for {server_id}: {}",
+        if enabled { "enabled" } else { "disabled" }
+    );
+    if val
+        .get("broker_applied")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        out.push_str(
+            "\nWarning: saved in state DB, but live broker pin reload was not confirmed (broker offline or unreachable); a still-running broker may retain its previous drift-blocking state until reloaded.",
+        );
+    }
+    out
 }
 
 pub fn format_tool_call_stats_human(resp: &ToolCallStatsResponseDto, compact: bool) -> String {
@@ -872,12 +906,30 @@ pub fn format_keychain_bind_human(
     env_key: &str,
     keychain_ref: &str,
     dry_run: bool,
+    val: &serde_json::Value,
 ) -> String {
     if dry_run {
-        format!("Dry-run: would bind {client}/{server} env {env_key} -> {keychain_ref}")
-    } else {
-        format!("Bound {client}/{server} env {env_key} -> {keychain_ref}")
+        return format!("Dry-run: would bind {client}/{server} env {env_key} -> {keychain_ref}");
     }
+    let mut out = format!("Bound {client}/{server} env {env_key} -> {keychain_ref}");
+    if val
+        .get("broker_applied")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        if let Some(warn) = val
+            .get("warning")
+            .and_then(serde_json::Value::as_str)
+            .filter(|w| !w.trim().is_empty())
+        {
+            out.push_str(&format!("\nWarning: {warn}"));
+        } else {
+            out.push_str(
+                "\nWarning: saved in state DB, but live broker config invalidation was not confirmed; reload or restart the broker so warm upstreams pick up the updated Keychain reference.",
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1247,5 +1299,85 @@ mod tests {
         assert!(probe_text.contains("sse_deprecated [DEPRECATED SSE]"));
         assert!(probe_text.contains("https://auth.linear.app"));
         assert!(probe_text.contains("read, write"));
+    }
+
+    #[test]
+    fn test_format_policy_strict_block_and_bind_broker_applied_warnings() {
+        let mut applied_resp = ServerToolsResponseDto {
+            server_id: "cursor__fs".into(),
+            mode: "denylist".into(),
+            strict_block: false,
+            drift_state: "clean".into(),
+            raw_tokens: 4000,
+            enabled_tokens: 2500,
+            saved_tokens: 1500,
+            token_grade: "B".into(),
+            broker_applied: Some(true),
+            tools: vec![ServerToolInfoDto {
+                name: "read_file".into(),
+                description: "Read file".into(),
+                estimated_tokens: 2500,
+                enabled: true,
+                pin_status: "pinned".into(),
+                risk_flags: vec![],
+                calls_24h: 0,
+                last_called_unix_ms: None,
+            }],
+        };
+
+        let applied_text = format_tool_policy_update_human(
+            "cursor__fs",
+            &serde_json::to_value(&applied_resp).unwrap(),
+        );
+        assert!(applied_text.contains("Updated tool policy for cursor__fs: mode=denylist"));
+        assert!(!applied_text.contains("Warning:"));
+
+        applied_resp.broker_applied = Some(false);
+        let unconfirmed_text = format_tool_policy_update_human(
+            "cursor__fs",
+            &serde_json::to_value(&applied_resp).unwrap(),
+        );
+        assert!(unconfirmed_text.contains("Updated tool policy for cursor__fs: mode=denylist"));
+        assert!(unconfirmed_text.contains("Warning:"));
+        assert!(unconfirmed_text.contains("not confirmed"));
+
+        let sb_ok = format_strict_block_update_human(
+            "cursor__fs",
+            true,
+            &json!({ "ok": true, "broker_applied": true }),
+        );
+        assert_eq!(
+            sb_ok,
+            "Updated strict rug-pull blocking for cursor__fs: enabled"
+        );
+
+        let sb_warn = format_strict_block_update_human(
+            "cursor__fs",
+            false,
+            &json!({ "ok": true, "broker_applied": false }),
+        );
+        assert!(sb_warn.contains("Updated strict rug-pull blocking for cursor__fs: disabled"));
+        assert!(sb_warn.contains("Warning:"));
+
+        let bind_ok = format_keychain_bind_human(
+            "cursor",
+            "gh",
+            "TOKEN",
+            "keychain://tok",
+            false,
+            &json!({ "ok": true, "broker_applied": true }),
+        );
+        assert_eq!(bind_ok, "Bound cursor/gh env TOKEN -> keychain://tok");
+
+        let bind_warn = format_keychain_bind_human(
+            "cursor",
+            "gh",
+            "TOKEN",
+            "keychain://tok",
+            false,
+            &json!({ "ok": true, "broker_applied": false }),
+        );
+        assert!(bind_warn.contains("Bound cursor/gh env TOKEN -> keychain://tok"));
+        assert!(bind_warn.contains("Warning:"));
     }
 }

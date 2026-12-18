@@ -361,6 +361,8 @@ pub enum Command {
     SetToolPinStrictBlock {
         server_id: String,
         strict_block: bool,
+        #[serde(default)]
+        reload_only: bool,
     },
     ProxySleepAll,
     GetToolCallStats {

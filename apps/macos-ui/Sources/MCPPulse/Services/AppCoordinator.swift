@@ -686,6 +686,24 @@ public final class AppCoordinator {
     public private(set) var menuBarIconName: String = "bolt.slash"
     public private(set) var menuBarPressure: MemoryPressureDto = .unknown("unknown")
     public private(set) var cachedProxyBinaryInstalled: Bool = false
+    public var pendingServerToolsBrokerSync: [String: [ServerToolsBrokerSyncChannel: PendingBrokerSync]] = [:]
+
+    public func pendingBrokerSyncByChannel(
+        for serverId: String
+    ) -> [ServerToolsBrokerSyncChannel: PendingBrokerSync] {
+        pendingServerToolsBrokerSync[serverId] ?? [:]
+    }
+
+    public func setPendingBrokerSyncByChannel(
+        _ map: [ServerToolsBrokerSyncChannel: PendingBrokerSync],
+        for serverId: String
+    ) {
+        if map.isEmpty {
+            pendingServerToolsBrokerSync.removeValue(forKey: serverId)
+        } else {
+            pendingServerToolsBrokerSync[serverId] = map
+        }
+    }
 
     public var hasVisibleUI: Bool {
         isPopoverVisible || isDashboardVisible
@@ -2534,7 +2552,7 @@ public final class AppCoordinator {
         let actionId = "set_tool_policy:\(serverId):\(mode ?? "-"):\(reset):\(toolsDesc)"
         let reply = try await performTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
-            return try await sock.setServerToolPolicy(
+            return try await sock.setServerToolPolicyWithReplay(
                 serverId: serverId,
                 mode: mode,
                 setTools: setTools,
@@ -2542,42 +2560,98 @@ public final class AppCoordinator {
                 idempotencyKey: key
             )
         }
-        let brokerApplied = reply["broker_applied"]?.boolValue == true
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
         let isPureBrokerReload = (mode == nil && setTools.isEmpty && !reset)
         lastErrorMessage = nil
-        if brokerApplied || !isPureBrokerReload {
+        if brokerConfirmed || !isPureBrokerReload {
             bannerNotice = reset
                 ? l10n.noticeToolPolicyReset(serverName: serverName)
                 : l10n.noticeToolPolicyUpdated(serverName: serverName)
         }
         refreshSnapshot()
         refreshAudit()
-        return brokerApplied
+        return brokerConfirmed
     }
 
     @discardableResult
     public func setToolPinStrictBlock(
         serverId: String,
         serverName: String,
-        strictBlock: Bool
+        strictBlock: Bool,
+        reloadOnly: Bool = false
     ) async throws -> Bool {
-        let actionId = "set_tool_pin_strict_block:\(serverId):\(strictBlock)"
+        let actionId = "set_tool_pin_strict_block:\(serverId):\(strictBlock):\(reloadOnly)"
         let reply = try await performTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
-            return try await sock.setToolPinStrictBlock(
+            return try await sock.setToolPinStrictBlockWithReplay(
                 serverId: serverId,
                 strictBlock: strictBlock,
+                reloadOnly: reloadOnly,
                 idempotencyKey: key
             )
         }
-        let brokerApplied = reply["broker_applied"]?.boolValue == true
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
         lastErrorMessage = nil
-        if brokerApplied {
+        if brokerConfirmed && !reloadOnly {
             bannerNotice = l10n.noticeStrictBlockUpdated(serverName: serverName, enabled: strictBlock)
         }
         refreshSnapshot()
         refreshAudit()
-        return brokerApplied
+        return brokerConfirmed
+    }
+
+    /// Triggers a fresh, non-destructive broker policy reload using a brand-new idempotency key
+    /// so a cached replayed ACK can never falsely clear a pending broker-sync warning.
+    @discardableResult
+    public func retryServerToolPolicyBrokerSync(
+        serverId: String,
+        serverName: String
+    ) async throws -> Bool {
+        let freshKey = UUID().uuidString.lowercased()
+        let token = beginTrackedAction()
+        defer { endTrackedAction(token) }
+        let reply = try await client.setServerToolPolicyWithReplay(
+            serverId: serverId,
+            mode: nil,
+            setTools: [],
+            reset: false,
+            idempotencyKey: freshKey
+        )
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        lastErrorMessage = nil
+        if brokerConfirmed {
+            bannerNotice = l10n.noticeToolPolicyUpdated(serverName: serverName)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
+    }
+
+    /// Triggers a fresh, reload-only broker pin sync (`reload_only: true`, brand-new idempotency key)
+    /// that NEVER writes `strict_block` or advances the pin revision, preventing concurrent edit clobbering
+    /// and ensuring a replayed ACK can never falsely clear a pending broker-sync warning.
+    @discardableResult
+    public func retryToolPinBrokerSync(
+        serverId: String,
+        serverName: String
+    ) async throws -> Bool {
+        let freshKey = UUID().uuidString.lowercased()
+        let token = beginTrackedAction()
+        defer { endTrackedAction(token) }
+        let reply = try await client.setToolPinStrictBlockWithReplay(
+            serverId: serverId,
+            strictBlock: false,
+            reloadOnly: true,
+            idempotencyKey: freshKey
+        )
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        lastErrorMessage = nil
+        if brokerConfirmed {
+            bannerNotice = l10n.noticeToolPolicyUpdated(serverName: serverName)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
     }
 
     public func proxySleepAll() {
@@ -2601,7 +2675,8 @@ public final class AppCoordinator {
     }
 
     /// Canonicalizes a remote display URL for endpoint-identity comparison by lowercasing
-    /// only scheme and host (RFC 3986) while preserving path case, port, and `<redacted>` tokens.
+    /// scheme and host and normalizing numeric ports (`:08443` -> `:8443`, stripping default
+    /// `:80`/`:443`) while preserving path case and `<redacted>` tokens.
     public static func canonicalRemoteUrlForComparison(_ raw: String?) -> String {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -2617,12 +2692,54 @@ public final class AppCoordinator {
         let canonicalAuthority: String
         if let atIdx = authority.lastIndex(of: "@") {
             let userInfo = authority[...atIdx]
-            let hostPort = authority[authority.index(after: atIdx)...].lowercased()
+            let hostPort = normalizeHostPort(authority[authority.index(after: atIdx)...], scheme: scheme)
             canonicalAuthority = "\(userInfo)\(hostPort)"
         } else {
-            canonicalAuthority = authority.lowercased()
+            canonicalAuthority = normalizeHostPort(authority, scheme: scheme)
         }
         return "\(scheme)://\(canonicalAuthority)\(remainder)"
+    }
+
+    private static func normalizeHostPort(_ hostPort: Substring, scheme: String) -> String {
+        let lower = hostPort.lowercased()
+        let hostPart: Substring
+        let portStr: Substring?
+        if lower.hasPrefix("[") {
+            if let closeBracket = lower.firstIndex(of: "]") {
+                let afterBracket = lower.index(after: closeBracket)
+                if afterBracket < lower.endIndex, lower[afterBracket] == ":" {
+                    hostPart = lower[...closeBracket]
+                    portStr = lower[lower.index(after: afterBracket)...]
+                } else {
+                    hostPart = lower[...]
+                    portStr = nil
+                }
+            } else {
+                return lower
+            }
+        } else if let colon = lower.lastIndex(of: ":"),
+                  lower.firstIndex(of: ":") == colon
+        {
+            hostPart = lower[..<colon]
+            portStr = lower[lower.index(after: colon)...]
+        } else {
+            hostPart = lower[...]
+            portStr = nil
+        }
+
+        guard let portStr else { return String(hostPart) }
+        if portStr.isEmpty {
+            return String(hostPart)
+        }
+        guard portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let portNum = UInt16(portStr)
+        else {
+            return "\(hostPart):\(portStr)"
+        }
+        if (scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443) {
+            return String(hostPart)
+        }
+        return "\(hostPart):\(portNum)"
     }
 
     public static func remoteProbeKey(

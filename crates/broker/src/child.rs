@@ -1247,10 +1247,12 @@ impl RollingStderrScrubber {
     }
 }
 
-/// Scans `text` left-to-right, greedily replacing confirmed literal secret matches (longest first)
-/// with `[REDACTED_ENV]`, collapsing adjacent confirmed matches into a single marker so short
-/// Keychain values cannot expand diagnostics past the 16 KiB line cap, and stopping ONLY when the
-/// remaining tail (`len - i < max_pattern_len`) is a strict prefix of at least one pattern.
+/// Scans `text` for ALL confirmed literal secret matches, merges overlapping or adjacent match
+/// intervals `[start, end)` into union spans so an earlier shorter secret never exposes the
+/// trailing suffix of an overlapping longer secret (nor expands short diagnostics past 16 KiB),
+/// and replaces each merged span with a single `[REDACTED_ENV]` marker. When `preserve_tail` is
+/// true, retains any unresolved strict-prefix tail (holding back overlapping short trailing spans
+/// so chunk-boundary overlaps like `["xxab", "abcdef"]` across `"xxabc"` + `"def"` never leak).
 fn consume_confirmed_literals_preserving_tail(
     text: &str,
     patterns: &[SecretString],
@@ -1272,59 +1274,105 @@ fn consume_confirmed_literals(
     }
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut confirmed = Zeroizing::new(String::with_capacity(len));
-    let mut i = 0usize;
-    let mut prev_was_match = false;
 
+    // 1. Collect all confirmed literal match spans `[start, end)` across every starting byte
+    //    position and merge overlapping/adjacent intervals (`start <= prev_end`).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
     while i < len {
         let b = bytes[i];
         if !first_bytes[b as usize] {
-            prev_was_match = false;
-            let start = i;
             i += 1;
-            while i < len && !first_bytes[bytes[i] as usize] {
-                i += 1;
-            }
-            // Note: every valid UTF-8 pattern starts with a leading UTF-8 byte (never a
-            // continuation byte 0x80..=0xBF), so `i` is always on a UTF-8 char boundary.
-            confirmed.push_str(&text[start..i]);
             continue;
         }
-
         let rem = &bytes[i..];
-        if preserve_tail && rem.len() < max_pattern_len {
+        let mut longest_match = 0usize;
+        for secret in patterns {
+            let p = secret.expose_secret().as_bytes();
+            if !p.is_empty() && rem.starts_with(p) {
+                // `patterns` is sorted longest-first, so the first match at `i` is the longest.
+                longest_match = p.len();
+                break;
+            }
+        }
+        if longest_match > 0 {
+            let end = i + longest_match;
+            if let Some(last) = spans.last_mut() {
+                if i <= last.1 {
+                    last.1 = last.1.max(end);
+                } else {
+                    spans.push((i, end));
+                }
+            } else {
+                spans.push((i, end));
+            }
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    // 2. When streaming (`preserve_tail`), locate the earliest unresolved strict-prefix tail in
+    //    the final `max_pattern_len - 1` bytes so a split pattern completes on the next chunk.
+    let mut unresolved_start = len;
+    if preserve_tail && max_pattern_len > 1 {
+        let scan_start = len.saturating_sub(max_pattern_len - 1);
+        for pos in scan_start..len {
+            if !first_bytes[bytes[pos] as usize] {
+                continue;
+            }
+            let rem = &bytes[pos..];
             let is_strict_prefix = patterns.iter().any(|s| {
                 let p = s.expose_secret().as_bytes();
                 p.len() > rem.len() && p.starts_with(rem)
             });
             if is_strict_prefix {
-                return (confirmed, i);
-            }
-        }
-
-        let mut matched_len = None;
-        for secret in patterns {
-            let p = secret.expose_secret().as_bytes();
-            if !p.is_empty() && rem.starts_with(p) {
-                matched_len = Some(p.len());
+                unresolved_start = pos;
                 break;
             }
         }
-        if let Some(mlen) = matched_len {
-            if !prev_was_match && !confirmed.ends_with("[REDACTED_ENV]") {
-                confirmed.push_str("[REDACTED_ENV]");
+
+        // If a trailing merged span extends past `unresolved_start`, either hold the whole short
+        // span back (preventing cross-chunk leaks like `["xxab", "abcdef"]` on `"xxabc"|"def"`),
+        // or — for long repeated streams exceeding `2 * max_pattern_len` — clamp at
+        // `unresolved_start` so buffered memory remains strictly O(1).
+        while let Some(&(s, e)) = spans.last() {
+            if e <= unresolved_start {
+                break;
             }
-            prev_was_match = true;
-            i += mlen;
-        } else {
-            prev_was_match = false;
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            confirmed.push_str(&text[i..i + ch_len]);
-            i += ch_len;
+            if len.saturating_sub(s) <= max_pattern_len.saturating_mul(2) {
+                unresolved_start = s;
+                spans.pop();
+            } else {
+                if let Some(last) = spans.last_mut() {
+                    last.1 = unresolved_start;
+                }
+                break;
+            }
         }
     }
 
-    (confirmed, len)
+    // 3. Emit confirmed prefix `[0..unresolved_start)`, replacing each merged span with one
+    //    `[REDACTED_ENV]` marker (and collapsing adjacent markers across chunk re-scans).
+    let mut confirmed = Zeroizing::new(String::with_capacity(unresolved_start));
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if start >= unresolved_start {
+            break;
+        }
+        let clamped_end = end.min(unresolved_start);
+        if start > cursor {
+            confirmed.push_str(&text[cursor..start]);
+        }
+        if !confirmed.ends_with("[REDACTED_ENV]") {
+            confirmed.push_str("[REDACTED_ENV]");
+        }
+        cursor = clamped_end;
+    }
+    if cursor < unresolved_start {
+        confirmed.push_str(&text[cursor..unresolved_start]);
+    }
+
+    (confirmed, unresolved_start)
 }
 
 fn scrub_regex_only(input: &str, home_dir: &str) -> String {
@@ -2120,5 +2168,40 @@ mod tests {
             "collapsed short diagnostic must not be truncated: {}",
             out[0]
         );
+    }
+
+    #[test]
+    fn test_overlapping_keychain_literal_matches_merge_without_leaking_suffix() {
+        // Case 1: `["abc", "bcdef"]` on `"abcdef"` (both streaming with newline and EOF `finish()`).
+        let mut s1 = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[
+                SecretString::from("abc".to_string()),
+                SecretString::from("bcdef".to_string()),
+            ],
+        );
+        let mut out1 = s1.push_chunk(b"lead abcdef tail\n");
+        out1.extend(s1.finish());
+        assert_eq!(out1, vec!["lead [REDACTED_ENV] tail"]);
+
+        // Case 2: `["xxab", "abcdef"]` on `"xxabcdef"` via `finish()` (no trailing newline) AND
+        // split across two streaming chunks (`"xxabc"` + `"def\n"`).
+        let explicit2 = [
+            SecretString::from("xxab".to_string()),
+            SecretString::from("abcdef".to_string()),
+        ];
+        let mut s2_eof =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit2);
+        let mut out2 = s2_eof.push_chunk(b"xxabcdef");
+        out2.extend(s2_eof.finish());
+        assert_eq!(out2, vec!["[REDACTED_ENV]"]);
+
+        let mut s2_split =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit2);
+        let mut out3 = s2_split.push_chunk(b"pre xxabc");
+        out3.extend(s2_split.push_chunk(b"def post\n"));
+        out3.extend(s2_split.finish());
+        assert_eq!(out3, vec!["pre [REDACTED_ENV] post"]);
     }
 }

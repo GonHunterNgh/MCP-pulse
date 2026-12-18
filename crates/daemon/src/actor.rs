@@ -577,6 +577,8 @@ pub enum GovernanceReloadKind {
         server_name: String,
     },
     WrappedKeychainBind {
+        server_id: String,
+        saved_config_version: u32,
         client_slug: String,
         server_name: String,
         env_key: String,
@@ -816,6 +818,7 @@ struct ManagerState {
     needs_manual_review: Option<(String, String)>,
     pending_committed_journal_reconcile: bool,
     in_flight_tool_pin_reloads: HashSet<String>,
+    in_flight_tool_policy_reloads: HashSet<String>,
     in_flight_idempotency: HashMap<String, broadcast::Sender<ResponsePayload>>,
     in_flight_kills: HashSet<(u32, u64)>,
     jobs: HashMap<Uuid, KillJobResult>,
@@ -1023,6 +1026,7 @@ pub fn spawn_actor(
         needs_manual_review,
         pending_committed_journal_reconcile: false,
         in_flight_tool_pin_reloads: HashSet::new(),
+        in_flight_tool_policy_reloads: HashSet::new(),
         in_flight_idempotency: HashMap::new(),
         in_flight_kills: HashSet::new(),
         jobs: HashMap::new(),
@@ -1858,6 +1862,8 @@ impl ManagerState {
                         if api_err.code == ErrorCode::ErrNeedsManualReview {
                             self.needs_manual_review =
                                 Some(("wal".into(), api_err.message.clone()));
+                        } else if api_err_requires_committed_journal_reconcile(&api_err) {
+                            self.pending_committed_journal_reconcile = true;
                         }
                         let outcome_label = if api_err.message.contains("rolled back")
                             || api_err.message.contains("cancelled before")
@@ -1944,6 +1950,8 @@ impl ManagerState {
                 if let Err(ref api_err) = outcome {
                     if api_err.code == ErrorCode::ErrNeedsManualReview {
                         self.needs_manual_review = Some(("wal".into(), api_err.message.clone()));
+                    } else if api_err_requires_committed_journal_reconcile(api_err) {
+                        self.pending_committed_journal_reconcile = true;
                     }
                 }
                 let outcome_label = if !committed_labels.is_empty() {
@@ -2017,6 +2025,9 @@ impl ManagerState {
                 Some(outcome)
             }
             Err(e) => {
+                if matches!(e, CoreError::CommitDurabilityUncertain { .. }) {
+                    self.pending_committed_journal_reconcile = true;
+                }
                 tracing::warn!(
                     tx_id = %active.tx_id,
                     error = %e,
@@ -2726,7 +2737,40 @@ impl ManagerState {
                                     self.needs_manual_review =
                                         Some(("wal".into(), api_err.message.clone()));
                                 }
-                                if (!committed_dtos.is_empty() || !cleanup_warnings.is_empty())
+                                if api_err_requires_committed_journal_reconcile(&api_err) {
+                                    self.pending_committed_journal_reconcile = true;
+                                    if !committed_dtos.is_empty() || !cleanup_warnings.is_empty() {
+                                        if let Some(obj) = api_err
+                                            .reconcile_summary
+                                            .as_mut()
+                                            .and_then(|v| v.as_object_mut())
+                                        {
+                                            obj.insert(
+                                                "source_server_id".to_string(),
+                                                json!(source_server_id),
+                                            );
+                                            obj.insert(
+                                                "committed_links".to_string(),
+                                                json!(committed_dtos),
+                                            );
+                                            obj.insert(
+                                                "skipped_conflicts".to_string(),
+                                                json!(skipped_conflicts),
+                                            );
+                                            if !cleanup_warnings.is_empty() {
+                                                obj.insert(
+                                                    "cleanup_reconciled".to_string(),
+                                                    json!(cleanup_reconciled.unwrap_or(false)),
+                                                );
+                                                obj.insert(
+                                                    "cleanup_warning".to_string(),
+                                                    json!(cleanup_warnings.join("; ")),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if (!committed_dtos.is_empty()
+                                    || !cleanup_warnings.is_empty())
                                     && api_err.reconcile_summary.is_none()
                                 {
                                     let mut summary = json!({
@@ -3126,6 +3170,14 @@ impl ManagerState {
                     },
                 };
 
+                if matches!(
+                    &payload,
+                    ResponsePayload::Error(api_err)
+                        if api_err_requires_committed_journal_reconcile(api_err)
+                ) {
+                    self.pending_committed_journal_reconcile = true;
+                }
+
                 self.reload_configured_servers();
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
@@ -3224,8 +3276,10 @@ impl ManagerState {
                     | GovernanceReloadKind::ToolDriftReview { server_id, .. } => {
                         self.in_flight_tool_pin_reloads.remove(server_id);
                     }
-                    GovernanceReloadKind::ToolPolicy { .. }
-                    | GovernanceReloadKind::WrappedKeychainBind { .. } => {}
+                    GovernanceReloadKind::ToolPolicy { server_id } => {
+                        self.in_flight_tool_policy_reloads.remove(server_id);
+                    }
+                    GovernanceReloadKind::WrappedKeychainBind { .. } => {}
                 }
                 let payload = match broker_result {
                     Ok(ack_version) => match kind {
@@ -3385,54 +3439,126 @@ impl ManagerState {
                             }
                         },
                         GovernanceReloadKind::WrappedKeychainBind {
+                            server_id,
+                            saved_config_version,
                             client_slug,
                             server_name,
                             env_key,
                             keychain_ref,
                             config_path,
-                        } => ResponsePayload::Ok(json!({
-                            "ok": true,
-                            "committed": true,
-                            "dry_run": false,
-                            "client": client_slug,
-                            "server_name": server_name,
-                            "env_key": env_key,
-                            "keychain_ref": keychain_ref,
-                            "wrapped": true,
-                            "broker_applied": true,
-                            "config_path": config_path,
-                        })),
+                        } => {
+                            let superseded = self
+                                .db
+                                .get_wrapped_server(&server_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|cur| cur.config_version != saved_config_version);
+                            let version_confirmed =
+                                ack_version.is_none_or(|v| v >= u64::from(saved_config_version));
+                            let mut val = json!({
+                                "ok": true,
+                                "committed": true,
+                                "dry_run": false,
+                                "client": client_slug,
+                                "server_name": server_name,
+                                "env_key": env_key,
+                                "keychain_ref": keychain_ref,
+                                "wrapped": true,
+                                "broker_invalidated": version_confirmed,
+                                "broker_applied": version_confirmed && !superseded,
+                                "superseded": superseded,
+                                "config_path": config_path,
+                            });
+                            if !version_confirmed {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "warning".to_string(),
+                                        json!(format!(
+                                            "keychain env reference saved in state DB (config_version {saved_config_version}), but broker acknowledged older config_version ({ack_version:?}); run `mcp-pulse proxy refresh` or restart the broker so warm instances pick up the new reference"
+                                        )),
+                                    );
+                                }
+                            } else if superseded {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "warning".to_string(),
+                                        json!(format!(
+                                            "keychain env reference saved at config_version {saved_config_version} and broker acknowledged invalidation, but a newer config update superseded it in state DB"
+                                        )),
+                                    );
+                                }
+                            }
+                            ResponsePayload::Ok(val)
+                        }
                     },
-                    Err(reason) => {
-                        let (op_label, reload_label) = match &kind {
-                            GovernanceReloadKind::ToolPolicy { .. } => {
-                                ("tool policy", "ReloadToolPolicies")
-                            }
-                            GovernanceReloadKind::ToolPinStrictBlock { .. } => {
-                                ("strict-block setting", "ReloadToolPins")
-                            }
-                            GovernanceReloadKind::ToolDriftReview { approve: true, .. } => {
-                                ("tool drift approval", "ReloadToolPins")
-                            }
-                            GovernanceReloadKind::ToolDriftReview { approve: false, .. } => {
-                                ("tool drift rejection", "ReloadToolPins")
-                            }
-                            GovernanceReloadKind::WrappedKeychainBind { .. } => {
-                                ("wrapped keychain bind", "InvalidateConfig")
-                            }
-                        };
-                        ResponsePayload::Error(
-                            ApiError::new(
-                                ErrorCode::ErrBrokerUnavailable,
-                                format!(
-                                    "{op_label} saved in state DB, but connected broker did not confirm {reload_label}: {reason}"
+                    Err(reason) => match kind {
+                        // SQLite already committed the wrapped Keychain binding; return Ok with
+                        // `committed: true, broker_applied: false` so idempotency records the
+                        // committed write and callers do NOT retry BindKeychainEnv with a stale ref
+                        // (which could overwrite a newer bind). Callers use ProxyRefresh or broker
+                        // restart to invalidate warm instances without re-mutating state DB.
+                        GovernanceReloadKind::WrappedKeychainBind {
+                            server_id,
+                            saved_config_version,
+                            client_slug,
+                            server_name,
+                            env_key,
+                            keychain_ref,
+                            config_path,
+                        } => {
+                            let superseded = self
+                                .db
+                                .get_wrapped_server(&server_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|cur| cur.config_version != saved_config_version);
+                            ResponsePayload::Ok(json!({
+                                "ok": true,
+                                "committed": true,
+                                "dry_run": false,
+                                "client": client_slug,
+                                "server_name": server_name,
+                                "env_key": env_key,
+                                "keychain_ref": keychain_ref,
+                                "wrapped": true,
+                                "broker_invalidated": false,
+                                "broker_applied": false,
+                                "superseded": superseded,
+                                "warning": format!(
+                                    "keychain env reference saved in state DB for wrapped server, but connected broker did not confirm InvalidateConfig ({reason}); run `mcp-pulse proxy refresh` or restart the broker so warm instances pick up the new reference"
+                                ),
+                                "config_path": config_path,
+                            }))
+                        }
+                        other_kind => {
+                            let (op_label, reload_label) = match &other_kind {
+                                GovernanceReloadKind::ToolPolicy { .. } => {
+                                    ("tool policy", "ReloadToolPolicies")
+                                }
+                                GovernanceReloadKind::ToolPinStrictBlock { .. } => {
+                                    ("strict-block setting", "ReloadToolPins")
+                                }
+                                GovernanceReloadKind::ToolDriftReview { approve: true, .. } => {
+                                    ("tool drift approval", "ReloadToolPins")
+                                }
+                                GovernanceReloadKind::ToolDriftReview {
+                                    approve: false, ..
+                                } => ("tool drift rejection", "ReloadToolPins"),
+                                GovernanceReloadKind::WrappedKeychainBind { .. } => unreachable!(),
+                            };
+                            ResponsePayload::Error(
+                                ApiError::new(
+                                    ErrorCode::ErrBrokerUnavailable,
+                                    format!(
+                                        "{op_label} saved in state DB, but connected broker did not confirm {reload_label}: {reason}"
+                                    ),
+                                )
+                                .with_hint(
+                                    "Change is saved in state.db; retry this command to confirm live broker enforcement.",
                                 ),
                             )
-                            .with_hint(
-                                "Change is saved in state.db; retry this command to confirm live broker enforcement.",
-                            ),
-                        )
-                    }
+                        }
+                    },
                 };
 
                 let now_secs = now_epoch_secs();
@@ -4353,6 +4479,7 @@ impl ManagerState {
             SetToolPinStrictBlock {
                 server_id: String,
                 strict_block: bool,
+                reload_only: bool,
             },
             BindKeychainEnv {
                 client: String,
@@ -4504,9 +4631,11 @@ impl ManagerState {
             Command::SetToolPinStrictBlock {
                 server_id,
                 strict_block,
+                reload_only,
             } => Some(AsyncControlCmd::SetToolPinStrictBlock {
                 server_id: server_id.clone(),
                 strict_block: *strict_block,
+                reload_only: *reload_only,
             }),
             Command::BindKeychainEnv {
                 client,
@@ -4670,11 +4799,13 @@ impl ManagerState {
                 AsyncControlCmd::SetToolPinStrictBlock {
                     server_id,
                     strict_block,
+                    reload_only,
                 } => {
                     self.start_async_set_tool_pin_strict_block(
                         ctrl,
                         server_id,
                         strict_block,
+                        reload_only,
                         idem_binding.clone(),
                     );
                     return;
@@ -7533,13 +7664,19 @@ impl ManagerState {
         if let Some(ref mut active) = self.active_tx {
             if active.request_id == req_id {
                 active.idem_binding = idem_binding;
-            } else if let Some(ref key) = idem_key {
+            } else {
+                self.pending_kill_switch_unwrap = true;
+                if let Some(ref key) = idem_key {
+                    self.clear_in_progress_idempotency(key);
+                    self.in_flight_idempotency.remove(key);
+                }
+            }
+        } else {
+            self.pending_kill_switch_unwrap = true;
+            if let Some(ref key) = idem_key {
                 self.clear_in_progress_idempotency(key);
                 self.in_flight_idempotency.remove(key);
             }
-        } else if let Some(ref key) = idem_key {
-            self.clear_in_progress_idempotency(key);
-            self.in_flight_idempotency.remove(key);
         }
     }
 
@@ -7574,6 +7711,10 @@ impl ManagerState {
             self.pending_kill_switch_unwrap = true;
             return;
         }
+        if self.try_reconcile_pending_committed_journal().is_err() {
+            self.pending_kill_switch_unwrap = true;
+            return;
+        }
         let dummy_ctrl = ControlEnvelope {
             request: RequestEnvelope {
                 request_id: Uuid::new_v4(),
@@ -7591,6 +7732,9 @@ impl ManagerState {
             reply_tx: None,
         };
         self.start_async_unwrap_all(dummy_ctrl, true, true);
+        if self.active_tx.is_none() {
+            self.pending_kill_switch_unwrap = true;
+        }
     }
 
     fn start_async_proxy_list(&mut self, ctrl: ControlEnvelope) {
@@ -11047,6 +11191,27 @@ impl ManagerState {
             }
         }
 
+        if self.in_flight_tool_policy_reloads.contains(&resolved_id) {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrBusy,
+                        format!(
+                            "a tool policy reload is already in flight for server '{resolved_id}'; retry shortly"
+                        ),
+                    )
+                    .with_hint(
+                        "Wait for the active broker policy reload to settle before updating tool policies.",
+                    ),
+                ),
+            );
+            return;
+        }
+
         let now_secs = now_epoch_secs();
         let trimmed_entries: Vec<(String, bool)> = set_tools
             .iter()
@@ -11083,6 +11248,8 @@ impl ManagerState {
 
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
+                self.in_flight_tool_policy_reloads
+                    .insert(resolved_id.clone());
                 self.dispatch_governance_broker_reload(
                     req_id,
                     idem_key,
@@ -11115,6 +11282,7 @@ impl ManagerState {
         ctrl: ControlEnvelope,
         raw_server_id: String,
         strict_block: bool,
+        reload_only: bool,
         idem_binding: Option<IdemBinding>,
     ) {
         let req_id = ctrl.request.request_id;
@@ -11153,21 +11321,27 @@ impl ManagerState {
             return;
         }
         let now_secs = now_epoch_secs();
-        let (drift_state, pin_updated_at) = match self.db.get_tool_pin(&resolved_id) {
-            Ok(Some(mut existing)) => {
-                // Keep drift_state aligned with strict_block when toggling:
-                // disabling strict blocking transitions "blocked" -> "drifted" (preserving observed hash)
-                // so the broker stops blocking unapproved tools; enabling transitions "drifted" -> "blocked".
-                let next_drift_state = match (strict_block, existing.drift_state.as_str()) {
-                    (false, "blocked") => "drifted".to_string(),
-                    (true, "drifted") => "blocked".to_string(),
-                    _ => existing.drift_state.clone(),
-                };
-                let next_updated = next_monotonic_pin_updated_at(Some(&existing), now_secs);
-                existing.strict_block = strict_block;
-                existing.drift_state = next_drift_state.clone();
-                existing.updated_at = next_updated;
-                if let Err(e) = self.db.upsert_tool_pin(&existing) {
+        let (effective_strict_block, drift_state, pin_updated_at) = if reload_only {
+            match self.db.get_tool_pin(&resolved_id) {
+                Ok(Some(existing)) => (
+                    existing.strict_block,
+                    existing.drift_state,
+                    existing.updated_at.max(0) as u64,
+                ),
+                Ok(None) => {
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!("no tool pin found for server '{resolved_id}'"),
+                        )),
+                    );
+                    return;
+                }
+                Err(e) => {
                     self.finish_sync_mutation_reply(
                         req_id,
                         &idem_key,
@@ -11177,28 +11351,23 @@ impl ManagerState {
                     );
                     return;
                 }
-                (next_drift_state, next_updated.max(0) as u64)
             }
-            Ok(None) => {
-                let Some(parts) = load_raw_manifest_parts(&self.paths, &self.db, &resolved_id)
-                else {
-                    self.finish_sync_mutation_reply(
-                        req_id,
-                        &idem_key,
-                        idem_binding.as_ref(),
-                        reply_tx,
-                        ResponsePayload::Error(ApiError::new(
-                            ErrorCode::ErrNotFound,
-                            format!(
-                                "no tool pin or cached manifest found for server '{resolved_id}'"
-                            ),
-                        )),
-                    );
-                    return;
-                };
-                let pin = match compute_tool_set_hashes(&parts.tools) {
-                    Ok(p) => p,
-                    Err(e) => {
+        } else {
+            match self.db.get_tool_pin(&resolved_id) {
+                Ok(Some(mut existing)) => {
+                    // Keep drift_state aligned with strict_block when toggling:
+                    // disabling strict blocking transitions "blocked" -> "drifted" (preserving observed hash)
+                    // so the broker stops blocking unapproved tools; enabling transitions "drifted" -> "blocked".
+                    let next_drift_state = match (strict_block, existing.drift_state.as_str()) {
+                        (false, "blocked") => "drifted".to_string(),
+                        (true, "drifted") => "blocked".to_string(),
+                        _ => existing.drift_state.clone(),
+                    };
+                    let next_updated = next_monotonic_pin_updated_at(Some(&existing), now_secs);
+                    existing.strict_block = strict_block;
+                    existing.drift_state = next_drift_state.clone();
+                    existing.updated_at = next_updated;
+                    if let Err(e) = self.db.upsert_tool_pin(&existing) {
                         self.finish_sync_mutation_reply(
                             req_id,
                             &idem_key,
@@ -11208,22 +11377,65 @@ impl ManagerState {
                         );
                         return;
                     }
-                };
-                let per_tool_json = serde_json::to_string(&pin.per_tool_hashes)
-                    .unwrap_or_else(|_| "{}".to_string());
-                let next_updated = next_monotonic_pin_updated_at(None, now_secs);
-                let rec = ToolPinRecord {
-                    server_id: resolved_id.clone(),
-                    approved_tools_sha256: pin.set_sha256,
-                    per_tool_hashes_json: per_tool_json,
-                    strict_block,
-                    drift_state: "clean".to_string(),
-                    observed_tools_sha256: None,
-                    observed_risk_flags_json: None,
-                    pinned_at: now_secs,
-                    updated_at: next_updated,
-                };
-                if let Err(e) = self.db.upsert_tool_pin(&rec) {
+                    (strict_block, next_drift_state, next_updated.max(0) as u64)
+                }
+                Ok(None) => {
+                    let Some(parts) = load_raw_manifest_parts(&self.paths, &self.db, &resolved_id)
+                    else {
+                        self.finish_sync_mutation_reply(
+                            req_id,
+                            &idem_key,
+                            idem_binding.as_ref(),
+                            reply_tx,
+                            ResponsePayload::Error(ApiError::new(
+                                ErrorCode::ErrNotFound,
+                                format!(
+                                    "no tool pin or cached manifest found for server '{resolved_id}'"
+                                ),
+                            )),
+                        );
+                        return;
+                    };
+                    let pin = match compute_tool_set_hashes(&parts.tools) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.finish_sync_mutation_reply(
+                                req_id,
+                                &idem_key,
+                                idem_binding.as_ref(),
+                                reply_tx,
+                                ResponsePayload::Error(map_core_err(e)),
+                            );
+                            return;
+                        }
+                    };
+                    let per_tool_json = serde_json::to_string(&pin.per_tool_hashes)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let next_updated = next_monotonic_pin_updated_at(None, now_secs);
+                    let rec = ToolPinRecord {
+                        server_id: resolved_id.clone(),
+                        approved_tools_sha256: pin.set_sha256,
+                        per_tool_hashes_json: per_tool_json,
+                        strict_block,
+                        drift_state: "clean".to_string(),
+                        observed_tools_sha256: None,
+                        observed_risk_flags_json: None,
+                        pinned_at: now_secs,
+                        updated_at: next_updated,
+                    };
+                    if let Err(e) = self.db.upsert_tool_pin(&rec) {
+                        self.finish_sync_mutation_reply(
+                            req_id,
+                            &idem_key,
+                            idem_binding.as_ref(),
+                            reply_tx,
+                            ResponsePayload::Error(map_core_err(e)),
+                        );
+                        return;
+                    }
+                    (strict_block, rec.drift_state, next_updated.max(0) as u64)
+                }
+                Err(e) => {
                     self.finish_sync_mutation_reply(
                         req_id,
                         &idem_key,
@@ -11233,26 +11445,17 @@ impl ManagerState {
                     );
                     return;
                 }
-                (rec.drift_state, next_updated.max(0) as u64)
-            }
-            Err(e) => {
-                self.finish_sync_mutation_reply(
-                    req_id,
-                    &idem_key,
-                    idem_binding.as_ref(),
-                    reply_tx,
-                    ResponsePayload::Error(map_core_err(e)),
-                );
-                return;
             }
         };
 
-        self.manifest_metrics_cache.clear();
-        self.seq = self.seq.saturating_add(1);
-        self.rebuild_dto_snapshot();
-        let _ = self
-            .event_tx
-            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        if !reload_only {
+            self.manifest_metrics_cache.clear();
+            self.seq = self.seq.saturating_add(1);
+            self.rebuild_dto_snapshot();
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        }
 
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
@@ -11268,7 +11471,7 @@ impl ManagerState {
                     },
                     GovernanceReloadKind::ToolPinStrictBlock {
                         server_id: resolved_id,
-                        strict_block,
+                        strict_block: effective_strict_block,
                         drift_state,
                         expected_pin_updated_at: pin_updated_at,
                     },
@@ -11280,7 +11483,7 @@ impl ManagerState {
         let payload = ResponsePayload::Ok(json!({
             "ok": true,
             "server_id": resolved_id,
-            "strict_block": strict_block,
+            "strict_block": effective_strict_block,
             "drift_state": drift_state,
             "broker_applied": false,
         }));
@@ -11749,6 +11952,8 @@ impl ManagerState {
                             config_version: u64::from(rec.config_version),
                         },
                         GovernanceReloadKind::WrappedKeychainBind {
+                            server_id: rec.server_id,
+                            saved_config_version: rec.config_version,
                             client_slug: cid.slug().to_string(),
                             server_name,
                             env_key: trimmed_key,
@@ -11769,7 +11974,9 @@ impl ManagerState {
                 "env_key": trimmed_key,
                 "keychain_ref": canonical_uri,
                 "wrapped": true,
+                "broker_invalidated": false,
                 "broker_applied": false,
+                "superseded": false,
                 "config_path": rec.config_source,
             }));
             self.finish_sync_mutation_reply(
@@ -17178,6 +17385,14 @@ fn proxy_state_label(st: ProxyInstanceStateDto) -> String {
     .to_string()
 }
 
+fn api_err_requires_committed_journal_reconcile(err: &ApiError) -> bool {
+    err.reconcile_summary
+        .as_ref()
+        .and_then(|s| s.get("reconcile_required"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
 fn map_core_err(err: CoreError) -> ApiError {
     match err {
         CoreError::ForbiddenProtectedTarget(m) => {
@@ -17201,6 +17416,18 @@ fn map_core_err(err: CoreError) -> ApiError {
             ErrorCode::ErrNeedsManualReview,
             format!("manual review required for {tx_id}: {detail}"),
         ),
+        CoreError::CommitDurabilityUncertain { tx_id, detail } => ApiError::new(
+            ErrorCode::ErrBusy,
+            format!("WAL commit durability uncertain for {tx_id}: {detail}"),
+        )
+        .with_hint(
+            "The Committed WAL journal was retained on disk until directory fsync succeeds; retry once filesystem sync recovers to reconcile cleanly.",
+        )
+        .with_reconcile_summary(json!({
+            "tx_id": tx_id,
+            "outcome": "commit_durability_uncertain",
+            "reconcile_required": true,
+        })),
         CoreError::ServerNotFound { client, server } => ApiError::new(
             ErrorCode::ErrNotFound,
             format!("server '{server}' not found in {client}"),
@@ -17710,6 +17937,7 @@ mod tests {
             needs_manual_review: None,
             pending_committed_journal_reconcile: false,
             in_flight_tool_pin_reloads: HashSet::new(),
+            in_flight_tool_policy_reloads: HashSet::new(),
             in_flight_idempotency: HashMap::new(),
             in_flight_kills: HashSet::new(),
             jobs: HashMap::new(),
@@ -20449,5 +20677,164 @@ mod tests {
                 enabled: true,
             } if client == "cursor" && server == "src_srv"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_r5_kill_switch_unwrap_restores_pending_flag_when_committed_journal_reconcile_fails(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+
+        // Seed a wrapped server so `start_async_kill_switch_unwrap` attempts to start unwrap.
+        state
+            .db
+            .upsert_wrapped_server(&WrappedServerRecord {
+                server_id: "cursor__ks_srv".into(),
+                client: ClientId::Cursor,
+                server_name: "ks_srv".into(),
+                config_source: ClientId::Cursor
+                    .default_config_path(tmp.path())
+                    .display()
+                    .to_string(),
+                original_raw_node: SecretString::from("{}".to_string()),
+                original_command_json: "\"node\"".into(),
+                original_args_json: "[\"server.js\"]".into(),
+                original_env_json: SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "sha-ks".into(),
+                config_version: 1,
+                share_mode: "LAZY_ONLY_NO_SHARE".into(),
+                idle_minutes: 10,
+                call_timeout_secs: 60,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".into(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: false,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".into(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+
+        // Simulate a pending Committed journal whose directory/file is unreadable so
+        // `try_reconcile_pending_committed_journal()` returns Err(ErrTxReconcileRequired).
+        fs::create_dir_all(&state.paths.journal_path).unwrap();
+        state.pending_committed_journal_reconcile = true;
+        state.pending_kill_switch_unwrap = false;
+
+        // Caller clears `pending_kill_switch_unwrap` before invoking `start_async_kill_switch_unwrap`;
+        // reconciliation failure must restore `pending_kill_switch_unwrap = true` instead of losing it.
+        state.start_async_kill_switch_unwrap();
+        assert!(
+            state.active_tx.is_none(),
+            "unwrap tx must not start while pending journal reconciliation fails"
+        );
+        assert!(
+            state.pending_kill_switch_unwrap,
+            "pending_kill_switch_unwrap must be restored when journal reconciliation fails"
+        );
+        assert!(state.needs_manual_review.is_none());
+
+        fs::remove_dir_all(&state.paths.journal_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_r5_commit_durability_uncertain_arms_reconcile_without_manual_review() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+
+        let api_err = map_core_err(CoreError::CommitDurabilityUncertain {
+            tx_id: "tx-dur-1".into(),
+            detail: "journal dir fsync failed".into(),
+        });
+        assert_eq!(api_err.code, ErrorCode::ErrBusy);
+        assert_eq!(
+            api_err
+                .reconcile_summary
+                .as_ref()
+                .and_then(|s| s.get("reconcile_required"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            api_err
+                .reconcile_summary
+                .as_ref()
+                .and_then(|s| s.get("outcome"))
+                .and_then(|v| v.as_str()),
+            Some("commit_durability_uncertain")
+        );
+
+        let (tx_reply, rx_reply) = oneshot::channel();
+        let now = Instant::now();
+        state.active_tx = Some(ActiveTx {
+            tx_id: "tx-dur-1".into(),
+            started_at: now,
+            deadline: now + Duration::from_secs(30),
+            handle: tokio::spawn(async {}),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            blocking_in_flight: Arc::new(AtomicBool::new(false)),
+            timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
+            idempotency_key: None,
+            idem_binding: None,
+            request_id: Uuid::new_v4(),
+            reply_tx: Some(tx_reply),
+            coalesce_tx: None,
+        });
+
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: "tx-dur-1".into(),
+            result: WalWorkResult::BindKeychainEnv {
+                client: ClientId::Cursor,
+                server_name: "srv".into(),
+                env_key: "TOKEN".into(),
+                keychain_ref: "keychain://dev.mcppulse.secrets/tok".into(),
+                config_path: ClientId::Cursor.default_config_path(tmp.path()),
+                caller_pid: std::process::id(),
+                outcome: Err(api_err),
+            },
+        });
+
+        let ActorReply::Immediate(resp) = rx_reply.await.unwrap() else {
+            panic!("expected immediate reply");
+        };
+        let ResponsePayload::Error(err) = resp.payload else {
+            panic!("expected Error payload");
+        };
+        assert_eq!(err.code, ErrorCode::ErrBusy);
+        assert!(
+            state.pending_committed_journal_reconcile,
+            "CommitDurabilityUncertain must arm pending_committed_journal_reconcile"
+        );
+        assert!(
+            state.needs_manual_review.is_none(),
+            "CommitDurabilityUncertain must NOT escalate to needs_manual_review"
+        );
     }
 }

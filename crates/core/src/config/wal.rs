@@ -81,6 +81,8 @@ pub struct WalJournal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_remote_links: Vec<RemoteSyncedLinkRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_dev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_ino: Option<u64>,
@@ -319,6 +321,7 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_path: None,
             staged_dev: None,
             staged_ino: None,
         };
@@ -562,6 +565,7 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_path: None,
             staged_dev: None,
             staged_ino: None,
         };
@@ -797,6 +801,7 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_path: None,
             staged_dev: None,
             staged_ino: None,
         };
@@ -821,7 +826,8 @@ impl<'a> WalEngine<'a> {
             &sha256_before,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
-            |dev, ino| {
+            |staged_path, dev, ino| {
+                journal.staged_path = Some(staged_path.to_path_buf());
                 journal.staged_dev = Some(dev);
                 journal.staged_ino = Some(ino);
                 self.write_journal_atomic(&journal)
@@ -829,7 +835,11 @@ impl<'a> WalEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                let _ = self.unlink_journal();
+                if self.unlink_journal().is_ok() {
+                    if let Some(ref sp) = journal.staged_path {
+                        let _ = fs::remove_file(sp);
+                    }
+                }
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => {
@@ -895,21 +905,15 @@ impl<'a> WalEngine<'a> {
                 }
             }
             Err(JournalWriteError::PostRenameDirSync(dir_sync_err)) => {
-                // `Committed` journal rename succeeded so the commit record IS visible on disk;
-                // complete the outstanding directory durability barrier before finalizing.
+                // `Committed` journal rename succeeded so the commit record IS visible on disk,
+                // but visibility is not durability: retry the parent-directory fsync before
+                // confirming, auditing, or unlinking the journal.
                 if let Err(retry_sync_err) = self.sync_journal_dir() {
-                    return Ok(ConfigPatchOutcome {
+                    return Err(CoreError::CommitDurabilityUncertain {
                         tx_id: tx_id.to_string(),
-                        client,
-                        server_name: server_name.to_string(),
-                        resolved_path: resolved_target.resolved_path,
-                        dry_run: false,
-                        backup_path: Some(backup_path),
-                        sha256_before,
-                        sha256_after,
-                        post_commit_cleanup_error: Some(format!(
-                            "committed tx '{tx_id}' (Committed journal installed) but journal directory fsync failed ({dir_sync_err}; retry: {retry_sync_err}); Committed journal retained for recovery"
-                        )),
+                        detail: format!(
+                            "Committed journal installed on disk but journal directory fsync failed ({dir_sync_err}; retry: {retry_sync_err}); journal retained without confirming or auditing commit"
+                        ),
                     });
                 }
             }
@@ -955,6 +959,16 @@ impl<'a> WalEngine<'a> {
         }
 
         if journal.state == WalState::Committed {
+            // Establish `Committed` journal durability in its parent directory BEFORE deleting
+            // tombstones, writing the commit audit, or unlinking the journal.
+            if let Err(sync_err) = self.sync_journal_dir() {
+                return Err(CoreError::CommitDurabilityUncertain {
+                    tx_id,
+                    detail: format!(
+                        "Committed journal present on disk but journal directory fsync failed ({sync_err}); deferring tombstone cleanup, audit, and journal unlink until durability barrier succeeds"
+                    ),
+                });
+            }
             if journal.op == WalOpKind::UnsyncLink {
                 self.db
                     .delete_tombstoned_synced_links_for_tx(&journal.tx_id)?;
@@ -1002,9 +1016,41 @@ impl<'a> WalEngine<'a> {
                 == Some(journal.sha256_before.as_str())
                 || (current_hash_opt.is_none() && journal.sha256_before == EMPTY_NEW_FILE_SHA);
             if matches_before {
-                cleanup_leftover_tmp_files(&rec_target.resolved_path);
                 self.cleanup_partial_db_rows(&journal)?;
                 self.unlink_journal()?;
+                if let Some(ref sp) = journal.staged_path {
+                    let _ = fs::remove_file(sp);
+                }
+                cleanup_leftover_tmp_files(&rec_target.resolved_path);
+                return Ok(RecoveryReport {
+                    tx_id: Some(tx_id),
+                    outcome: RecoveryOutcome::RolledBack,
+                });
+            }
+
+            let staged_still_uninstalled = journal
+                .staged_path
+                .as_ref()
+                .zip(journal.staged_dev.zip(journal.staged_ino))
+                .is_some_and(|(sp, (sdev, sino))| {
+                    fs::symlink_metadata(sp).is_ok_and(|m| {
+                        !m.file_type().is_symlink()
+                            && m.is_file()
+                            && (m.dev(), m.ino()) == (sdev, sino)
+                            && rec_target.identity != Some((sdev, sino))
+                    })
+                });
+            if staged_still_uninstalled {
+                // Proven that `rename(2)` never installed the staged file onto `target_path`:
+                // clean up partial/tombstoned DB rows and unlink the journal FIRST (retaining
+                // `staged_path` as proof on disk until journal removal is durable), then remove
+                // `staged_path` without touching `target_path` (preserving any external edit).
+                self.cleanup_partial_db_rows(&journal)?;
+                self.unlink_journal()?;
+                if let Some(ref sp) = journal.staged_path {
+                    let _ = fs::remove_file(sp);
+                }
+                cleanup_leftover_tmp_files(&rec_target.resolved_path);
                 return Ok(RecoveryReport {
                     tx_id: Some(tx_id),
                     outcome: RecoveryOutcome::RolledBack,
@@ -1328,6 +1374,9 @@ impl<'a> WalEngine<'a> {
                     ),
                 })
             }
+            Err(rec_err @ CoreError::CommitDurabilityUncertain { .. }) => {
+                PostRenameReconcile::Failed(rec_err)
+            }
             Err(rec_err) => PostRenameReconcile::Failed(CoreError::NeedsManualReview {
                 tx_id: tx_id.to_string(),
                 detail: format!(
@@ -1411,33 +1460,69 @@ impl<'a> WalEngine<'a> {
         if let Err(audit_err) = self.write_commit_audit(journal, action) {
             match self.recover_on_startup() {
                 Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    outcome: RecoveryOutcome::CompletedCommit,
                     ..
                 }) => None,
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::NoJournal,
+                    ..
+                }) => self.finish_post_unlink_dir_sync(tx_id, "tx", &audit_err),
                 Ok(other) => Some(format!(
                     "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation returned {:?}",
                     other.outcome
                 )),
+                Err(rec_err) if !self.journal_exists() => {
+                    self.finish_post_unlink_dir_sync(tx_id, "tx", &rec_err)
+                }
                 Err(rec_err) => Some(format!(
                     "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
                 )),
             }
         } else if let Err(unlink_err) = self.unlink_journal() {
+            if !self.journal_exists() {
+                // Removal succeeded; only the parent-directory fsync failed.
+                return self.finish_post_unlink_dir_sync(tx_id, "tx", &unlink_err);
+            }
             match self.recover_on_startup() {
                 Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    outcome: RecoveryOutcome::CompletedCommit,
                     ..
                 }) => None,
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::NoJournal,
+                    ..
+                }) => self.finish_post_unlink_dir_sync(tx_id, "tx", &unlink_err),
                 Ok(other) => Some(format!(
                     "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation returned {:?}",
                     other.outcome
                 )),
+                Err(rec_err) if !self.journal_exists() => {
+                    self.finish_post_unlink_dir_sync(tx_id, "tx", &rec_err)
+                }
                 Err(rec_err) => Some(format!(
                     "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
                 )),
             }
         } else {
             None
+        }
+    }
+
+    pub(crate) fn journal_exists(&self) -> bool {
+        self.journal_path.exists()
+    }
+
+    pub(crate) fn finish_post_unlink_dir_sync(
+        &self,
+        tx_id: &str,
+        context: &str,
+        prior_err: &CoreError,
+    ) -> Option<String> {
+        match self.sync_journal_dir() {
+            Ok(()) => None,
+            Err(sync_err) => Some(format!(
+                "committed {context} '{tx_id}' and removed Committed journal, but journal directory fsync failed ({prior_err}; retry: {sync_err}); Committed journal removal is not confirmed durable"
+            )),
         }
     }
 
@@ -1920,13 +2005,17 @@ pub(crate) fn atomic_write_target_bound(
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
 ) -> std::result::Result<(u64, u64), AtomicWriteError> {
-    atomic_write_target_bound_inner(target, None, bytes, adapter, |_, _| Ok(()))
+    atomic_write_target_bound_inner(target, None, bytes, adapter, false, |_, _, _| Ok(()))
 }
 
-/// Same as [`atomic_write_target_bound`], invoking `on_staged(dev, ino)` after the staged temp
-/// file is `F_FULLFSYNC`'d and validated, and re-verifying BOTH target `(dev, ino)` identity AND
-/// `expected_sha_before` content SHA-256 after `on_staged` immediately prior to `rename(2)` so
-/// even an in-place editor save preserving the same inode cannot be overwritten.
+/// Same as [`atomic_write_target_bound`], invoking `on_staged(staged_path, dev, ino)` after the
+/// staged temp file and its parent directory entry are `F_FULLFSYNC`'d and validated, and
+/// re-verifying BOTH target `(dev, ino)` identity AND `expected_sha_before` content SHA-256 after
+/// `on_staged` immediately prior to `rename(2)` so even an in-place editor save preserving the
+/// same inode cannot be overwritten.
+///
+/// Once `on_staged` is invoked, the staged temp file is intentionally left on disk on `PreRename`
+/// errors so callers retain crash-safe proof until the WAL journal is unlinked or downgraded.
 pub(crate) fn atomic_write_target_bound_staged<F>(
     target: &ResolvedTarget,
     expected_sha_before: &str,
@@ -1935,9 +2024,16 @@ pub(crate) fn atomic_write_target_bound_staged<F>(
     on_staged: F,
 ) -> std::result::Result<(u64, u64), AtomicWriteError>
 where
-    F: FnOnce(u64, u64) -> Result<()>,
+    F: FnOnce(&Path, u64, u64) -> Result<()>,
 {
-    atomic_write_target_bound_inner(target, Some(expected_sha_before), bytes, adapter, on_staged)
+    atomic_write_target_bound_inner(
+        target,
+        Some(expected_sha_before),
+        bytes,
+        adapter,
+        true,
+        on_staged,
+    )
 }
 
 fn atomic_write_target_bound_inner<F>(
@@ -1945,10 +2041,11 @@ fn atomic_write_target_bound_inner<F>(
     expected_sha_before: Option<&str>,
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
+    preserve_staged_after_hook: bool,
     on_staged: F,
 ) -> std::result::Result<(u64, u64), AtomicWriteError>
 where
-    F: FnOnce(u64, u64) -> Result<()>,
+    F: FnOnce(&Path, u64, u64) -> Result<()>,
 {
     let effective_target = target.resolved_path.as_path();
     let parent = effective_target
@@ -1965,6 +2062,7 @@ where
     let seq = TARGET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
+    let mut staged_hook_invoked = false;
     let pre_rename_res = (|| -> Result<(u64, u64)> {
         let mut tmp_file = OpenOptions::new()
             .write(true)
@@ -1986,6 +2084,13 @@ where
             ad.validate_syntax(&verify_raw)?;
         }
 
+        if preserve_staged_after_hook {
+            // Make the staged temp file's directory entry durable BEFORE persisting its
+            // `(staged_path, staged_dev, staged_ino)` into the WAL journal so a power loss
+            // prior to `rename(2)` preserves the staged file as proof on disk.
+            full_fsync_dir(parent)?;
+        }
+
         // Re-validate symlink, `(dev, ino)` identity, and (when provided) target content SHA-256
         // before persisting staged identity AND once more immediately prior to `rename(2)` so
         // neither an external symlink retarget nor an in-place edit during `on_staged` can be
@@ -1995,7 +2100,8 @@ where
         } else {
             verify_target_identity_unchanged(target)?;
         }
-        on_staged(new_id.0, new_id.1)?;
+        staged_hook_invoked = true;
+        on_staged(&tmp_path, new_id.0, new_id.1)?;
         if let Some(sha) = expected_sha_before {
             verify_target_cas_and_identity(target, sha)?;
         } else {
@@ -2009,7 +2115,9 @@ where
     let new_id = match pre_rename_res {
         Ok(id) => id,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
+            if !(preserve_staged_after_hook && staged_hook_invoked) {
+                let _ = fs::remove_file(&tmp_path);
+            }
             return Err(AtomicWriteError::PreRename(err));
         }
     };
@@ -2140,7 +2248,7 @@ mod tests {
             &sha_before,
             b"{\"mcpServers\":{\"a\":{\"command\":\"patched\"}}}\n",
             None,
-            |_, _| {
+            |_, _, _| {
                 // Simulate an editor saving in-place (truncate+write on the same inode!).
                 let mut f = OpenOptions::new()
                     .write(true)

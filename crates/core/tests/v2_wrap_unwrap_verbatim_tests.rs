@@ -1563,6 +1563,7 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
         wrap_server_id: None,
         sync_link_id: Some("rlink-uncommitted".into()),
         previous_remote_links: vec![prior_link.clone()],
+        staged_path: None,
         staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&gem_meta)),
         staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&gem_meta)),
     };
@@ -1615,6 +1616,7 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
         wrap_server_id: None,
         sync_link_id: None,
         previous_remote_links: Vec::new(),
+        staged_path: None,
         staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&new_cfg_meta)),
         staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&new_cfg_meta)),
     };
@@ -2108,6 +2110,7 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
         wrap_server_id: None,
         sync_link_id: None,
         previous_remote_links: Vec::new(),
+        staged_path: None,
         staged_dev: Some(other_dev),
         staged_ino: Some(other_ino),
     };
@@ -2576,5 +2579,174 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
     assert_eq!(
         sync_audit_count, 1,
         "audit entry for tx-sync-audit-fail MUST be appended exactly once"
+    );
+}
+
+#[test]
+fn test_v2_5_round5_wal_staged_proof_and_audit_tail_repair() {
+    use mcp_pulse_core::config::wal::{
+        RecoveryOutcome, WalEngine, WalJournal, WalOpKind, WalState, JOURNAL_SCHEMA_VERSION,
+    };
+    use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry};
+    use mcp_pulse_core::storage::state_db::RemoteSyncedLinkRecord;
+    use sha2::{Digest, Sha256};
+
+    let h = WrapHarness::new();
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+
+    // 1. Unsync crashes after persisting `IntentWritten` + `staged_path` (before `rename(2)`),
+    //    while an external editor concurrently edits the target config so it matches neither
+    //    `sha256_before` nor `sha256_after`. Because `staged_path` still exists with the exact
+    //    `(staged_dev, staged_ino)`, startup recovery MUST prove rename never occurred,
+    //    untombstone the link, remove `staged_path` + journal, and preserve the external edit!
+    let dst = ClientId::Cursor.default_config_path(h._tmp.path());
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    let orig = "{\n  \"mcpServers\": {\n    \"linear\": { \"type\": \"http\", \"url\": \"https://mcp.linear.app/mcp\" }\n  }\n}\n";
+    let after = "{\n  \"mcpServers\": {}\n}\n";
+    let external_edit = "{\n  \"mcpServers\": {\n    \"linear\": { \"type\": \"http\", \"url\": \"https://mcp.linear.app/mcp\" },\n    \"user_added\": { \"command\": \"npx\", \"args\": [\"-y\", \"demo\"] }\n  }\n}\n";
+    fs::write(&dst, external_edit).unwrap();
+
+    let staged_file = dst.with_file_name(".mcp.json.tmp.99999.0");
+    fs::write(&staged_file, after).unwrap();
+    let staged_meta = fs::metadata(&staged_file).unwrap();
+    let staged_dev = std::os::unix::fs::MetadataExt::dev(&staged_meta);
+    let staged_ino = std::os::unix::fs::MetadataExt::ino(&staged_meta);
+
+    let rlink = RemoteSyncedLinkRecord {
+        link_id: "rlink-staged-proof".into(),
+        source_client: ClientId::GeminiCli,
+        source_server_name: "linear".into(),
+        target_client: ClientId::Cursor,
+        target_server_name: "linear".into(),
+        injected_node_sha256: "sha-node".into(),
+        created_at: 1_700_005_001,
+        tombstoned_tx_id: None,
+    };
+    h.db.upsert_remote_synced_link(&rlink).unwrap();
+    h.db.tombstone_remote_synced_link(&rlink.link_id, "tx-unsync-staged-proof")
+        .unwrap();
+    assert!(
+        h.db.list_remote_synced_links().unwrap().is_empty(),
+        "tombstoned link should be hidden before recovery"
+    );
+
+    let j = WalJournal {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        tx_id: "tx-unsync-staged-proof".into(),
+        op: WalOpKind::UnsyncLink,
+        state: WalState::IntentWritten,
+        client: ClientId::Cursor,
+        server_name: "linear".into(),
+        target_path: dst.clone(),
+        backup_path: None,
+        stash_path: None,
+        sha256_before: hex::encode(Sha256::digest(orig.as_bytes())),
+        sha256_after: hex::encode(Sha256::digest(after.as_bytes())),
+        expected_server_exists_after: false,
+        expected_enabled_after: None,
+        caller_exe: "test".into(),
+        created_at_epoch_secs: 1_700_005_002,
+        wrap_server_id: None,
+        sync_link_id: Some(rlink.link_id.clone()),
+        previous_remote_links: Vec::new(),
+        staged_path: Some(staged_file.clone()),
+        staged_dev: Some(staged_dev),
+        staged_ino: Some(staged_ino),
+    };
+    fs::write(&h.paths.journal_path, serde_json::to_vec(&j).unwrap()).unwrap();
+
+    let rec = wal.recover_on_startup().unwrap();
+    assert_eq!(rec.outcome, RecoveryOutcome::RolledBack);
+    assert!(!h.paths.journal_path.exists());
+    assert!(!staged_file.exists(), "staged temp file must be cleaned up");
+    assert_eq!(
+        fs::read_to_string(&dst).unwrap(),
+        external_edit,
+        "external user edit MUST be preserved verbatim"
+    );
+    let restored_links = h.db.list_remote_synced_links().unwrap();
+    assert_eq!(
+        restored_links.len(),
+        1,
+        "tombstoned remote link MUST be restored after staged-file proof rollback"
+    );
+    assert_eq!(restored_links[0].link_id, "rlink-staged-proof");
+
+    // 2. Audit log Review #12 Majors:
+    //    (a) Partial JSONL tail without newline is safely truncated before replay appends,
+    //        keeping `read_entries_for_date` cleanly readable.
+    let epoch = 1_700_005_100i64;
+    let date = AuditEntry::format_utc(epoch)[..10].to_string();
+    let audit_file = h.paths.audit_dir.join(format!("audit-{date}.jsonl"));
+    fs::create_dir_all(&h.paths.audit_dir).unwrap();
+    let entry1 = AuditEntry {
+        tx_id: "tx-audit-r5-1".into(),
+        timestamp_utc: AuditEntry::format_utc(epoch),
+        epoch_secs: epoch,
+        action: AuditAction::ProfileApply,
+        client: Some(ClientId::Cursor),
+        server_name: Some("linear".into()),
+        caller_exe: "test".into(),
+        pid: None,
+        freed_bytes: None,
+        outcome: "COMMITTED".into(),
+        detail: None,
+    };
+    let entry2 = AuditEntry {
+        tx_id: "tx-audit-r5-2".into(),
+        ..entry1.clone()
+    };
+    // Write entry1 cleanly + simulate a partial `write_all` fragment of entry2 without newline.
+    let mut raw = serde_json::to_string(&entry1).unwrap();
+    raw.push('\n');
+    raw.push_str("{\"tx_id\":\"tx-audit-r5-2\",\"timestamp_utc\":");
+    fs::write(&audit_file, &raw).unwrap();
+    h.db.mark_tx_processed(&entry1.tx_id, epoch).unwrap();
+
+    assert!(
+        h.audit.append_idempotent(&h.db, &entry2).unwrap(),
+        "repaired partial tail should append replacement entry2 cleanly"
+    );
+    let entries = h.audit.read_entries_for_date(&date).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].tx_id, "tx-audit-r5-1");
+    assert_eq!(entries[1].tx_id, "tx-audit-r5-2");
+    assert!(h.db.is_tx_processed(&entry2.tx_id).unwrap());
+
+    //    (b) Complete matching record without trailing newline & without SQLite marker MUST
+    //        NOT be truncated or duplicated — only newline + durability barriers + SQLite marker!
+    let entry3 = AuditEntry {
+        tx_id: "tx-audit-r5-3".into(),
+        ..entry1.clone()
+    };
+    let mut raw_complete_no_nl = fs::read_to_string(&audit_file).unwrap();
+    raw_complete_no_nl.push_str(&serde_json::to_string(&entry3).unwrap());
+    fs::write(&audit_file, &raw_complete_no_nl).unwrap();
+    assert!(
+        !h.audit.append_idempotent(&h.db, &entry3).unwrap(),
+        "existing complete record without newline must NOT append a duplicate"
+    );
+    assert!(h.db.is_tx_processed(&entry3.tx_id).unwrap());
+    let entries_after3 = h.audit.read_entries_for_date(&date).unwrap();
+    assert_eq!(entries_after3.len(), 3);
+    assert_eq!(entries_after3[2].tx_id, "tx-audit-r5-3");
+
+    //    (c) Irreparable binary garbage tail MUST fail without truncating or marking processed!
+    let entry4 = AuditEntry {
+        tx_id: "tx-audit-r5-4".into(),
+        ..entry1.clone()
+    };
+    let mut raw_corrupt = fs::read(&audit_file).unwrap();
+    raw_corrupt.extend_from_slice(b"\x00\x01corrupt-tail");
+    fs::write(&audit_file, &raw_corrupt).unwrap();
+    assert!(
+        h.audit.append_idempotent(&h.db, &entry4).is_err(),
+        "unsafe binary garbage tail must fail without silent truncation"
+    );
+    assert!(!h.db.is_tx_processed(&entry4.tx_id).unwrap());
+    assert_eq!(
+        fs::read(&audit_file).unwrap(),
+        raw_corrupt,
+        "unsafe tail must remain untouched on disk"
     );
 }

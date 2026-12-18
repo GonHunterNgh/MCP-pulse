@@ -907,6 +907,12 @@ final class V2_5Tests: XCTestCase {
             en.noticeReviewNotResolved("github"),
             vi.noticeReviewNotResolved("github")
         )
+        XCTAssertFalse(en.serverToolsBrokerOfflineSyncPendingWarning.isEmpty)
+        XCTAssertFalse(vi.serverToolsBrokerOfflineSyncPendingWarning.isEmpty)
+        XCTAssertNotEqual(
+            en.serverToolsBrokerOfflineSyncPendingWarning,
+            vi.serverToolsBrokerOfflineSyncPendingWarning
+        )
     }
 
     // MARK: - 8. CodeRabbit Round 1 Regressions
@@ -1210,6 +1216,62 @@ final class V2_5Tests: XCTestCase {
         XCTAssertEqual(respFalse.brokerApplied, false)
         XCTAssertNil(respOmitted.brokerApplied)
 
+        // First unconfirmed save (`broker_applied == false`, e.g., broker offline) MUST create
+        // a pending broker-sync warning immediately on a fresh sheet state, survive list reloads,
+        // and clear ONLY when `broker_applied == true`.
+        var firstSaveState = ServerToolsSheetState(response: initial, isLoading: false)
+        XCTAssertFalse(firstSaveState.hasUnconfirmedBrokerSync)
+        await ServerToolsSheetState.performWriteAndReload(
+            intent: .toggleTool(toolName: "read_file", enabled: false),
+            getState: { firstSaveState },
+            setState: { firstSaveState = $0 },
+            l10n: l10n,
+            write: { false },
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertTrue(
+            firstSaveState.hasUnconfirmedBrokerSync,
+            "First unconfirmed save (broker_applied == false) must create a pending broker-sync warning"
+        )
+        XCTAssertEqual(
+            firstSaveState.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage,
+            l10n.serverToolsBrokerOfflineSyncPendingWarning
+        )
+        firstSaveState.applyReloadSucceeded(persistedAfterBrokerErr)
+        XCTAssertTrue(firstSaveState.hasUnconfirmedBrokerSync, "List reload must not clear first-save broker warning")
+        await ServerToolsSheetState.performBrokerSyncRetry(
+            channel: .toolPolicy,
+            getState: { firstSaveState },
+            setState: { firstSaveState = $0 },
+            l10n: l10n,
+            syncBroker: { true },
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertFalse(firstSaveState.hasUnconfirmedBrokerSync)
+
+        // Reload-only `set_tool_pin_strict_block` wire contract
+        let enc = JSONEncoder()
+        let reloadPinData = try enc.encode(
+            Command.setToolPinStrictBlock(serverId: "srv-1", strictBlock: false, reloadOnly: true)
+        )
+        let reloadPinObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: reloadPinData) as? [String: Any]
+        )
+        XCTAssertEqual(reloadPinObj["type"] as? String, "set_tool_pin_strict_block")
+        XCTAssertEqual(reloadPinObj["reload_only"] as? Bool, true)
+        let decodedReloadPin = try dec.decode(Command.self, from: reloadPinData)
+        XCTAssertEqual(
+            decodedReloadPin,
+            .setToolPinStrictBlock(serverId: "srv-1", strictBlock: false, reloadOnly: true)
+        )
+        let normalPinData = try enc.encode(
+            Command.setToolPinStrictBlock(serverId: "srv-1", strictBlock: true)
+        )
+        let normalPinObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: normalPinData) as? [String: Any]
+        )
+        XCTAssertNil(normalPinObj["reload_only"], "Default reloadOnly=false should be omitted for backwards compatibility")
+
         var state1 = ServerToolsSheetState(response: initial, isLoading: false)
         var reloadCount1 = 0
         await ServerToolsSheetState.performWriteAndReload(
@@ -1487,10 +1549,27 @@ final class V2_5Tests: XCTestCase {
 
     @MainActor
     func testRemoteProbeResultsBoundToEndpointAndDropStaleInFlightCompletions() async throws {
-        // Pure URL canonicalization checks (scheme/host lowercased, path case & `<redacted>` preserved)
+        // Pure URL canonicalization checks (scheme/host lowercased, numeric/default port normalized,
+        // path case & `<redacted>` preserved)
         XCTAssertEqual(
             AppCoordinator.canonicalRemoteUrlForComparison("HTTPS://EXAMPLE.ORG/mcp"),
             "https://example.org/mcp"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://EXAMPLE.org:08443/mcp"),
+            "https://example.org:8443/mcp"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://example.org:0443/mcp"),
+            "https://example.org/mcp"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("http://example.org:0080/MCP"),
+            "http://example.org/MCP"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://[::1]:08443/token/<redacted>/Mcp"),
+            "https://[::1]:8443/token/<redacted>/Mcp"
         )
         XCTAssertEqual(
             AppCoordinator.canonicalRemoteUrlForComparison("https://EXAMPLE.org:8443/token/<redacted>/Mcp"),
@@ -1518,102 +1597,217 @@ final class V2_5Tests: XCTestCase {
             isAppActiveForPortsPolling: { false },
             peerVerifier: { _ in }
         )
-        coord.openDashboard()
-        coord.start()
-        for _ in 0..<80 {
-            if coord.isConnected && coord.supportsV25 { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+
+        do {
+            // Bounded deadline check: paused waiter MUST fail cleanly on timeout if no probe arrives.
+            await mock.armProbePause()
+            do {
+                try await mock.waitForProbeRequest(timeoutSeconds: 0.05)
+                XCTFail("Expected waitForProbeRequest to time out when no request is sent")
+            } catch is V25MockTimeoutError {
+                // Expected bounded failure
+            }
+
+            coord.openDashboard()
+            coord.start()
+            for _ in 0..<80 {
+                if coord.isConnected && coord.supportsV25 { break }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            XCTAssertTrue(coord.isConnected)
+            let vm = try XCTUnwrap(coord.dashboardViewModel)
+
+            let entryUrlA = makeEntry(
+                name: "linear",
+                client: "cursor",
+                isRemote: true,
+                projectScoped: false,
+                remoteUrlDisplay: "https://EXAMPLE.org:08443/mcp",
+                remoteTransport: "streamable_http"
+            )
+            let entryUrlB = makeEntry(
+                name: "linear",
+                client: "cursor",
+                isRemote: true,
+                projectScoped: false,
+                remoteUrlDisplay: "https://b.example/mcp",
+                remoteTransport: "streamable_http"
+            )
+            let projectSameUrlA = makeEntry(
+                name: "linear",
+                client: "cursor",
+                isRemote: true,
+                projectScoped: true,
+                remoteUrlDisplay: "https://EXAMPLE.org:08443/mcp",
+                remoteTransport: "streamable_http"
+            )
+
+            // 1. Probe URL A (uppercase host + leading-zero port in snapshot, canonical host:port in daemon reply) -> ACCEPTED!
+            coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+            await mock.setProbeReply(urlDisplay: "https://example.org:8443/mcp")
+            coord.probeRemoteMcp(for: entryUrlA)
+            for _ in 0..<80 {
+                if vm.trackedTaskCount == 0 && vm.probeResult(for: entryUrlA) != nil { break }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            XCTAssertEqual(vm.probeResult(for: entryUrlA)?.reachable, true)
+            XCTAssertEqual(vm.probeResult(for: entryUrlA)?.urlDisplay, "https://example.org:8443/mcp")
+            XCTAssertNil(vm.probeResult(for: entryUrlB), "New URL must never display previous endpoint's probe result")
+            XCTAssertNil(vm.probeResult(for: projectSameUrlA), "Project-scoped row must never display global probe result")
+
+            // 2. Config changes from URL A -> URL B: existing cached result for URL A is immediately invalidated.
+            coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
+            XCTAssertTrue(vm.remoteProbeResults.isEmpty, "Changing endpoint URL must prune old cached probe result")
+            XCTAssertNil(vm.probeResult(for: entryUrlA))
+            XCTAssertNil(vm.probeResult(for: entryUrlB))
+
+            // 3. Deterministic late in-flight probe race with bounded deadline: mock pauses reply until URL flips B -> A -> B,
+            //    then releases reply and we wait for tracked probe task to settle before asserting discard!
+            await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
+            await mock.armProbePause()
+            coord.probeRemoteMcp(for: entryUrlB)
+            XCTAssertTrue(vm.isProbingRemote(for: entryUrlB))
+            try await mock.waitForProbeRequest(timeoutSeconds: 3.0)
+            coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+            XCTAssertFalse(vm.isProbingRemote(for: entryUrlB))
+            coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
+            await mock.releaseProbeReply()
+            for _ in 0..<80 {
+                if vm.trackedTaskCount == 0 { break }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            XCTAssertEqual(vm.trackedTaskCount, 0)
+            XCTAssertNil(
+                vm.probeResult(for: entryUrlB),
+                "Late completion from an invalidated probe must not restore stale result"
+            )
+
+            // 4. Deterministic disk-vs-snapshot URL mismatch: daemon probed URL B while card showed URL A -> drop result!
+            coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+            await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
+            await mock.armProbePause()
+            coord.probeRemoteMcp(for: entryUrlA)
+            try await mock.waitForProbeRequest(timeoutSeconds: 3.0)
+            await mock.releaseProbeReply()
+            for _ in 0..<80 {
+                if vm.trackedTaskCount == 0 { break }
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            XCTAssertEqual(vm.trackedTaskCount, 0)
+            XCTAssertNil(
+                vm.probeResult(for: entryUrlA),
+                "Mismatched probed URL must not be attached to stale card endpoint"
+            )
+
+            coord.closeDashboard()
+            coord.stop()
+            await mock.stopAndWait()
+        } catch {
+            coord.closeDashboard()
+            coord.stop()
+            await mock.stopAndWait()
+            throw error
         }
-        XCTAssertTrue(coord.isConnected)
-        let vm = try XCTUnwrap(coord.dashboardViewModel)
+    }
 
-        let entryUrlA = makeEntry(
-            name: "linear",
-            client: "cursor",
-            isRemote: true,
-            projectScoped: false,
-            remoteUrlDisplay: "https://EXAMPLE.org/mcp",
-            remoteTransport: "streamable_http"
-        )
-        let entryUrlB = makeEntry(
-            name: "linear",
-            client: "cursor",
-            isRemote: true,
-            projectScoped: false,
-            remoteUrlDisplay: "https://b.example/mcp",
-            remoteTransport: "streamable_http"
-        )
-        let projectSameUrlA = makeEntry(
-            name: "linear",
-            client: "cursor",
-            isRemote: true,
-            projectScoped: true,
-            remoteUrlDisplay: "https://EXAMPLE.org/mcp",
-            remoteTransport: "streamable_http"
+    @MainActor
+    func testBrokerSyncRetryUsesReloadOnlyFreshKeysRejectsReplayedAckAndPersistsAcrossSheetReopen() async throws {
+        let sockPath = "/tmp/mcppulse-v25-sync-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+        let mock = try V25HandshakeMockServer(socketPath: sockPath, daemonMinor: 5, daemonVersion: "2.5.0")
+
+        let suite = "dev.mcppulse.tests.v25.sync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            isAppActiveForPortsPolling: { false },
+            peerVerifier: { _ in }
         )
 
-        // 1. Probe URL A (uppercase host in snapshot, lowercase host in daemon reply) -> ACCEPTED!
-        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
-        await mock.setProbeReply(urlDisplay: "https://example.org/mcp")
-        coord.probeRemoteMcp(for: entryUrlA)
-        for _ in 0..<80 {
-            if vm.trackedTaskCount == 0 && vm.probeResult(for: entryUrlA) != nil { break }
-            try await Task.sleep(nanoseconds: 15_000_000)
+        do {
+            coord.start()
+            for _ in 0..<80 {
+                if coord.isConnected && coord.supportsV25 { break }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            XCTAssertTrue(coord.isConnected)
+
+            // 1. Persisting pending broker-sync warnings on coordinator survives sheet close/reopen.
+            let savedWarning = PendingBrokerSync(
+                channel: .toolPin,
+                warningMessage: "strict-block saved in state DB, broker offline"
+            )
+            coord.setPendingBrokerSyncByChannel([.toolPin: savedWarning], for: "srv-1")
+            let reopenedState = ServerToolsSheetState(
+                pendingBrokerSyncByChannel: coord.pendingBrokerSyncByChannel(for: "srv-1")
+            )
+            XCTAssertEqual(reopenedState.pendingBrokerSyncByChannel[.toolPin], savedWarning)
+            XCTAssertTrue(coord.pendingBrokerSyncByChannel(for: "srv-other").isEmpty)
+
+            // 2. Replayed ACK (`replayed: true, broker_applied: true`) MUST NOT confirm broker sync!
+            await mock.setGovernanceReply(brokerApplied: true, replayed: true)
+            let policyReplayed = try await coord.retryServerToolPolicyBrokerSync(
+                serverId: "srv-1",
+                serverName: "github"
+            )
+            let pinReplayed = try await coord.retryToolPinBrokerSync(
+                serverId: "srv-1",
+                serverName: "github"
+            )
+            XCTAssertFalse(policyReplayed, "Replayed reload ACK must not clear broker-sync warning")
+            XCTAssertFalse(pinReplayed, "Replayed pin reload ACK must not clear broker-sync warning")
+
+            // 3. Fresh non-replayed ACK (`replayed: false, broker_applied: true`) confirms sync
+            //    and sends DISTINCT fresh idempotency keys + `reload_only: true` for pin sync!
+            await mock.setGovernanceReply(brokerApplied: true, replayed: false)
+            let policyFresh = try await coord.retryServerToolPolicyBrokerSync(
+                serverId: "srv-1",
+                serverName: "github"
+            )
+            let pinFresh = try await coord.retryToolPinBrokerSync(
+                serverId: "srv-1",
+                serverName: "github"
+            )
+            XCTAssertTrue(policyFresh)
+            XCTAssertTrue(pinFresh)
+
+            let govCalls = await mock.recordedGovernanceCalls()
+            XCTAssertEqual(govCalls.count, 4)
+            let policyCalls = govCalls.filter { $0.command == "set_server_tool_policy" }
+            let pinCalls = govCalls.filter { $0.command == "set_tool_pin_strict_block" }
+            XCTAssertEqual(policyCalls.count, 2)
+            XCTAssertEqual(pinCalls.count, 2)
+            XCTAssertNotEqual(
+                policyCalls[0].idempotencyKey,
+                policyCalls[1].idempotencyKey,
+                "Each policy broker-sync retry must generate a fresh idempotency key"
+            )
+            XCTAssertNotEqual(
+                pinCalls[0].idempotencyKey,
+                pinCalls[1].idempotencyKey,
+                "Each pin broker-sync retry must generate a fresh idempotency key"
+            )
+            XCTAssertTrue(
+                pinCalls.allSatisfy(\.reloadOnly),
+                "Pin broker-sync retry must always send reload_only: true"
+            )
+
+            // Clearing coordinator storage removes entry cleanly.
+            coord.setPendingBrokerSyncByChannel([:], for: "srv-1")
+            XCTAssertTrue(coord.pendingServerToolsBrokerSync.isEmpty)
+
+            coord.stop()
+            await mock.stopAndWait()
+        } catch {
+            coord.stop()
+            await mock.stopAndWait()
+            throw error
         }
-        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.reachable, true)
-        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.urlDisplay, "https://example.org/mcp")
-        XCTAssertNil(vm.probeResult(for: entryUrlB), "New URL must never display previous endpoint's probe result")
-        XCTAssertNil(vm.probeResult(for: projectSameUrlA), "Project-scoped row must never display global probe result")
-
-        // 2. Config changes from URL A -> URL B: existing cached result for URL A is immediately invalidated.
-        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
-        XCTAssertTrue(vm.remoteProbeResults.isEmpty, "Changing endpoint URL must prune old cached probe result")
-        XCTAssertNil(vm.probeResult(for: entryUrlA))
-        XCTAssertNil(vm.probeResult(for: entryUrlB))
-
-        // 3. Deterministic late in-flight probe race: mock pauses reply until URL flips B -> A -> B,
-        //    then releases reply and we wait for tracked probe task to settle before asserting discard!
-        await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
-        await mock.armProbePause()
-        coord.probeRemoteMcp(for: entryUrlB)
-        XCTAssertTrue(vm.isProbingRemote(for: entryUrlB))
-        try await mock.waitForProbeRequest()
-        // Endpoint changes while probe for URL B is genuinely in-flight on the mock server!
-        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
-        XCTAssertFalse(vm.isProbingRemote(for: entryUrlB))
-        // Flip back to URL B before releasing reply: token was invalidated so late completion MUST drop!
-        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
-        await mock.releaseProbeReply()
-        for _ in 0..<80 {
-            if vm.trackedTaskCount == 0 { break }
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
-        XCTAssertEqual(vm.trackedTaskCount, 0)
-        XCTAssertNil(
-            vm.probeResult(for: entryUrlB),
-            "Late completion from an invalidated probe must not restore stale result"
-        )
-
-        // 4. Deterministic disk-vs-snapshot URL mismatch: daemon probed URL B while card showed URL A -> drop result!
-        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
-        await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
-        await mock.armProbePause()
-        coord.probeRemoteMcp(for: entryUrlA)
-        try await mock.waitForProbeRequest()
-        await mock.releaseProbeReply()
-        for _ in 0..<80 {
-            if vm.trackedTaskCount == 0 { break }
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
-        XCTAssertEqual(vm.trackedTaskCount, 0)
-        XCTAssertNil(
-            vm.probeResult(for: entryUrlA),
-            "Mismatched probed URL must not be attached to stale card endpoint"
-        )
-
-        coord.closeDashboard()
-        coord.stop()
-        await mock.stopAndWait()
     }
 
     @MainActor
@@ -1755,16 +1949,45 @@ final class V2_5Tests: XCTestCase {
     }
 }
 
+private struct V25MockTimeoutError: Error, Sendable {
+    let message: String
+}
+
+private struct V25RecordedGovernanceCall: Sendable, Equatable {
+    let command: String
+    let idempotencyKey: String?
+    let reloadOnly: Bool
+}
+
 private actor V25MockRecorder {
     var v25Commands: [String] = []
+    var governanceCalls: [V25RecordedGovernanceCall] = []
     var probeUrlDisplay: String?
+    var governanceBrokerApplied: Bool = true
+    var governanceReplayed: Bool = false
     private var pauseNextProbe = false
     private var probeArrived = false
-    private var arrivalWaiter: CheckedContinuation<Void, Never>?
+    private var arrivalWaiter: (id: UUID, cont: CheckedContinuation<Void, Error>)?
     private var releaseWaiter: CheckedContinuation<Void, Never>?
 
     func record(_ name: String) {
         v25Commands.append(name)
+    }
+
+    func recordGovernance(command: String, idempotencyKey: String?, reloadOnly: Bool) -> (Bool, Bool) {
+        governanceCalls.append(
+            V25RecordedGovernanceCall(
+                command: command,
+                idempotencyKey: idempotencyKey,
+                reloadOnly: reloadOnly
+            )
+        )
+        return (governanceBrokerApplied, governanceReplayed)
+    }
+
+    func setGovernanceReply(brokerApplied: Bool, replayed: Bool) {
+        governanceBrokerApplied = brokerApplied
+        governanceReplayed = replayed
     }
 
     func setProbeReply(urlDisplay: String?) {
@@ -1776,19 +1999,54 @@ private actor V25MockRecorder {
         probeArrived = false
     }
 
-    func waitForProbeRequest() async throws {
+    private func cancelArrivalWaiter(id: UUID, error: Error) {
+        if let waiter = arrivalWaiter, waiter.id == id {
+            arrivalWaiter = nil
+            pauseNextProbe = false
+            waiter.cont.resume(throwing: error)
+        }
+    }
+
+    func waitForProbeRequest(timeoutSeconds: Double = 5.0) async throws {
         if probeArrived {
             probeArrived = false
             return
         }
-        await withCheckedContinuation { cont in
-            arrivalWaiter = cont
+        let waiterId = UUID()
+        let timeoutNs = UInt64(max(0.01, timeoutSeconds) * 1_000_000_000)
+        let deadlineTask = Task {
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled else { return }
+            self.cancelArrivalWaiter(
+                id: waiterId,
+                error: V25MockTimeoutError(message: "Timed out waiting for probe_remote_mcp request")
+            )
+        }
+        defer { deadlineTask.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if self.probeArrived {
+                    self.probeArrived = false
+                    cont.resume()
+                } else {
+                    self.arrivalWaiter = (id: waiterId, cont: cont)
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelArrivalWaiter(id: waiterId, error: CancellationError())
+            }
         }
         probeArrived = false
     }
 
     func releaseProbeReply() {
         pauseNextProbe = false
+        if let waiter = arrivalWaiter {
+            arrivalWaiter = nil
+            waiter.cont.resume(throwing: CancellationError())
+        }
         if let waiter = releaseWaiter {
             releaseWaiter = nil
             waiter.resume()
@@ -1800,7 +2058,7 @@ private actor V25MockRecorder {
             probeArrived = true
             if let waiter = arrivalWaiter {
                 arrivalWaiter = nil
-                waiter.resume()
+                waiter.cont.resume()
             }
             await withCheckedContinuation { cont in
                 if !pauseNextProbe {
@@ -1901,6 +2159,14 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
         await recorder.v25Commands
     }
 
+    func recordedGovernanceCalls() async -> [V25RecordedGovernanceCall] {
+        await recorder.governanceCalls
+    }
+
+    func setGovernanceReply(brokerApplied: Bool, replayed: Bool) async {
+        await recorder.setGovernanceReply(brokerApplied: brokerApplied, replayed: replayed)
+    }
+
     func setProbeReply(urlDisplay: String?) async {
         await recorder.setProbeReply(urlDisplay: urlDisplay)
     }
@@ -1909,8 +2175,8 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
         await recorder.armProbePause()
     }
 
-    func waitForProbeRequest() async throws {
-        try await recorder.waitForProbeRequest()
+    func waitForProbeRequest(timeoutSeconds: Double = 5.0) async throws {
+        try await recorder.waitForProbeRequest(timeoutSeconds: timeoutSeconds)
     }
 
     func releaseProbeReply() async {
@@ -1999,6 +2265,24 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
                             } else {
                                 respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
                             }
+                        case .setServerToolPolicy(let serverId, _, _, _):
+                            let (brokerApplied, replayed) = await rec.recordGovernance(
+                                command: "set_server_tool_policy",
+                                idempotencyKey: req.idempotencyKey,
+                                reloadOnly: false
+                            )
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":\(replayed ? "true" : "false"),"payload":{"ok":{"server_id":"\(serverId)","mode":"denylist","strict_block":false,"drift_state":"clean","raw_tokens":0,"enabled_tokens":0,"saved_tokens":0,"token_grade":"A","tools":[],"broker_applied":\(brokerApplied ? "true" : "false")}}}
+                            """
+                        case .setToolPinStrictBlock(let serverId, let strictBlock, let reloadOnly):
+                            let (brokerApplied, replayed) = await rec.recordGovernance(
+                                command: "set_tool_pin_strict_block",
+                                idempotencyKey: req.idempotencyKey,
+                                reloadOnly: reloadOnly
+                            )
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":\(replayed ? "true" : "false"),"payload":{"ok":{"ok":true,"server_id":"\(serverId)","strict_block":\(strictBlock ? "true" : "false"),"drift_state":"clean","broker_applied":\(brokerApplied ? "true" : "false")}}}
+                            """
                         case .proxySleepAll:
                             await rec.record("proxy_sleep_all")
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#

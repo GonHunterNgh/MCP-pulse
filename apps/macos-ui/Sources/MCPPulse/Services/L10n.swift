@@ -2701,6 +2701,12 @@ public struct L10n: Sendable {
     public var serverToolsRefreshButton: String { t("Refresh", "Làm mới") }
     public var serverToolsReloadNowButton: String { t("Reload Tools", "Tải lại danh sách") }
     public var serverToolsRetryBrokerSyncButton: String { t("Retry Broker Sync", "Thử đồng bộ Broker") }
+    public var serverToolsBrokerOfflineSyncPendingWarning: String {
+        t(
+            "Saved in state DB, but background broker did not acknowledge live reload (broker offline or unavailable). Click Retry Broker Sync once the broker is running.",
+            "Đã lưu vào cơ sở dữ liệu, nhưng trình nền broker chưa xác nhận tải lại trực tiếp (broker đang tắt hoặc chưa sẵn sàng). Nhấn Thử đồng bộ Broker khi broker hoạt động lại."
+        )
+    }
     public func serverToolsReloadRequiredError(detail: String) -> String {
         t(
             "Policy change was saved, but reloading current tool state failed (\(detail)). Controls are locked until you reload.",

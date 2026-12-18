@@ -733,6 +733,7 @@ async fn test_v2_5_tool_drift_review_queue_cas_approve_reject_and_autowrap_isola
             Command::SetToolPinStrictBlock {
                 server_id: "cursor__demo".into(),
                 strict_block: true,
+                reload_only: false,
             },
         )
         .await,
@@ -2084,6 +2085,7 @@ async fn test_v2_5_r1_drift_minor5_gate_stale_drift_ignore_and_strict_block_unbl
             Command::SetToolPinStrictBlock {
                 server_id: "cursor__guard".into(),
                 strict_block: false,
+                reload_only: false,
             },
         )
         .await,
@@ -2982,6 +2984,7 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
         Command::SetToolPinStrictBlock {
             server_id: "cursor__gov".into(),
             strict_block: true,
+            reload_only: false,
         },
     )
     .await;
@@ -2995,6 +2998,7 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
             Command::SetToolPinStrictBlock {
                 server_id: "cursor__gov".into(),
                 strict_block: true,
+                reload_only: false,
             },
         )
         .await,
@@ -4438,7 +4442,9 @@ async fn test_v2_5_r4_wrapped_keychain_bind_awaits_invalidate_policy_broker_appl
     assert_eq!(off_bind["broker_applied"], false);
 
     // 2. Connected broker: wrapped BindKeychainEnv awaits InvalidateConfig!
-    //    Failure returns retryable ErrBrokerUnavailable (keeping DB write), retry returns broker_applied=true.
+    //    When DB write committed but InvalidateConfig fails, daemon returns Ok with
+    //    committed=true, broker_invalidated=false, broker_applied=false, and warning (cached under
+    //    the idempotency key so a stale retry of bind A replays cleanly without overwriting bind B!).
     let allow_broker = Arc::new(AtomicBool::new(false));
     let recorded_cmds: Arc<Mutex<Vec<BrokerControlCommand>>> = Arc::new(Mutex::new(Vec::new()));
     let allow_c = Arc::clone(&allow_broker);
@@ -4478,30 +4484,7 @@ async fn test_v2_5_r4_wrapped_keychain_bind_awaits_invalidate_policy_broker_appl
     handle.attach_broker_supervisor_for_test(mock_sup).await;
     handle.send_broker_status_for_test(true, Some(9999)).await;
 
-    let bind_fail = send_rpc(
-        &handle.socket_path,
-        Some("r4-wrap-bind-retry"),
-        Command::BindKeychainEnv {
-            client: "cursor".into(),
-            server_name: "r4wrap".into(),
-            env_key: "LIVE_KEY".into(),
-            keychain_ref: "keychain://live_key".into(),
-            dry_run: false,
-        },
-    )
-    .await;
-    assert_eq!(unwrap_err_code(bind_fail), ErrorCode::ErrBrokerUnavailable);
-    {
-        let db = StateDb::open(&paths.state_db_path).unwrap();
-        let rec = db.get_wrapped_server("cursor__r4wrap").unwrap().unwrap();
-        assert!(rec
-            .original_env_json
-            .expose_secret()
-            .contains("keychain://dev.mcppulse.secrets/live_key"));
-    }
-
-    allow_broker.store(true, Ordering::SeqCst);
-    let bind_ok = unwrap_ok(
+    let bind_a_unconfirmed = unwrap_ok(
         send_rpc(
             &handle.socket_path,
             Some("r4-wrap-bind-retry"),
@@ -4515,9 +4498,76 @@ async fn test_v2_5_r4_wrapped_keychain_bind_awaits_invalidate_policy_broker_appl
         )
         .await,
     );
-    assert_eq!(bind_ok["committed"], true);
-    assert_eq!(bind_ok["wrapped"], true);
-    assert_eq!(bind_ok["broker_applied"], true);
+    assert_eq!(bind_a_unconfirmed["ok"], true);
+    assert_eq!(bind_a_unconfirmed["committed"], true);
+    assert_eq!(bind_a_unconfirmed["wrapped"], true);
+    assert_eq!(bind_a_unconfirmed["broker_invalidated"], false);
+    assert_eq!(bind_a_unconfirmed["broker_applied"], false);
+    assert_eq!(bind_a_unconfirmed["superseded"], false);
+    assert!(bind_a_unconfirmed["warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("InvalidateConfig")));
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let rec = db.get_wrapped_server("cursor__r4wrap").unwrap().unwrap();
+        assert!(rec
+            .original_env_json
+            .expose_secret()
+            .contains("keychain://dev.mcppulse.secrets/live_key"));
+    }
+
+    // Bind B saves a newer ref while broker is healthy -> broker_invalidated=true & broker_applied=true.
+    allow_broker.store(true, Ordering::SeqCst);
+    let bind_b_ok = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r4-wrap-bind-v2"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r4wrap".into(),
+                env_key: "LIVE_KEY".into(),
+                keychain_ref: "keychain://live_key_v2".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(bind_b_ok["committed"], true);
+    assert_eq!(bind_b_ok["wrapped"], true);
+    assert_eq!(bind_b_ok["broker_invalidated"], true);
+    assert_eq!(bind_b_ok["broker_applied"], true);
+    assert_eq!(bind_b_ok["superseded"], false);
+
+    // Replaying bind A with its original idempotency key must return cached Ok without overwriting bind B!
+    let bind_a_replay_env = send_rpc(
+        &handle.socket_path,
+        Some("r4-wrap-bind-retry"),
+        Command::BindKeychainEnv {
+            client: "cursor".into(),
+            server_name: "r4wrap".into(),
+            env_key: "LIVE_KEY".into(),
+            keychain_ref: "keychain://live_key".into(),
+            dry_run: false,
+        },
+    )
+    .await;
+    assert!(
+        bind_a_replay_env.replayed,
+        "stale retry of committed wrapped BindKeychainEnv must replay cached committed outcome"
+    );
+    let bind_a_replayed = unwrap_ok(bind_a_replay_env);
+    assert_eq!(bind_a_replayed["committed"], true);
+    assert_eq!(bind_a_replayed["broker_applied"], false);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let rec = db.get_wrapped_server("cursor__r4wrap").unwrap().unwrap();
+        assert!(
+            rec.original_env_json
+                .expose_secret()
+                .contains("keychain://dev.mcppulse.secrets/live_key_v2"),
+            "stale retry of bind A must NEVER overwrite newer bind B in state DB"
+        );
+    }
     assert!(recorded_cmds
         .lock()
         .unwrap()
@@ -4594,6 +4644,7 @@ async fn test_v2_5_r4_wrapped_keychain_bind_awaits_invalidate_policy_broker_appl
             Command::SetToolPinStrictBlock {
                 server_id: "cursor__r4wrap".into(),
                 strict_block: true,
+                reload_only: false,
             },
         )
         .await
@@ -4898,5 +4949,382 @@ async fn test_v2_5_r4_streaming_sse_200_headers_returned_without_waiting_for_str
     );
 
     srv_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r5_reload_only_strict_block_policy_serialization_superseded_bind_and_302_probe()
+{
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // Local TCP server returning a single terminal 302 Found with Location and an open body held 10s.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let redirect_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Type: text/plain\r\n\r\n",
+                )
+                .await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "r5wrap": { "command": "/bin/echo", "args": ["hello"] },
+                "r5nopin": { "command": "/bin/echo", "args": ["nopin"] },
+                "redir_srv": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/mcp")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let paths = handle.paths.clone();
+
+    let tools_v1 = vec![json!({
+        "name": "alpha",
+        "description": "alpha tool",
+        "inputSchema": { "type": "object", "properties": {} }
+    })];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "r5wrap");
+        seed_wrapped_server(&db, home, ClientId::Cursor, "r5nopin");
+        db.upsert_tool_pin(&mcp_pulse_core::storage::state_db::ToolPinRecord {
+            server_id: "cursor__r5wrap".into(),
+            approved_tools_sha256: pin_v1.set_sha256.clone(),
+            per_tool_hashes_json: serde_json::to_string(&pin_v1.per_tool_hashes).unwrap(),
+            strict_block: true,
+            drift_state: "blocked".into(),
+            observed_tools_sha256: Some(
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+            ),
+            observed_risk_flags_json: None,
+            pinned_at: 1_700_000_000,
+            updated_at: 1_700_000_010,
+        })
+        .unwrap();
+    }
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__r5wrap".into(),
+            config_fingerprint: "fp-r5".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            resources_json: "[]".into(),
+            prompts_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    // 1. `reload_only: true` on `SetToolPinStrictBlock` MUST NOT mutate DB `strict_block`/`drift_state`/`updated_at`,
+    //    must dispatch `ReloadToolPins`, and must return authoritative DB fields (`strict_block: true`, `drift_state: "blocked"`).
+    //    On a server without any pin row, `reload_only: true` returns ErrNotFound without creating a pin.
+    let db_path_r5 = paths.state_db_path.clone();
+    let (pol_entered_tx, pol_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (pol_release_tx, pol_release_rx) = std::sync::mpsc::channel::<()>();
+    let pol_entered_tx = Arc::new(Mutex::new(Some(pol_entered_tx)));
+    let pol_release_rx = Arc::new(Mutex::new(Some(pol_release_rx)));
+
+    let (bind_entered_tx, bind_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (bind_release_tx, bind_release_rx) = std::sync::mpsc::channel::<()>();
+    let bind_entered_tx = Arc::new(Mutex::new(Some(bind_entered_tx)));
+    let bind_release_rx = Arc::new(Mutex::new(Some(bind_release_rx)));
+
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| match cmd {
+        BrokerControlCommand::ReloadToolPins { ref server_id } => {
+            let rev = StateDb::open(&db_path_r5)
+                .ok()
+                .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                .map(|p| p.updated_at.max(0) as u64);
+            Ok(BrokerControlReply::Ack {
+                config_version: rev,
+            })
+        }
+        BrokerControlCommand::ReloadToolPolicies { .. } => {
+            if let Some(tx) = pol_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = pol_release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(BrokerControlReply::Ack {
+                config_version: None,
+            })
+        }
+        BrokerControlCommand::InvalidateConfig { config_version, .. } => {
+            // Pause ONLY the first InvalidateConfig (bind A) so bind B can supersede it in DB.
+            if let Some(tx) = bind_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                if let Some(rx) = bind_release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            Ok(BrokerControlReply::Ack {
+                config_version: Some(config_version),
+            })
+        }
+        _ => Ok(BrokerControlReply::Ack {
+            config_version: None,
+        }),
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(9998)).await;
+
+    let ro_resp = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r5-reload-only-pin-1"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__r5wrap".into(),
+                strict_block: false, // Intentionally opposite of DB `true` — reload_only must NOT mutate!
+                reload_only: true,
+            },
+        )
+        .await,
+    );
+    assert_eq!(ro_resp["ok"], true);
+    assert_eq!(ro_resp["strict_block"], true);
+    assert_eq!(ro_resp["drift_state"], "blocked");
+    assert_eq!(ro_resp["broker_applied"], true);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__r5wrap").unwrap().unwrap();
+        assert!(pin.strict_block, "reload_only must not mutate strict_block");
+        assert_eq!(pin.drift_state, "blocked");
+        assert_eq!(pin.updated_at, 1_700_000_010);
+    }
+
+    let nopin_err = send_rpc(
+        &handle.socket_path,
+        Some("r5-reload-only-nopin"),
+        Command::SetToolPinStrictBlock {
+            server_id: "cursor__r5nopin".into(),
+            strict_block: true,
+            reload_only: true,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(nopin_err), ErrorCode::ErrNotFound);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert!(
+            db.get_tool_pin("cursor__r5nopin").unwrap().is_none(),
+            "reload_only must not create a pin row when none exists"
+        );
+    }
+
+    // 2. Concurrent `SetServerToolPolicy` on the same server while a policy reload is in flight
+    //    must return retryable `ErrBusy` and release its idempotency lease.
+    let sock_p1 = handle.socket_path.clone();
+    let p1_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_p1,
+            Some("r5-pol-1"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__r5wrap".into(),
+                mode: None,
+                set_tools: vec![ToolPolicyEntryDto {
+                    tool_name: "alpha".into(),
+                    enabled: false,
+                }],
+                reset: false,
+            },
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        pol_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first ReloadToolPolicies should enter mock");
+    })
+    .await
+    .unwrap();
+
+    let p2_busy = send_rpc(
+        &handle.socket_path,
+        Some("r5-pol-2"),
+        Command::SetServerToolPolicy {
+            server_id: "cursor__r5wrap".into(),
+            mode: None,
+            set_tools: vec![ToolPolicyEntryDto {
+                tool_name: "alpha".into(),
+                enabled: true,
+            }],
+            reset: false,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(p2_busy), ErrorCode::ErrBusy);
+
+    pol_release_tx.send(()).unwrap();
+    let p1_dto: ServerToolsResponseDto =
+        serde_json::from_value(unwrap_ok(p1_task.await.unwrap())).unwrap();
+    assert_eq!(p1_dto.broker_applied, Some(true));
+    assert!(
+        !p1_dto
+            .tools
+            .iter()
+            .find(|t| t.name == "alpha")
+            .unwrap()
+            .enabled
+    );
+
+    // Retry p2 with the exact same idempotency key now succeeds!
+    let p2_ok: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r5-pol-2"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__r5wrap".into(),
+                mode: None,
+                set_tools: vec![ToolPolicyEntryDto {
+                    tool_name: "alpha".into(),
+                    enabled: true,
+                }],
+                reset: false,
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(p2_ok.broker_applied, Some(true));
+    assert!(
+        p2_ok
+            .tools
+            .iter()
+            .find(|t| t.name == "alpha")
+            .unwrap()
+            .enabled
+    );
+
+    // 3. Wrapped BindKeychainEnv A superseded mid-InvalidateConfig by bind B reports
+    //    `broker_invalidated: true, superseded: true, broker_applied: false` with warning.
+    let sock_b1 = handle.socket_path.clone();
+    let b1_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_b1,
+            Some("r5-bind-sup-a"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r5wrap".into(),
+                env_key: "API_TOKEN".into(),
+                keychain_ref: "keychain://tok_a".into(),
+                dry_run: false,
+            },
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        bind_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bind A InvalidateConfig should enter mock");
+    })
+    .await
+    .unwrap();
+
+    let sock_b2 = handle.socket_path.clone();
+    let b2_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_b2,
+            Some("r5-bind-sup-b"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r5wrap".into(),
+                env_key: "API_TOKEN".into(),
+                keychain_ref: "keychain://tok_b".into(),
+                dry_run: false,
+            },
+        )
+        .await
+    });
+    // Wait until bind B has committed its newer config_version (3) in state.db before releasing bind A.
+    let mut saw_v3 = false;
+    for _ in 0..100 {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        if db
+            .get_wrapped_server("cursor__r5wrap")
+            .unwrap()
+            .is_some_and(|r| r.config_version >= 3)
+        {
+            saw_v3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_v3,
+        "bind B should commit config_version >= 3 in state.db"
+    );
+
+    bind_release_tx.send(()).unwrap();
+    let b1_resp = unwrap_ok(b1_task.await.unwrap());
+    assert_eq!(b1_resp["committed"], true);
+    assert_eq!(b1_resp["broker_invalidated"], true);
+    assert_eq!(b1_resp["superseded"], true);
+    assert_eq!(b1_resp["broker_applied"], false);
+    assert!(b1_resp["warning"].as_str().is_some());
+
+    let b2_resp = unwrap_ok(b2_task.await.unwrap());
+    assert_eq!(b2_resp["committed"], true);
+    assert_eq!(b2_resp["broker_invalidated"], true);
+    assert_eq!(b2_resp["broker_applied"], true);
+    assert_eq!(b2_resp["superseded"], false);
+
+    // 4. Single terminal 302 Found with open body completes early (< 3s) as reachable=true, status=302.
+    let started = std::time::Instant::now();
+    let probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "redir_srv".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(probe.reachable, "302 Found must be reachable: {probe:?}");
+    assert_eq!(probe.status_code, Some(302));
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "terminal 302 with open body should finish as soon as headers flush (elapsed={elapsed:?})"
+    );
+
+    redirect_task.abort();
     handle.shutdown().await;
 }

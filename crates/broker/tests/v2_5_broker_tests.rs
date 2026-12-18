@@ -5718,49 +5718,46 @@ for line in sys.stdin:
         write_manifest_atomic(&paths.manifest_cache_path(sid).unwrap(), &dm).unwrap();
     }
 
-    let mut cfg = test_broker_config(tmp.path());
-    cfg.manifest_pagination_timeout = Duration::from_millis(350);
-    let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
-    // Wake both servers via `WakeServer` (`capture_if_needed == false`).
-    for (idx, sid) in [&sid_a, &sid_b].iter().enumerate() {
-        let (ack, _) = send_ctl_and_wait_reply(
-            &mut ctl,
-            &budget,
-            (idx + 1) as u32,
-            &BrokerControlCommand::WakeServer {
-                server_id: (*sid).clone(),
-                cwd: None,
-            },
-        )
-        .await;
-        assert!(matches!(ack, BrokerControlReply::Ack { .. }));
-    }
-    let wk_deadline = Instant::now() + Duration::from_secs(3);
+    // 1. Cancellation during `-32601` fallback pagination runs with its own generous 3s deadline
+    //    so slow runners never hit timeout before cancellation arrives.
+    let mut cfg_cancel = test_broker_config(tmp.path());
+    cfg_cancel.manifest_pagination_timeout = Duration::from_secs(3);
+    let broker_a = spawn_broker_for_test(cfg_cancel).await.unwrap();
+    let mut ctl_a = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    let (ack_a, _) = send_ctl_and_wait_reply(
+        &mut ctl_a,
+        &budget,
+        1,
+        &BrokerControlCommand::WakeServer {
+            server_id: sid_a.clone(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(matches!(ack_a, BrokerControlReply::Ack { .. }));
+    let wk_deadline_a = Instant::now() + Duration::from_secs(3);
     loop {
-        let both_active = {
-            let pool = broker.core.pool.lock().unwrap_or_else(|e| e.into_inner());
-            [&sid_a, &sid_b].iter().all(|sid| {
-                pool.instances
-                    .values()
-                    .any(|i| i.server_id == **sid && i.state == ProxyInstanceStateDto::Active)
-            })
+        let active = {
+            let pool = broker_a.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.instances
+                .values()
+                .any(|i| i.server_id == sid_a && i.state == ProxyInstanceStateDto::Active)
         };
-        if both_active {
+        if active {
             break;
         }
         assert!(
-            Instant::now() < wk_deadline,
-            "timed out waiting for WakeServer"
+            Instant::now() < wk_deadline_a,
+            "timed out waiting for WakeServer A"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // 1. Cancellation during `-32601` fallback pagination MUST cancel promptly (-32800).
     let (mut sa, _) =
-        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+        connect_and_handshake(&broker_a.broker_socket_path, &budget, &sid_a, "cursor").await;
     send_jsonrpc_only(
         &mut sa,
         1,
@@ -5786,11 +5783,47 @@ for line in sys.stdin:
         cancel_reply["error"]["code"], -32800,
         "cancellation during -32601 fallback must return -32800: {cancel_reply}"
     );
+    drop(sa);
+    broker_a.shutdown().await;
+    drop(ctl_a);
 
-    // 2. Single shared deadline across `-32601` + fallback `tools/list`: total elapsed must be
-    //    bounded by the SINGLE 350ms discover deadline (NOT 180ms + 350ms = 530ms+!).
+    // 2. Single shared 350ms deadline across `-32601` + fallback `tools/list`: total elapsed must
+    //    be bounded by the SINGLE 350ms discover deadline (NOT 180ms + 350ms = 530ms+!).
+    let mut cfg_deadline = test_broker_config(tmp.path());
+    cfg_deadline.manifest_pagination_timeout = Duration::from_millis(350);
+    let broker_b = spawn_broker_for_test(cfg_deadline).await.unwrap();
+    let mut ctl_b = TestCtlConn::accept(&ctl_listener, &budget).await;
+    let (ack_b, _) = send_ctl_and_wait_reply(
+        &mut ctl_b,
+        &budget,
+        2,
+        &BrokerControlCommand::WakeServer {
+            server_id: sid_b.clone(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(matches!(ack_b, BrokerControlReply::Ack { .. }));
+    let wk_deadline_b = Instant::now() + Duration::from_secs(3);
+    loop {
+        let active = {
+            let pool = broker_b.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.instances
+                .values()
+                .any(|i| i.server_id == sid_b && i.state == ProxyInstanceStateDto::Active)
+        };
+        if active {
+            break;
+        }
+        assert!(
+            Instant::now() < wk_deadline_b,
+            "timed out waiting for WakeServer B"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     let (mut sb, _) =
-        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "cursor").await;
+        connect_and_handshake(&broker_b.broker_socket_path, &budget, &sid_b, "cursor").await;
     let started = Instant::now();
     let disc_b = send_jsonrpc_and_read_next(
         &mut sb,
@@ -5806,5 +5839,5 @@ for line in sys.stdin:
         "fallback pagination must share the single 350ms discover deadline (elapsed: {elapsed:?})"
     );
 
-    broker.shutdown().await;
+    broker_b.shutdown().await;
 }

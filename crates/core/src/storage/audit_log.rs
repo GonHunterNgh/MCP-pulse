@@ -1,8 +1,8 @@
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::ClientId;
 use crate::fs_sync::{full_fsync_dir, full_fsync_file};
 use crate::storage::state_db::StateDb;
-use crate::Result;
+use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,32 +66,129 @@ impl AuditLog {
         Self { audit_dir }
     }
 
-    pub fn append_redacted(&self, entry: &AuditEntry) -> Result<()> {
+    fn open_locked_daily_file(&self, date_str: &str) -> Result<(File, PathBuf, bool)> {
         fs::create_dir_all(&self.audit_dir)?;
         fs::set_permissions(&self.audit_dir, Permissions::from_mode(0o700))?;
-        let date_str = date_str_from_epoch(entry.epoch_secs);
         let file_path = self.audit_dir.join(format!("audit-{date_str}.jsonl"));
         let newly_created = !file_path.exists();
 
-        let mut line = serde_json::to_string(entry)?;
-        line.push('\n');
-
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .mode(0o600)
             .open(&file_path)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
         let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
         if rc == -1 {
             return Err(std::io::Error::last_os_error().into());
         }
-        file.write_all(line.as_bytes())?;
-        full_fsync_file(&file)?;
-        drop(file);
+        Ok((file, file_path, newly_created))
+    }
 
+    /// Inspects a locked daily audit JSONL file, validates all complete newline-terminated lines,
+    /// repairs an incomplete final JSONL record (never truncating a complete valid record), and
+    /// returns whether `match_tx_id` is already present as a complete record.
+    ///
+    /// Returns an error without truncating or appending if non-final lines are corrupt or the
+    /// trailing bytes are not safely recognizable as a JSON object fragment.
+    fn inspect_and_repair_locked_file(
+        &self,
+        file: &mut File,
+        file_path: &Path,
+        match_tx_id: Option<&str>,
+    ) -> Result<bool> {
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+
+        let (prefix, tail) = match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => (&bytes[..=pos], &bytes[pos + 1..]),
+            None => (&bytes[..0], &bytes[..]),
+        };
+
+        let mut already_in_file = false;
+        for line in prefix.split(|&b| b == b'\n') {
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = serde_json::from_slice::<AuditEntry>(trimmed).map_err(|e| {
+                CoreError::InvalidState(format!(
+                    "audit log {} contains corrupt non-final record; refusing unsafe repair: {e}",
+                    file_path.display()
+                ))
+            })?;
+            if match_tx_id.is_some_and(|want| parsed.tx_id == want) {
+                already_in_file = true;
+            }
+        }
+
+        if !tail.is_empty() {
+            let tail_trimmed = tail.trim_ascii();
+            if tail_trimmed.is_empty() {
+                file.set_len(prefix.len() as u64)?;
+                full_fsync_file(file)?;
+                full_fsync_dir(&self.audit_dir)?;
+            } else if let Ok(parsed) = serde_json::from_slice::<AuditEntry>(tail_trimmed) {
+                // Complete valid record missing only its trailing newline: finish the newline
+                // without truncating or duplicating the entry.
+                file.seek(SeekFrom::End(0))?;
+                file.write_all(b"\n")?;
+                full_fsync_file(file)?;
+                full_fsync_dir(&self.audit_dir)?;
+                if match_tx_id.is_some_and(|want| parsed.tx_id == want) {
+                    already_in_file = true;
+                }
+            } else if tail_trimmed.starts_with(b"{") && !tail.contains(&0) {
+                // Incomplete JSONL tail from a partial write before crash/I/O error: truncate
+                // back to the last complete newline boundary and sync before appending.
+                file.set_len(prefix.len() as u64)?;
+                full_fsync_file(file)?;
+                full_fsync_dir(&self.audit_dir)?;
+            } else {
+                return Err(CoreError::InvalidState(format!(
+                    "audit log {} has irreparable trailing bytes; refusing unsafe repair",
+                    file_path.display()
+                )));
+            }
+        }
+
+        Ok(already_in_file)
+    }
+
+    pub fn append_redacted(&self, entry: &AuditEntry) -> Result<()> {
+        let date_str = date_str_from_epoch(entry.epoch_secs);
+        let (mut file, file_path, newly_created) = self.open_locked_daily_file(&date_str)?;
+        let _ = self.inspect_and_repair_locked_file(&mut file, &file_path, None)?;
+
+        let mut line = serde_json::to_string(entry)?;
+        line.push('\n');
+
+        let start_offset = file.seek(SeekFrom::End(0))?;
+        if let Err(err) = file.write_all(line.as_bytes()) {
+            let _ = file.set_len(start_offset);
+            return Err(err.into());
+        }
+        full_fsync_file(&file)?;
         if newly_created {
             full_fsync_dir(&self.audit_dir)?;
         }
+        drop(file);
         Ok(())
     }
 
@@ -99,36 +196,34 @@ impl AuditLog {
         if db.is_tx_processed(&entry.tx_id)? {
             return Ok(false);
         }
-        // Check whether a prior attempt already appended this `tx_id` to the JSONL file before
-        // `mark_tx_processed` failed, so replay/recovery finishes the SQLite marker WITHOUT
-        // appending a duplicate audit entry.
-        let already_in_file = self.has_entry_with_tx_id(&entry.tx_id, entry.epoch_secs)?;
-        if !already_in_file {
-            self.append_redacted(entry)?;
+        let date_str = date_str_from_epoch(entry.epoch_secs);
+        let (mut file, file_path, _newly_created) = self.open_locked_daily_file(&date_str)?;
+        // Check under the exclusive file lock whether a prior attempt left an incomplete tail
+        // (repairing it before appending) or already wrote this `tx_id` before durability
+        // barriers / SQLite marker completed.
+        let already_in_file =
+            self.inspect_and_repair_locked_file(&mut file, &file_path, Some(&entry.tx_id))?;
+        if already_in_file {
+            // Complete both file and containing-directory fsync barriers before marking
+            // processed in SQLite, without appending a duplicate line.
+            full_fsync_file(&file)?;
+            full_fsync_dir(&self.audit_dir)?;
+        } else {
+            let mut line = serde_json::to_string(entry)?;
+            line.push('\n');
+            let start_offset = file.seek(SeekFrom::End(0))?;
+            if let Err(err) = file.write_all(line.as_bytes()) {
+                let _ = file.set_len(start_offset);
+                return Err(err.into());
+            }
+            full_fsync_file(&file)?;
+            // Always fsync the containing directory so a file created by a prior failed
+            // attempt before its directory fsync cannot survive without a durable dirent.
+            full_fsync_dir(&self.audit_dir)?;
         }
+        drop(file);
         db.mark_tx_processed(&entry.tx_id, entry.epoch_secs)?;
         Ok(!already_in_file)
-    }
-
-    fn has_entry_with_tx_id(&self, tx_id: &str, epoch_secs: i64) -> Result<bool> {
-        let date_str = date_str_from_epoch(epoch_secs);
-        let file_path = self.audit_dir.join(format!("audit-{date_str}.jsonl"));
-        if !file_path.exists() {
-            return Ok(false);
-        }
-        let raw = fs::read_to_string(&file_path)?;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<AuditEntry>(trimmed) {
-                if parsed.tx_id == tx_id {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
     }
 
     pub fn prune_older_than_days(&self, retention_days: i64, now_epoch_secs: i64) -> Result<usize> {

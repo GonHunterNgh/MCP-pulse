@@ -1744,4 +1744,53 @@ fn test_r3_url_path_sse_inference_codex_sse_readback_guard_and_opencode_dual_env
     let good_env = oc_listed.iter().find(|s| s.name == "valid_env").unwrap();
     assert!(good_env.wrappable);
     assert_eq!(good_env.blocked_reason_code, None);
+
+    // 5. Explicit `"type": "http"` (VS Code / VS Code Insiders / Cursor / Claude Code) AND
+    //    `serverUrl` (Antigravity / Windsurf) read back as `StreamableHttp` even at `/sse` paths,
+    //    while `serverUrl: "wss://..."` remains `WebSocket` and bare `url: ".../sse"` stays `SseDeprecated`.
+    for client in [
+        ClientId::VsCode,
+        ClientId::VsCodeInsiders,
+        ClientId::Cursor,
+        ClientId::ClaudeCode,
+    ] {
+        let (written, _) = adapter_for(client)
+            .patch_inject_remote_server("{}\n", "streamable_on_sse", &streamable_at_sse_path)
+            .unwrap();
+        let readback = adapter_for(client).list_servers(&written).unwrap();
+        let srv = readback
+            .iter()
+            .find(|s| s.name == "streamable_on_sse")
+            .unwrap();
+        assert_eq!(
+            srv.remote_transport,
+            Some(RemoteTransportSubtype::StreamableHttp),
+            "client {} must read back explicit type=\"http\" at /sse as StreamableHttp",
+            client.slug()
+        );
+    }
+    for client in [ClientId::Antigravity, ClientId::Windsurf] {
+        let (written, _) = adapter_for(client)
+            .patch_inject_remote_server("{}\n", "streamable_on_sse", &streamable_at_sse_path)
+            .unwrap();
+        let readback = adapter_for(client).list_servers(&written).unwrap();
+        let srv = readback
+            .iter()
+            .find(|s| s.name == "streamable_on_sse")
+            .unwrap();
+        assert_eq!(
+            srv.remote_transport,
+            Some(RemoteTransportSubtype::StreamableHttp),
+            "client {} must read back serverUrl at /sse as StreamableHttp",
+            client.slug()
+        );
+    }
+    let ws_server_url = r#"{"mcpServers":{"ws_srv":{"serverUrl":"wss://example.com/ws"}}}"#;
+    let ag_ws = adapter_for(ClientId::Antigravity)
+        .list_servers(ws_server_url)
+        .unwrap();
+    assert_eq!(
+        ag_ws[0].remote_transport,
+        Some(RemoteTransportSubtype::WebSocket)
+    );
 }

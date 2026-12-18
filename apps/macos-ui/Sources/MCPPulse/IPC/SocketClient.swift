@@ -1446,7 +1446,23 @@ public actor SocketClient {
         reset: Bool = false,
         idempotencyKey: String
     ) async throws -> JSONValue {
-        try await send(
+        try await setServerToolPolicyWithReplay(
+            serverId: serverId,
+            mode: mode,
+            setTools: setTools,
+            reset: reset,
+            idempotencyKey: idempotencyKey
+        ).value
+    }
+
+    public func setServerToolPolicyWithReplay(
+        serverId: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false,
+        idempotencyKey: String
+    ) async throws -> (value: JSONValue, replayed: Bool) {
+        try await sendWithReplayInfo(
             .setServerToolPolicy(
                 serverId: serverId,
                 mode: mode,
@@ -1461,10 +1477,29 @@ public actor SocketClient {
     public func setToolPinStrictBlock(
         serverId: String,
         strictBlock: Bool,
+        reloadOnly: Bool = false,
         idempotencyKey: String
     ) async throws -> JSONValue {
-        try await send(
-            .setToolPinStrictBlock(serverId: serverId, strictBlock: strictBlock),
+        try await setToolPinStrictBlockWithReplay(
+            serverId: serverId,
+            strictBlock: strictBlock,
+            reloadOnly: reloadOnly,
+            idempotencyKey: idempotencyKey
+        ).value
+    }
+
+    public func setToolPinStrictBlockWithReplay(
+        serverId: String,
+        strictBlock: Bool,
+        reloadOnly: Bool = false,
+        idempotencyKey: String
+    ) async throws -> (value: JSONValue, replayed: Bool) {
+        try await sendWithReplayInfo(
+            .setToolPinStrictBlock(
+                serverId: serverId,
+                strictBlock: strictBlock,
+                reloadOnly: reloadOnly
+            ),
             idempotencyKey: idempotencyKey,
             as: JSONValue.self
         )
@@ -1507,11 +1542,23 @@ public actor SocketClient {
         idempotencyKey: String?,
         as responseType: T.Type
     ) async throws -> T {
+        try await sendWithReplayInfo(
+            command,
+            idempotencyKey: idempotencyKey,
+            as: responseType
+        ).value
+    }
+
+    public func sendWithReplayInfo<T: Decodable & Sendable>(
+        _ command: Command,
+        idempotencyKey: String?,
+        as responseType: T.Type
+    ) async throws -> (value: T, replayed: Bool) {
         let data = try await executeFramedRequest(command: command, idempotencyKey: idempotencyKey)
         let envelope = try decoder.decode(TypedResponseEnvelope<T>.self, from: data)
         switch envelope.payload {
         case .ok(let value):
-            return value
+            return (value, envelope.replayed)
         case .error(let apiError):
             throw apiError
         }

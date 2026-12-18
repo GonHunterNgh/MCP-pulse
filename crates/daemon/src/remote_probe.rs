@@ -545,10 +545,11 @@ fn classify_remote_transport(
 
 fn has_complete_final_header_block(bytes: &[u8]) -> bool {
     let headers_str = String::from_utf8_lossy(bytes);
-    let parsed = parse_last_http_header_block(&headers_str, true);
-    parsed
+    // Probe curl invocations do not pass `--location`, so any terminated non-1xx
+    // header block (including 3xx redirects) is terminal.
+    parse_last_http_header_block(&headers_str, true)
         .status_code
-        .is_some_and(|code| !(300..400).contains(&code))
+        .is_some()
 }
 
 async fn run_curl_bounded<F>(
@@ -1198,15 +1199,18 @@ mod tests {
     }
 
     #[test]
-    fn test_has_complete_final_header_block_distinguishes_streaming_200_from_1xx_3xx_and_partial() {
+    fn test_has_complete_final_header_block_treats_terminated_non_1xx_including_3xx_as_final() {
         assert!(!has_complete_final_header_block(
             b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\n"
         ));
         assert!(!has_complete_final_header_block(
-            b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n"
+            b"HTTP/1.1 302 Found\r\nLocation: /next\r\n"
         ));
         assert!(!has_complete_final_header_block(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        ));
+        assert!(has_complete_final_header_block(
+            b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n"
         ));
         assert!(has_complete_final_header_block(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"

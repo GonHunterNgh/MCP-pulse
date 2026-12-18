@@ -264,6 +264,7 @@ pub fn classify_snapshot_with_options(
             &proc_canon_exe,
             fp_precomputed.as_deref(),
             &real_host,
+            &by_pid,
             configured,
             &prepared_configs,
             &mut lineage.path_cache,
@@ -923,11 +924,141 @@ fn is_vscode_app_support_dir(seg: &str) -> bool {
     matches!(seg, "code" | "code - insiders" | "code - oss" | "vscodium")
 }
 
-fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
-    // Only recognize VS Code extension IDs under an actual VS Code installation or storage root
-    // (e.g. `.vscode/extensions/<id>`, `.vscode/globalStorage/<id>`, `Code/User/globalStorage/<id>`).
-    // Arbitrary workspace paths (`/home/dev/project/extensions/<id>`) and non-path arguments
-    // (`--package=<id>`) MUST NOT match.
+#[derive(Debug, Default)]
+struct ConfiguredVsCodeRoots {
+    ext_roots: Vec<Vec<String>>,
+    user_data_roots: Vec<Vec<String>>,
+}
+
+fn is_vscode_ext_dir_name(child: &str, ext_id: &str) -> bool {
+    child == ext_id
+        || child
+            .strip_prefix(ext_id)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn normalize_path_segments(raw: &str) -> (bool, Vec<String>) {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    let normalized = trimmed.replace('\\', "/");
+    let is_abs = normalized.starts_with('/');
+    let mut out: Vec<String> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if is_abs || out.last().is_some_and(|last| last != "..") {
+                    out.pop();
+                } else {
+                    out.push("..".to_string());
+                }
+            }
+            other => out.push(other.to_ascii_lowercase()),
+        }
+    }
+    (is_abs, out)
+}
+
+fn push_configured_root(dst: &mut Vec<Vec<String>>, raw: &str, cwd: Option<&str>) {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    if trimmed.is_empty() {
+        return;
+    }
+    let resolved = if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        trimmed.to_string()
+    } else if let Some(base) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Path::new(base).join(trimmed).to_string_lossy().into_owned()
+    } else {
+        return;
+    };
+
+    let (is_abs, segs) = normalize_path_segments(&resolved);
+    if is_abs && !segs.is_empty() && !dst.contains(&segs) {
+        dst.push(segs);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        let (c_abs, c_segs) = normalize_path_segments(&canon.to_string_lossy());
+        if c_abs && !c_segs.is_empty() && !dst.contains(&c_segs) {
+            dst.push(c_segs);
+        }
+    }
+}
+
+fn extract_vscode_flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let eq_prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix(&eq_prefix) {
+            if !val.trim().is_empty() {
+                out.push(val.to_string());
+            }
+            i += 1;
+        } else if arg == flag {
+            if let Some(next) = args.get(i + 1) {
+                if !next.trim().is_empty() && !next.starts_with('-') {
+                    out.push(next.clone());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collect_configured_vscode_roots(
+    proc: &RawProcess,
+    by_pid: Option<&HashMap<u32, &RawProcess>>,
+) -> ConfiguredVsCodeRoots {
+    use secrecy::ExposeSecret;
+
+    let mut roots = ConfiguredVsCodeRoots::default();
+    let mut visited = HashSet::new();
+    let mut current: Option<&RawProcess> = Some(proc);
+    let mut hops = 0usize;
+
+    while let Some(cur) = current {
+        if hops >= 16 || !visited.insert(cur.pid) {
+            break;
+        }
+        let cwd = cur.cwd.as_deref();
+        for (k, v) in &cur.env_pairs_redacted_handle {
+            if k.eq_ignore_ascii_case("VSCODE_EXTENSIONS") {
+                push_configured_root(&mut roots.ext_roots, v.expose_secret(), cwd);
+            }
+        }
+        if cur.pid != proc.pid {
+            for val in extract_vscode_flag_values(&cur.args, "--extensions-dir") {
+                push_configured_root(&mut roots.ext_roots, &val, cwd);
+            }
+            for val in extract_vscode_flag_values(&cur.args, "--user-data-dir") {
+                push_configured_root(&mut roots.user_data_roots, &val, cwd);
+            }
+        }
+        if cur.ppid <= 1 {
+            break;
+        }
+        current = by_pid.and_then(|map| map.get(&cur.ppid).copied());
+        hops += 1;
+    }
+
+    roots
+}
+
+fn path_has_vscode_extension_marker(
+    raw: &str,
+    ext_id: &str,
+    configured_roots: &ConfiguredVsCodeRoots,
+) -> bool {
+    // Only recognize VS Code extension IDs under an actual VS Code installation/storage root
+    // (e.g. `.vscode/extensions/<id>`, `.vscode/globalStorage/<id>`, `Code/User/globalStorage/<id>`)
+    // OR under the actual host's configured `--extensions-dir` / `VSCODE_EXTENSIONS` /
+    // `--user-data-dir` root. Arbitrary workspace paths (`/home/dev/project/extensions/<id>`) and
+    // non-path arguments (`--package=<id>`) MUST NOT match.
     let candidate = if let Some(rest) = raw.strip_prefix('-') {
         match rest.split_once('=') {
             Some((_, val)) => val,
@@ -939,17 +1070,35 @@ fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
     if !candidate.contains('/') && !candidate.contains('\\') {
         return false;
     }
-    let normalized = candidate.replace('\\', "/").to_ascii_lowercase();
-    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let (is_abs, segments) = normalize_path_segments(candidate);
+    if is_abs {
+        for ext_root in &configured_roots.ext_roots {
+            if segments.len() > ext_root.len()
+                && segments[..ext_root.len()] == ext_root[..]
+                && is_vscode_ext_dir_name(&segments[ext_root.len()], ext_id)
+            {
+                return true;
+            }
+        }
+        for ud_root in &configured_roots.user_data_roots {
+            if segments.len() >= ud_root.len() + 3
+                && segments[..ud_root.len()] == ud_root[..]
+                && segments[ud_root.len()] == "user"
+                && matches!(
+                    segments[ud_root.len() + 1].as_str(),
+                    "globalstorage" | "workspacestorage"
+                )
+                && is_vscode_ext_dir_name(&segments[ud_root.len() + 2], ext_id)
+            {
+                return true;
+            }
+        }
+    }
     for i in 2..segments.len() {
-        let child = segments[i];
-        let parent = segments[i - 1];
-        let grand = segments[i - 2];
-        let is_ext_dir = child == ext_id
-            || child
-                .strip_prefix(ext_id)
-                .is_some_and(|rest| rest.starts_with('-'));
-        if !is_ext_dir {
+        let child = segments[i].as_str();
+        let parent = segments[i - 1].as_str();
+        let grand = segments[i - 2].as_str();
+        if !is_vscode_ext_dir_name(child, ext_id) {
             continue;
         }
         if parent == "extensions" && is_vscode_root_dir(grand) {
@@ -959,7 +1108,7 @@ fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
             if is_vscode_root_dir(grand) {
                 return true;
             }
-            if i >= 3 && grand == "user" && is_vscode_app_support_dir(segments[i - 3]) {
+            if i >= 3 && grand == "user" && is_vscode_app_support_dir(segments[i - 3].as_str()) {
                 return true;
             }
         }
@@ -967,17 +1116,23 @@ fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
     false
 }
 
-fn detect_vscode_extension_hint(proc: &RawProcess) -> Option<ClientId> {
+fn detect_vscode_extension_hint(
+    proc: &RawProcess,
+    by_pid: Option<&HashMap<u32, &RawProcess>>,
+) -> Option<ClientId> {
     let mut saw_cline = false;
     let mut saw_roo = false;
+    let configured_roots = collect_configured_vscode_roots(proc, by_pid);
 
     // Only recognize explicit VS Code extension installation / storage path components
-    // or extension-owned env vars — NEVER ordinary workspace paths or package-name arguments!
+    // (default roots or the host's configured `--extensions-dir` / `VSCODE_EXTENSIONS` /
+    // `--user-data-dir`) or extension-owned env vars — NEVER ordinary workspace paths or
+    // package-name arguments!
     let mut check_extension_marker = |text: &str| {
-        if path_has_vscode_extension_marker(text, "saoudrizwan.claude-dev") {
+        if path_has_vscode_extension_marker(text, "saoudrizwan.claude-dev", &configured_roots) {
             saw_cline = true;
         }
-        if path_has_vscode_extension_marker(text, "rooveterinaryinc.roo-cline") {
+        if path_has_vscode_extension_marker(text, "rooveterinaryinc.roo-cline", &configured_roots) {
             saw_roo = true;
         }
     };
@@ -1192,7 +1347,7 @@ fn score_process_to_config_with_cache(
     let proc_stems = extract_process_stems(input.proc);
     let mut proc_cwd_lazy: Option<CwdState> = None;
     let vscode_ext_hint = if input.real_host == "VS Code" {
-        detect_vscode_extension_hint(input.proc)
+        detect_vscode_extension_hint(input.proc, None)
     } else {
         None
     };
@@ -1732,17 +1887,19 @@ fn canonicalize_path_or_keep(raw: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_configured_server_prepared<'a>(
     proc: &RawProcess,
     proc_canon_exe: &str,
     fp: Option<&str>,
     real_host: &str,
+    by_pid: &HashMap<u32, &RawProcess>,
     configured: &'a [ConfiguredServer],
     prepared: &[PreparedConfigCandidate<'a>],
     cache: &mut PathResolutionCache,
 ) -> Option<&'a ConfiguredServer> {
     let vscode_ext_hint = if real_host == "VS Code" {
-        detect_vscode_extension_hint(proc)
+        detect_vscode_extension_hint(proc, Some(by_pid))
     } else {
         None
     };

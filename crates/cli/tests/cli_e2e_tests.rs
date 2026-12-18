@@ -2208,6 +2208,7 @@ async fn test_v2_5_tools_cli_list_policy_reset_and_strict_block() {
         Command::SetToolPinStrictBlock {
             server_id,
             strict_block,
+            ..
         } => ResponsePayload::Ok(json!({
             "server_id": server_id,
             "strict_block": strict_block,
@@ -2339,6 +2340,7 @@ async fn test_v2_5_tools_cli_list_policy_reset_and_strict_block() {
             Command::SetToolPinStrictBlock {
                 server_id,
                 strict_block: false,
+                reload_only: false,
             },
             Some(_),
         ) if server_id == "cursor__fs"

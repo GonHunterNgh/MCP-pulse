@@ -484,6 +484,7 @@ fn all_protocol_command_samples() -> Vec<Command> {
         Command::SetToolPinStrictBlock {
             server_id: "cursor__fs".into(),
             strict_block: true,
+            reload_only: false,
         },
         Command::ProxySleepAll,
         Command::GetToolCallStats {

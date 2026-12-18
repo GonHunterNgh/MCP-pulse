@@ -366,14 +366,41 @@ fn scrub_tokens_and_urls_in_text(input: &str) -> String {
             || (cand.starts_with("eyJ") && cand.len() >= 20 && cand.contains('.'))
     };
 
+    let is_outer_punct = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.'
+        )
+    };
+    let is_seg_punct = |c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '.');
+    let push_scrubbed_prefix_segment = |buf: &mut String, seg: &str| {
+        let s = seg.find(|c: char| !is_seg_punct(c)).unwrap_or(seg.len());
+        let e = seg
+            .rfind(|c: char| !is_seg_punct(c))
+            .map(|idx| idx + seg[idx..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(s);
+        let seg_trimmed = &seg[s..e];
+        if is_recognized_secret_token(seg_trimmed) {
+            buf.push_str(&seg[..s]);
+            buf.push_str("[REDACTED]");
+            buf.push_str(&seg[e..]);
+        } else {
+            buf.push_str(seg);
+        }
+    };
+
     let mut out = Vec::new();
     for word in input.split(' ') {
-        let trimmed_punct = word.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.'
-            )
-        });
+        let trimmed_start = word
+            .find(|c: char| !is_outer_punct(c))
+            .unwrap_or(word.len());
+        let trimmed_end = word
+            .rfind(|c: char| !is_outer_punct(c))
+            .map(|idx| idx + word[idx..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(trimmed_start);
+        let leading_punct = &word[..trimmed_start];
+        let trimmed_punct = &word[trimmed_start..trimmed_end];
+        let trailing_punct = &word[trimmed_end..];
         let lower = trimmed_punct.to_ascii_lowercase();
         let url_scheme_offset = ["https://", "http://", "wss://", "ws://"]
             .iter()
@@ -382,25 +409,33 @@ fn scrub_tokens_and_urls_in_text(input: &str) -> String {
         if let Some(off) = url_scheme_offset {
             let raw_url = &trimmed_punct[off..];
             let sanitized_url = sanitize_remote_url_display(raw_url);
-            let mut rebuilt = word.replacen(raw_url, &sanitized_url, 1);
-            // Also check any prefix segment(s) before an inline URL (e.g. `ghp_example;https://...`)
-            // so recognized token prefixes are never preserved alongside a sanitized URL.
-            if off > 0 {
+            // Rebuild any prefix before an inline URL by replacing the exact matched byte span
+            // of each recognized token segment (never searching the rebuilt word with `replacen`),
+            // so earlier nonmatching labels containing the same substring stay intact while the
+            // classified token is redacted alongside the sanitized URL.
+            let rebuilt_prefix = if off > 0 {
                 let prefix_part = &trimmed_punct[..off];
-                for seg in prefix_part.split([';', ',', ':', '=']) {
-                    let seg_trimmed = seg.trim_matches(|c: char| {
-                        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '.')
-                    });
-                    if is_recognized_secret_token(seg_trimmed) {
-                        rebuilt = rebuilt.replacen(seg_trimmed, "[REDACTED]", 1);
+                let mut buf = String::with_capacity(prefix_part.len());
+                let mut seg_start = 0usize;
+                for (idx, ch) in prefix_part.char_indices() {
+                    if matches!(ch, ';' | ',' | ':' | '=') {
+                        push_scrubbed_prefix_segment(&mut buf, &prefix_part[seg_start..idx]);
+                        buf.push(ch);
+                        seg_start = idx + ch.len_utf8();
                     }
                 }
-            }
-            out.push(rebuilt);
+                push_scrubbed_prefix_segment(&mut buf, &prefix_part[seg_start..]);
+                buf
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{leading_punct}{rebuilt_prefix}{sanitized_url}{trailing_punct}"
+            ));
             continue;
         }
         if is_recognized_secret_token(trimmed_punct) {
-            out.push(word.replacen(trimmed_punct, "[REDACTED]", 1));
+            out.push(format!("{leading_punct}[REDACTED]{trailing_punct}"));
         } else {
             out.push(word.to_string());
         }
@@ -1261,6 +1296,16 @@ mod tests {
         assert!(!tok_before_url.contains("secret=1"));
         assert!(tok_before_url.contains("[REDACTED]"));
         assert!(tok_before_url.contains("https://example.test/v1"));
+
+        // Exact byte-span replacement: an earlier nonmatching label containing the same text as
+        // a later recognized token segment MUST stay intact while the classified token is redacted!
+        assert_eq!(
+            sanitize_tool_description_display(
+                "not_ghp_example:ghp_example;https://example.test/v1?secret=1",
+                240,
+            ),
+            "not_ghp_example:[REDACTED];https://example.test/v1"
+        );
 
         let long_desc = "x".repeat(500);
         let bounded = sanitize_tool_description_display(&long_desc, 240);

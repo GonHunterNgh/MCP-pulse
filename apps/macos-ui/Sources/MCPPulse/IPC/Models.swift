@@ -489,7 +489,7 @@ public enum Command: Sendable, Codable, Equatable {
         setTools: [ToolPolicyEntryDto] = [],
         reset: Bool = false
     )
-    case setToolPinStrictBlock(serverId: String, strictBlock: Bool)
+    case setToolPinStrictBlock(serverId: String, strictBlock: Bool, reloadOnly: Bool = false)
     case proxySleepAll
     case getToolCallStats(serverId: String? = nil, limit: UInt32? = nil)
     case probeRemoteMcp(client: String, serverName: String)
@@ -633,6 +633,7 @@ public enum Command: Sendable, Codable, Equatable {
         case setTools = "set_tools"
         case reset
         case strictBlock = "strict_block"
+        case reloadOnly = "reload_only"
         case envKey = "env_key"
         case keychainRef = "keychain_ref"
     }
@@ -875,7 +876,8 @@ public enum Command: Sendable, Codable, Equatable {
         case "set_tool_pin_strict_block":
             self = .setToolPinStrictBlock(
                 serverId: try c.decode(String.self, forKey: .serverId),
-                strictBlock: try c.decode(Bool.self, forKey: .strictBlock)
+                strictBlock: try c.decodeIfPresent(Bool.self, forKey: .strictBlock) ?? false,
+                reloadOnly: try c.decodeIfPresent(Bool.self, forKey: .reloadOnly) ?? false
             )
         case "proxy_sleep_all":
             self = .proxySleepAll
@@ -1159,10 +1161,13 @@ public enum Command: Sendable, Codable, Equatable {
                 try c.encode(setTools, forKey: .setTools)
             }
             try c.encode(reset, forKey: .reset)
-        case .setToolPinStrictBlock(let serverId, let strictBlock):
+        case .setToolPinStrictBlock(let serverId, let strictBlock, let reloadOnly):
             try c.encode("set_tool_pin_strict_block", forKey: .type)
             try c.encode(serverId, forKey: .serverId)
             try c.encode(strictBlock, forKey: .strictBlock)
+            if reloadOnly {
+                try c.encode(true, forKey: .reloadOnly)
+            }
         case .proxySleepAll:
             try c.encode("proxy_sleep_all", forKey: .type)
         case .getToolCallStats(let serverId, let limit):
