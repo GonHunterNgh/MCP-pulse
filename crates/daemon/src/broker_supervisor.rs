@@ -152,14 +152,27 @@ impl BrokerSupervisorHandle {
                         let handler = std::sync::Arc::clone(&handler);
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
-                                let guard = handler.lock().expect("mock handler mutex poisoned");
-                                (guard)(cmd)
+                                let guard = handler
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let outcome =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        (guard)(cmd)
+                                    }));
+                                drop(guard);
+                                match outcome {
+                                    Ok(res) => res,
+                                    Err(_) => Err(Box::new(ApiError::new(
+                                        ErrorCode::ErrInternal,
+                                        "mock broker handler panicked",
+                                    ))),
+                                }
                             })
                             .await
                             .unwrap_or_else(|e| {
                                 Err(Box::new(ApiError::new(
                                     ErrorCode::ErrInternal,
-                                    format!("mock broker handler panicked: {e}"),
+                                    format!("mock broker worker failed: {e}"),
                                 )))
                             });
                             let _ = reply_tx.send(res.map_err(|e| *e));
@@ -1443,5 +1456,43 @@ mod tests {
             &[("MCP_PULSE_BROKER_EPOCH", "dead-epoch")],
         );
         assert!(is_safe_reap_descendant(&ephemeral_headless, 501));
+    }
+
+    #[tokio::test]
+    async fn test_mock_for_test_recovers_from_handler_panic_without_poisoning() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let sup = BrokerSupervisorHandle::mock_for_test(move |_cmd| {
+            let n = calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                panic!("simulated handler panic");
+            }
+            Ok(BrokerControlReply::Ack {
+                config_version: Some(42),
+            })
+        });
+
+        let err = sup
+            .send_control(BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__srv".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrInternal);
+
+        // Second request must still invoke the serialized handler cleanly (mutex not poisoned).
+        let ok = sup
+            .send_control(BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__srv".into(),
+            })
+            .await
+            .expect("second call after panic must succeed");
+        assert!(matches!(
+            ok,
+            BrokerControlReply::Ack {
+                config_version: Some(42)
+            }
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

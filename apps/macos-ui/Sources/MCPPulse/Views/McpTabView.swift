@@ -207,10 +207,22 @@ public enum McpCardHelper: Sendable {
         supportsV25
     }
 
-    public static func activeWrappedServerCount(in mcps: [McpEntryDto]) -> Int {
+    /// Counts distinct active wrapped servers eligible for best-effort `proxy_sleep_all`.
+    /// Excludes `warming` servers and, when `sharedPool` telemetry is present for a server,
+    /// requires at least one `.active` pool instance with zero in-flight calls.
+    public static func activeWrappedServerCount(
+        in mcps: [McpEntryDto],
+        sharedPool: [SharedPoolEntryDto] = []
+    ) -> Int {
+        let poolByServerId = Dictionary(grouping: sharedPool, by: \.serverId)
         var seen = Set<String>()
-        for entry in mcps where entry.proxyState == .active || entry.proxyState == .warming {
+        for entry in mcps where entry.proxyState == .active {
             if let sid = entry.serverId, !sid.isEmpty {
+                if let instances = poolByServerId[sid], !instances.isEmpty {
+                    guard instances.contains(where: { $0.state == .active && $0.inFlightCalls == 0 }) else {
+                        continue
+                    }
+                }
                 seen.insert("sid:\(sid)")
             } else {
                 seen.insert("\(entry.client)::\(entry.name)")
@@ -302,8 +314,8 @@ struct McpTabView: View {
         WrapAllSafeHelper.dedupedEligibleCount(in: allMcps)
     }
 
-    private var activeWrappedCount: Int {
-        McpCardHelper.activeWrappedServerCount(in: allMcps)
+    private var sleepEligibleActiveCount: Int {
+        McpCardHelper.activeWrappedServerCount(in: allMcps, sharedPool: coordinator.sharedPool)
     }
 
     private var snapshotReferenceUnixMs: UInt64 {
@@ -483,12 +495,13 @@ struct McpTabView: View {
                     coordinator.proxySleepAll()
                 } label: {
                     Label(
-                        l10n.mcpSleepAllActiveButton(count: activeWrappedCount),
+                        l10n.mcpSleepAllIdleButton,
                         systemImage: "moon.zzz.fill"
                     )
                 }
                 .buttonStyle(.bordered)
-                .disabled(!coordinator.isConnected || activeWrappedCount == 0 || coordinator.isBusyAction)
+                .help(l10n.mcpSleepAllIdleHelp)
+                .disabled(!coordinator.isConnected || sleepEligibleActiveCount == 0 || coordinator.isBusyAction)
             }
 
             Button {
@@ -989,14 +1002,13 @@ struct McpTabView: View {
 
     private func rowView(for entry: McpEntryDto) -> some View {
         let poolEntry = entry.serverId.flatMap { sharedPoolByServerId[$0] }
-        let probeKey = AppCoordinator.remoteProbeKey(client: entry.client, serverName: entry.name)
         return McpCardRow(
             coordinator: coordinator,
             entry: entry,
             poolEntry: poolEntry,
             referenceUnixMs: snapshotReferenceUnixMs,
-            probeResult: vm.remoteProbeResults[probeKey],
-            isProbingRemote: vm.probingRemoteKeys.contains(probeKey),
+            probeResult: vm.probeResult(for: entry),
+            isProbingRemote: vm.isProbingRemote(for: entry),
             onShare: { sharingEntry = entry },
             onInspectTools: { toolsEntry = entry },
             onRequestCascadeUnwrap: { coordinator.pendingCascadeUnwrap = $0 }
@@ -1051,14 +1063,13 @@ private struct DuplicateFamilySection: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(items) { entry in
                     let poolEntry = entry.serverId.flatMap { sharedPoolByServerId[$0] }
-                    let probeKey = AppCoordinator.remoteProbeKey(client: entry.client, serverName: entry.name)
                     McpCardRow(
                         coordinator: coordinator,
                         entry: entry,
                         poolEntry: poolEntry,
                         referenceUnixMs: referenceUnixMs,
-                        probeResult: vm.remoteProbeResults[probeKey],
-                        isProbingRemote: vm.probingRemoteKeys.contains(probeKey),
+                        probeResult: vm.probeResult(for: entry),
+                        isProbingRemote: vm.isProbingRemote(for: entry),
                         onShare: { onShare(entry) },
                         onInspectTools: { onInspectTools(entry) },
                         onRequestCascadeUnwrap: onRequestCascadeUnwrap
@@ -1513,7 +1524,7 @@ private struct McpCardRow: View {
                 if entry.isRemote {
                     if McpCardHelper.canProbeRemote(entry, supportsV25: coordinator.supportsV25) {
                         Button {
-                            coordinator.probeRemoteMcp(client: entry.client, serverName: entry.name)
+                            coordinator.probeRemoteMcp(for: entry)
                         } label: {
                             if isProbingRemote {
                                 HStack(spacing: 4) {
@@ -1744,7 +1755,7 @@ private struct McpCardRow: View {
                 Spacer()
 
                 Button {
-                    coordinator.dismissRemoteProbeResult(client: entry.client, serverName: entry.name)
+                    coordinator.dismissRemoteProbeResult(for: entry)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2)

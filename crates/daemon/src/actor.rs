@@ -100,6 +100,7 @@ use mcp_pulse_ipc::broker_protocol::{
     ProxyInstanceStateDto, SharedPoolEntryDto,
 };
 use mcp_pulse_ipc::errors::{ApiError, ConflictDetail, ErrorCode};
+use mcp_pulse_ipc::framing::MAX_FRAME_SIZE;
 use mcp_pulse_ipc::protocol::{
     canonical_activity_tool_key, is_valid_tool_call_outcome, AppChildProcDto, AppGroupDto,
     ApplyProfileResult, AuditRecordDto, AutoReapConfigDto, CleanPlanDto, ClientTokenTaxDto,
@@ -111,7 +112,7 @@ use mcp_pulse_ipc::protocol::{
     SyncServerResult, SyncedLinkDto, SystemMemoryDto, ToolCallMetaDto, ToolCallStatsResponseDto,
     ToolDriftDetailDto, ToolPolicyEntryDto, UiConfirmNonceDto, WrapAllSafeCandidateDto,
     WrapAllSafeFailureDto, WrapAllSafeResult, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
-    MAX_TOOL_DESCRIPTION_CHARS, TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR,
+    MAX_ACTIVITY_TOOL_KEY_CHARS, MAX_TOOL_DESCRIPTION_CHARS, TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -198,6 +199,8 @@ pub struct DaemonConfig {
     #[doc(hidden)]
     pub test_tx_ignore_cancel: bool,
     #[doc(hidden)]
+    pub test_sync_per_target_delay: Option<Duration>,
+    #[doc(hidden)]
     pub test_disable_native_foreground: bool,
     #[doc(hidden)]
     pub test_disable_telemetry: bool,
@@ -226,6 +229,7 @@ impl DaemonConfig {
             tx_watchdog_timeout: Duration::from_secs(30),
             test_tx_delay: None,
             test_tx_ignore_cancel: false,
+            test_sync_per_target_delay: None,
             test_disable_native_foreground: false,
             test_disable_telemetry: false,
             test_native_foreground_override: None,
@@ -389,7 +393,7 @@ pub enum InternalMsg {
         reply_tx: Option<oneshot::Sender<ActorReply>>,
         coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
         kind: GovernanceReloadKind,
-        broker_result: Result<(), String>,
+        broker_result: Result<Option<u64>, String>,
     },
     PathSnapshotRefreshed {
         dto: PathSnapshotDto,
@@ -560,12 +564,15 @@ pub enum GovernanceReloadKind {
         server_id: String,
         strict_block: bool,
         drift_state: String,
+        expected_pin_updated_at: u64,
     },
     ToolDriftReview {
         instance_key: String,
         server_id: String,
         approve: bool,
         expected_config_hmac: String,
+        expected_rowid: i64,
+        expected_pin_updated_at: Option<u64>,
         client_slug: String,
         server_name: String,
     },
@@ -687,6 +694,13 @@ impl Drop for BlockingDoneGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct ActiveTxProgress {
+    source_server_id: Option<String>,
+    committed_links: Vec<SyncedLinkDto>,
+    skipped_conflicts: Vec<ConflictDetail>,
+}
+
 struct ActiveTx {
     tx_id: String,
     started_at: Instant,
@@ -695,6 +709,8 @@ struct ActiveTx {
     cancel_flag: Arc<AtomicBool>,
     blocking_in_flight: Arc<AtomicBool>,
     timed_out_waiting_for_worker: bool,
+    late_outcome_recorded: bool,
+    progress: Option<Arc<std::sync::Mutex<ActiveTxProgress>>>,
     idempotency_key: Option<String>,
     idem_binding: Option<IdemBinding>,
     request_id: Uuid,
@@ -791,6 +807,8 @@ struct ManagerState {
     pending_test_tx_delay: Option<Duration>,
     pending_test_tx_ignore_cancel: bool,
     needs_manual_review: Option<(String, String)>,
+    pending_committed_journal_reconcile: bool,
+    in_flight_tool_pin_reloads: HashSet<String>,
     in_flight_idempotency: HashMap<String, broadcast::Sender<ResponsePayload>>,
     in_flight_kills: HashSet<(u32, u64)>,
     jobs: HashMap<Uuid, KillJobResult>,
@@ -996,6 +1014,8 @@ pub fn spawn_actor(
         pending_test_tx_delay: config.test_tx_delay,
         pending_test_tx_ignore_cancel: config.test_tx_ignore_cancel,
         needs_manual_review,
+        pending_committed_journal_reconcile: false,
+        in_flight_tool_pin_reloads: HashSet::new(),
         in_flight_idempotency: HashMap::new(),
         in_flight_kills: HashSet::new(),
         jobs: HashMap::new(),
@@ -1542,7 +1562,7 @@ impl ManagerState {
 
     fn check_active_tx_watchdog(&mut self) {
         let now = Instant::now();
-        let (idem_key_clear, blocking_still_running) = {
+        let (idem_key_clear, blocking_still_running, settle_now_reply) = {
             let Some(active) = self.active_tx.as_mut() else {
                 return;
             };
@@ -1551,48 +1571,123 @@ impl ManagerState {
             }
 
             let mut clear_key = None;
+            let mut settle_now_reply = None;
+            let blocking_running = active.blocking_in_flight.load(Ordering::Acquire);
             if !active.timed_out_waiting_for_worker {
                 active.timed_out_waiting_for_worker = true;
                 active.cancel_flag.store(true, Ordering::SeqCst);
                 active.handle.abort();
 
                 let elapsed_ms = active.started_at.elapsed().as_millis();
-                let now_secs = now_epoch_secs();
-                let _ = self.audit.append_redacted(&AuditEntry {
-                    tx_id: active.tx_id.clone(),
-                    timestamp_utc: AuditEntry::format_utc(now_secs),
-                    epoch_secs: now_secs,
-                    action: AuditAction::TxTimeout,
-                    client: None,
-                    server_name: None,
-                    caller_exe: "mcp-pulsed".to_string(),
-                    pid: Some(std::process::id()),
-                    freed_bytes: None,
-                    outcome: "TIMEOUT_ROLLED_BACK".to_string(),
-                    detail: Some(format!(
-                        "Transaction '{}' exceeded {}ms watchdog and was rolled back",
-                        active.tx_id, elapsed_ms
-                    )),
-                });
-
-                let payload = ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrTxTimeout,
-                    "Config transaction timed out and was rolled back",
-                ));
+                let (source_server_id, committed_links, skipped_conflicts) = active
+                    .progress
+                    .as_ref()
+                    .map(|p| {
+                        let g = p.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            g.source_server_id.clone(),
+                            g.committed_links.clone(),
+                            g.skipped_conflicts.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
 
                 clear_key = active.idempotency_key.clone();
-                if let Some(tx) = active.coalesce_tx.take() {
-                    let _ = tx.send(payload.clone());
-                }
-                if let Some(tx) = active.reply_tx.take() {
-                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
-                        request_id: active.request_id,
-                        replayed: false,
-                        payload,
-                    }));
+                if blocking_running {
+                    let now_secs = now_epoch_secs();
+                    let detail = if committed_links.is_empty() {
+                        format!(
+                            "Transaction '{}' exceeded {}ms watchdog while worker is still settling; outcome unknown until reconciliation completes",
+                            active.tx_id, elapsed_ms
+                        )
+                    } else {
+                        let targets: Vec<String> = committed_links
+                            .iter()
+                            .map(|l| format!("{}:{}", l.target_client, l.target_server_name))
+                            .collect();
+                        format!(
+                            "Transaction '{}' exceeded {}ms watchdog after committing {} target(s) [{}] while worker is still settling; outcome unknown until reconciliation completes",
+                            active.tx_id,
+                            elapsed_ms,
+                            committed_links.len(),
+                            targets.join(", ")
+                        )
+                    };
+                    let _ = self.audit.append_redacted(&AuditEntry {
+                        tx_id: active.tx_id.clone(),
+                        timestamp_utc: AuditEntry::format_utc(now_secs),
+                        epoch_secs: now_secs,
+                        action: AuditAction::TxTimeout,
+                        client: None,
+                        server_name: None,
+                        caller_exe: "mcp-pulsed".to_string(),
+                        pid: Some(std::process::id()),
+                        freed_bytes: None,
+                        outcome: "TIMEOUT_UNSETTLED".to_string(),
+                        detail: Some(detail),
+                    });
+
+                    let mut summary = json!({
+                        "tx_id": active.tx_id,
+                        "outcome": "unknown_unsettled",
+                        "rollback_confirmed": false,
+                        "reconcile_required": true,
+                    });
+                    if source_server_id.is_some()
+                        || !committed_links.is_empty()
+                        || !skipped_conflicts.is_empty()
+                    {
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert("source_server_id".to_string(), json!(source_server_id));
+                            obj.insert("committed_links".to_string(), json!(committed_links));
+                            obj.insert("skipped_conflicts".to_string(), json!(skipped_conflicts));
+                        }
+                    }
+
+                    let msg = if committed_links.is_empty() {
+                        format!(
+                            "Config transaction '{}' timed out while worker is still settling; outcome is unknown until WAL reconciliation completes",
+                            active.tx_id
+                        )
+                    } else {
+                        format!(
+                            "Config transaction '{}' timed out after committing {} target(s) while worker is still settling; inspect reconcile_summary and refresh state before retrying",
+                            active.tx_id,
+                            committed_links.len()
+                        )
+                    };
+                    let payload = ResponsePayload::Error(
+                        ApiError::new(ErrorCode::ErrTxTimeout, msg)
+                            .with_hint(format!(
+                                "Worker for '{}' is still settling; inspect daemon snapshot/audit log to reconcile final state.",
+                                active.tx_id
+                            ))
+                            .with_reconcile_summary(summary),
+                    );
+
+                    if let Some(tx) = active.coalesce_tx.take() {
+                        let _ = tx.send(payload.clone());
+                    }
+                    if let Some(tx) = active.reply_tx.take() {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                            request_id: active.request_id,
+                            replayed: false,
+                            payload,
+                        }));
+                    }
+                } else {
+                    settle_now_reply = Some((
+                        elapsed_ms,
+                        source_server_id,
+                        committed_links,
+                        skipped_conflicts,
+                        active.request_id,
+                        active.coalesce_tx.take(),
+                        active.reply_tx.take(),
+                    ));
                 }
             }
-            (clear_key, active.blocking_in_flight.load(Ordering::Acquire))
+            (clear_key, blocking_running, settle_now_reply)
         };
 
         if let Some(ref key) = idem_key_clear {
@@ -1602,18 +1697,317 @@ impl ManagerState {
 
         if !blocking_still_running {
             if let Some(active) = self.active_tx.take() {
-                self.complete_timed_out_tx_cleanup(active);
+                let tx_id = active.tx_id.clone();
+                let rec_outcome = self.complete_timed_out_tx_cleanup(active);
+                if let Some((
+                    elapsed_ms,
+                    source_server_id,
+                    committed_links,
+                    skipped_conflicts,
+                    request_id,
+                    coalesce_tx,
+                    reply_tx,
+                )) = settle_now_reply
+                {
+                    let rollback_confirmed = committed_links.is_empty()
+                        && matches!(rec_outcome, Some(RecoveryOutcome::RolledBack));
+                    let outcome_label = if !committed_links.is_empty() {
+                        "partial_commit"
+                    } else if rollback_confirmed {
+                        "rolled_back"
+                    } else if matches!(rec_outcome, Some(RecoveryOutcome::CompletedCommit)) {
+                        "committed"
+                    } else if matches!(rec_outcome, Some(RecoveryOutcome::NeedsManualReview { .. }))
+                    {
+                        "needs_manual_review"
+                    } else {
+                        "unknown_settled"
+                    };
+                    let audit_outcome = if rollback_confirmed {
+                        "TIMEOUT_ROLLED_BACK"
+                    } else if !committed_links.is_empty() {
+                        "TIMEOUT_PARTIAL_COMMIT"
+                    } else if matches!(rec_outcome, Some(RecoveryOutcome::CompletedCommit)) {
+                        "TIMEOUT_COMMIT_COMPLETED"
+                    } else {
+                        "TIMEOUT_SETTLED_UNKNOWN"
+                    };
+                    let now_secs = now_epoch_secs();
+                    let _ = self.audit.append_redacted(&AuditEntry {
+                        tx_id: tx_id.clone(),
+                        timestamp_utc: AuditEntry::format_utc(now_secs),
+                        epoch_secs: now_secs,
+                        action: AuditAction::TxTimeout,
+                        client: None,
+                        server_name: None,
+                        caller_exe: "mcp-pulsed".to_string(),
+                        pid: Some(std::process::id()),
+                        freed_bytes: None,
+                        outcome: audit_outcome.to_string(),
+                        detail: Some(format!(
+                            "Transaction '{}' exceeded {}ms watchdog (settled outcome: {})",
+                            tx_id, elapsed_ms, outcome_label
+                        )),
+                    });
+
+                    let mut summary = json!({
+                        "tx_id": tx_id,
+                        "outcome": outcome_label,
+                        "rollback_confirmed": rollback_confirmed,
+                        "reconcile_required": !rollback_confirmed,
+                    });
+                    if source_server_id.is_some()
+                        || !committed_links.is_empty()
+                        || !skipped_conflicts.is_empty()
+                    {
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert("source_server_id".to_string(), json!(source_server_id));
+                            obj.insert("committed_links".to_string(), json!(committed_links));
+                            obj.insert("skipped_conflicts".to_string(), json!(skipped_conflicts));
+                        }
+                    }
+
+                    let msg = if rollback_confirmed {
+                        "Config transaction timed out and was rolled back".to_string()
+                    } else if !committed_links.is_empty() {
+                        format!(
+                            "Config transaction '{}' timed out after committing {} target(s); inspect reconcile_summary",
+                            tx_id,
+                            committed_links.len()
+                        )
+                    } else {
+                        format!(
+                            "Config transaction '{}' timed out (settled outcome: {}); inspect snapshot/audit before retrying",
+                            tx_id, outcome_label
+                        )
+                    };
+                    let payload = ResponsePayload::Error(
+                        ApiError::new(ErrorCode::ErrTxTimeout, msg).with_reconcile_summary(summary),
+                    );
+                    if let Some(tx) = coalesce_tx {
+                        let _ = tx.send(payload.clone());
+                    }
+                    if let Some(tx) = reply_tx {
+                        let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                            request_id,
+                            replayed: false,
+                            payload,
+                        }));
+                    }
+                }
             }
         }
     }
 
-    fn complete_timed_out_tx_cleanup(&mut self, _active: ActiveTx) {
-        let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
-        if let Ok(recovery) = wal.recover_on_startup() {
-            if let RecoveryOutcome::NeedsManualReview { tx_id, detail } = recovery.outcome {
-                self.needs_manual_review = Some((tx_id, detail));
+    fn record_late_timed_out_wal_result(&mut self, active: &mut ActiveTx, result: WalWorkResult) {
+        let now_secs = now_epoch_secs();
+        match result {
+            WalWorkResult::BindKeychainEnv {
+                client,
+                server_name,
+                env_key,
+                config_path,
+                outcome,
+                ..
+            } => {
+                active.late_outcome_recorded = true;
+                match outcome {
+                    Ok(out) => {
+                        self.recent_writes
+                            .record(&config_path, out.sha256_after.clone());
+                        if out.resolved_path != config_path {
+                            self.recent_writes
+                                .record(&out.resolved_path, out.sha256_after.clone());
+                        }
+                        self.invalidate_snapshot_caches();
+                        if out.post_commit_cleanup_error.is_some() {
+                            self.pending_committed_journal_reconcile = true;
+                        }
+                        let detail = match out.post_commit_cleanup_error {
+                            Some(ref warn) => format!(
+                                "Keychain bind for '{}' env '{}' committed after watchdog timeout (tx '{}'); cleanup warning: {}",
+                                server_name, env_key, out.tx_id, warn
+                            ),
+                            None => format!(
+                                "Keychain bind for '{}' env '{}' committed after watchdog timeout (tx '{}')",
+                                server_name, env_key, out.tx_id
+                            ),
+                        };
+                        let _ = self.audit.append_redacted(&AuditEntry {
+                            tx_id: out.tx_id,
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::TxTimeout,
+                            client: Some(client),
+                            server_name: Some(server_name),
+                            caller_exe: "mcp-pulsed".to_string(),
+                            pid: Some(std::process::id()),
+                            freed_bytes: None,
+                            outcome: "TIMEOUT_LATE_COMMITTED".to_string(),
+                            detail: Some(detail),
+                        });
+                    }
+                    Err(api_err) => {
+                        if api_err.code == ErrorCode::ErrNeedsManualReview {
+                            self.needs_manual_review =
+                                Some(("wal".into(), api_err.message.clone()));
+                        }
+                        let outcome_label = if api_err.message.contains("rolled back")
+                            || api_err.message.contains("cancelled before")
+                        {
+                            "TIMEOUT_ROLLBACK_CONFIRMED"
+                        } else {
+                            "TIMEOUT_LATE_FAILED"
+                        };
+                        let _ = self.audit.append_redacted(&AuditEntry {
+                            tx_id: active.tx_id.clone(),
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::TxTimeout,
+                            client: Some(client),
+                            server_name: Some(server_name),
+                            caller_exe: "mcp-pulsed".to_string(),
+                            pid: Some(std::process::id()),
+                            freed_bytes: None,
+                            outcome: outcome_label.to_string(),
+                            detail: Some(api_err.message),
+                        });
+                    }
+                }
             }
+            WalWorkResult::SyncServerToClients {
+                source_server_id,
+                synced_outcomes,
+                remote_synced_outcomes,
+                outcome,
+                ..
+            } => {
+                active.late_outcome_recorded = true;
+                let mut committed_labels = Vec::new();
+                for s_out in &synced_outcomes {
+                    if !s_out.already_synced {
+                        let t_path = s_out
+                            .link
+                            .target_client
+                            .default_config_path(&self.config.home);
+                        self.recent_writes
+                            .record(&t_path, s_out.sha256_after.clone());
+                    }
+                    let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                        client: s_out.link.target_client.slug().to_string(),
+                        server: s_out.link.target_server_name.clone(),
+                        enabled: true,
+                    });
+                    committed_labels.push(format!(
+                        "{}:{}",
+                        s_out.link.target_client.slug(),
+                        s_out.link.target_server_name
+                    ));
+                }
+                for r_out in &remote_synced_outcomes {
+                    if !r_out.already_synced {
+                        let t_path = r_out
+                            .link
+                            .target_client
+                            .default_config_path(&self.config.home);
+                        self.recent_writes
+                            .record(&t_path, r_out.sha256_after.clone());
+                    }
+                    let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                        client: r_out.link.target_client.slug().to_string(),
+                        server: r_out.link.target_server_name.clone(),
+                        enabled: true,
+                    });
+                    committed_labels.push(format!(
+                        "{}:{}",
+                        r_out.link.target_client.slug(),
+                        r_out.link.target_server_name
+                    ));
+                }
+                if let Err(ref api_err) = outcome {
+                    if api_err.code == ErrorCode::ErrNeedsManualReview {
+                        self.needs_manual_review = Some(("wal".into(), api_err.message.clone()));
+                    }
+                }
+                let outcome_label = if !committed_labels.is_empty() {
+                    "TIMEOUT_PARTIAL_COMMIT"
+                } else {
+                    "TIMEOUT_LATE_ABORTED"
+                };
+                let detail = if !committed_labels.is_empty() {
+                    format!(
+                        "Sync '{}' settled after timeout with {} committed target(s): [{}]",
+                        source_server_id,
+                        committed_labels.len(),
+                        committed_labels.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Sync '{}' settled after timeout with 0 committed targets",
+                        source_server_id
+                    )
+                };
+                let _ = self.audit.append_redacted(&AuditEntry {
+                    tx_id: active.tx_id.clone(),
+                    timestamp_utc: AuditEntry::format_utc(now_secs),
+                    epoch_secs: now_secs,
+                    action: AuditAction::TxTimeout,
+                    client: None,
+                    server_name: Some(source_server_id),
+                    caller_exe: "mcp-pulsed".to_string(),
+                    pid: Some(std::process::id()),
+                    freed_bytes: None,
+                    outcome: outcome_label.to_string(),
+                    detail: Some(detail),
+                });
+            }
+            _ => {}
         }
+    }
+
+    fn complete_timed_out_tx_cleanup(&mut self, active: ActiveTx) -> Option<RecoveryOutcome> {
+        let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
+        let rec_outcome = match wal.recover_on_startup() {
+            Ok(recovery) => {
+                let outcome = recovery.outcome;
+                match &outcome {
+                    RecoveryOutcome::NeedsManualReview { tx_id, detail } => {
+                        self.needs_manual_review = Some((tx_id.clone(), detail.clone()));
+                    }
+                    RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal => {
+                        self.pending_committed_journal_reconcile = false;
+                    }
+                    RecoveryOutcome::RolledBack => {
+                        let now_secs = now_epoch_secs();
+                        let _ = self.audit.append_redacted(&AuditEntry {
+                            tx_id: active.tx_id.clone(),
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::TxTimeout,
+                            client: None,
+                            server_name: None,
+                            caller_exe: "mcp-pulsed".to_string(),
+                            pid: Some(std::process::id()),
+                            freed_bytes: None,
+                            outcome: "TIMEOUT_ROLLBACK_CONFIRMED".to_string(),
+                            detail: Some(format!(
+                                "WAL recovery confirmed rollback for timed-out transaction '{}'",
+                                active.tx_id
+                            )),
+                        });
+                    }
+                }
+                Some(outcome)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    tx_id = %active.tx_id,
+                    error = %e,
+                    "WAL recovery failed while cleaning up timed-out transaction"
+                );
+                None
+            }
+        };
 
         self.reload_configured_servers();
         self.seq = self.seq.saturating_add(1);
@@ -1630,6 +2024,7 @@ impl ManagerState {
             self.pending_kill_switch_unwrap = false;
             self.start_async_kill_switch_unwrap();
         }
+        rec_outcome
     }
 
     fn handle_internal(&mut self, msg: InternalMsg) {
@@ -1831,7 +2226,9 @@ impl ManagerState {
                     self.active_tx = Some(active);
                     return;
                 }
+                let mut active = active;
                 if active.timed_out_waiting_for_worker {
+                    self.record_late_timed_out_wal_result(&mut active, result);
                     if active.blocking_in_flight.load(Ordering::Acquire) {
                         self.active_tx = Some(active);
                     } else {
@@ -2542,28 +2939,87 @@ impl ManagerState {
                                     .record(&out.resolved_path, out.sha256_after.clone());
                             }
                             self.invalidate_snapshot_caches();
-                            tracing::info!(
-                                client = client.slug(),
-                                server = %server_name,
-                                env_key = %env_key,
-                                keychain_ref = %keychain_ref,
-                                caller_pid = caller_pid,
-                                wrapped = false,
-                                tx_id = %out.tx_id,
-                                "bound keychain env reference in client config via WAL"
-                            );
-                            ResponsePayload::Ok(json!({
-                                "ok": true,
-                                "dry_run": false,
-                                "client": client.slug(),
-                                "server_name": server_name,
-                                "env_key": env_key,
-                                "keychain_ref": keychain_ref,
-                                "wrapped": false,
-                                "config_path": config_path.display().to_string(),
-                                "resolved_path": out.resolved_path.display().to_string(),
-                                "tx_id": out.tx_id,
-                            }))
+                            if let Some(cleanup_err) = out.post_commit_cleanup_error {
+                                let wal = WalEngine::new(
+                                    &self.paths.journal_path,
+                                    &self.stash,
+                                    &self.db,
+                                    &self.audit,
+                                );
+                                let cleanup_reconciled = match wal.recover_on_startup() {
+                                    Ok(RecoveryReport {
+                                        outcome:
+                                            RecoveryOutcome::CompletedCommit
+                                            | RecoveryOutcome::NoJournal,
+                                        ..
+                                    }) => {
+                                        self.pending_committed_journal_reconcile = false;
+                                        true
+                                    }
+                                    Ok(RecoveryReport {
+                                        outcome:
+                                            RecoveryOutcome::NeedsManualReview { tx_id, detail },
+                                        ..
+                                    }) => {
+                                        self.needs_manual_review = Some((tx_id, detail));
+                                        self.pending_committed_journal_reconcile = false;
+                                        false
+                                    }
+                                    Ok(_) | Err(_) => {
+                                        self.pending_committed_journal_reconcile = true;
+                                        false
+                                    }
+                                };
+                                tracing::warn!(
+                                    client = client.slug(),
+                                    server = %server_name,
+                                    env_key = %env_key,
+                                    caller_pid = caller_pid,
+                                    tx_id = %out.tx_id,
+                                    cleanup_reconciled = cleanup_reconciled,
+                                    cleanup_error = %cleanup_err,
+                                    "keychain env reference committed in client config via WAL, but post-commit cleanup encountered an error"
+                                );
+                                ResponsePayload::Ok(json!({
+                                    "ok": true,
+                                    "committed": true,
+                                    "dry_run": false,
+                                    "client": client.slug(),
+                                    "server_name": server_name,
+                                    "env_key": env_key,
+                                    "keychain_ref": keychain_ref,
+                                    "wrapped": false,
+                                    "config_path": config_path.display().to_string(),
+                                    "resolved_path": out.resolved_path.display().to_string(),
+                                    "tx_id": out.tx_id,
+                                    "cleanup_reconciled": cleanup_reconciled,
+                                    "cleanup_warning": cleanup_err,
+                                }))
+                            } else {
+                                tracing::info!(
+                                    client = client.slug(),
+                                    server = %server_name,
+                                    env_key = %env_key,
+                                    keychain_ref = %keychain_ref,
+                                    caller_pid = caller_pid,
+                                    wrapped = false,
+                                    tx_id = %out.tx_id,
+                                    "bound keychain env reference in client config via WAL"
+                                );
+                                ResponsePayload::Ok(json!({
+                                    "ok": true,
+                                    "committed": true,
+                                    "dry_run": false,
+                                    "client": client.slug(),
+                                    "server_name": server_name,
+                                    "env_key": env_key,
+                                    "keychain_ref": keychain_ref,
+                                    "wrapped": false,
+                                    "config_path": config_path.display().to_string(),
+                                    "resolved_path": out.resolved_path.display().to_string(),
+                                    "tx_id": out.tx_id,
+                                }))
+                            }
                         }
                         Err(api_err) => {
                             if api_err.code == ErrorCode::ErrNeedsManualReview {
@@ -2668,8 +3124,15 @@ impl ManagerState {
                 kind,
                 broker_result,
             } => {
+                match &kind {
+                    GovernanceReloadKind::ToolPinStrictBlock { server_id, .. }
+                    | GovernanceReloadKind::ToolDriftReview { server_id, .. } => {
+                        self.in_flight_tool_pin_reloads.remove(server_id);
+                    }
+                    GovernanceReloadKind::ToolPolicy { .. } => {}
+                }
                 let payload = match broker_result {
-                    Ok(()) => match kind {
+                    Ok(ack_version) => match kind {
                         GovernanceReloadKind::ToolPolicy { server_id } => {
                             self.manifest_metrics_cache.clear();
                             self.build_server_tools_policy_reply(&server_id)
@@ -2678,29 +3141,125 @@ impl ManagerState {
                             server_id,
                             strict_block,
                             drift_state,
-                        } => ResponsePayload::Ok(json!({
-                            "ok": true,
-                            "server_id": server_id,
-                            "strict_block": strict_block,
-                            "drift_state": drift_state,
-                            "broker_applied": true,
-                        })),
+                            expected_pin_updated_at,
+                        } => {
+                            if ack_version.is_some_and(|v| v >= expected_pin_updated_at) {
+                                ResponsePayload::Ok(json!({
+                                    "ok": true,
+                                    "server_id": server_id,
+                                    "strict_block": strict_block,
+                                    "drift_state": drift_state,
+                                    "broker_applied": true,
+                                }))
+                            } else {
+                                ResponsePayload::Error(
+                                    ApiError::new(
+                                        ErrorCode::ErrBrokerUnavailable,
+                                        format!(
+                                            "strict-block setting saved in state DB (rev {expected_pin_updated_at}), but broker ACK did not confirm that pin revision (got {ack_version:?})"
+                                        ),
+                                    )
+                                    .with_hint(
+                                        "Change is saved in state.db; retry this command to confirm live broker enforcement.",
+                                    ),
+                                )
+                            }
+                        }
                         GovernanceReloadKind::ToolDriftReview {
                             instance_key,
                             server_id,
                             approve,
                             expected_config_hmac,
+                            expected_rowid,
+                            expected_pin_updated_at,
                             client_slug,
                             server_name,
-                        } => self.finalize_tool_drift_review_queue_delete(
-                            &instance_key,
-                            &server_id,
-                            approve,
-                            &expected_config_hmac,
-                            &client_slug,
-                            &server_name,
-                            true,
-                        ),
+                        } => match expected_pin_updated_at {
+                            Some(expected_rev) if ack_version == Some(expected_rev) => self
+                                .finalize_tool_drift_review_queue_delete(
+                                    &instance_key,
+                                    &server_id,
+                                    approve,
+                                    &expected_config_hmac,
+                                    expected_rowid,
+                                    &client_slug,
+                                    &server_name,
+                                    true,
+                                ),
+                            None => self.finalize_tool_drift_review_queue_delete(
+                                &instance_key,
+                                &server_id,
+                                approve,
+                                &expected_config_hmac,
+                                expected_rowid,
+                                &client_slug,
+                                &server_name,
+                                true,
+                            ),
+                            Some(expected_rev) => {
+                                // Broker ACK did not confirm this exact pin revision.
+                                // If a newer drift superseded this review row while reload was in
+                                // flight, report superseded without deleting the newer row;
+                                // otherwise return a retryable error without deleting the row.
+                                let row_superseded =
+                                    match self.db.get_review_queue_item_with_rowid(&instance_key) {
+                                        Ok(Some((cur, cur_rowid))) => {
+                                            cur.kind != "tool_drift"
+                                                || cur.config_hmac != expected_config_hmac
+                                                || cur_rowid != expected_rowid
+                                        }
+                                        Ok(None) => true,
+                                        Err(_) => false,
+                                    };
+                                if ack_version.is_some_and(|v| v > expected_rev) && row_superseded {
+                                    self.manifest_metrics_cache.clear();
+                                    self.seq = self.seq.saturating_add(1);
+                                    self.rebuild_dto_snapshot();
+                                    let _ = self
+                                        .event_tx
+                                        .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                                    let current_drift_state = self
+                                        .db
+                                        .get_tool_pin(&server_id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| p.drift_state)
+                                        .unwrap_or_else(|| {
+                                            if approve { "clean" } else { "blocked" }.to_string()
+                                        });
+                                    ResponsePayload::Ok(json!({
+                                        "resolved": false,
+                                        "approved": approve,
+                                        "kind": "tool_drift",
+                                        "instance_key": instance_key,
+                                        "server_id": server_id,
+                                        "reviewed_sha256": expected_config_hmac,
+                                        "superseded_by_newer_drift": true,
+                                        "drift_state": current_drift_state,
+                                        "broker_applied": false,
+                                        "client": client_slug,
+                                        "server": server_name,
+                                    }))
+                                } else {
+                                    let op_label = if approve {
+                                        "tool drift approval"
+                                    } else {
+                                        "tool drift rejection"
+                                    };
+                                    ResponsePayload::Error(
+                                        ApiError::new(
+                                            ErrorCode::ErrBrokerUnavailable,
+                                            format!(
+                                                "{op_label} saved in state DB (rev {expected_rev}), but connected broker ACK did not confirm that exact pin revision (got {ack_version:?})"
+                                            ),
+                                        )
+                                        .with_hint(
+                                            "Review item remains pending; refresh status and retry ResolveReviewItem to confirm live broker enforcement.",
+                                        ),
+                                    )
+                                }
+                            }
+                        },
                     },
                     Err(reason) => {
                         let (op_label, reload_label) = match &kind {
@@ -4028,10 +4587,64 @@ impl ManagerState {
     }
 
     fn check_tx_ready(
-        &self,
+        &mut self,
         req_id: Uuid,
         reply_tx: &mut Option<oneshot::Sender<ActorReply>>,
     ) -> bool {
+        if self.pending_committed_journal_reconcile
+            && self.active_tx.is_none()
+            && self.needs_manual_review.is_none()
+        {
+            let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
+            match wal.recover_on_startup() {
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    ..
+                }) => {
+                    self.pending_committed_journal_reconcile = false;
+                }
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+                    ..
+                }) => {
+                    self.pending_committed_journal_reconcile = false;
+                    self.needs_manual_review = Some((tx_id, detail));
+                }
+                Ok(other) => {
+                    let resp = ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(
+                            ErrorCode::ErrTxReconcileRequired,
+                            format!(
+                                "previously committed WAL journal requires cleanup reconciliation (outcome={:?})",
+                                other.outcome
+                            ),
+                        ),
+                    );
+                    if let Some(tx) = reply_tx.take() {
+                        let _ = tx.send(ActorReply::Immediate(resp));
+                    }
+                    return false;
+                }
+                Err(e) => {
+                    let resp = ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(
+                            ErrorCode::ErrTxReconcileRequired,
+                            format!(
+                                "previously committed WAL journal cleanup reconciliation failed: {e}"
+                            ),
+                        ),
+                    );
+                    if let Some(tx) = reply_tx.take() {
+                        let _ = tx.send(ActorReply::Immediate(resp));
+                    }
+                    return false;
+                }
+            }
+        }
         if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
             let resp = ResponseEnvelope::err(
                 req_id,
@@ -4338,6 +4951,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -4477,6 +5092,8 @@ impl ManagerState {
                 cancel_flag,
                 blocking_in_flight,
                 timed_out_waiting_for_worker: false,
+                late_outcome_recorded: false,
+                progress: None,
                 idempotency_key: idem_key,
                 idem_binding: None,
                 request_id: req_id,
@@ -5036,6 +5653,8 @@ impl ManagerState {
                 cancel_flag,
                 blocking_in_flight,
                 timed_out_waiting_for_worker: false,
+                late_outcome_recorded: false,
+                progress: None,
                 idempotency_key: idem_key,
                 idem_binding: None,
                 request_id: req_id,
@@ -5193,6 +5812,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -5350,6 +5971,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -5411,6 +6034,13 @@ impl ManagerState {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let blocking_in_flight = Arc::new(AtomicBool::new(true));
         let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+        let test_per_target_delay = self.config.test_sync_per_target_delay;
+        let progress = Arc::new(std::sync::Mutex::new(ActiveTxProgress {
+            source_server_id: Some(plan.source_server_id.clone()),
+            committed_links: Vec::new(),
+            skipped_conflicts: Vec::new(),
+        }));
+        let progress_w = Arc::clone(&progress);
 
         let paths = self.paths.clone();
         let home = self.config.home.clone();
@@ -5471,7 +6101,11 @@ impl ManagerState {
                         let mut preflight_conflicts = Vec::new();
                         for (idx, &t_client) in plan.targets.iter().enumerate() {
                             if cancel_w.load(Ordering::SeqCst) {
-                                return;
+                                final_res = Err(ApiError::new(
+                                    ErrorCode::ErrTxTimeout,
+                                    "remote sync cancelled during preflight before writing targets",
+                                ));
+                                break;
                             }
                             let t_path = t_client.default_config_path(&home);
                             if let Err(err) = validate_sync_target_path(&t_path) {
@@ -5523,8 +6157,37 @@ impl ManagerState {
                         // Apply remote cross-app sync: ZERO stdio broker wrap!
                         if final_res.is_ok() {
                             for (idx, t_client) in plan.targets.into_iter().enumerate() {
+                                if idx > 0
+                                    && sleep_test_delay(test_per_target_delay, false, &cancel_w)
+                                {
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrTxTimeout,
+                                        if !remote_synced_outcomes.is_empty() {
+                                            format!(
+                                                "remote sync cancelled after committing {} target(s)",
+                                                remote_synced_outcomes.len()
+                                            )
+                                        } else {
+                                            "remote sync cancelled before committing targets"
+                                                .to_string()
+                                        },
+                                    ));
+                                    break;
+                                }
                                 if cancel_w.load(Ordering::SeqCst) {
-                                    return;
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrTxTimeout,
+                                        if !remote_synced_outcomes.is_empty() {
+                                            format!(
+                                                "remote sync cancelled after committing {} target(s)",
+                                                remote_synced_outcomes.len()
+                                            )
+                                        } else {
+                                            "remote sync cancelled before committing targets"
+                                                .to_string()
+                                        },
+                                    ));
+                                    break;
                                 }
                                 let t_path = t_client.default_config_path(&home);
                                 if let Err(err) = validate_sync_target_path(&t_path) {
@@ -5550,10 +6213,25 @@ impl ManagerState {
                                             recent_writes
                                                 .record(&t_path, r_out.sha256_after.clone());
                                         }
+                                        {
+                                            let mut guard = progress_w
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard
+                                                .committed_links
+                                                .push(remote_synced_link_to_dto(&r_out.link));
+                                        }
                                         remote_synced_outcomes.push(r_out);
                                     }
                                     Ok(Err(cinfo)) => {
-                                        skipped_conflicts.push(sync_conflict_to_detail(&cinfo));
+                                        let detail = sync_conflict_to_detail(&cinfo);
+                                        {
+                                            let mut guard = progress_w
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.skipped_conflicts.push(detail.clone());
+                                        }
+                                        skipped_conflicts.push(detail);
                                     }
                                     Err(CoreError::NeedsManualReview { tx_id, detail }) => {
                                         final_res = Err(ApiError::new(
@@ -5596,7 +6274,11 @@ impl ManagerState {
                         let mut preflight_conflicts = Vec::new();
                         for (idx, &t_client) in plan.targets.iter().enumerate() {
                             if cancel_w.load(Ordering::SeqCst) {
-                                return;
+                                final_res = Err(ApiError::new(
+                                    ErrorCode::ErrTxTimeout,
+                                    "sync cancelled during preflight before writing targets",
+                                ));
+                                break;
                             }
                             let t_path = t_client.default_config_path(&home);
                             if let Err(err) = validate_sync_target_path(&t_path) {
@@ -5661,6 +6343,12 @@ impl ManagerState {
                                 Ok(out) => {
                                     recent_writes.record(&src_path, out.sha256_after.clone());
                                     effective_source_server_id = out.server_id.clone();
+                                    {
+                                        let mut guard =
+                                            progress_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        guard.source_server_id =
+                                            Some(effective_source_server_id.clone());
+                                    }
                                     auto_wrapped_source = Some(out);
                                 }
                                 Err(e) => {
@@ -5671,8 +6359,35 @@ impl ManagerState {
 
                         if final_res.is_ok() {
                             for (idx, t_client) in plan.targets.into_iter().enumerate() {
+                                if idx > 0
+                                    && sleep_test_delay(test_per_target_delay, false, &cancel_w)
+                                {
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrTxTimeout,
+                                        if !synced_outcomes.is_empty() {
+                                            format!(
+                                                "sync cancelled after committing {} target(s)",
+                                                synced_outcomes.len()
+                                            )
+                                        } else {
+                                            "sync cancelled before committing targets".to_string()
+                                        },
+                                    ));
+                                    break;
+                                }
                                 if cancel_w.load(Ordering::SeqCst) {
-                                    return;
+                                    final_res = Err(ApiError::new(
+                                        ErrorCode::ErrTxTimeout,
+                                        if !synced_outcomes.is_empty() {
+                                            format!(
+                                                "sync cancelled after committing {} target(s)",
+                                                synced_outcomes.len()
+                                            )
+                                        } else {
+                                            "sync cancelled before committing targets".to_string()
+                                        },
+                                    ));
+                                    break;
                                 }
                                 let t_path = t_client.default_config_path(&home);
                                 let _in_flight_t = recent_writes.record_in_flight(&t_path);
@@ -5693,10 +6408,25 @@ impl ManagerState {
                                             recent_writes
                                                 .record(&t_path, s_out.sha256_after.clone());
                                         }
+                                        {
+                                            let mut guard = progress_w
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard
+                                                .committed_links
+                                                .push(synced_link_to_dto(&s_out.link));
+                                        }
                                         synced_outcomes.push(s_out);
                                     }
                                     Ok(Err(cinfo)) => {
-                                        skipped_conflicts.push(sync_conflict_to_detail(&cinfo));
+                                        let detail = sync_conflict_to_detail(&cinfo);
+                                        {
+                                            let mut guard = progress_w
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.skipped_conflicts.push(detail.clone());
+                                        }
+                                        skipped_conflicts.push(detail);
                                     }
                                     Err(CoreError::NeedsManualReview { tx_id, detail }) => {
                                         final_res = Err(ApiError::new(
@@ -5761,6 +6491,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: Some(progress),
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -5933,6 +6665,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -6245,6 +6979,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -6528,6 +7264,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -7390,6 +8128,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -7582,6 +8322,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding: None,
             request_id: req_id,
@@ -7663,7 +8405,9 @@ impl ManagerState {
                 ts_unix_ms: raw_item.ts_unix_ms,
                 client: clamp_str_chars(&raw_item.client, 64),
                 server_id: clamp_str_chars(&raw_item.server_id, 128),
-                tool_name: canonical_activity_tool_key(&raw_item.tool_name),
+                // Broker already emits canonical activity tool keys (`canonical_activity_tool_key`);
+                // only bound length here so `~`-prefixed canonical keys are never double-encoded.
+                tool_name: clamp_str_chars(&raw_item.tool_name, MAX_ACTIVITY_TOOL_KEY_CHARS),
                 duration_ms: raw_item.duration_ms,
                 outcome: raw_item.outcome,
             };
@@ -7778,7 +8522,7 @@ impl ManagerState {
                                     observed_tools_sha256: None,
                                     observed_risk_flags_json: None,
                                     pinned_at: captured_at as i64,
-                                    updated_at: now_secs,
+                                    updated_at: next_monotonic_pin_updated_at(None, now_secs),
                                 };
                                 if let Err(e) = self.db.upsert_tool_pin(&pin_rec) {
                                     tracing::warn!(server_id = %server_id, error = %e, "failed TOFU-pinning tool manifest");
@@ -7797,7 +8541,7 @@ impl ManagerState {
                                     observed_tools_sha256: Some(pin.set_sha256.clone()),
                                     observed_risk_flags_json: Some(risk_json),
                                     pinned_at: captured_at as i64,
-                                    updated_at: now_secs,
+                                    updated_at: next_monotonic_pin_updated_at(None, now_secs),
                                 };
                                 if let Err(e) = self.db.upsert_tool_pin(&pin_rec) {
                                     tracing::warn!(server_id = %server_id, error = %e, "failed persisting poisoned initial tool pin");
@@ -8232,7 +8976,7 @@ impl ManagerState {
                             .as_ref()
                             .map(|p| p.pinned_at)
                             .unwrap_or(detected_at as i64),
-                        updated_at: now_secs,
+                        updated_at: next_monotonic_pin_updated_at(existing_pin.as_ref(), now_secs),
                     };
                     if let Err(e) = self.db.upsert_tool_pin(&pin_rec) {
                         tracing::warn!(server_id = %server_id, error = %e, "failed upserting tool_pins on ToolDriftDetected");
@@ -9360,10 +10104,7 @@ impl ManagerState {
         }
     }
 
-    fn build_server_tools_response_checked(
-        &self,
-        server_id: &str,
-    ) -> Result<ServerToolsResponseDto, Box<(ServerToolsResponseDto, usize)>> {
+    fn build_server_tools_response_payload(&self, server_id: &str) -> ResponsePayload {
         let parts = load_raw_manifest_parts(&self.paths, &self.db, server_id);
         let mode = self
             .db
@@ -9414,7 +10155,7 @@ impl ManagerState {
         }
 
         let Some(parts) = parts else {
-            return Ok(ServerToolsResponseDto {
+            let empty_dto = ServerToolsResponseDto {
                 server_id: server_id.to_string(),
                 mode,
                 strict_block,
@@ -9424,7 +10165,10 @@ impl ManagerState {
                 saved_tokens: 0,
                 token_grade: "A".to_string(),
                 tools: Vec::new(),
-            });
+            };
+            return ResponsePayload::Ok(
+                serde_json::to_value(empty_dto).unwrap_or(serde_json::Value::Null),
+            );
         };
 
         let enabled_mask = compute_tool_enabled_mask(&parts.tools, &mode, &policies);
@@ -9502,54 +10246,68 @@ impl ManagerState {
             tools,
         };
 
-        let exceeds_budget = |candidate: &ServerToolsResponseDto| {
-            serde_json::to_vec(candidate)
-                .map(|b| b.len())
+        let envelope_len_for_dto = |candidate: &ServerToolsResponseDto| {
+            serde_json::to_value(candidate)
+                .map(response_ok_envelope_len)
                 .unwrap_or(usize::MAX)
-                > SERVER_TOOLS_MAX_SERIALIZED_BYTES
         };
 
-        if exceeds_budget(&dto) {
+        // Compact descriptions when above the 768 KiB soft budget so typical responses stay lean.
+        if envelope_len_for_dto(&dto) > SERVER_TOOLS_MAX_SERIALIZED_BYTES {
             for t in &mut dto.tools {
                 if t.description.chars().count() > 80 {
                     t.description = sanitize_tool_description_display(&t.description, 80);
                 }
             }
         }
-        if exceeds_budget(&dto) {
+        if envelope_len_for_dto(&dto) > SERVER_TOOLS_MAX_SERIALIZED_BYTES {
             for t in &mut dto.tools {
                 t.description.clear();
             }
         }
-        if exceeds_budget(&dto) {
-            return Err(Box::new((dto, parts.tools.len())));
+
+        // Check actual serialized ResponseEnvelope against the real 1 MiB IPC frame limit
+        // BEFORE truncating, so any description-free catalog fitting within MAX_FRAME_SIZE
+        // returns every single tool intact.
+        let full_val = serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null);
+        if response_ok_envelope_len(full_val.clone()) <= MAX_FRAME_SIZE {
+            return ResponsePayload::Ok(full_val);
         }
 
-        Ok(dto)
+        // Bounded retrieval fallback when even the description-free catalog exceeds MAX_FRAME_SIZE:
+        // binary-search the largest prefix whose full serialized ResponseEnvelope fits in 1 MiB.
+        let total_tools = parts.tools.len();
+        let make_truncated_val = |count: usize| {
+            json!({
+                "server_id": dto.server_id,
+                "mode": dto.mode,
+                "strict_block": dto.strict_block,
+                "drift_state": dto.drift_state,
+                "raw_tokens": dto.raw_tokens,
+                "enabled_tokens": dto.enabled_tokens,
+                "saved_tokens": dto.saved_tokens,
+                "token_grade": dto.token_grade,
+                "total_tools": total_tools,
+                "returned_tools": count,
+                "tools_truncated": true,
+                "tools": &dto.tools[..count],
+            })
+        };
+        let mut lo = 0usize;
+        let mut hi = dto.tools.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if response_ok_envelope_len(make_truncated_val(mid)) <= MAX_FRAME_SIZE {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        ResponsePayload::Ok(make_truncated_val(lo))
     }
 
     fn build_server_tools_policy_reply(&self, server_id: &str) -> ResponsePayload {
-        match self.build_server_tools_response_checked(server_id) {
-            Ok(dto) => {
-                ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
-            }
-            Err(overflow) => {
-                let (summary, total_tools) = *overflow;
-                ResponsePayload::Ok(json!({
-                    "server_id": summary.server_id,
-                    "mode": summary.mode,
-                    "strict_block": summary.strict_block,
-                    "drift_state": summary.drift_state,
-                    "raw_tokens": summary.raw_tokens,
-                    "enabled_tokens": summary.enabled_tokens,
-                    "saved_tokens": summary.saved_tokens,
-                    "token_grade": summary.token_grade,
-                    "total_tools": total_tools,
-                    "tools_omitted": true,
-                    "tools": [],
-                }))
-            }
-        }
+        self.build_server_tools_response_payload(server_id)
     }
 
     fn handle_list_server_tools(&self, raw_server_id: &str) -> ResponsePayload {
@@ -9566,25 +10324,7 @@ impl ManagerState {
                 }
             }
         };
-        match self.build_server_tools_response_checked(&resolved_id) {
-            Ok(dto) => {
-                ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
-            }
-            Err(overflow) => {
-                let (_, total_tools) = *overflow;
-                ResponsePayload::Error(
-                    ApiError::new(
-                        ErrorCode::ErrFrameTooLarge,
-                        format!(
-                            "server '{resolved_id}' exposes {total_tools} tools, exceeding the 1 MiB IPC frame budget even after omitting descriptions"
-                        ),
-                    )
-                    .with_hint(
-                        "Configure allowlist/denylist rules directly via `mcp-pulse tools mode` or `mcp-pulse tools disable`.",
-                    ),
-                )
-            }
-        }
+        self.build_server_tools_response_payload(&resolved_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9594,14 +10334,16 @@ impl ManagerState {
         server_id: &str,
         approve: bool,
         expected_config_hmac: &str,
+        expected_rowid: i64,
         client_slug: &str,
         server_name: &str,
         broker_applied: bool,
     ) -> ResponsePayload {
-        let deleted = match self.db.delete_review_queue_item_by_kind_and_hmac(
+        let deleted = match self.db.delete_review_queue_item_by_kind_hmac_and_rowid(
             instance_key,
             "tool_drift",
             expected_config_hmac,
+            expected_rowid,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -9722,7 +10464,7 @@ impl ManagerState {
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let broker_result = match sup.send_control(cmd).await {
-                Ok(BrokerControlReply::Ack { .. }) => Ok(()),
+                Ok(BrokerControlReply::Ack { config_version }) => Ok(config_version),
                 Ok(BrokerControlReply::Error(err)) => Err(err.message),
                 Ok(_) => Err("unexpected broker control reply".to_string()),
                 Err(err) => Err(err.message),
@@ -9751,8 +10493,8 @@ impl ManagerState {
         let idem_key = ctrl.request.idempotency_key.clone();
         let reply_tx = ctrl.reply_tx;
 
-        let item = match self.db.get_review_queue_item(&instance_key) {
-            Ok(Some(item)) => item,
+        let (item, expected_rowid) = match self.db.get_review_queue_item_with_rowid(&instance_key) {
+            Ok(Some(pair)) => pair,
             Ok(None) => {
                 self.finish_sync_mutation_reply(
                     req_id,
@@ -9815,6 +10557,24 @@ impl ManagerState {
                     .unwrap_or(instance_key.as_str())
                     .to_string()
             });
+        if self.in_flight_tool_pin_reloads.contains(&server_id) {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrBusy,
+                        format!(
+                            "a tool pin reload is already in flight for server '{server_id}'; retry shortly"
+                        ),
+                    )
+                    .with_hint("Wait for the active broker pin reload to settle before submitting another drift decision."),
+                ),
+            );
+            return;
+        }
         let existing_pin = match self.db.get_tool_pin(&server_id) {
             Ok(p) => p,
             Err(e) => {
@@ -9857,6 +10617,7 @@ impl ManagerState {
             .ok()
             .flatten()
             .is_some();
+        let mut expected_pin_updated_at: Option<u64> = None;
 
         if approve {
             let Some(per_tool_hashes_json) = load_manifest_matching_tools_sha256(
@@ -9878,6 +10639,7 @@ impl ManagerState {
                 return;
             };
             if has_wrapped {
+                let pin_updated_at = next_monotonic_pin_updated_at(existing_pin.as_ref(), now_secs);
                 let updated_pin = ToolPinRecord {
                     server_id: server_id.clone(),
                     approved_tools_sha256: expected_config_hmac.clone(),
@@ -9890,7 +10652,7 @@ impl ManagerState {
                         .as_ref()
                         .map(|p| p.pinned_at)
                         .unwrap_or(now_secs),
-                    updated_at: now_secs,
+                    updated_at: pin_updated_at,
                 };
                 if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
                     self.finish_sync_mutation_reply(
@@ -9902,8 +10664,10 @@ impl ManagerState {
                     );
                     return;
                 }
+                expected_pin_updated_at = Some(pin_updated_at.max(0) as u64);
             }
         } else if has_wrapped {
+            let pin_updated_at = next_monotonic_pin_updated_at(existing_pin.as_ref(), now_secs);
             let updated_pin = ToolPinRecord {
                 server_id: server_id.clone(),
                 approved_tools_sha256: existing_pin
@@ -9927,7 +10691,7 @@ impl ManagerState {
                     .as_ref()
                     .map(|p| p.pinned_at)
                     .unwrap_or(now_secs),
-                updated_at: now_secs,
+                updated_at: pin_updated_at,
             };
             if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
                 self.finish_sync_mutation_reply(
@@ -9939,11 +10703,13 @@ impl ManagerState {
                 );
                 return;
             }
+            expected_pin_updated_at = Some(pin_updated_at.max(0) as u64);
         }
 
         self.manifest_metrics_cache.clear();
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
+                self.in_flight_tool_pin_reloads.insert(server_id.clone());
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
                 let _ = self
@@ -9963,6 +10729,8 @@ impl ManagerState {
                         server_id,
                         approve,
                         expected_config_hmac,
+                        expected_rowid,
+                        expected_pin_updated_at,
                         client_slug: item.client.slug().to_string(),
                         server_name: item.server_name,
                     },
@@ -9976,6 +10744,7 @@ impl ManagerState {
             &server_id,
             approve,
             &expected_config_hmac,
+            expected_rowid,
             item.client.slug(),
             &item.server_name,
             false,
@@ -10131,8 +10900,26 @@ impl ManagerState {
                 return;
             }
         };
+        if self.in_flight_tool_pin_reloads.contains(&resolved_id) {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrBusy,
+                        format!(
+                            "a tool pin reload is already in flight for server '{resolved_id}'; retry shortly"
+                        ),
+                    )
+                    .with_hint("Wait for the active broker pin reload to settle before updating strict_block."),
+                ),
+            );
+            return;
+        }
         let now_secs = now_epoch_secs();
-        let drift_state = match self.db.get_tool_pin(&resolved_id) {
+        let (drift_state, pin_updated_at) = match self.db.get_tool_pin(&resolved_id) {
             Ok(Some(mut existing)) => {
                 // Keep drift_state aligned with strict_block when toggling:
                 // disabling strict blocking transitions "blocked" -> "drifted" (preserving observed hash)
@@ -10142,9 +10929,10 @@ impl ManagerState {
                     (true, "drifted") => "blocked".to_string(),
                     _ => existing.drift_state.clone(),
                 };
+                let next_updated = next_monotonic_pin_updated_at(Some(&existing), now_secs);
                 existing.strict_block = strict_block;
                 existing.drift_state = next_drift_state.clone();
-                existing.updated_at = now_secs;
+                existing.updated_at = next_updated;
                 if let Err(e) = self.db.upsert_tool_pin(&existing) {
                     self.finish_sync_mutation_reply(
                         req_id,
@@ -10155,7 +10943,7 @@ impl ManagerState {
                     );
                     return;
                 }
-                next_drift_state
+                (next_drift_state, next_updated.max(0) as u64)
             }
             Ok(None) => {
                 let Some(parts) = load_raw_manifest_parts(&self.paths, &self.db, &resolved_id)
@@ -10189,6 +10977,7 @@ impl ManagerState {
                 };
                 let per_tool_json = serde_json::to_string(&pin.per_tool_hashes)
                     .unwrap_or_else(|_| "{}".to_string());
+                let next_updated = next_monotonic_pin_updated_at(None, now_secs);
                 let rec = ToolPinRecord {
                     server_id: resolved_id.clone(),
                     approved_tools_sha256: pin.set_sha256,
@@ -10198,7 +10987,7 @@ impl ManagerState {
                     observed_tools_sha256: None,
                     observed_risk_flags_json: None,
                     pinned_at: now_secs,
-                    updated_at: now_secs,
+                    updated_at: next_updated,
                 };
                 if let Err(e) = self.db.upsert_tool_pin(&rec) {
                     self.finish_sync_mutation_reply(
@@ -10210,7 +10999,7 @@ impl ManagerState {
                     );
                     return;
                 }
-                rec.drift_state
+                (rec.drift_state, next_updated.max(0) as u64)
             }
             Err(e) => {
                 self.finish_sync_mutation_reply(
@@ -10233,6 +11022,7 @@ impl ManagerState {
 
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
+                self.in_flight_tool_pin_reloads.insert(resolved_id.clone());
                 self.dispatch_governance_broker_reload(
                     req_id,
                     idem_key,
@@ -10246,6 +11036,7 @@ impl ManagerState {
                         server_id: resolved_id,
                         strict_block,
                         drift_state,
+                        expected_pin_updated_at: pin_updated_at,
                     },
                 );
                 return;
@@ -10849,6 +11640,8 @@ impl ManagerState {
             cancel_flag,
             blocking_in_flight,
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: idem_key,
             idem_binding,
             request_id: req_id,
@@ -16315,6 +17108,23 @@ fn save_settings(
     atomic_write_0600(path, doc.to_string().as_bytes())
 }
 
+fn next_monotonic_pin_updated_at(existing: Option<&ToolPinRecord>, now_secs: i64) -> i64 {
+    existing.map_or(now_secs.max(1), |p| {
+        now_secs.max(p.updated_at.saturating_add(1)).max(1)
+    })
+}
+
+fn response_ok_envelope_len(val: serde_json::Value) -> usize {
+    let env = ResponseEnvelope {
+        request_id: Uuid::nil(),
+        replayed: false,
+        payload: ResponsePayload::Ok(val),
+    };
+    serde_json::to_vec(&env)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+}
+
 fn should_cache_idempotency_payload(payload: &ResponsePayload) -> bool {
     match payload {
         ResponsePayload::Ok(_) => true,
@@ -16641,6 +17451,8 @@ mod tests {
             pending_test_tx_delay: None,
             pending_test_tx_ignore_cancel: false,
             needs_manual_review: None,
+            pending_committed_journal_reconcile: false,
+            in_flight_tool_pin_reloads: HashSet::new(),
             in_flight_idempotency: HashMap::new(),
             in_flight_kills: HashSet::new(),
             jobs: HashMap::new(),
@@ -17963,6 +18775,8 @@ mod tests {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             blocking_in_flight: Arc::clone(&blocking_flag),
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: Some("race-idem-1".into()),
             idem_binding: None,
             request_id: Uuid::new_v4(),
@@ -17971,15 +18785,31 @@ mod tests {
         });
         state.pending_kill_switch_unwrap = true;
 
-        // First watchdog tick sends ErrTxTimeout immediately but preserves active_tx while blocking_in_flight=true.
+        // First watchdog tick sends ErrTxTimeout immediately (without falsely claiming rollback)
+        // and preserves active_tx while blocking_in_flight=true.
         state.check_active_tx_watchdog();
         let ActorReply::Immediate(timeout_resp) = rx_reply.await.unwrap() else {
             panic!("expected immediate timeout response");
         };
-        assert!(matches!(
-            timeout_resp.payload,
-            ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrTxTimeout
-        ));
+        let ResponsePayload::Error(ref timeout_err) = timeout_resp.payload else {
+            panic!("expected ErrTxTimeout error payload");
+        };
+        assert_eq!(timeout_err.code, ErrorCode::ErrTxTimeout);
+        assert!(
+            !timeout_err
+                .message
+                .to_ascii_lowercase()
+                .contains("rolled back"),
+            "unsettled watchdog timeout must not claim rollback: {}",
+            timeout_err.message
+        );
+        let summary = timeout_err
+            .reconcile_summary
+            .as_ref()
+            .expect("unsettled timeout must carry reconcile_summary");
+        assert_eq!(summary["outcome"], "unknown_unsettled");
+        assert_eq!(summary["rollback_confirmed"], false);
+        assert_eq!(summary["reconcile_required"], true);
         assert!(state.active_tx.is_some());
         assert!(
             state
@@ -17990,14 +18820,44 @@ mod tests {
         );
         assert!(state.pending_kill_switch_unwrap);
 
-        // Late WalFinished arriving while blocking_in_flight is STILL true must NOT clear active_tx or double-reply.
+        // Late WalFinished(BindKeychainEnv { Ok }) arriving while blocking_in_flight is STILL true
+        // must record late commit audit without clearing active_tx or double-replying.
+        let cfg_path = ClientId::Cursor.default_config_path(tmp.path());
         state.handle_internal(InternalMsg::WalFinished {
             tx_id: "tx-race-1".into(),
-            result: WalWorkResult::UnsyncServer {
-                outcome: Err(ApiError::new(ErrorCode::ErrTxTimeout, "late")),
+            result: WalWorkResult::BindKeychainEnv {
+                client: ClientId::Cursor,
+                server_name: "late_kc".into(),
+                env_key: "API_KEY".into(),
+                keychain_ref: "keychain://mcp-pulse/cursor/late_kc/API_KEY".into(),
+                config_path: cfg_path.clone(),
+                caller_pid: std::process::id(),
+                outcome: Ok(ConfigPatchOutcome {
+                    tx_id: "tx-race-1".into(),
+                    client: ClientId::Cursor,
+                    server_name: "late_kc".into(),
+                    resolved_path: cfg_path,
+                    dry_run: false,
+                    backup_path: None,
+                    sha256_before: "before".into(),
+                    sha256_after: "after".into(),
+                    post_commit_cleanup_error: None,
+                }),
             },
         });
         assert!(state.active_tx.is_some());
+        assert!(state.active_tx.as_ref().unwrap().late_outcome_recorded);
+        let today = AuditEntry::format_utc(now_epoch_secs());
+        let recent_audit = state
+            .audit
+            .read_entries_for_date(&today[..10])
+            .unwrap_or_default();
+        assert!(
+            recent_audit
+                .iter()
+                .any(|a| a.tx_id == "tx-race-1" && a.outcome == "TIMEOUT_LATE_COMMITTED"),
+            "late committed Keychain bind after timeout must be recorded in audit"
+        );
 
         // Stale WalFinished for a different tx_id must also be ignored safely.
         state.handle_internal(InternalMsg::WalFinished {
@@ -18047,6 +18907,8 @@ mod tests {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             blocking_in_flight: Arc::new(AtomicBool::new(false)),
             timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
             idempotency_key: Some("ui-set-1".into()),
             idem_binding: Some(IdemBinding {
                 caller_identity: "ui:dev.mcppulse.app".into(),

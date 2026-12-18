@@ -707,10 +707,11 @@ final class V2_5Tests: XCTestCase {
         XCTAssertEqual(coord.dashboardViewModel?.selectedTab, .mcp)
         XCTAssertEqual(coord.dashboardViewModel?.reviewQueueScrollNonce, 2)
 
-        // Keyboard shortcut search focus nonce
+        // Disconnected coordinator must NOT allow Focus Search (⌘F requires connected search tab)
         let prevSearchNonce = coord.dashboardViewModel?.searchFocusNonce ?? 0
+        XCTAssertFalse(coord.canFocusSearch)
         coord.requestFocusSearch()
-        XCTAssertEqual(coord.dashboardViewModel?.searchFocusNonce, prevSearchNonce + 1)
+        XCTAssertEqual(coord.dashboardViewModel?.searchFocusNonce, prevSearchNonce)
         coord.closeDashboard()
     }
 
@@ -736,7 +737,36 @@ final class V2_5Tests: XCTestCase {
         let activeCount = McpCardHelper.activeWrappedServerCount(in: [
             remoteCursor, wrappedActive1, wrappedActiveDup, wrappedWarming, wrappedSleeping
         ])
-        XCTAssertEqual(activeCount, 2, "Shared serverId srv-1 should count once, plus srv-2 warming = 2")
+        XCTAssertEqual(activeCount, 1, "Shared serverId srv-1 should count once; warming & sleeping must be excluded")
+
+        // When sharedPool reports in-flight calls on srv-1, Sleep Idle Active excludes busy instances too.
+        let busyPool = [
+            SharedPoolEntryDto(
+                serverId: "srv-1",
+                serverName: "gh",
+                shareMode: "shared",
+                state: .active,
+                inFlightCalls: 2
+            )
+        ]
+        XCTAssertEqual(
+            McpCardHelper.activeWrappedServerCount(in: [wrappedActive1, wrappedWarming], sharedPool: busyPool),
+            0,
+            "Active instances with in-flight work and warming servers must not be counted as sleep-eligible"
+        )
+        let idlePool = [
+            SharedPoolEntryDto(
+                serverId: "srv-1",
+                serverName: "gh",
+                shareMode: "shared",
+                state: .active,
+                inFlightCalls: 0
+            )
+        ]
+        XCTAssertEqual(
+            McpCardHelper.activeWrappedServerCount(in: [wrappedActive1, wrappedWarming], sharedPool: idlePool),
+            1
+        )
 
         // Multi-client aggregation under VS Code realHost (vscode + cline + roo_code)
         let taxes = [
@@ -857,6 +887,25 @@ final class V2_5Tests: XCTestCase {
         XCTAssertNotEqual(
             en.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof"),
             vi.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof")
+        )
+        XCTAssertFalse(en.serverToolsRetryBrokerSyncButton.isEmpty)
+        XCTAssertFalse(vi.serverToolsRetryBrokerSyncButton.isEmpty)
+        XCTAssertNotEqual(en.serverToolsRetryBrokerSyncButton, vi.serverToolsRetryBrokerSyncButton)
+        XCTAssertFalse(en.mcpSleepAllIdleButton.isEmpty)
+        XCTAssertFalse(vi.mcpSleepAllIdleButton.isEmpty)
+        XCTAssertNotEqual(en.mcpSleepAllIdleButton, vi.mcpSleepAllIdleButton)
+        XCTAssertFalse(en.mcpSleepAllIdleHelp.isEmpty)
+        XCTAssertFalse(vi.mcpSleepAllIdleHelp.isEmpty)
+        XCTAssertNotEqual(en.mcpSleepAllIdleHelp, vi.mcpSleepAllIdleHelp)
+        XCTAssertTrue(en.noticeReviewSupersededByNewerDrift("github").contains("github"))
+        XCTAssertTrue(vi.noticeReviewSupersededByNewerDrift("github").contains("github"))
+        XCTAssertNotEqual(
+            en.noticeReviewSupersededByNewerDrift("github"),
+            vi.noticeReviewSupersededByNewerDrift("github")
+        )
+        XCTAssertNotEqual(
+            en.noticeReviewNotResolved("github"),
+            vi.noticeReviewNotResolved("github")
         )
     }
 
@@ -989,10 +1038,7 @@ final class V2_5Tests: XCTestCase {
         //    and probeRemoteMcp / proxySleepAll must NOT dispatch unsupported RPCs.
         let sock24 = "/tmp/mcppulse-v25-gate24-\(getpid())-\(Int.random(in: 1...9999)).sock"
         Darwin.unlink(sock24)
-        defer { Darwin.unlink(sock24) }
         let mock24 = try V25HandshakeMockServer(socketPath: sock24, daemonMinor: 4, daemonVersion: "2.4.1")
-        defer { mock24.stop() }
-
         let suite24 = "dev.mcppulse.tests.v25.gate24.\(UUID().uuidString)"
         let defaults24 = try XCTUnwrap(UserDefaults(suiteName: suite24))
         defer { defaults24.removePersistentDomain(forName: suite24) }
@@ -1005,12 +1051,8 @@ final class V2_5Tests: XCTestCase {
         )
         coord24.openDashboard()
         coord24.start()
-        defer {
-            coord24.closeDashboard()
-            coord24.stop()
-        }
 
-        for _ in 0..<60 {
+        for _ in 0..<80 {
             if coord24.isConnected && coord24.handshakeReply != nil { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
@@ -1029,12 +1071,17 @@ final class V2_5Tests: XCTestCase {
             "IPC 2.4 guard must not store a bogus unreachable probe result"
         )
 
+        // Fully tear down IPC 2.4 coordinator + mock before starting IPC 2.5 mock.
+        coord24.closeDashboard()
+        coord24.stop()
+        await mock24.stopAndWait()
+        Darwin.unlink(sock24)
+
         // 2. Connected to IPC 2.5 daemon -> supportsV25 == true.
         let sock25 = "/tmp/mcppulse-v25-gate25-\(getpid())-\(Int.random(in: 1...9999)).sock"
         Darwin.unlink(sock25)
         defer { Darwin.unlink(sock25) }
         let mock25 = try V25HandshakeMockServer(socketPath: sock25, daemonMinor: 5, daemonVersion: "2.5.0")
-        defer { mock25.stop() }
 
         let suite25 = "dev.mcppulse.tests.v25.gate25.\(UUID().uuidString)"
         let defaults25 = try XCTUnwrap(UserDefaults(suiteName: suite25))
@@ -1047,14 +1094,16 @@ final class V2_5Tests: XCTestCase {
             peerVerifier: { _ in }
         )
         coord25.start()
-        defer { coord25.stop() }
 
-        for _ in 0..<60 {
+        for _ in 0..<80 {
             if coord25.isConnected && coord25.supportsV25 { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertTrue(coord25.isConnected)
         XCTAssertTrue(coord25.supportsV25)
+
+        coord25.stop()
+        await mock25.stopAndWait()
     }
 
     func testServerToolsSheetStateLocksControlsAfterPostWriteReloadFailure() {
@@ -1107,7 +1156,7 @@ final class V2_5Tests: XCTestCase {
     }
 
     @MainActor
-    func testServerToolsSheetPerformWriteAndReloadHandlesPostPersistenceAndUncertainErrors() async {
+    func testServerToolsSheetPerformWriteAndReloadHandlesPostPersistenceAndUncertainErrors() async throws {
         let l10n = L10n(.en)
         let initial = ServerToolsResponseDto(
             serverId: "srv-1",
@@ -1150,10 +1199,13 @@ final class V2_5Tests: XCTestCase {
         )
 
         // Case 1: ERR_BROKER_UNAVAILABLE (saved in state.db) + reload succeeds ->
-        // refreshes controls to persisted state AND preserves the broker-enforcement warning!
+        // refreshes controls to persisted state, tracks broker sync separately with exact original intent,
+        // Refresh does NOT clear the warning, and explicit retry of original intent clears it on confirmation!
         var state1 = ServerToolsSheetState(response: initial, isLoading: false)
         var reloadCount1 = 0
+        let toggleOffIntent = ServerToolsWriteIntent.toggleTool(toolName: "read_file", enabled: false)
         await ServerToolsSheetState.performWriteAndReload(
+            intent: toggleOffIntent,
             getState: { state1 },
             setState: { state1 = $0 },
             l10n: l10n,
@@ -1168,18 +1220,74 @@ final class V2_5Tests: XCTestCase {
         XCTAssertFalse(state1.isStaleAfterWrite)
         XCTAssertFalse(state1.controlsDisabled(isConnected: true))
         XCTAssertEqual(state1.response, persistedAfterBrokerErr, "Toggle must reflect saved state.db policy")
+        XCTAssertTrue(state1.hasUnconfirmedBrokerSync)
+        XCTAssertEqual(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent, toggleOffIntent)
         XCTAssertTrue(
-            state1.errorMessage?.contains("saved in state DB") == true,
-            "Broker-enforcement warning must be preserved, got: \(String(describing: state1.errorMessage))"
+            state1.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage.contains("saved in state DB") == true
         )
         XCTAssertTrue(
-            state1.errorMessage?.contains("retry this command to confirm live broker enforcement") == true
+            state1.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage
+                .contains("retry this command to confirm live broker enforcement") == true
         )
 
+        // Plain Refresh (list read) MUST NOT clear unconfirmed broker sync warning.
+        state1.applyReloadSucceeded(persistedAfterBrokerErr)
+        XCTAssertTrue(
+            state1.hasUnconfirmedBrokerSync,
+            "Refreshing list from state.db must NOT clear unconfirmed broker enforcement warning"
+        )
+        XCTAssertEqual(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent, toggleOffIntent)
+
+        // Confirming strict-block (`.toolPin` channel) must NOT clear `.toolPolicy` warning!
+        let strictErr = ApiError(
+            code: .errBrokerUnavailable,
+            message: "strict-block setting saved in state DB, but connected broker did not confirm ReloadToolPins: timeout"
+        )
+        await ServerToolsSheetState.performWriteAndReload(
+            intent: .updateStrictBlock(enabled: true),
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            write: { throw strictErr },
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertEqual(state1.pendingBrokerSyncs.count, 2)
+
+        // Retrying exact original `.toggleTool("read_file", enabled: false)` clears ONLY `.toolPolicy` on success.
+        let retryIntent = try XCTUnwrap(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent)
+        XCTAssertEqual(retryIntent, toggleOffIntent)
+        await ServerToolsSheetState.performWriteAndReload(
+            intent: retryIntent,
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            write: {},
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertNil(state1.pendingBrokerSyncByChannel[.toolPolicy])
+        XCTAssertNotNil(
+            state1.pendingBrokerSyncByChannel[.toolPin],
+            "Confirming tool policy must not clear an unconfirmed strict-block pin sync"
+        )
+
+        // Retrying `.updateStrictBlock(enabled: true)` clears `.toolPin` warning cleanly.
+        let pinRetryIntent = try XCTUnwrap(state1.pendingBrokerSyncByChannel[.toolPin]?.intent)
+        XCTAssertEqual(pinRetryIntent, .updateStrictBlock(enabled: true))
+        await ServerToolsSheetState.performWriteAndReload(
+            intent: pinRetryIntent,
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            write: {},
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertFalse(state1.hasUnconfirmedBrokerSync)
+
         // Case 2: ERR_BROKER_UNAVAILABLE + follow-up reload ALSO fails ->
-        // locks controls (isStaleAfterWrite = true) AND preserves both broker warning + reload detail!
+        // locks controls (isStaleAfterWrite = true), records pending broker sync intent, AND sets reload error!
         var state2 = ServerToolsSheetState(response: initial, isLoading: false)
         await ServerToolsSheetState.performWriteAndReload(
+            intent: .updatePolicyMode(mode: "allowlist"),
             getState: { state2 },
             setState: { state2 = $0 },
             l10n: l10n,
@@ -1190,12 +1298,20 @@ final class V2_5Tests: XCTestCase {
         XCTAssertTrue(state2.isStaleAfterWrite)
         XCTAssertTrue(state2.controlsDisabled(isConnected: true), "Old response must NOT remain editable")
         XCTAssertEqual(state2.response, initial)
-        XCTAssertTrue(state2.errorMessage?.contains("saved in state DB") == true)
-        XCTAssertTrue(state2.errorMessage?.contains("Reloading current tool state also failed") == true)
+        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .updatePolicyMode(mode: "allowlist"))
+        XCTAssertTrue(state2.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage.contains("saved in state DB") == true)
+        XCTAssertTrue(state2.errorMessage?.contains("Controls are locked until you reload") == true)
 
-        // Case 3: Uncertain transport EOF during write + reload fails -> locks controls.
+        // Clicking Reload Tools clears stale lock while keeping pending broker sync retry intact.
+        state2.applyReloadSucceeded(persistedAfterBrokerErr)
+        XCTAssertFalse(state2.isStaleAfterWrite)
+        XCTAssertNil(state2.errorMessage)
+        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .updatePolicyMode(mode: "allowlist"))
+
+        // Case 3: Uncertain transport EOF during resetPolicy + reload fails -> locks controls & preserves reset intent.
         var state3 = ServerToolsSheetState(response: initial, isLoading: false)
         await ServerToolsSheetState.performWriteAndReload(
+            intent: .resetPolicy,
             getState: { state3 },
             setState: { state3 = $0 },
             l10n: l10n,
@@ -1204,12 +1320,14 @@ final class V2_5Tests: XCTestCase {
         )
         XCTAssertTrue(state3.isStaleAfterWrite)
         XCTAssertTrue(state3.controlsDisabled(isConnected: true))
+        XCTAssertEqual(state3.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .resetPolicy)
 
         // Case 4: Definite pre-persistence terminal error (ERR_INVALID_ARGUMENT) ->
-        // skips reload and keeps unchanged controls unlocked.
+        // skips reload, does not record unconfirmed broker sync, and keeps unchanged controls unlocked.
         var state4 = ServerToolsSheetState(response: initial, isLoading: false)
         var reloadCount4 = 0
         await ServerToolsSheetState.performWriteAndReload(
+            intent: .updatePolicyMode(mode: "bogus"),
             getState: { state4 },
             setState: { state4 = $0 },
             l10n: l10n,
@@ -1221,9 +1339,231 @@ final class V2_5Tests: XCTestCase {
         )
         XCTAssertEqual(reloadCount4, 0)
         XCTAssertFalse(state4.isStaleAfterWrite)
+        XCTAssertFalse(state4.hasUnconfirmedBrokerSync)
         XCTAssertFalse(state4.controlsDisabled(isConnected: true))
         XCTAssertEqual(state4.response, initial)
         XCTAssertTrue(state4.errorMessage?.contains("unknown mode") == true)
+    }
+
+    // MARK: - 9. CodeRabbit Round 3 Regressions (Focus Search, Endpoint-Bound Probes, Superseded Drift)
+
+    @MainActor
+    func testFocusSearchAvailabilityEnabledOnlyOnConnectedSearchTabs() async throws {
+        let sockPath = "/tmp/mcppulse-v25-focus-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+        let mock = try V25HandshakeMockServer(socketPath: sockPath, daemonMinor: 5, daemonVersion: "2.5.0")
+
+        let suite = "dev.mcppulse.tests.v25.focus.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            isAppActiveForPortsPolling: { false },
+            peerVerifier: { _ in }
+        )
+        coord.openDashboard()
+        XCTAssertFalse(coord.canFocusSearch, "Disconnected dashboard must disable Focus Search")
+
+        coord.start()
+        for _ in 0..<80 {
+            if coord.isConnected && coord.supportsV25 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord.isConnected)
+        let vm = try XCTUnwrap(coord.dashboardViewModel)
+
+        for tab in [DashboardTab.mcp, .apps, .ports] {
+            coord.selectDashboardTab(tab)
+            XCTAssertTrue(coord.canFocusSearch, "Connected \(tab.rawValue) tab must enable Focus Search")
+            let before = vm.searchFocusNonce
+            coord.requestFocusSearch()
+            XCTAssertEqual(vm.searchFocusNonce, before + 1)
+        }
+
+        for tab in [DashboardTab.profiles, .audit] {
+            coord.selectDashboardTab(tab)
+            XCTAssertFalse(coord.canFocusSearch, "Tab \(tab.rawValue) has no search field and must disable Focus Search")
+            let before = vm.searchFocusNonce
+            coord.requestFocusSearch()
+            XCTAssertEqual(vm.searchFocusNonce, before, "⌘F must not advance searchFocusNonce on \(tab.rawValue)")
+        }
+
+        coord.closeDashboard()
+        XCTAssertFalse(coord.canFocusSearch)
+        coord.stop()
+        await mock.stopAndWait()
+    }
+
+    @MainActor
+    func testRemoteProbeResultsBoundToEndpointAndDropStaleInFlightCompletions() async throws {
+        let sockPath = "/tmp/mcppulse-v25-probe-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sockPath)
+        defer { Darwin.unlink(sockPath) }
+        let mock = try V25HandshakeMockServer(socketPath: sockPath, daemonMinor: 5, daemonVersion: "2.5.0")
+
+        let suite = "dev.mcppulse.tests.v25.probe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: sockPath,
+            userDefaults: defaults,
+            initialLanguage: .en,
+            isAppActiveForPortsPolling: { false },
+            peerVerifier: { _ in }
+        )
+        coord.openDashboard()
+        coord.start()
+        for _ in 0..<80 {
+            if coord.isConnected && coord.supportsV25 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord.isConnected)
+        let vm = try XCTUnwrap(coord.dashboardViewModel)
+
+        let entryUrlA = makeEntry(
+            name: "linear",
+            client: "cursor",
+            isRemote: true,
+            projectScoped: false,
+            remoteUrlDisplay: "https://a.example/mcp",
+            remoteTransport: "streamable_http"
+        )
+        let entryUrlB = makeEntry(
+            name: "linear",
+            client: "cursor",
+            isRemote: true,
+            projectScoped: false,
+            remoteUrlDisplay: "https://b.example/mcp",
+            remoteTransport: "streamable_http"
+        )
+        let projectSameUrlA = makeEntry(
+            name: "linear",
+            client: "cursor",
+            isRemote: true,
+            projectScoped: true,
+            remoteUrlDisplay: "https://a.example/mcp",
+            remoteTransport: "streamable_http"
+        )
+
+        // 1. Probe URL A succeeds -> attached to entryUrlA, NOT projectSameUrlA or entryUrlB.
+        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+        await mock.setProbeReply(urlDisplay: "https://a.example/mcp", delayMs: 0)
+        coord.probeRemoteMcp(for: entryUrlA)
+        for _ in 0..<60 {
+            if vm.probeResult(for: entryUrlA) != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.reachable, true)
+        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.urlDisplay, "https://a.example/mcp")
+        XCTAssertNil(vm.probeResult(for: entryUrlB), "New URL must never display previous endpoint's probe result")
+        XCTAssertNil(vm.probeResult(for: projectSameUrlA), "Project-scoped row must never display global probe result")
+
+        // 2. Config changes from URL A -> URL B: existing cached result for URL A is immediately invalidated.
+        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
+        XCTAssertTrue(vm.remoteProbeResults.isEmpty, "Changing endpoint URL must prune old cached probe result")
+        XCTAssertNil(vm.probeResult(for: entryUrlA))
+        XCTAssertNil(vm.probeResult(for: entryUrlB))
+
+        // 3. Late in-flight probe for URL B is discarded if URL changes back to URL A before completion.
+        await mock.setProbeReply(urlDisplay: "https://b.example/mcp", delayMs: 120)
+        coord.probeRemoteMcp(for: entryUrlB)
+        XCTAssertTrue(vm.isProbingRemote(for: entryUrlB))
+        // Endpoint changes while probe for URL B is in-flight!
+        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+        XCTAssertFalse(vm.isProbingRemote(for: entryUrlB))
+        // Even if endpoint flips back to URL B before the stale probe returns, token was invalidated!
+        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
+        try await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertNil(
+            vm.probeResult(for: entryUrlB),
+            "Late completion from an invalidated probe must not restore stale result"
+        )
+
+        // 4. Disk-vs-snapshot URL mismatch: daemon probed URL B while card showed URL A -> drop result!
+        coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
+        await mock.setProbeReply(urlDisplay: "https://b.example/mcp", delayMs: 0)
+        coord.probeRemoteMcp(for: entryUrlA)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertNil(
+            vm.probeResult(for: entryUrlA),
+            "Mismatched probed URL must not be attached to stale card endpoint"
+        )
+
+        coord.closeDashboard()
+        coord.stop()
+        await mock.stopAndWait()
+    }
+
+    @MainActor
+    func testResolveReviewItemReportsSupersededDriftInsteadOfConfirming() throws {
+        let suite = "dev.mcppulse.tests.v25.superseded.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: "/tmp/mcppulse-v25-superseded-\(UUID().uuidString).sock",
+            userDefaults: defaults,
+            initialLanguage: .en,
+            peerVerifier: { _ in }
+        )
+
+        // 1. Superseded drift response (`resolved: false`, `superseded_by_newer_drift: true`)
+        coord.bannerNotice = "Previous success"
+        let supersededPayload: JSONValue = .object([
+            "resolved": .bool(false),
+            "approved": .bool(true),
+            "superseded_by_newer_drift": .bool(true),
+            "server": .string("github"),
+        ])
+        let notice1 = coord.applyReviewResolutionResult(
+            supersededPayload,
+            instanceKey: "drift:srv-gh",
+            approve: true
+        )
+        XCTAssertNil(notice1, "Superseded resolution must NOT produce a confirmation banner notice")
+        XCTAssertNil(coord.bannerNotice, "Stale green banner must be cleared when superseded warning fires")
+        XCTAssertEqual(
+            coord.warningNotice,
+            L10n(.en).noticeReviewSupersededByNewerDrift("github")
+        )
+
+        // 2. Unresolved non-superseded response (`resolved: false`)
+        let unresolvedPayload: JSONValue = .object([
+            "resolved": .bool(false),
+            "server": .string("linear"),
+        ])
+        let notice2 = coord.applyReviewResolutionResult(
+            unresolvedPayload,
+            instanceKey: "drift:srv-lin",
+            approve: false
+        )
+        XCTAssertNil(notice2)
+        XCTAssertEqual(coord.warningNotice, L10n(.en).noticeReviewNotResolved("linear"))
+
+        // 3. Normal resolved approval & rejection preserve confirmation notices and clear warningNotice.
+        let resolvedPayload: JSONValue = .object([
+            "resolved": .bool(true),
+            "approved": .bool(true),
+        ])
+        let notice3 = coord.applyReviewResolutionResult(
+            resolvedPayload,
+            instanceKey: "drift:srv-gh",
+            approve: true
+        )
+        XCTAssertEqual(notice3, L10n(.en).noticeReviewApproved("drift:srv-gh"))
+        XCTAssertNil(coord.warningNotice)
+
+        let notice4 = coord.applyReviewResolutionResult(
+            resolvedPayload,
+            instanceKey: "drift:srv-gh",
+            approve: false
+        )
+        XCTAssertEqual(notice4, L10n(.en).noticeReviewRejected("drift:srv-gh"))
     }
 
     // MARK: - Helpers
@@ -1235,7 +1575,10 @@ final class V2_5Tests: XCTestCase {
         projectScoped: Bool = false,
         canWrap: Bool = true,
         proxyState: ProxyInstanceStateDto = .direct,
-        serverId: String? = nil
+        serverId: String? = nil,
+        remoteUrlDisplay: String? = nil,
+        remoteTransport: String? = nil,
+        remoteHasHeaders: Bool = false
     ) -> McpEntryDto {
         McpEntryDto(
             name: name,
@@ -1251,11 +1594,17 @@ final class V2_5Tests: XCTestCase {
             proxyState: proxyState,
             canWrap: canWrap,
             serverId: serverId,
-            isRemote: isRemote
+            isRemote: isRemote,
+            remoteTransport: remoteTransport,
+            remoteUrlDisplay: remoteUrlDisplay,
+            remoteHasHeaders: remoteHasHeaders
         )
     }
 
-    private func makeSnapshot(reviewQueue: [ReviewQueueItemDto]) -> FullSnapshotDto {
+    private func makeSnapshot(
+        reviewQueue: [ReviewQueueItemDto],
+        mcps: [McpEntryDto] = []
+    ) -> FullSnapshotDto {
         FullSnapshotDto(
             seq: 1,
             timestampUnixMs: 1_730_000_000_000,
@@ -1272,7 +1621,7 @@ final class V2_5Tests: XCTestCase {
                 pressure: .normal,
                 pressureRaw: nil
             ),
-            mcps: [],
+            mcps: mcps,
             apps: [],
             profiles: [],
             autoReapSettings: AutoReapConfigDto(
@@ -1291,18 +1640,106 @@ final class V2_5Tests: XCTestCase {
 
 private actor V25MockRecorder {
     var v25Commands: [String] = []
+    var probeUrlDisplay: String?
+    var probeDelayMs: UInt64 = 0
+
     func record(_ name: String) {
         v25Commands.append(name)
     }
+
+    func setProbeReply(urlDisplay: String?, delayMs: UInt64) {
+        probeUrlDisplay = urlDisplay
+        probeDelayMs = delayMs
+    }
+
+    func probeReplyConfig() -> (String?, UInt64) {
+        (probeUrlDisplay, probeDelayMs)
+    }
+}
+
+private final class V25MockLifecycle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var connFds: Set<Int32> = []
+    private var connTasks: [Task<Void, Never>] = []
+
+    var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    func registerConn(_ fd: Int32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped { return false }
+        connFds.insert(fd)
+        return true
+    }
+
+    func unregisterConn(_ fd: Int32) {
+        lock.lock()
+        connFds.remove(fd)
+        lock.unlock()
+    }
+
+    func addTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        connTasks.append(task)
+        lock.unlock()
+    }
+
+    func beginStop() -> ([Int32], [Task<Void, Never>]) {
+        lock.lock()
+        defer { lock.unlock() }
+        stopped = true
+        let fds = Array(connFds)
+        let tasks = connTasks
+        connTasks.removeAll()
+        return (fds, tasks)
+    }
+}
+
+private func pollReadable(fd: Int32, lifecycle: V25MockLifecycle) -> Bool {
+    while !lifecycle.isStopped {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 25)
+        if rc > 0 {
+            return (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+        }
+        if rc < 0 && errno != EINTR {
+            return false
+        }
+    }
+    return false
+}
+
+private func readExactWithStop(fd: Int32, count: Int, lifecycle: V25MockLifecycle) -> [UInt8]? {
+    var buffer = [UInt8](repeating: 0, count: count)
+    var got = 0
+    while got < count {
+        guard pollReadable(fd: fd, lifecycle: lifecycle) else { return nil }
+        let n = buffer.withUnsafeMutableBytes { buf in
+            Darwin.recv(fd, buf.baseAddress!.advanced(by: got), count - got, 0)
+        }
+        if n <= 0 { return nil }
+        got += n
+    }
+    return buffer
 }
 
 private final class V25HandshakeMockServer: @unchecked Sendable {
     private var listenFd: Int32 = -1
     private var acceptTask: Task<Void, Never>?
     private let recorder = V25MockRecorder()
+    private let lifecycle = V25MockLifecycle()
 
     func recordedV25Commands() async -> [String] {
         await recorder.v25Commands
+    }
+
+    func setProbeReply(urlDisplay: String?, delayMs: UInt64) async {
+        await recorder.setProbeReply(urlDisplay: urlDisplay, delayMs: delayMs)
     }
 
     init(socketPath: String, daemonMinor: Int, daemonVersion: String) throws {
@@ -1330,35 +1767,32 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
         }
         self.listenFd = fd
         let rec = self.recorder
+        let life = self.lifecycle
 
         self.acceptTask = Task.detached {
             for _ in 0..<32 {
+                guard pollReadable(fd: fd, lifecycle: life) else { break }
                 let connFd = Darwin.accept(fd, nil, nil)
                 if connFd < 0 { break }
-                Task.detached {
+                guard life.registerConn(connFd) else {
+                    Darwin.close(connFd)
+                    break
+                }
+                let connTask = Task.detached {
                     var noSigPipe: Int32 = 1
                     _ = Darwin.setsockopt(connFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                    defer { Darwin.close(connFd) }
+                    defer {
+                        life.unregisterConn(connFd)
+                        Darwin.close(connFd)
+                    }
 
-                    while true {
-                        var header = [UInt8](repeating: 0, count: 5)
-                        var got = 0
-                        while got < 5 {
-                            let n = header.withUnsafeMutableBytes { buf in
-                                Darwin.recv(connFd, buf.baseAddress!.advanced(by: got), 5 - got, 0)
-                            }
-                            if n <= 0 { return }
-                            got += n
+                    while !life.isStopped {
+                        guard let header = readExactWithStop(fd: connFd, count: 5, lifecycle: life) else {
+                            return
                         }
                         let len = Int(header[1..<5].reduce(0 as UInt32) { ($0 << 8) | UInt32($1) })
-                        var payload = [UInt8](repeating: 0, count: len)
-                        var pGot = 0
-                        while pGot < len {
-                            let n = payload.withUnsafeMutableBytes { buf in
-                                Darwin.recv(connFd, buf.baseAddress!.advanced(by: pGot), len - pGot, 0)
-                            }
-                            if n <= 0 { return }
-                            pGot += n
+                        guard let payload = readExactWithStop(fd: connFd, count: len, lifecycle: life) else {
+                            return
                         }
                         guard let req = try? JSONDecoder().decode(RequestEnvelope.self, from: Data(payload)) else {
                             return
@@ -1380,15 +1814,29 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
                             """
                         case .getAudit:
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":[]}}"#
-                        case .probeRemoteMcp:
+                        case .probeRemoteMcp(let client, let serverName):
                             await rec.record("probe_remote_mcp")
-                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
+                            let (probeUrl, delayMs) = await rec.probeReplyConfig()
+                            if delayMs > 0 {
+                                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                            }
+                            if let probeUrl {
+                                respJson = """
+                                {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"client":"\(client)","server_name":"\(serverName)","url_display":"\(probeUrl)","reachable":true,"status_code":200,"latency_ms":12,"detected_transport":"streamable_http","deprecated_sse":false,"oauth_required":false,"authorization_servers":[],"scopes_supported":[]}}}
+                                """
+                            } else {
+                                respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
+                            }
                         case .proxySleepAll:
                             await rec.record("proxy_sleep_all")
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
                         case .subscribeEvents:
-                            var probe: UInt8 = 0
-                            while Darwin.recv(connFd, &probe, 1, 0) > 0 {}
+                            while pollReadable(fd: connFd, lifecycle: life) {
+                                var probe: UInt8 = 0
+                                if Darwin.recv(connFd, &probe, 1, 0) <= 0 {
+                                    break
+                                }
+                            }
                             return
                         default:
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":{"ok":true}}}"#
@@ -1399,15 +1847,27 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
                         }
                     }
                 }
+                life.addTask(connTask)
             }
         }
     }
 
-    func stop() {
-        acceptTask?.cancel()
+    func stopAndWait() async {
+        let (fds, tasks) = lifecycle.beginStop()
+        for cfd in fds {
+            _ = Darwin.shutdown(cfd, SHUT_RDWR)
+        }
         if listenFd >= 0 {
+            _ = Darwin.shutdown(listenFd, SHUT_RDWR)
             Darwin.close(listenFd)
             listenFd = -1
+        }
+        if let acceptTask {
+            await acceptTask.value
+            self.acceptTask = nil
+        }
+        for task in tasks {
+            await task.value
         }
     }
 }

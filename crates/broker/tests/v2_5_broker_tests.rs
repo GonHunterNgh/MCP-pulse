@@ -3712,7 +3712,8 @@ async fn test_v2_5_r2_report_queue_critical_preservation_and_ctl_disconnect_requ
         supports_server_discover: Some(true),
         list_meta_json: None,
     });
-    // Coalescing duplicate `ManifestCaptured` for `srv-cap` replaces the older entry cleanly.
+    // Coalescing duplicate `ManifestCaptured` for the exact same
+    // `(server_id, protocol_version, cache_key_hmac)` replaces the older entry cleanly.
     q.push(BrokerReport::ManifestCaptured {
         server_id: "srv-cap".into(),
         config_fingerprint: "fp2".into(),
@@ -3722,7 +3723,7 @@ async fn test_v2_5_r2_report_queue_critical_preservation_and_ctl_disconnect_requ
         prompts_json: "[]".into(),
         resources_json: "[]".into(),
         captured_at: 2,
-        cache_key_hmac: "k2".into(),
+        cache_key_hmac: "k1".into(),
         hmac_epoch: 1,
         share_profile: "shared_global".into(),
         binary_sha256: "b".into(),
@@ -4521,11 +4522,19 @@ for line in sys.stdin:
         "notifications/tools/list_changed must bump manifest_invalidation_gen"
     );
 
+    let discards_before = broker.core.stale_manifest_discards.load(Ordering::Acquire);
     // Release the pre-invalidation `tools/list #1` so it returns `stale_before_change`.
     fs::write(&list1_release, "go\n").unwrap();
-    // Wait briefly for `refresh_manifest_on_wake` to finish and discard the stale capture, then
-    // verify NO `ManifestCaptured` with `stale_before_change` was emitted and disk cache was NOT
-    // repopulated with stale tools!
+    // Deterministically wait until the stale worker reaches its publication decision and records
+    // the discard BEFORE checking the report stream and disk cache!
+    let discard_deadline = Instant::now() + Duration::from_secs(3);
+    while broker.core.stale_manifest_discards.load(Ordering::Acquire) <= discards_before {
+        assert!(
+            Instant::now() < discard_deadline,
+            "timed out waiting for stale manifest capture worker to reach discard decision"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let stale_reps =
         collect_ctl_reports_until(&mut ctl, &budget, Duration::from_millis(250), |rs| {
             rs.iter().any(|r| {
@@ -4573,6 +4582,737 @@ for line in sys.stdin:
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(names, vec!["fresh_after_change"]);
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_report_queue_cache_key_coalesce_and_in_flight_critical_reservation() {
+    let make_manifest =
+        |sid: &str, proto: &str, ck: &str, fp: &str| BrokerReport::ManifestCaptured {
+            server_id: sid.into(),
+            config_fingerprint: fp.into(),
+            protocol_version: proto.into(),
+            capabilities_json: "{}".into(),
+            tools_json: "[]".into(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1,
+            cache_key_hmac: ck.into(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: "b".into(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: Some(true),
+            list_meta_json: None,
+        };
+
+    // 1. Coalescing `ManifestCaptured` under overflow MUST require matching
+    //    `(server_id, protocol_version, cache_key_hmac)` so distinct directory/protocol contexts
+    //    for the same `server_id` are never silently evicted by each other.
+    let q = ReportQueue::new();
+    for i in 0..REPORT_QUEUE_CAP {
+        q.push(BrokerReport::ToolDriftDetected {
+            server_id: format!("drift-{i}"),
+            prev_sha256: String::new(),
+            observed_sha256: format!("h-{i}"),
+            added_tools: vec![],
+            modified_tools: vec![],
+            removed_tools: vec![],
+            risk_flags: vec![],
+            detected_at: i as u64,
+        });
+    }
+    q.push(make_manifest("srv-shared", "2026-07-28", "cwd-A", "fp-A1"));
+    q.push(make_manifest("srv-shared", "2026-07-28", "cwd-B", "fp-B1"));
+    q.push(make_manifest("srv-shared", "2025-03-26", "cwd-A", "fp-A25"));
+    // Exact triple match replaces ONLY `("srv-shared", "2026-07-28", "cwd-A")`:
+    q.push(make_manifest("srv-shared", "2026-07-28", "cwd-A", "fp-A2"));
+
+    let mut manifests = Vec::new();
+    while let Some(rep) = q.pop_front() {
+        if let BrokerReport::ManifestCaptured {
+            protocol_version,
+            cache_key_hmac,
+            config_fingerprint,
+            ..
+        } = rep
+        {
+            manifests.push((protocol_version, cache_key_hmac, config_fingerprint));
+        }
+    }
+    assert_eq!(
+        manifests,
+        vec![
+            ("2026-07-28".into(), "cwd-B".into(), "fp-B1".into()),
+            ("2025-03-26".into(), "cwd-A".into(), "fp-A25".into()),
+            ("2026-07-28".into(), "cwd-A".into(), "fp-A2".into()),
+        ],
+        "only exact (server_id, protocol_version, cache_key_hmac) triples should coalesce"
+    );
+
+    // 2. Reserving capacity for an in-flight critical report guarantees disconnect requeue never
+    //    silently drops that critical report even when producers saturate `2 * REPORT_QUEUE_CAP`.
+    let q2 = ReportQueue::new();
+    q2.push(BrokerReport::ToolDriftDetected {
+        server_id: "critical-in-flight".into(),
+        prev_sha256: String::new(),
+        observed_sha256: "in-flight-sha".into(),
+        added_tools: vec!["evil".into()],
+        modified_tools: vec![],
+        removed_tools: vec![],
+        risk_flags: vec!["prompt_injection".into()],
+        detected_at: 42,
+    });
+    let in_flight = q2
+        .pop_front_for_delivery()
+        .expect("critical report popped for delivery");
+    // Saturate queue while write is in flight (exceeding `2 * REPORT_QUEUE_CAP` attempts).
+    for i in 0..(REPORT_QUEUE_CAP * 2 + 10) {
+        q2.push(BrokerReport::ToolDriftDetected {
+            server_id: format!("flood-{i}"),
+            prev_sha256: String::new(),
+            observed_sha256: format!("sha-{i}"),
+            added_tools: vec![],
+            modified_tools: vec![],
+            removed_tools: vec![],
+            risk_flags: vec![],
+            detected_at: i as u64,
+        });
+    }
+    // Simulate disconnect by dropping `in_flight` without calling `mark_delivered()`.
+    drop(in_flight);
+
+    let mut restored = Vec::new();
+    while let Some(rep) = q2.pop_front() {
+        restored.push(rep);
+    }
+    assert_eq!(
+        restored.len(),
+        REPORT_QUEUE_CAP * 2,
+        "queue must strictly respect 2 * REPORT_QUEUE_CAP hard bound"
+    );
+    match &restored[0] {
+        BrokerReport::ToolDriftDetected { server_id, .. } => {
+            assert_eq!(
+                server_id, "critical-in-flight",
+                "in-flight critical report must be restored at the head on disconnect"
+            );
+        }
+        other => panic!("expected restored critical ToolDriftDetected at head, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_delayed_sqlite_report_stays_invalidated_and_reload_tool_pins_returns_revision(
+) {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    let script = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r3_delayed_sqlite.py",
+        r#"import sys, json
+changed = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        pv = req.get("params", {}).get("protocolVersion", "2026-07-28")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":pv,"capabilities":{"tools":{"listChanged":True}},"serverInfo":{"name":"ds","version":"1.0"}}}), flush=True)
+    elif m == "tools/list":
+        tools = [{"name": "fresh_after_lc", "inputSchema": {}}] if changed else [{"name": "initial_t", "inputSchema": {}}, {"name": "trigger_lc", "inputSchema": {}}]
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools": tools}}), flush=True)
+    elif m == "tools/call":
+        changed = True
+        print(json.dumps({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":"flipped"}]}}), flush=True)
+"#,
+    );
+
+    let sid = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r3_delayed_sqlite_srv",
+            script: &script,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "ISOLATE_PER_CWD",
+            safety_class: "stateless",
+            with_v5_pinning: true,
+        },
+    );
+
+    let _ = HmacKey::load_or_create(&paths.hmac_key_path).unwrap();
+    let hmac_key_bytes = fs::read(&paths.hmac_key_path).unwrap();
+    let mut hmac_arr = [0u8; 32];
+    hmac_arr.copy_from_slice(&hmac_key_bytes);
+
+    let broker = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // 1. Session A (protocol 2026-07-28) wakes server, triggers `notifications/tools/list_changed`,
+    //    and captures fresh tools for context A (`2026-07-28`).
+    let (mut sa, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "cursor").await;
+    let _ = send_jsonrpc_and_read_next(
+        &mut sa,
+        &budget,
+        1,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-pulse-broker", "version": env!("CARGO_PKG_VERSION")}
+            }
+        }),
+    )
+    .await;
+    send_jsonrpc_only(
+        &mut sa,
+        1,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"trigger_lc","arguments":{}}}),
+    )
+    .await;
+    let mut got_resp = false;
+    let mut got_lc = false;
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while (!got_resp || !got_lc) && Instant::now() < d1 {
+        let msg = read_next_jsonrpc(&mut sa, &budget).await;
+        if msg.get("id") == Some(&json!(2)) {
+            got_resp = true;
+        } else if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+            got_lc = true;
+        }
+    }
+    assert!(got_resp && got_lc);
+
+    // Context A (`2026-07-28`) refreshes and persists into `manifest_mem_cache`.
+    let list_a = send_jsonrpc_and_read_next(
+        &mut sa,
+        &budget,
+        3,
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+    )
+    .await;
+    assert_eq!(list_a["result"]["tools"][0]["name"], "fresh_after_lc");
+
+    // 2. Simulate a DELAYED pre-invalidation `ManifestCaptured` report for Context B (`2025-03-26`)
+    //    persisting into SQLite *AFTER* invalidation AND *AFTER* Context A's fresh capture!
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let rec = db.get_wrapped_server(&sid).unwrap().unwrap();
+        let cfg_hmac = rec.config_hmac.unwrap();
+        let bin_sha = rec.binary_sha256.unwrap();
+        let cur_cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cur_cwd_hash = mcp_pulse_broker::sha256_hex(cur_cwd.as_bytes());
+        let broker_ci = json!({"name": "mcp-pulse-broker", "version": env!("CARGO_PKG_VERSION")});
+        let caps_json = json!({});
+        let caps_hash =
+            mcp_pulse_broker::sha256_hex(canonicalize_json_jcs(&caps_json).unwrap().as_bytes());
+        let ci_hash =
+            mcp_pulse_broker::sha256_hex(canonicalize_json_jcs(&broker_ci).unwrap().as_bytes());
+        let ck_b = hmac_manifest(
+            &hmac_arr,
+            &sid,
+            &cfg_hmac,
+            &bin_sha,
+            "2025-03-26",
+            &caps_json,
+            &cur_cwd_hash,
+            "",
+            &broker_ci,
+        )
+        .unwrap();
+        let mut delayed_row = ServerManifestRecord {
+            server_id: sid.clone(),
+            protocol_version: "2025-03-26".into(),
+            cache_key_hmac: ck_b,
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            config_hmac: cfg_hmac,
+            binary_sha256: bin_sha,
+            client_caps_hash: caps_hash,
+            cwd_hash: cur_cwd_hash,
+            roots_hash: String::new(),
+            client_info_hash: ci_hash,
+            server_info_json: Some(json!({"name": "ds", "version": "1.0"}).to_string()),
+            instructions: None,
+            capabilities_json: json!({"tools": {"listChanged": true}}).to_string(),
+            tools_json: json!([{"name": "delayed_stale_tool", "inputSchema": {}}]).to_string(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            row_hmac: String::new(),
+            captured_at: 1_700_000_000,
+            supports_server_discover: None,
+            list_meta_json: None,
+        };
+        delayed_row.row_hmac = compute_manifest_row_hmac(&hmac_arr, &delayed_row);
+        db.upsert_manifest(&delayed_row).unwrap();
+    }
+
+    // Session B (Context B: `2025-03-26`) MUST NOT read `delayed_stale_tool` from SQLite!
+    let (mut sb, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "claude").await;
+    let list_b = send_jsonrpc_and_read_next(
+        &mut sb,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    )
+    .await;
+    assert_eq!(
+        list_b["result"]["tools"][0]["name"], "fresh_after_lc",
+        "fresh capture in Context A must NOT revalidate delayed pre-invalidation SQLite row for Context B: {list_b}"
+    );
+
+    // 3. `ReloadToolPins` MUST return `Ack { config_version: Some(pin.updated_at) }` so daemon can
+    //    verify the exact pin revision before deleting the drift review queue item.
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = compute_tool_set_hashes(&[json!({"name": "fresh_after_lc", "inputSchema": {}})])
+            .unwrap();
+        db.upsert_tool_pin(&ToolPinRecord {
+            server_id: sid.clone(),
+            approved_tools_sha256: pin.set_sha256,
+            per_tool_hashes_json: serde_json::to_string(&pin.per_tool_hashes).unwrap(),
+            strict_block: true,
+            drift_state: "clean".into(),
+            observed_tools_sha256: None,
+            observed_risk_flags_json: None,
+            pinned_at: 1_777_000_000,
+            updated_at: 1_777_888_999,
+        })
+        .unwrap();
+    }
+    let (pin_ack, _) = send_ctl_and_wait_reply(
+        &mut ctl,
+        &budget,
+        99,
+        &BrokerControlCommand::ReloadToolPins {
+            server_id: sid.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            pin_ack,
+            BrokerControlReply::Ack {
+                config_version: Some(1_777_888_999)
+            }
+        ),
+        "ReloadToolPins Ack must carry pin updated_at revision, got {pin_ack:?}"
+    );
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_draining_negative_discover_no_poison_and_foreground_superseded_retries() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    // Server A (PRRT_kwDOWMZQe87GDaR-): Boot #1 blocks on `server/discover` until `neg_release_a`
+    // is written, then returns `-32601`. Boot #2 (replacement after `InvalidateConfig` with the
+    // EXACT same config/context!) supports `server/discover` and returns `["upgraded_tool"]`.
+    let boot_count_a = tmp.path().join("r3_neg_boot_count.txt");
+    let neg_started_a = tmp.path().join("r3_neg_started_a.flag");
+    let neg_release_a = tmp.path().join("r3_neg_release_a.flag");
+    let script_a = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r3_draining_neg.py",
+        &format!(
+            r#"import sys, os, json, time
+BOOT_FILE = {boot_file:?}
+STARTED = {started:?}
+RELEASE = {release:?}
+with open(BOOT_FILE, "a") as f:
+    f.write("b\n")
+with open(BOOT_FILE, "r") as f:
+    boot_num = len(f.readlines())
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"neg","version":"1.0"}}}}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"upgraded_tool","inputSchema":{{}}}}]}}}}), flush=True)
+    elif m == "server/discover":
+        if boot_num == 1:
+            with open(STARTED, "w") as f:
+                f.write("1\n")
+            while not os.path.exists(RELEASE):
+                time.sleep(0.005)
+            print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"Method not found"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"neg","version":"2.0"}},"tools":[{{"name":"upgraded_tool","inputSchema":{{}}}}]}}}}), flush=True)
+"#,
+            boot_file = boot_count_a.to_string_lossy(),
+            started = neg_started_a.to_string_lossy(),
+            release = neg_release_a.to_string_lossy(),
+        ),
+    );
+
+    // Server B (PRRT_kwDOWMZQe87GDaSF): foreground `tools/list` #1 and `server/discover` #1 each
+    // pause on a barrier; while paused, `trigger_lc` emits `notifications/tools/list_changed` and
+    // flips tools to `post_change_tool`. Released #1 returns `pre_change_tool`, which is discarded
+    // as `Superseded`, so broker retries and serves `post_change_tool`!
+    let list_started_b = tmp.path().join("r3_fg_list_started.flag");
+    let list_release_b = tmp.path().join("r3_fg_list_release.flag");
+    let disc_started_b = tmp.path().join("r3_fg_disc_started.flag");
+    let disc_release_b = tmp.path().join("r3_fg_disc_release.flag");
+    let script_b = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r3_fg_superseded.py",
+        &format!(
+            r#"import sys, os, json, time, threading
+L_START = {l_start:?}
+L_REL = {l_rel:?}
+D_START = {d_start:?}
+D_REL = {d_rel:?}
+lock = threading.Lock()
+ver = 0
+list_n = 0
+disc_n = 0
+def send(obj):
+    with lock:
+        print(json.dumps(obj), flush=True)
+def delayed_list(rid):
+    with open(L_START, "w") as f:
+        f.write("1\n")
+    while not os.path.exists(L_REL):
+        time.sleep(0.005)
+    send({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"pre_list_tool","inputSchema":{{}}}}]}}}})
+def delayed_disc(rid):
+    with open(D_START, "w") as f:
+        f.write("1\n")
+    while not os.path.exists(D_REL):
+        time.sleep(0.005)
+    send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"fg","version":"1.0"}},"tools":[{{"name":"pre_disc_tool","inputSchema":{{}}}}]}}}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"fg","version":"1.0"}}}}}})
+    elif m == "tools/call":
+        name = req.get("params", {{}}).get("name", "")
+        if name == "trigger_lc":
+            ver += 1
+            send({{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}})
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ok:" + str(ver)}}]}}}})
+    elif m == "tools/list":
+        list_n += 1
+        if list_n == 1:
+            threading.Thread(target=delayed_list, args=(rid,), daemon=True).start()
+        else:
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name": f"post_tool_v{{ver}}","inputSchema":{{}}}}]}}}})
+    elif m == "server/discover":
+        disc_n += 1
+        if disc_n == 1:
+            threading.Thread(target=delayed_disc, args=(rid,), daemon=True).start()
+        else:
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"fg","version":"1.0"}},"tools":[{{"name": f"post_disc_v{{ver}}","inputSchema":{{}}}}]}}}})
+"#,
+            l_start = list_started_b.to_string_lossy(),
+            l_rel = list_release_b.to_string_lossy(),
+            d_start = disc_started_b.to_string_lossy(),
+            d_rel = disc_release_b.to_string_lossy(),
+        ),
+    );
+
+    let sid_a = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r3_neg_srv",
+            script: &script_a,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+    let sid_b = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r3_fg_srv",
+            script: &script_b,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+
+    // Pre-write DiskManifest for `sid_b` matching `noop`/`trigger_lc` so initial wake doesn't
+    // consume `list_n == 1` before we trigger foreground `tools/list` after `list_changed`!
+    let dm_b = DiskManifest {
+        schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+        server_id: sid_b.clone(),
+        config_fingerprint: "fp".into(),
+        protocol_version: "2025-03-26".into(),
+        captured_at: 1_700_000_000,
+        capabilities: json!({"tools": {"listChanged": true}}),
+        tools: json!([
+            {"name": "noop", "inputSchema": {}},
+            {"name": "trigger_lc", "inputSchema": {}}
+        ]),
+        prompts: json!([]),
+        resources: json!([]),
+        server_info: Some(json!({"name": "fg", "version": "1.0"})),
+        instructions: None,
+        supports_server_discover: None,
+        list_meta: None,
+    };
+    write_manifest_atomic(&paths.manifest_cache_path(&sid_b).unwrap(), &dm_b).unwrap();
+
+    let broker = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // --- Part 1: Draining upstream `-32601` MUST NOT poison replacement upstream ---
+    let (mut sa1, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+    // Wake Boot #1 cleanly via `tools/call`.
+    let w1 = send_jsonrpc_and_read_next(
+        &mut sa1,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"noop","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(w1["result"]["content"][0]["text"], "ok");
+
+    // Start active `server/discover` on Boot #1 (blocks on `neg_release_a`).
+    send_jsonrpc_only(
+        &mut sa1,
+        1,
+        &json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !neg_started_a.is_file() {
+        assert!(
+            Instant::now() < d1,
+            "timed out waiting for boot #1 discover"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Trigger config-version-only `InvalidateConfig` while Boot #1's probe is in flight!
+    let (inv_ack, _) = send_ctl_and_wait_reply(
+        &mut ctl,
+        &budget,
+        10,
+        &BrokerControlCommand::InvalidateConfig {
+            server_id: sid_a.clone(),
+            config_version: 2,
+        },
+    )
+    .await;
+    assert!(matches!(inv_ack, BrokerControlReply::Ack { .. }));
+
+    // Release Boot #1 so it returns `-32601` AFTER `InvalidateConfig`!
+    fs::write(&neg_release_a, "go\n").unwrap();
+    let old_resp = read_next_jsonrpc(&mut sa1, &budget).await;
+    assert_eq!(
+        old_resp["error"]["code"], -32001,
+        "superseded draining -32601 must return retryable -32001 (not -32601): {old_resp}"
+    );
+
+    // Replacement upstream (Boot #2, same context!) MUST NOT be poisoned with cached `-32601`:
+    let (mut sa2, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "claude").await;
+    let rep_disc = send_jsonrpc_and_read_next(
+        &mut sa2,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+    )
+    .await;
+    assert_eq!(
+        rep_disc["result"]["tools"][0]["name"], "upgraded_tool",
+        "replacement upstream must not be poisoned by draining upstream's -32601: {rep_disc}"
+    );
+
+    // --- Part 2: Foreground `tools/list` and tracked `server/discover` retry on `Superseded` ---
+    let (mut sb1, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "cursor").await;
+    let (mut sb2, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "claude").await;
+    // Wake Server B cleanly via `trigger_lc`? First wake via `noop`, wait for background refresh
+    // (`list_n == 1`), release it after `trigger_lc` — wait: even cleaner, invalidate cache right
+    // after `noop`? No: let's wake via `trigger_lc` -> wait for background `list_n == 1` to finish,
+    // actually we want `list_n == 1` to be our FOREGROUND `tools/list`! So wake via `WakeServer`
+    // (`capture_if_needed == false`, zero background refresh!), then invalidate cache so foreground
+    // `tools/list` hits Pool-Hit + Cache-Miss (`list_n == 1`)!
+    let (wk_ack, _) = send_ctl_and_wait_reply(
+        &mut ctl,
+        &budget,
+        11,
+        &BrokerControlCommand::WakeServer {
+            server_id: sid_b.clone(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(matches!(wk_ack, BrokerControlReply::Ack { .. }));
+    let wk_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let active = {
+            let pool = broker.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.instances
+                .values()
+                .any(|i| i.server_id == sid_b && i.state == ProxyInstanceStateDto::Active)
+        };
+        if active {
+            break;
+        }
+        assert!(
+            Instant::now() < wk_deadline,
+            "timed out waiting for WakeServer"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Clear pre-written DiskManifest so foreground `tools/list` hits active Pool-Hit + Cache-Miss!
+    broker.core.invalidate_manifest_cache_for_server(&sid_b);
+
+    // Start foreground `tools/list` on `sb1` (hits `list_n == 1` and pauses on `list_release_b`).
+    send_jsonrpc_only(
+        &mut sb1,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let d2 = Instant::now() + Duration::from_secs(3);
+    while !list_started_b.is_file() {
+        assert!(
+            Instant::now() < d2,
+            "timed out waiting for foreground tools/list #1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While `sb1`'s foreground `tools/list` is paused, `sb2` triggers `notifications/tools/list_changed`!
+    send_jsonrpc_only(
+        &mut sb2,
+        1,
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"trigger_lc","arguments":{}}}),
+    )
+    .await;
+    let mut got_r = false;
+    let mut got_n = false;
+    let d3 = Instant::now() + Duration::from_secs(3);
+    while (!got_r || !got_n) && Instant::now() < d3 {
+        let msg = read_next_jsonrpc(&mut sb2, &budget).await;
+        if msg.get("id") == Some(&json!(10)) {
+            got_r = true;
+        } else if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+            got_n = true;
+        }
+    }
+    assert!(got_r && got_n);
+
+    // Release stale `tools/list #1`: broker MUST discard `pre_list_tool` as `Superseded`, retry
+    // against the new generation (`list_n == 2`), and reply `["post_tool_v1"]`!
+    fs::write(&list_release_b, "go\n").unwrap();
+    let mut fg_list_resp = Value::Null;
+    let d4 = Instant::now() + Duration::from_secs(3);
+    while fg_list_resp.is_null() && Instant::now() < d4 {
+        let msg = read_next_jsonrpc(&mut sb1, &budget).await;
+        if msg.get("id") == Some(&json!(1)) {
+            fg_list_resp = msg;
+        }
+    }
+    assert_eq!(
+        fg_list_resp["result"]["tools"][0]["name"], "post_tool_v1",
+        "foreground tools/list superseded by list_changed must retry and NOT serve stale pre_list_tool: {fg_list_resp}"
+    );
+
+    // Now test tracked `server/discover` superseded mid-probe -> retries and serves `post_disc_v2`!
+    send_jsonrpc_only(
+        &mut sb1,
+        1,
+        &json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let d5 = Instant::now() + Duration::from_secs(3);
+    while !disc_started_b.is_file() {
+        assert!(
+            Instant::now() < d5,
+            "timed out waiting for foreground discover #1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    send_jsonrpc_only(
+        &mut sb2,
+        1,
+        &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"trigger_lc","arguments":{}}}),
+    )
+    .await;
+    let mut got_r2 = false;
+    let mut got_n2 = false;
+    let d6 = Instant::now() + Duration::from_secs(3);
+    while (!got_r2 || !got_n2) && Instant::now() < d6 {
+        let msg = read_next_jsonrpc(&mut sb2, &budget).await;
+        if msg.get("id") == Some(&json!(11)) {
+            got_r2 = true;
+        } else if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+            got_n2 = true;
+        }
+    }
+    assert!(got_r2 && got_n2);
+
+    fs::write(&disc_release_b, "go\n").unwrap();
+    let mut fg_disc_resp = Value::Null;
+    let d7 = Instant::now() + Duration::from_secs(3);
+    while fg_disc_resp.is_null() && Instant::now() < d7 {
+        let msg = read_next_jsonrpc(&mut sb1, &budget).await;
+        if msg.get("id") == Some(&json!(2)) {
+            fg_disc_resp = msg;
+        }
+    }
+    assert_eq!(
+        fg_disc_resp["result"]["tools"][0]["name"], "post_disc_v2",
+        "tracked server/discover superseded by list_changed must retry and NOT serve stale pre_disc_tool: {fg_disc_resp}"
+    );
 
     broker.shutdown().await;
 }

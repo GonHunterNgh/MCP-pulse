@@ -446,7 +446,11 @@ fn www_authenticate_indicates_oauth(www_authenticate: &str, base: &ValidatedRemo
         .any(|cand| is_valid_resource_metadata_url(base, cand))
 }
 
-fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
+fn format_curl_secs(secs: f64) -> String {
+    format!("{:.3}", secs.max(0.01))
+}
+
+fn build_probe_curl_args(probe_url: &str, connect_secs: f64, max_time_secs: f64) -> Vec<String> {
     vec![
         "--disable".to_string(),
         "--globoff".to_string(),
@@ -459,9 +463,9 @@ fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
         "--max-redirs".to_string(),
         "3".to_string(),
         "--connect-timeout".to_string(),
-        "3".to_string(),
+        format_curl_secs(connect_secs),
         "--max-time".to_string(),
-        REMOTE_PROBE_TIMEOUT_SECS.to_string(),
+        format_curl_secs(max_time_secs),
         "--max-filesize".to_string(),
         REMOTE_PROBE_MAX_BYTES.to_string(),
         "--header".to_string(),
@@ -475,7 +479,7 @@ fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
     ]
 }
 
-fn build_meta_curl_args(meta_url: &str, connect_secs: u64, max_time_secs: u64) -> Vec<String> {
+fn build_meta_curl_args(meta_url: &str, connect_secs: f64, max_time_secs: f64) -> Vec<String> {
     vec![
         "--disable".to_string(),
         "--globoff".to_string(),
@@ -486,9 +490,9 @@ fn build_meta_curl_args(meta_url: &str, connect_secs: u64, max_time_secs: u64) -
         "--max-redirs".to_string(),
         "0".to_string(),
         "--connect-timeout".to_string(),
-        connect_secs.to_string(),
+        format_curl_secs(connect_secs),
         "--max-time".to_string(),
-        max_time_secs.to_string(),
+        format_curl_secs(max_time_secs),
         "--max-filesize".to_string(),
         REMOTE_PROBE_MAX_BYTES.to_string(),
         "--fail".to_string(),
@@ -537,13 +541,41 @@ fn classify_remote_transport(
     }
 }
 
-async fn run_curl_bounded(
-    args: &[String],
-    timeout: Duration,
+async fn run_curl_bounded<F>(
+    deadline: Instant,
+    connect_cap_secs: f64,
     max_stdout_bytes: usize,
-) -> (Option<i32>, Vec<u8>, String, bool) {
-    let args_owned = args.to_vec();
+    build_args: F,
+) -> (Option<i32>, Vec<u8>, String, bool)
+where
+    F: FnOnce(f64, f64) -> Vec<String> + Send + 'static,
+{
+    if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(10) {
+        return (
+            None,
+            Vec::new(),
+            "probe timed out after 5s".to_string(),
+            true,
+        );
+    }
+
     let blocking = tokio::task::spawn_blocking(move || {
+        // Re-check absolute probe deadline inside the blocking worker BEFORE spawning curl so
+        // blocking-pool scheduling lag can never launch a transfer past the 5s budget.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(10) {
+            return (
+                None,
+                Vec::new(),
+                "probe timed out after 5s".to_string(),
+                true,
+            );
+        }
+
+        let max_time_secs = remaining.as_secs_f64();
+        let connect_secs = max_time_secs.min(connect_cap_secs);
+        let args_owned = build_args(connect_secs, max_time_secs);
+
         let spec = CleanSpawnSpec {
             program: PathBuf::from("/usr/bin/curl"),
             args: args_owned,
@@ -591,13 +623,13 @@ async fn run_curl_bounded(
             String::from_utf8_lossy(&buf).trim().to_string()
         });
 
-        let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         let exit_code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
                         timed_out = true;
                         unsafe {
                             let _ = libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
@@ -606,7 +638,7 @@ async fn run_curl_bounded(
                         let _ = child.wait();
                         break None;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(10).min(left));
                 }
                 Err(_) => {
                     let _ = child.kill();
@@ -626,7 +658,8 @@ async fn run_curl_bounded(
         (exit_code, stdout_bytes, stderr_str, timed_out)
     });
 
-    match tokio::time::timeout(timeout + Duration::from_millis(500), blocking).await {
+    let outer_wait = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(outer_wait, blocking).await {
         Ok(Ok(res)) => res,
         _ => (
             None,
@@ -652,9 +685,22 @@ fn sanitize_error_message(raw: &str) -> String {
     }
 }
 
+fn candidate_has_query(candidate: &str) -> bool {
+    candidate
+        .split('#')
+        .next()
+        .unwrap_or(candidate)
+        .contains('?')
+}
+
 fn resolve_oauth_metadata_url(base: &ValidatedRemoteUrl, www_authenticate: &[String]) -> String {
     for header in www_authenticate {
         for candidate in parse_www_authenticate(header).resource_metadata_values {
+            // Reject candidates containing a query string BEFORE normalization so we never strip
+            // `?version=...` and fetch a different metadata resource than advertised.
+            if candidate_has_query(&candidate) {
+                continue;
+            }
             let parsed = if candidate.starts_with('/') && !candidate.starts_with("//") {
                 let joined = format!("{}{}", base.origin, candidate);
                 parse_and_validate_probe_url(&joined).ok()
@@ -734,14 +780,12 @@ pub async fn probe_remote_endpoint(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS);
 
-    let probe_args = build_probe_curl_args(&validated.probe_url);
-
-    let (exit_code, stdout_bytes, stderr_str, timed_out) = run_curl_bounded(
-        &probe_args,
-        Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS),
-        REMOTE_PROBE_MAX_BYTES,
-    )
-    .await;
+    let probe_url_for_curl = validated.probe_url.clone();
+    let (exit_code, stdout_bytes, stderr_str, timed_out) =
+        run_curl_bounded(deadline, 3.0, REMOTE_PROBE_MAX_BYTES, move |conn, max_t| {
+            build_probe_curl_args(&probe_url_for_curl, conn, max_t)
+        })
+        .await;
 
     let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let headers_str = String::from_utf8_lossy(&stdout_bytes);
@@ -798,11 +842,11 @@ pub async fn probe_remote_endpoint(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining >= Duration::from_millis(100) {
             let meta_url = resolve_oauth_metadata_url(&validated, &parsed.www_authenticate);
-            let max_time_secs = remaining.as_secs().max(1);
-            let connect_secs = max_time_secs.min(2);
-            let meta_args = build_meta_curl_args(&meta_url, connect_secs, max_time_secs);
             let (meta_code, meta_body, _, _) =
-                run_curl_bounded(&meta_args, remaining, REMOTE_PROBE_MAX_BYTES).await;
+                run_curl_bounded(deadline, 2.0, REMOTE_PROBE_MAX_BYTES, move |conn, max_t| {
+                    build_meta_curl_args(&meta_url, conn, max_t)
+                })
+                .await;
             if meta_code == Some(0) && !meta_body.is_empty() {
                 let (servers, scopes) = parse_oauth_protected_resource_json(&meta_body);
                 authorization_servers = servers;
@@ -870,16 +914,19 @@ mod tests {
 
     #[test]
     fn test_curl_args_pass_disable_and_globoff_first() {
-        let probe = build_probe_curl_args("https://example.com/mcp/{one,two}");
+        let probe = build_probe_curl_args("https://example.com/mcp/{one,two}", 3.0, 5.0);
         assert_eq!(probe.first().map(String::as_str), Some("--disable"));
         assert_eq!(probe.get(1).map(String::as_str), Some("--globoff"));
+        assert!(probe.contains(&"3.000".to_string()));
+        assert!(probe.contains(&"5.000".to_string()));
         let meta = build_meta_curl_args(
             "https://example.com/.well-known/oauth-protected-resource",
-            2,
-            4,
+            0.25,
+            0.25,
         );
         assert_eq!(meta.first().map(String::as_str), Some("--disable"));
         assert_eq!(meta.get(1).map(String::as_str), Some("--globoff"));
+        assert!(meta.contains(&"0.250".to_string()));
     }
 
     #[test]
@@ -1046,6 +1093,42 @@ mod tests {
                 &[r#"Bearer resource_metadata="http://127.0.0.1:9999/token/secret123/meta", Bearer resource_metadata="http://127.0.0.1:9999/.well-known/clean""#.to_string()]
             ),
             "http://127.0.0.1:9999/.well-known/clean"
+        );
+        // Metadata candidate containing a query string must be rejected before normalization so
+        // curl never fetches a query-stripped URL representing a different resource.
+        assert_eq!(
+            resolve_oauth_metadata_url(
+                &base,
+                &[r#"Bearer resource_metadata="/metadata?version=2", Bearer resource_metadata="http://127.0.0.1:9999/meta?tenant=1", Bearer resource_metadata="/.well-known/clean-after-query""#.to_string()]
+            ),
+            "http://127.0.0.1:9999/.well-known/clean-after-query"
+        );
+        assert_eq!(
+            resolve_oauth_metadata_url(
+                &base,
+                &[r#"Bearer resource_metadata="/metadata?version=2""#.to_string()]
+            ),
+            "http://127.0.0.1:9999/.well-known/oauth-protected-resource"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_curl_bounded_expired_deadline_never_invokes_builder_or_spawns() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_cb = std::sync::Arc::clone(&called);
+        let expired = Instant::now() - Duration::from_millis(5);
+        let (code, stdout, _stderr, timed_out) =
+            run_curl_bounded(expired, 2.0, REMOTE_PROBE_MAX_BYTES, move |_, _| {
+                called_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            })
+            .await;
+        assert!(timed_out);
+        assert_eq!(code, None);
+        assert!(stdout.is_empty());
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "expired deadline must bail before building args or spawning curl"
         );
     }
 }

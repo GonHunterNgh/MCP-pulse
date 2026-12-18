@@ -908,18 +908,48 @@ fn is_vscode_extension_client(client: ClientId) -> bool {
     matches!(client, ClientId::Cline | ClientId::RooCode)
 }
 
+fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
+    // Only recognize VS Code extension IDs inside actual VS Code installation or storage
+    // directory components (`globalStorage/<id>`, `workspaceStorage/<id>`, `extensions/<id>...`).
+    // Arbitrary non-path arguments such as `--package=saoudrizwan.claude-dev` MUST NOT match.
+    let candidate = if let Some(rest) = raw.strip_prefix('-') {
+        match rest.split_once('=') {
+            Some((_, val)) => val,
+            None => return false,
+        }
+    } else {
+        raw
+    };
+    if !candidate.contains('/') && !candidate.contains('\\') {
+        return false;
+    }
+    let normalized = candidate.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    for window in segments.windows(2) {
+        let parent = window[0];
+        let child = window[1];
+        let is_ext_dir = child == ext_id
+            || child
+                .strip_prefix(ext_id)
+                .is_some_and(|rest| rest.starts_with('-'));
+        if is_ext_dir && matches!(parent, "globalstorage" | "extensions" | "workspacestorage") {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_vscode_extension_hint(proc: &RawProcess) -> Option<ClientId> {
     let mut saw_cline = false;
     let mut saw_roo = false;
 
-    // Only recognize explicit VS Code extension IDs / storage paths — NEVER ordinary workspace
-    // directory names like `~/cline/project` or `~/roo-code/project`!
+    // Only recognize explicit VS Code extension installation / storage path components
+    // or extension-owned env vars — NEVER ordinary workspace paths or package-name arguments!
     let mut check_extension_marker = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("saoudrizwan.claude-dev") {
+        if path_has_vscode_extension_marker(text, "saoudrizwan.claude-dev") {
             saw_cline = true;
         }
-        if lower.contains("rooveterinaryinc.roo-cline") {
+        if path_has_vscode_extension_marker(text, "rooveterinaryinc.roo-cline") {
             saw_roo = true;
         }
     };

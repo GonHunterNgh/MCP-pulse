@@ -1569,3 +1569,137 @@ fn test_r2_percent_encoded_url_scrub_winning_alias_opencode_type_server_codex_ss
         .validate_syntax(&patched_cursor)
         .unwrap();
 }
+
+#[test]
+fn test_r3_url_path_sse_inference_codex_sse_readback_guard_and_opencode_dual_env_consistency() {
+    use mcp_pulse_core::config::jsonc_adapter::{
+        patch_jsonc_file_server_env_key_preserving_comments, patch_jsonc_raw_server_node_env_key,
+    };
+    use mcp_pulse_core::config::{adapter_for, ClientId, RemoteServerSpec, RemoteTransportSubtype};
+    use mcp_pulse_core::CoreError;
+    use secrecy::ExposeSecret;
+
+    // 1. `http://sse` has hostname `sse` and empty path -> HttpGeneric (NOT SseDeprecated),
+    //    while `http://sse/sse` HAS `/sse` path -> SseDeprecated!
+    let raw_sse_host = r#"{
+        "mcpServers": {
+            "host_named_sse": { "url": "http://sse" },
+            "path_named_sse": { "url": "http://sse/sse" }
+        }
+    }"#;
+    let listed = adapter_for(ClientId::Cursor)
+        .list_servers(raw_sse_host)
+        .unwrap();
+    let host_only = listed.iter().find(|s| s.name == "host_named_sse").unwrap();
+    assert_eq!(
+        host_only.remote_transport,
+        Some(RemoteTransportSubtype::HttpGeneric)
+    );
+    let path_sse = listed.iter().find(|s| s.name == "path_named_sse").unwrap();
+    assert_eq!(
+        path_sse.remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+
+    // 2. Codex TOML rejects StreamableHttp source whose URL path ends in `/sse` (since Codex only
+    //    writes `url` and readback would reclassify it as SseDeprecated), while `http://sse` succeeds!
+    let streamable_at_sse_path = RemoteServerSpec {
+        url: "https://example.com/sse".into(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: None,
+        enabled: true,
+    };
+    assert!(matches!(
+        adapter_for(ClientId::Codex).patch_inject_remote_server(
+            "",
+            "sse_path",
+            &streamable_at_sse_path
+        ),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    let http_host_sse = RemoteServerSpec {
+        url: "http://sse".into(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: None,
+        enabled: true,
+    };
+    assert!(adapter_for(ClientId::Codex)
+        .patch_inject_remote_server("", "host_sse", &http_host_sse)
+        .is_ok());
+
+    // 3. OpenCode dual `env` + `environment` entry is rejected consistently across full-file bind,
+    //    stored-node bind, and wrap extraction; single-field `env` or `environment` works seamlessly!
+    let oc_dual = r#"{
+  "mcp": {
+    "ambiguous": {
+      "type": "local",
+      "command": ["node", "srv.js"],
+      "env": {},
+      "environment": { "API_KEY": "plain" }
+    }
+  }
+}
+"#;
+    assert!(matches!(
+        patch_jsonc_file_server_env_key_preserving_comments(
+            ClientId::OpenCodeJsonc,
+            oc_dual,
+            "ambiguous",
+            "API_KEY",
+            "keychain://dev.mcppulse.secrets/k",
+        ),
+        Err(CoreError::ConfigConflict { .. })
+    ));
+    assert!(matches!(
+        patch_jsonc_raw_server_node_env_key(
+            ClientId::OpenCodeJsonc,
+            r#"{ "command": ["node", "srv.js"], "env": {}, "environment": { "API_KEY": "plain" } }"#,
+            "API_KEY",
+            "keychain://dev.mcppulse.secrets/k",
+        ),
+        Err(CoreError::ConfigConflict { .. })
+    ));
+    assert!(matches!(
+        adapter_for(ClientId::OpenCodeJsonc).patch_replace_server_node(
+            oc_dual,
+            "ambiguous",
+            "opencode__ambiguous",
+            "/usr/local/bin/mcp-pulse",
+            "opencode",
+        ),
+        Err(CoreError::ConfigConflict { .. })
+    ));
+
+    // Single-field `environment` bind -> wrap preserves the exact bound keychain ref in `original_env_json`!
+    let oc_env_only = r#"{
+  "mcp": {
+    "clean_oc": {
+      "type": "local",
+      "command": ["node", "srv.js"],
+      "environment": { "OTHER": "ok" }
+    }
+  }
+}
+"#;
+    let bound_oc = patch_jsonc_file_server_env_key_preserving_comments(
+        ClientId::OpenCodeJsonc,
+        oc_env_only,
+        "clean_oc",
+        "API_KEY",
+        "keychain://dev.mcppulse.secrets/k",
+    )
+    .unwrap();
+    let wrapped_oc = adapter_for(ClientId::OpenCodeJsonc)
+        .patch_replace_server_node(
+            &bound_oc,
+            "clean_oc",
+            "opencode__clean_oc",
+            "/usr/local/bin/mcp-pulse",
+            "opencode",
+        )
+        .unwrap();
+    assert!(wrapped_oc
+        .original_env_json
+        .expose_secret()
+        .contains("keychain://dev.mcppulse.secrets/k"));
+}

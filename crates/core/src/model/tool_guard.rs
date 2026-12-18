@@ -141,13 +141,14 @@ pub fn sanitize_tool_description_display(raw: &str, max_chars: usize) -> String 
         return String::new();
     }
 
-    // Apply central secret redactor (Authorization, Bearer, sk-..., sensitive key=value).
-    let step1 = redact_log_line(trimmed, "");
-    // Display-specific pass: redact unquoted colon-separated credentials (`Password: <val>`,
-    // `Token: <val>`, `Secret: <val>`, `Api-Key: <val>`, etc.) that the generic log redactor skips.
-    let step2 = redact_unquoted_colon_credentials(&step1);
-    // Scrub inline credential-bearing URLs and additional token prefixes word-by-word.
-    let scrubbed = scrub_tokens_and_urls_in_text(&step2);
+    // 1. Scrub inline credential-bearing URLs and known token prefixes FIRST while URLs are
+    //    still intact so query params / fragments / userinfo are stripped even after `Token:`.
+    let step1 = scrub_tokens_and_urls_in_text(trimmed);
+    // 2. Apply central secret redactor (Authorization, Bearer, sk-..., sensitive key=value).
+    let step2 = redact_log_line(&step1, "");
+    // 3. Display-specific pass: redact unquoted colon-separated credentials (`Password: <val>`,
+    //    `Token: <val>`, `Secret: <val>`, `Api-Key: <val>`, etc.) that the generic log redactor skips.
+    let scrubbed = redact_unquoted_colon_credentials(&step2);
 
     let char_count = scrubbed.chars().count();
     if char_count <= max_chars {
@@ -367,13 +368,14 @@ fn scrub_tokens_and_urls_in_text(input: &str) -> String {
             )
         });
         let lower = trimmed_punct.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ws://")
-            || lower.starts_with("wss://")
-        {
-            let sanitized_url = sanitize_remote_url_display(trimmed_punct);
-            out.push(word.replacen(trimmed_punct, &sanitized_url, 1));
+        let url_scheme_offset = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .filter_map(|scheme| lower.find(scheme))
+            .min();
+        if let Some(off) = url_scheme_offset {
+            let raw_url = &trimmed_punct[off..];
+            let sanitized_url = sanitize_remote_url_display(raw_url);
+            out.push(word.replacen(raw_url, &sanitized_url, 1));
             continue;
         }
         let is_secret_token = TOKEN_PREFIXES
@@ -1224,6 +1226,17 @@ mod tests {
             sanitize_tool_description_display("Format: json, Primary key: user_id", 240),
             "Format: json, Primary key: user_id"
         );
+
+        // URL following `Token:` (both spaced and unspaced, including semicolons before `?`)
+        // MUST have query data stripped BEFORE colon-credential redaction runs!
+        let url_after_token = sanitize_tool_description_display(
+            "Token: https://example.test/a;b?session=sample and Token:https://example.test/c;d?k=secret",
+            240,
+        );
+        assert!(!url_after_token.contains("session=sample"));
+        assert!(!url_after_token.contains("k=secret"));
+        assert!(!url_after_token.contains('?'));
+        assert!(url_after_token.contains("[REDACTED]"));
 
         let long_desc = "x".repeat(500);
         let bounded = sanitize_tool_description_display(&long_desc, 240);

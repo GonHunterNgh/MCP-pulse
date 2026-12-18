@@ -1778,6 +1778,18 @@ public struct L10n: Sendable {
     public func noticeReviewRejected(_ instanceKey: String) -> String {
         t("Rejected & opted out \(instanceKey)", "Đã từ chối và loại trừ \(instanceKey)")
     }
+    public func noticeReviewSupersededByNewerDrift(_ target: String) -> String {
+        t(
+            "Superseded by newer tool drift for \(target) — please review the latest item in Review Queue.",
+            "Đã có thay đổi tool mới hơn cho \(target) — vui lòng duyệt mục mới nhất trong Hàng đợi cần duyệt."
+        )
+    }
+    public func noticeReviewNotResolved(_ target: String) -> String {
+        t(
+            "Review item for \(target) was not resolved — queue refreshed.",
+            "Mục cần duyệt cho \(target) chưa được chốt — đã làm mới hàng đợi."
+        )
+    }
     public func noticeBinaryReResolved(_ server: String) -> String {
         t("Re-resolved binary digest for \(server)", "Đã cập nhật lại dấu vết binary cho \(server)")
     }
@@ -2688,6 +2700,7 @@ public struct L10n: Sendable {
     public var serverToolsResetButton: String { t("Reset Policy", "Đặt lại mặc định") }
     public var serverToolsRefreshButton: String { t("Refresh", "Làm mới") }
     public var serverToolsReloadNowButton: String { t("Reload Tools", "Tải lại danh sách") }
+    public var serverToolsRetryBrokerSyncButton: String { t("Retry Broker Sync", "Thử đồng bộ Broker") }
     public func serverToolsReloadRequiredError(detail: String) -> String {
         t(
             "Policy change was saved, but reloading current tool state failed (\(detail)). Controls are locked until you reload.",
@@ -2850,6 +2863,15 @@ public struct L10n: Sendable {
     }
     public func mcpSleepAllActiveButton(count: Int) -> String {
         t("Sleep All Active (\(formatInt(count)))", "Cho ngủ tất cả (\(formatInt(count)))")
+    }
+    public var mcpSleepAllIdleButton: String {
+        t("Sleep Idle Active", "Cho ngủ server rảnh")
+    }
+    public var mcpSleepAllIdleHelp: String {
+        t(
+            "Best-effort: puts active wrapped servers with no in-flight work to sleep; warming and busy servers are safely skipped.",
+            "Nỗ lực tối đa: cho ngủ các MCP server đang chạy nhưng không bận; server đang khởi động hoặc đang có lệnh chạy sẽ được bỏ qua an toàn."
+        )
     }
     public func noticeProxySleepAll(count: UInt64?) -> String {
         if let count {

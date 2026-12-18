@@ -1131,4 +1131,63 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
     assert_eq!(find(3402).client, Some(ClientId::VsCode));
     // Explicit Roo Code extension ID (`rooveterinaryinc.roo-cline`) MUST still attribute to RooCode.
     assert_eq!(find(3403).client, Some(ClientId::RooCode));
+
+    // Non-path argument naming `saoudrizwan.claude-dev` (e.g. `--package=saoudrizwan.claude-dev`)
+    // MUST NOT steal native VS Code attribution, while `extensions/saoudrizwan.claude-dev-...` DOES!
+    let vscode_helper_r3 = make_proc(
+        3500,
+        1,
+        3500,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)", "--type=extensionHost"],
+        Some("/home/dev/work/app"),
+        vec![],
+        80_000_000,
+    );
+    let native_pkg_arg = make_proc(
+        3501,
+        3500,
+        3501,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--package=saoudrizwan.claude-dev",
+            "--repo=/home/dev/repos/saoudrizwan.claude-dev",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let real_cline_ext_dir = make_proc(
+        3502,
+        3500,
+        3502,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/extensions/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let mut lineage2 = LineageTracker::new();
+    let snap2 = classify_snapshot_with_options(
+        &[vscode_helper_r3, native_pkg_arg, real_cline_ext_dir],
+        &configured,
+        &mut lineage2,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x78u8; 32],
+            include_system: false,
+        },
+    );
+    let find2 = |pid: u32| snap2.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find2(3501).client, Some(ClientId::VsCode));
+    assert_eq!(find2(3502).client, Some(ClientId::Cline));
 }

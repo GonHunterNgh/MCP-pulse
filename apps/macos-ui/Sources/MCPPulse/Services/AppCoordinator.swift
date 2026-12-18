@@ -169,6 +169,15 @@ public enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
     case ports = "Cổng Dev"
 
     public var id: String { rawValue }
+
+    public var supportsSearchFocus: Bool {
+        switch self {
+        case .mcp, .apps, .ports:
+            return true
+        case .profiles, .audit:
+            return false
+        }
+    }
 }
 
 public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
@@ -485,7 +494,21 @@ public final class DashboardViewModel {
     public var reviewQueueScrollNonce: UInt64 = 0
     public private(set) var lastConsumedReviewQueueScrollNonce: UInt64 = 0
     public var remoteProbeResults: [String: RemoteProbeResultDto] = [:]
-    public var probingRemoteKeys: Set<String> = []
+    public var activeProbeTokens: [String: UUID] = [:]
+
+    public var probingRemoteKeys: Set<String> {
+        Set(activeProbeTokens.keys)
+    }
+
+    public func probeResult(for entry: McpEntryDto) -> RemoteProbeResultDto? {
+        guard entry.isRemote, !entry.projectScoped else { return nil }
+        return remoteProbeResults[AppCoordinator.remoteProbeKey(for: entry)]
+    }
+
+    public func isProbingRemote(for entry: McpEntryDto) -> Bool {
+        guard entry.isRemote, !entry.projectScoped else { return false }
+        return activeProbeTokens[AppCoordinator.remoteProbeKey(for: entry)] != nil
+    }
 
     public var hasPendingReviewQueueHighlight: Bool {
         reviewQueueScrollNonce > lastConsumedReviewQueueScrollNonce
@@ -559,7 +582,7 @@ public final class DashboardViewModel {
         reviewQueueScrollNonce = 0
         lastConsumedReviewQueueScrollNonce = 0
         remoteProbeResults.removeAll()
-        probingRemoteKeys.removeAll()
+        activeProbeTokens.removeAll()
     }
 }
 
@@ -781,7 +804,7 @@ public final class AppCoordinator {
         self.portsAutoRefreshIntervalNanoseconds = max(10_000_000_000, portsAutoRefreshIntervalNanoseconds)
         self.compactPollIntervalNanoseconds = compactPollIntervalNanoseconds
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
-        self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp.isActive }
+        self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp?.isActive ?? false }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
         let resolvedMenuStyle = MenuBarDisplayStyle.resolveInitial(defaults: userDefaults)
         self.menuBarDisplayStyle = resolvedMenuStyle
@@ -971,7 +994,13 @@ public final class AppCoordinator {
         }
     }
 
+    public var canFocusSearch: Bool {
+        guard isConnected, let vm = dashboardViewModel else { return false }
+        return vm.selectedTab.supportsSearchFocus
+    }
+
     public func requestFocusSearch() {
+        guard canFocusSearch else { return }
         dashboardViewModel?.searchFocusNonce &+= 1
     }
 
@@ -1408,6 +1437,24 @@ public final class AppCoordinator {
         let nextEditor = self.settingsEditor.synced(from: snap)
         if nextEditor != self.settingsEditor {
             self.settingsEditor = nextEditor
+        }
+
+        if let vm = dashboardViewModel,
+           (!vm.remoteProbeResults.isEmpty || !vm.activeProbeTokens.isEmpty)
+        {
+            let validKeys = Set(
+                snap.mcps
+                    .filter { $0.isRemote && !$0.projectScoped }
+                    .map { Self.remoteProbeKey(for: $0) }
+            )
+            let staleResultKeys = vm.remoteProbeResults.keys.filter { !validKeys.contains($0) }
+            for staleKey in staleResultKeys {
+                vm.remoteProbeResults.removeValue(forKey: staleKey)
+            }
+            let staleTokenKeys = vm.activeProbeTokens.keys.filter { !validKeys.contains($0) }
+            for staleKey in staleTokenKeys {
+                vm.activeProbeTokens.removeValue(forKey: staleKey)
+            }
         }
 
         let total = snap.systemMemory.totalBytes
@@ -2075,17 +2122,45 @@ public final class AppCoordinator {
         approve: Bool,
         expectedConfigHmac: String
     ) {
-        let actionId = "resolve_review:\(instanceKey):\(approve)"
+        let actionId = "resolve_review:\(instanceKey):\(approve):\(expectedConfigHmac)"
         runTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
-            _ = try await sock.resolveReviewItem(
+            let result = try await sock.resolveReviewItem(
                 instanceKey: instanceKey,
                 approve: approve,
                 expectedConfigHmac: expectedConfigHmac,
                 idempotencyKey: key
             )
-            return approve ? self.l10n.noticeReviewApproved(instanceKey) : self.l10n.noticeReviewRejected(instanceKey)
+            return self.applyReviewResolutionResult(
+                result,
+                instanceKey: instanceKey,
+                approve: approve
+            )
         }
+    }
+
+    @discardableResult
+    public func applyReviewResolutionResult(
+        _ result: JSONValue,
+        instanceKey: String,
+        approve: Bool
+    ) -> String? {
+        let superseded = result["superseded_by_newer_drift"]?.boolValue == true
+        let resolved = result["resolved"]?.boolValue ?? true
+        if superseded {
+            let target = result["server"]?.stringValue ?? instanceKey
+            self.bannerNotice = nil
+            self.warningNotice = l10n.noticeReviewSupersededByNewerDrift(target)
+            return nil
+        }
+        if !resolved {
+            let target = result["server"]?.stringValue ?? instanceKey
+            self.bannerNotice = nil
+            self.warningNotice = l10n.noticeReviewNotResolved(target)
+            return nil
+        }
+        self.warningNotice = nil
+        return approve ? l10n.noticeReviewApproved(instanceKey) : l10n.noticeReviewRejected(instanceKey)
     }
 
     public func reResolveWrappedBinary(client clientName: String, serverName: String) {
@@ -2511,23 +2586,93 @@ public final class AppCoordinator {
         try await client.getToolCallStats(serverId: serverId, limit: limit)
     }
 
-    public static func remoteProbeKey(client: String, serverName: String) -> String {
-        "\(client)::\(serverName)"
+    public static func remoteProbeKey(
+        client: String,
+        serverName: String,
+        urlDisplay: String? = nil,
+        remoteTransport: String? = nil,
+        remoteHasHeaders: Bool = false
+    ) -> String {
+        let url = (urlDisplay ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let transport = (remoteTransport ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(client)::\(serverName)::\(url)::\(transport)::\(remoteHasHeaders ? "hdr" : "nohdr")"
     }
 
-    public func probeRemoteMcp(client clientName: String, serverName: String) {
+    public static func remoteProbeKey(for entry: McpEntryDto) -> String {
+        remoteProbeKey(
+            client: entry.client,
+            serverName: entry.name,
+            urlDisplay: entry.remoteUrlDisplay,
+            remoteTransport: entry.remoteTransport,
+            remoteHasHeaders: entry.remoteHasHeaders
+        )
+    }
+
+    private func currentGlobalRemoteEntry(matchingKey key: String) -> McpEntryDto? {
+        snapshot?.mcps.first {
+            $0.isRemote && !$0.projectScoped && Self.remoteProbeKey(for: $0) == key
+        }
+    }
+
+    public func probeRemoteMcp(for entry: McpEntryDto) {
+        guard entry.isRemote, !entry.projectScoped else { return }
+        startRemoteProbe(
+            client: entry.client,
+            serverName: entry.name,
+            urlDisplay: entry.remoteUrlDisplay,
+            remoteTransport: entry.remoteTransport,
+            remoteHasHeaders: entry.remoteHasHeaders
+        )
+    }
+
+    public func probeRemoteMcp(
+        client clientName: String,
+        serverName: String,
+        urlDisplay: String? = nil,
+        remoteTransport: String? = nil,
+        remoteHasHeaders: Bool? = nil
+    ) {
+        let matchedEntry = snapshot?.mcps.first {
+            $0.isRemote && !$0.projectScoped && $0.client == clientName && $0.name == serverName
+        }
+        startRemoteProbe(
+            client: clientName,
+            serverName: serverName,
+            urlDisplay: urlDisplay ?? matchedEntry?.remoteUrlDisplay,
+            remoteTransport: remoteTransport ?? matchedEntry?.remoteTransport,
+            remoteHasHeaders: remoteHasHeaders ?? matchedEntry?.remoteHasHeaders ?? false
+        )
+    }
+
+    private func startRemoteProbe(
+        client clientName: String,
+        serverName: String,
+        urlDisplay: String?,
+        remoteTransport: String?,
+        remoteHasHeaders: Bool
+    ) {
         guard let vm = dashboardViewModel, isConnected, supportsV25 else { return }
-        let key = Self.remoteProbeKey(client: clientName, serverName: serverName)
-        guard !vm.probingRemoteKeys.contains(key) else { return }
+        let key = Self.remoteProbeKey(
+            client: clientName,
+            serverName: serverName,
+            urlDisplay: urlDisplay,
+            remoteTransport: remoteTransport,
+            remoteHasHeaders: remoteHasHeaders
+        )
+        guard vm.activeProbeTokens[key] == nil else { return }
         let expectedDashboardId = ObjectIdentifier(vm)
         let expectedDashboardGen = dashboardGeneration
-        vm.probingRemoteKeys.insert(key)
+        let expectedUrl = (urlDisplay ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let probeToken = UUID()
+        vm.activeProbeTokens[key] = probeToken
 
         vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen) {
-                    self.dashboardViewModel?.probingRemoteKeys.remove(key)
+                if self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                   self.dashboardViewModel?.activeProbeTokens[key] == probeToken
+                {
+                    self.dashboardViewModel?.activeProbeTokens.removeValue(forKey: key)
                 }
             }
             do {
@@ -2536,17 +2681,33 @@ public final class AppCoordinator {
                     serverName: serverName
                 )
                 guard !Task.isCancelled,
-                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      let currentVm = self.dashboardViewModel,
+                      currentVm.activeProbeTokens[key] == probeToken
                 else { return }
-                self.dashboardViewModel?.remoteProbeResults[key] = result
+                if self.snapshot != nil && self.currentGlobalRemoteEntry(matchingKey: key) == nil {
+                    return
+                }
+                let probedUrl = result.urlDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !expectedUrl.isEmpty && !probedUrl.isEmpty && probedUrl != expectedUrl {
+                    // Disk config changed before the snapshot caught up; drop mismatched result and resync.
+                    self.refreshSnapshot()
+                    return
+                }
+                currentVm.remoteProbeResults[key] = result
             } catch {
                 guard !Task.isCancelled,
-                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      let currentVm = self.dashboardViewModel,
+                      currentVm.activeProbeTokens[key] == probeToken
                 else { return }
-                self.dashboardViewModel?.remoteProbeResults[key] = RemoteProbeResultDto(
+                if self.snapshot != nil && self.currentGlobalRemoteEntry(matchingKey: key) == nil {
+                    return
+                }
+                currentVm.remoteProbeResults[key] = RemoteProbeResultDto(
                     client: clientName,
                     serverName: serverName,
-                    urlDisplay: "",
+                    urlDisplay: expectedUrl,
                     reachable: false,
                     statusCode: nil,
                     latencyMs: 0,
@@ -2561,9 +2722,18 @@ public final class AppCoordinator {
         }
     }
 
-    public func dismissRemoteProbeResult(client clientName: String, serverName: String) {
-        let key = Self.remoteProbeKey(client: clientName, serverName: serverName)
+    public func dismissRemoteProbeResult(for entry: McpEntryDto) {
+        let key = Self.remoteProbeKey(for: entry)
         dashboardViewModel?.remoteProbeResults.removeValue(forKey: key)
+    }
+
+    public func dismissRemoteProbeResult(client clientName: String, serverName: String) {
+        guard let vm = dashboardViewModel else { return }
+        let prefix = "\(clientName)::\(serverName)::"
+        let matchingKeys = vm.remoteProbeResults.keys.filter { $0.hasPrefix(prefix) }
+        for key in matchingKeys {
+            vm.remoteProbeResults.removeValue(forKey: key)
+        }
     }
 
     public func updateOpenCodeAutoSleep(

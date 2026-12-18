@@ -1603,6 +1603,7 @@ impl<'a> WrapEngine<'a> {
 
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
+            &sha256_before,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
             |dev, ino| {
@@ -1659,7 +1660,7 @@ impl<'a> WrapEngine<'a> {
             }
             if let Err(db_err) = self.db.delete_synced_link_by_id(&link_id) {
                 journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
+                wal.write_journal_atomic(&journal)?;
                 return Err(db_err);
             }
             wal.unlink_journal()?;
@@ -1994,11 +1995,15 @@ impl<'a> WrapEngine<'a> {
             .filter(|l| l.source_server_id == source_server_id)
             .map(|l| l.link_id);
 
+        // Persist `DbCleanupOnly` BEFORE tombstoning the link so any pre-rename crash, cancel,
+        // CAS mismatch, or PreRename error leaves a durable DB-only cleanup journal on disk
+        // (never `IntentWritten`). Advance to `IntentWritten` only atomically with staged
+        // `(dev, ino)` right before `rename(2)`.
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
             tx_id: tx_id.to_string(),
             op: WalOpKind::UnsyncLink,
-            state: WalState::IntentWritten,
+            state: WalState::DbCleanupOnly,
             client: target_client,
             server_name: target_server_name.to_string(),
             target_path: resolved_target.resolved_path.clone(),
@@ -2027,11 +2032,8 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            if let Err(db_err) = self.db.untombstone_synced_links_for_tx(tx_id) {
-                journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
-                return Err(db_err);
-            }
+            // `DbCleanupOnly` is already durable on disk if untombstone fails.
+            self.db.untombstone_synced_links_for_tx(tx_id)?;
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unsync cancelled before target rename".into(),
@@ -2039,34 +2041,35 @@ impl<'a> WrapEngine<'a> {
         }
 
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
+            // `DbCleanupOnly` is already durable on disk if untombstone fails.
             if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
                 let _ = wal.unlink_journal();
-            } else {
-                // Target file was never renamed (and may have changed externally): switch to
-                // `DbCleanupOnly` so recovery untombstones SQLite without touching the file.
-                journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
             }
             return Err(err);
         }
 
+        let mut intent_persisted = false;
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
+            &sha256_before,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
             |dev, ino| {
+                journal.state = WalState::IntentWritten;
                 journal.staged_dev = Some(dev);
                 journal.staged_ino = Some(ino);
-                wal.write_journal_atomic(&journal)
+                wal.write_journal_atomic(&journal)?;
+                intent_persisted = true;
+                Ok(())
             },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
                 if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
                     let _ = wal.unlink_journal();
-                } else {
+                } else if intent_persisted {
                     journal.state = WalState::DbCleanupOnly;
-                    let _ = wal.write_journal_atomic(&journal);
+                    wal.write_journal_atomic(&journal)?;
                 }
                 return Err(err);
             }
@@ -2094,7 +2097,7 @@ impl<'a> WrapEngine<'a> {
                 .map_err(AtomicWriteError::into_core_error)?;
             if let Err(db_err) = self.db.untombstone_synced_links_for_tx(tx_id) {
                 journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
+                wal.write_journal_atomic(&journal)?;
                 return Err(db_err);
             }
             wal.unlink_journal()?;
@@ -2509,6 +2512,7 @@ impl<'a> WrapEngine<'a> {
 
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
+            &sha256_before,
             patched_text.as_bytes(),
             Some(target_adapter.as_ref()),
             |dev, ino| {
@@ -2570,7 +2574,7 @@ impl<'a> WrapEngine<'a> {
             })();
             if let Err(db_err) = db_cleanup_res {
                 journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
+                wal.write_journal_atomic(&journal)?;
                 return Err(db_err);
             }
             wal.unlink_journal()?;
@@ -2909,11 +2913,15 @@ impl<'a> WrapEngine<'a> {
             &raw_before_bytes,
         )?;
 
+        // Persist `DbCleanupOnly` BEFORE tombstoning the remote link so any pre-rename crash,
+        // cancel, CAS mismatch, or PreRename error leaves a durable DB-only cleanup journal on
+        // disk (never `IntentWritten`). Advance to `IntentWritten` only atomically with staged
+        // `(dev, ino)` right before `rename(2)`.
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
             tx_id: tx_id.to_string(),
             op: WalOpKind::UnsyncLink,
-            state: WalState::IntentWritten,
+            state: WalState::DbCleanupOnly,
             client: target_client,
             server_name: target_server_name.to_string(),
             target_path: resolved_target.resolved_path.clone(),
@@ -2938,11 +2946,8 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            if let Err(db_err) = self.db.untombstone_remote_synced_links_for_tx(tx_id) {
-                journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
-                return Err(db_err);
-            }
+            // `DbCleanupOnly` is already durable on disk if untombstone fails.
+            self.db.untombstone_remote_synced_links_for_tx(tx_id)?;
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote unsync cancelled before target rename".into(),
@@ -2950,29 +2955,30 @@ impl<'a> WrapEngine<'a> {
         }
 
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
+            // `DbCleanupOnly` is already durable on disk if untombstone fails.
             if self
                 .db
                 .untombstone_remote_synced_links_for_tx(tx_id)
                 .is_ok()
             {
                 let _ = wal.unlink_journal();
-            } else {
-                // Target file was never renamed (and may have changed externally): switch to
-                // `DbCleanupOnly` so recovery untombstones SQLite without touching the file.
-                journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
             }
             return Err(err);
         }
 
+        let mut intent_persisted = false;
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
+            &sha256_before,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
             |dev, ino| {
+                journal.state = WalState::IntentWritten;
                 journal.staged_dev = Some(dev);
                 journal.staged_ino = Some(ino);
-                wal.write_journal_atomic(&journal)
+                wal.write_journal_atomic(&journal)?;
+                intent_persisted = true;
+                Ok(())
             },
         ) {
             Ok(id) => id,
@@ -2983,9 +2989,9 @@ impl<'a> WrapEngine<'a> {
                     .is_ok()
                 {
                     let _ = wal.unlink_journal();
-                } else {
+                } else if intent_persisted {
                     journal.state = WalState::DbCleanupOnly;
-                    let _ = wal.write_journal_atomic(&journal);
+                    wal.write_journal_atomic(&journal)?;
                 }
                 return Err(err);
             }
@@ -3015,7 +3021,7 @@ impl<'a> WrapEngine<'a> {
             // so recovery retries untombstone without touching the already-rolled-back file.
             if let Err(db_err) = self.db.untombstone_remote_synced_links_for_tx(tx_id) {
                 journal.state = WalState::DbCleanupOnly;
-                let _ = wal.write_journal_atomic(&journal);
+                wal.write_journal_atomic(&journal)?;
                 return Err(db_err);
             }
             wal.unlink_journal()?;

@@ -316,11 +316,22 @@ impl JsoncAdapter {
             });
         }
 
-        let orig_env_val = val_obj
-            .get("env")
-            .or_else(|| val_obj.get("environment"))
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let env_field = select_jsonc_env_field_name(
+            self.client,
+            server,
+            val_obj.contains_key("env"),
+            val_obj.contains_key("environment"),
+        )?;
+        let orig_env_val = match val_obj.get(env_field) {
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err(CoreError::ConfigParse {
+                    client: self.client.slug().to_string(),
+                    detail: format!("server '{server}' '{env_field}' field must be an object"),
+                });
+            }
+            None => serde_json::Value::Object(serde_json::Map::new()),
+        };
         let original_command_json = serde_json::to_string(&cmd_str)?;
         let original_args_json = serde_json::to_string(&orig_args)?;
         let original_env_json = SecretString::from(serde_json::to_string(&orig_env_val)?);
@@ -1355,10 +1366,39 @@ fn serde_to_cst_input(v: &serde_json::Value) -> CstInputValue {
     }
 }
 
+/// Unified environment-field selection rule shared by wrap extraction, stored-node editing,
+/// and full-file JSONC editing. Preserves entries using only `env` or only `environment`
+/// (defaulting to `environment` for OpenCode and `env` for other clients when neither exists),
+/// and rejects ambiguous entries defining both fields before any mutation or wrap succeeds.
+fn select_jsonc_env_field_name(
+    client: ClientId,
+    server_name: &str,
+    has_env: bool,
+    has_environment: bool,
+) -> Result<&'static str> {
+    if has_env && has_environment {
+        return Err(CoreError::ConfigConflict {
+            detail: format!(
+                "server '{server_name}' in {} defines both 'env' and 'environment'; remove one so environment bindings are unambiguous",
+                client.slug()
+            ),
+        });
+    }
+    if has_environment {
+        Ok("environment")
+    } else if has_env {
+        Ok("env")
+    } else if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson) {
+        Ok("environment")
+    } else {
+        Ok("env")
+    }
+}
+
 /// Patches a stored single-server JSON/JSONC `original_raw_node` object in place, setting
 /// `env.<env_key>` (or `environment.<env_key>` for OpenCode) to `env_value` while preserving
-/// inline comments and formatting. Rejects malformed or non-object nodes instead of silently
-/// keeping stale content.
+/// inline comments and formatting. Rejects malformed, non-object, or dual-env nodes instead of
+/// silently keeping stale content.
 pub fn patch_jsonc_raw_server_node_env_key(
     client: ClientId,
     raw_node: &str,
@@ -1376,13 +1416,12 @@ pub fn patch_jsonc_raw_server_node_env_key(
         detail: "stored server node must be a JSONC object".to_string(),
     })?;
 
-    let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
-        && (server_obj.get("environment").is_some() || server_obj.get("env").is_none())
-    {
-        "environment"
-    } else {
-        "env"
-    };
+    let env_field = select_jsonc_env_field_name(
+        client,
+        "<stored-node>",
+        server_obj.get("env").is_some(),
+        server_obj.get("environment").is_some(),
+    )?;
 
     let env_obj = if let Some(existing_env) = server_obj.get(env_field) {
         existing_env
@@ -1434,13 +1473,12 @@ pub fn patch_jsonc_file_server_env_key_preserving_comments(
             detail: format!("server '{server_name}' must be a JSON object"),
         })?;
 
-    let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
-        && (server_obj.get("environment").is_some() || server_obj.get("env").is_none())
-    {
-        "environment"
-    } else {
-        "env"
-    };
+    let env_field = select_jsonc_env_field_name(
+        client,
+        server_name,
+        server_obj.get("env").is_some(),
+        server_obj.get("environment").is_some(),
+    )?;
 
     let env_obj = if let Some(existing_env) = server_obj.get(env_field) {
         existing_env

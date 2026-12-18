@@ -77,7 +77,7 @@ private struct DashboardCommands: Commands {
                 coordinator.requestFocusSearch()
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(coordinator.dashboardViewModel == nil)
+            .disabled(!coordinator.canFocusSearch)
 
             Button(l10n.menuShortcutRefresh) {
                 coordinator.refreshCurrentTab()

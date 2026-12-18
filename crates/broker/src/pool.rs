@@ -216,9 +216,78 @@ pub fn check_6_share_gates(
 /// `ServerUnhealthy` have priority over droppable `PoolMetricsSnapshot` and `ToolCallBatch`
 /// reports so JSON-RPC never blocks and security/manifest events are never evicted by telemetry.
 #[derive(Debug)]
+struct ReportQueueInner {
+    queue: VecDeque<BrokerReport>,
+    in_flight_critical: usize,
+}
+
+#[derive(Debug)]
 pub struct ReportQueue {
-    inner: std::sync::Mutex<VecDeque<BrokerReport>>,
+    inner: std::sync::Mutex<ReportQueueInner>,
     notify: Notify,
+}
+
+/// RAII handle for a report popped for control-stream delivery.
+/// Reserves queue capacity for in-flight critical reports (`ManifestCaptured` / `ToolDriftDetected`)
+/// until `mark_delivered()` or `mark_discarded()` is called, so dropping on I/O disconnect or task
+/// abort is guaranteed to restore the report at the front without hitting the hard cap.
+pub struct InFlightReport<'a> {
+    queue: &'a ReportQueue,
+    report: Option<BrokerReport>,
+    reserved_critical: bool,
+}
+
+impl InFlightReport<'_> {
+    pub fn report(&self) -> &BrokerReport {
+        self.report
+            .as_ref()
+            .expect("InFlightReport::report called after completion")
+    }
+
+    pub fn mark_delivered(mut self) {
+        self.report = None;
+        self.release_reservation();
+    }
+
+    pub fn mark_discarded(mut self) {
+        self.report = None;
+        self.release_reservation();
+    }
+
+    fn release_reservation(&mut self) {
+        if self.reserved_critical {
+            let mut guard = match self.queue.inner.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.in_flight_critical = guard.in_flight_critical.saturating_sub(1);
+            self.reserved_critical = false;
+        }
+    }
+}
+
+impl Drop for InFlightReport<'_> {
+    fn drop(&mut self) {
+        if let Some(rep) = self.report.take() {
+            let mut guard = match self.queue.inner.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if self.reserved_critical {
+                guard.in_flight_critical = guard.in_flight_critical.saturating_sub(1);
+                self.reserved_critical = false;
+            }
+            if !matches!(rep, BrokerReport::PoolMetricsSnapshot(_)) {
+                let inserted = push_front_locked(&mut guard, rep);
+                drop(guard);
+                if inserted {
+                    self.queue.notify.notify_one();
+                }
+            }
+        } else {
+            self.release_reservation();
+        }
+    }
 }
 
 fn is_droppable_report(report: &BrokerReport) -> bool {
@@ -235,6 +304,35 @@ fn is_critical_non_droppable_report(report: &BrokerReport) -> bool {
     )
 }
 
+fn push_front_locked(inner: &mut ReportQueueInner, report: BrokerReport) -> bool {
+    let effective_len = inner.queue.len().saturating_add(inner.in_flight_critical);
+    if effective_len >= REPORT_QUEUE_CAP {
+        if let Some(pos) = inner
+            .queue
+            .iter()
+            .rposition(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+        {
+            inner.queue.remove(pos);
+        } else if !is_critical_non_droppable_report(&report) {
+            if let Some(pos) = inner.queue.iter().rposition(is_droppable_report) {
+                inner.queue.remove(pos);
+            } else {
+                return false;
+            }
+        } else if let Some(pos) = inner
+            .queue
+            .iter()
+            .rposition(|r| !is_critical_non_droppable_report(r))
+        {
+            inner.queue.remove(pos);
+        } else if effective_len >= REPORT_QUEUE_CAP.saturating_mul(2) {
+            return false;
+        }
+    }
+    inner.queue.push_front(report);
+    true
+}
+
 impl Default for ReportQueue {
     fn default() -> Self {
         Self::new()
@@ -244,7 +342,10 @@ impl Default for ReportQueue {
 impl ReportQueue {
     pub fn new() -> Self {
         Self {
-            inner: std::sync::Mutex::new(VecDeque::with_capacity(REPORT_QUEUE_CAP)),
+            inner: std::sync::Mutex::new(ReportQueueInner {
+                queue: VecDeque::with_capacity(REPORT_QUEUE_CAP),
+                in_flight_critical: 0,
+            }),
             notify: Notify::new(),
         }
     }
@@ -254,17 +355,19 @@ impl ReportQueue {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        if guard.len() >= REPORT_QUEUE_CAP {
+        let effective_len = guard.queue.len().saturating_add(guard.in_flight_critical);
+        if effective_len >= REPORT_QUEUE_CAP {
             if is_droppable_report(&report) {
                 return;
             }
-            if let Some(pos) = guard.iter().position(is_droppable_report) {
-                guard.remove(pos);
+            if let Some(pos) = guard.queue.iter().position(is_droppable_report) {
+                guard.queue.remove(pos);
             } else if let Some(pos) = guard
+                .queue
                 .iter()
                 .position(|r| !is_critical_non_droppable_report(r))
             {
-                guard.remove(pos);
+                guard.queue.remove(pos);
             } else if !is_critical_non_droppable_report(&report) {
                 // Queue is full of critical `ManifestCaptured`/`ToolDriftDetected` reports:
                 // never evict a critical report for a lower-priority diagnostic.
@@ -273,28 +376,44 @@ impl ReportQueue {
                 );
                 return;
             } else {
-                // Critical-only overflow: coalesce any older ManifestCaptured for the same
-                // server_id first, otherwise allow bounded critical overflow up to
-                // 2 * REPORT_QUEUE_CAP so ToolDriftDetected reports are not silently dropped.
-                if let BrokerReport::ManifestCaptured { server_id, .. } = &report {
-                    if let Some(pos) = guard.iter().position(|r| {
+                // Critical-only overflow: coalesce any older ManifestCaptured ONLY when
+                // `(server_id, protocol_version, cache_key_hmac)` all match so distinct directory
+                // or protocol contexts are never lost; otherwise allow bounded critical overflow
+                // up to `2 * REPORT_QUEUE_CAP` (including reserved in-flight critical slots).
+                if let BrokerReport::ManifestCaptured {
+                    server_id,
+                    protocol_version,
+                    cache_key_hmac,
+                    ..
+                } = &report
+                {
+                    if let Some(pos) = guard.queue.iter().position(|r| {
                         matches!(
                             r,
-                            BrokerReport::ManifestCaptured { server_id: sid, .. } if sid == server_id
+                            BrokerReport::ManifestCaptured {
+                                server_id: sid,
+                                protocol_version: pv,
+                                cache_key_hmac: ck,
+                                ..
+                            } if sid == server_id
+                                && pv == protocol_version
+                                && ck == cache_key_hmac
                         )
                     }) {
-                        guard.remove(pos);
+                        guard.queue.remove(pos);
                     }
                 }
-                if guard.len() >= REPORT_QUEUE_CAP.saturating_mul(2) {
+                if guard.queue.len().saturating_add(guard.in_flight_critical)
+                    >= REPORT_QUEUE_CAP.saturating_mul(2)
+                {
                     tracing::error!(
                         "ReportQueue reached hard critical overflow cap; dropping oldest critical report"
                     );
-                    guard.pop_front();
+                    guard.queue.pop_front();
                 }
             }
         }
-        guard.push_back(report);
+        guard.queue.push_back(report);
         drop(guard);
         self.notify.notify_one();
     }
@@ -307,30 +426,44 @@ impl ReportQueue {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        if guard.len() >= REPORT_QUEUE_CAP {
-            if let Some(pos) = guard
-                .iter()
-                .rposition(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
-            {
-                guard.remove(pos);
-            } else if !is_critical_non_droppable_report(&report) {
-                if let Some(pos) = guard.iter().rposition(is_droppable_report) {
-                    guard.remove(pos);
-                } else {
-                    return;
-                }
-            } else if let Some(pos) = guard
-                .iter()
-                .rposition(|r| !is_critical_non_droppable_report(r))
-            {
-                guard.remove(pos);
-            } else if guard.len() >= REPORT_QUEUE_CAP.saturating_mul(2) {
-                return;
-            }
-        }
-        guard.push_front(report);
+        let inserted = push_front_locked(&mut guard, report);
         drop(guard);
-        self.notify.notify_one();
+        if inserted {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Pops the next report for delivery while reserving capacity for in-flight critical reports.
+    pub fn pop_front_for_delivery(&self) -> Option<InFlightReport<'_>> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let rep = guard.queue.pop_front()?;
+        let reserved_critical = is_critical_non_droppable_report(&rep);
+        if reserved_critical {
+            guard.in_flight_critical = guard.in_flight_critical.saturating_add(1);
+        }
+        Some(InFlightReport {
+            queue: self,
+            report: Some(rep),
+            reserved_critical,
+        })
+    }
+
+    /// Removes any still-queued pre-invalidation `ManifestCaptured` reports for `server_id`
+    /// without disturbing `ToolDriftDetected` or other servers' reports.
+    pub fn discard_manifest_captured_for_server(&self, server_id: &str) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.queue.retain(|r| {
+            !matches!(
+                r,
+                BrokerReport::ManifestCaptured { server_id: sid, .. } if sid == server_id
+            )
+        });
     }
 
     pub fn pop_front(&self) -> Option<BrokerReport> {
@@ -338,7 +471,7 @@ impl ReportQueue {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        guard.pop_front()
+        guard.queue.pop_front()
     }
 
     pub async fn notified(&self) {

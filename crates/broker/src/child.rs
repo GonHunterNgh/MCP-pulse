@@ -1346,15 +1346,22 @@ fn safe_scrubbed_split_index(s: &str, mut idx: usize) -> usize {
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
     }
+    let bytes = s.as_bytes();
     for marker in ["[REDACTED_ENV]", "[REDACTED]", "$HOME"] {
-        let search_from = idx.saturating_sub(marker.len());
-        if let Some(rel) = s[search_from..].find(marker) {
-            let start = search_from + rel;
-            let end = start + marker.len();
-            if start < idx && idx < end {
-                idx = if start > 0 { start } else { end };
-                break;
+        let mbytes = marker.as_bytes();
+        let search_from = idx.saturating_sub(mbytes.len());
+        let search_end = (idx + mbytes.len()).min(bytes.len());
+        let window = &bytes[search_from..search_end];
+        if let Some((rel, _)) = window.windows(mbytes.len()).enumerate().find(|(rel, w)| {
+            *w == mbytes && {
+                let start = search_from + *rel;
+                start < idx && idx < start + mbytes.len()
             }
+        }) {
+            let start = search_from + rel;
+            let end = start + mbytes.len();
+            idx = if start > 0 { start } else { end };
+            break;
         }
     }
     idx
@@ -1382,7 +1389,7 @@ fn scrub_expanded_text(input: &str, home_dir: &str, expanded_secrets: &[SecretSt
 }
 
 fn push_expanded_variants(raw: &str, min_len: usize, out: &mut Vec<Zeroizing<String>>) {
-    if raw.len() < min_len || raw.is_empty() || raw == "[REDACTED]" || raw == "[REDACTED_ENV]" {
+    if raw.len() < min_len || raw.is_empty() {
         return;
     }
     let bytes = raw.as_bytes();
@@ -1963,6 +1970,72 @@ mod tests {
         assert_eq!(
             spec.env_map.get("DEBUG").map(ExposeSecret::expose_secret),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn test_safe_scrubbed_split_index_multibyte_char_boundary_no_panic() {
+        // Reproduces exact boundary where `idx - marker.len()` falls inside a multibyte `é`:
+        // `é` at bytes 4094..4096 with 1-byte secret replacement shifting target_split to 4109
+        // (`4109 - "[REDACTED_ENV]".len() == 4095`, the continuation byte of `é`).
+        let mut s = "a".repeat(4094);
+        s.push('é'); // bytes 4094..4096
+        s.push_str(&"b".repeat(4096));
+        assert!(!s.is_char_boundary(4095));
+        let split = safe_scrubbed_split_index(&s, 4109);
+        assert!(s.is_char_boundary(split));
+        assert_eq!(split, 4109);
+
+        // Also ensure rolling scrubber does not panic on multibyte stderr with 1-byte Keychain secret.
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[SecretString::from("z".to_string())],
+        );
+        let mut chunk = "a".repeat(4094);
+        chunk.push('é');
+        chunk.push_str(&"b".repeat(4000));
+        chunk.push('z');
+        chunk.push_str(&"c".repeat(200));
+        let mut out = scrubber.push_chunk(chunk.as_bytes());
+        out.extend(scrubber.finish());
+        let joined = out.join("");
+        assert!(joined.contains('é'));
+        assert!(joined.contains("[REDACTED_ENV]"));
+    }
+
+    #[test]
+    fn test_marker_shaped_keychain_secret_still_scrubs_base64_and_percent_encoded() {
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[
+                SecretString::from("[REDACTED]".to_string()),
+                SecretString::from("[REDACTED_ENV]".to_string()),
+            ],
+        );
+        // Base64 of "[REDACTED]" is "W1JFREFDVEVEXQ=="; percent-encoded is "%5BREDACTED%5D".
+        // Base64 of "[REDACTED_ENV]" is "W1JFREFDVEVEX0VOVl0=".
+        let line =
+            "b64=W1JFREFDVEVEXQ== pct=%5BREDACTED%5D envb64=W1JFREFDVEVEX0VOVl0= lit=[REDACTED]\n";
+        let mut out = scrubber.push_chunk(line.as_bytes());
+        out.extend(scrubber.finish());
+        let joined = out.join("\n");
+        assert!(
+            !joined.contains("W1JFREFDVEVEXQ=="),
+            "Base64 of [REDACTED] must be scrubbed: {joined}"
+        );
+        assert!(
+            !joined.contains("%5BREDACTED%5D"),
+            "percent-encoded [REDACTED] must be scrubbed: {joined}"
+        );
+        assert!(
+            !joined.contains("W1JFREFDVEVEX0VOVl0="),
+            "Base64 of [REDACTED_ENV] must be scrubbed: {joined}"
+        );
+        assert!(
+            joined.contains("lit=[REDACTED]"),
+            "literal [REDACTED] marker must remain intact without self-redaction: {joined}"
         );
     }
 }

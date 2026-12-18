@@ -2062,10 +2062,17 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
     let h = WrapHarness::new();
     let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
 
-    // 1. IntentWritten with matching `sha256_after` but DIFFERENT `(staged_dev, staged_ino)`
-    //    (e.g. independent external edit) MUST enter `NeedsManualReview` without overwriting!
+    // 1. IntentWritten AND TargetRenamed with matching `sha256_after` MUST check staged `(dev, ino)`:
+    //    - A different non-`None` staged inode (separate existing file) -> NeedsManualReview, file untouched.
+    //    - Missing (`None`) staged identity (legacy journal) -> NeedsManualReview, file untouched.
     let cur_path = ClientId::Cursor.default_config_path(h._tmp.path());
     fs::create_dir_all(cur_path.parent().unwrap()).unwrap();
+    let separate_other_file = h._tmp.path().join("other-inode-sentinel.json");
+    fs::write(&separate_other_file, "{}\n").unwrap();
+    let other_meta = fs::metadata(&separate_other_file).unwrap();
+    let other_dev = std::os::unix::fs::MetadataExt::dev(&other_meta);
+    let other_ino = std::os::unix::fs::MetadataExt::ino(&other_meta);
+
     let before_str = "{\n  \"mcpServers\": {}\n}\n";
     let after_str = "{\n  \"mcpServers\": {\n    \"linear\": { \"type\": \"http\", \"url\": \"https://mcp.linear.app/mcp\" }\n  }\n}\n";
     let bak_path = h
@@ -2073,6 +2080,15 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
         .create_backup(ClientId::Cursor, &cur_path, before_str.as_bytes())
         .unwrap();
     fs::write(&cur_path, after_str).unwrap();
+    let cur_meta = fs::metadata(&cur_path).unwrap();
+    assert_ne!(
+        (
+            std::os::unix::fs::MetadataExt::dev(&cur_meta),
+            std::os::unix::fs::MetadataExt::ino(&cur_meta)
+        ),
+        (other_dev, other_ino)
+    );
+
     let j_unmatched_inode = WalJournal {
         schema_version: JOURNAL_SCHEMA_VERSION,
         tx_id: "tx-intent-external-same-hash".into(),
@@ -2092,8 +2108,8 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
         wrap_server_id: None,
         sync_link_id: None,
         previous_remote_links: Vec::new(),
-        staged_dev: None,
-        staged_ino: None,
+        staged_dev: Some(other_dev),
+        staged_ino: Some(other_ino),
     };
     fs::write(
         &h.paths.journal_path,
@@ -2108,16 +2124,62 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
     assert_eq!(
         fs::read_to_string(&cur_path).unwrap(),
         after_str,
-        "independent external edit matching sha256_after MUST NOT be overwritten"
+        "IntentWritten with different non-None staged inode MUST NOT overwrite live file"
     );
     fs::remove_file(&h.paths.journal_path).unwrap();
 
-    // 2. Corrupted/truncated backup file during TargetRenamed rollback MUST fail SHA-256 check
-    //    and enter NeedsManualReview WITHOUT overwriting live config!
+    // TargetRenamed with a different non-None staged inode -> NeedsManualReview, file untouched!
+    let j_tr_diff_inode = WalJournal {
+        tx_id: "tx-tr-diff-inode".into(),
+        state: WalState::TargetRenamed,
+        ..j_unmatched_inode.clone()
+    };
+    fs::write(
+        &h.paths.journal_path,
+        serde_json::to_vec(&j_tr_diff_inode).unwrap(),
+    )
+    .unwrap();
+    let rep_tr_diff = wal.recover_on_startup().unwrap();
+    assert!(matches!(
+        rep_tr_diff.outcome,
+        RecoveryOutcome::NeedsManualReview { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&cur_path).unwrap(),
+        after_str,
+        "TargetRenamed with different non-None staged inode MUST NOT overwrite live file"
+    );
+    fs::remove_file(&h.paths.journal_path).unwrap();
+
+    // Legacy TargetRenamed journal with missing (`None`) staged identity -> NeedsManualReview!
+    let j_tr_legacy_none = WalJournal {
+        tx_id: "tx-tr-legacy-none".into(),
+        state: WalState::TargetRenamed,
+        staged_dev: None,
+        staged_ino: None,
+        ..j_unmatched_inode.clone()
+    };
+    fs::write(
+        &h.paths.journal_path,
+        serde_json::to_vec(&j_tr_legacy_none).unwrap(),
+    )
+    .unwrap();
+    let rep_tr_none = wal.recover_on_startup().unwrap();
+    assert!(matches!(
+        rep_tr_none.outcome,
+        RecoveryOutcome::NeedsManualReview { .. }
+    ));
+    assert_eq!(fs::read_to_string(&cur_path).unwrap(), after_str);
+    fs::remove_file(&h.paths.journal_path).unwrap();
+
+    // 2. Corrupted/truncated backup file during TargetRenamed rollback (with matching staged inode!)
+    //    MUST fail SHA-256 check and enter NeedsManualReview WITHOUT overwriting live config!
     fs::write(&bak_path, b"{truncated").unwrap();
     let j_corrupt_bak = WalJournal {
         tx_id: "tx-corrupt-backup".into(),
         state: WalState::TargetRenamed,
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&cur_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&cur_meta)),
         ..j_unmatched_inode.clone()
     };
     fs::write(
@@ -2348,4 +2410,100 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
         2,
         "cancelled remote unsync MUST NOT delete superseded link metadata"
     );
+
+    // 7. `execute_config_patch_with_hooks` post-rename `TargetRenamed` journal write failure
+    //    reconciles immediately (or returns explicit `NeedsManualReview` retaining journal),
+    //    and post-`Committed` audit failure returns `Ok(ConfigPatchOutcome)` with
+    //    `post_commit_cleanup_error: Some(...)` so recovery finishes commit without re-patching!
+    let j_dir = h.paths.journal_path.parent().unwrap().to_path_buf();
+    let orig_j_dir_mode =
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&j_dir).unwrap().permissions());
+    let tr_fail_err = wal
+        .execute_config_patch_with_hooks(
+            "tx-patch-tr-journal-fail",
+            ClientId::Cursor,
+            "gh",
+            &cur_path,
+            false,
+            "test",
+            1_700_004_050,
+            None,
+            |raw| Ok(raw.replace("\"srv\"", "\"srv-tr-fail\"")),
+            |pt| {
+                if pt == ConfigPatchHookPoint::AfterRenameBeforeTargetRenamed {
+                    // Make journal dir read-only so writing `TargetRenamed` (and recovery unlink) fails.
+                    fs::set_permissions(
+                        &j_dir,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o500),
+                    )
+                    .unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    fs::set_permissions(
+        &j_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(orig_j_dir_mode),
+    )
+    .unwrap();
+    assert!(
+        matches!(tr_fail_err, CoreError::NeedsManualReview { .. }),
+        "failed TargetRenamed write + failed immediate recovery MUST return explicit NeedsManualReview, got {tr_fail_err:?}"
+    );
+    assert!(
+        h.paths.journal_path.exists(),
+        "journal MUST be retained when recovery could not unlink it"
+    );
+    // Once dir permissions recover, startup recovery finishes rollback cleanly!
+    let rec_tr = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_tr.outcome, RecoveryOutcome::RolledBack);
+    assert_eq!(fs::read_to_string(&cur_path).unwrap(), patch_orig);
+    assert!(!h.paths.journal_path.exists());
+
+    // Post-`Committed` audit write failure -> returns `Ok` with `post_commit_cleanup_error: Some(...)`,
+    // preserves applied edit + `Committed` journal, and subsequent recovery completes commit cleanly!
+    let committed_out = wal
+        .execute_config_patch_with_hooks(
+            "tx-patch-audit-fail",
+            ClientId::Cursor,
+            "gh",
+            &cur_path,
+            false,
+            "test",
+            1_700_004_051,
+            None,
+            |raw| Ok(raw.replace("\"srv\"", "\"srv-committed\"")),
+            |pt| {
+                if pt == ConfigPatchHookPoint::AfterCommittedBeforeAudit {
+                    h.db.conn()
+                        .execute_batch(
+                            "CREATE TRIGGER fail_audit_tx BEFORE INSERT ON processed_tx_ids
+                             BEGIN SELECT RAISE(ABORT, 'simulated audit db error'); END;",
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(committed_out.tx_id, "tx-patch-audit-fail");
+    assert!(
+        committed_out.post_commit_cleanup_error.is_some(),
+        "post-Committed audit failure MUST be surfaced on ConfigPatchOutcome"
+    );
+    assert!(fs::read_to_string(&cur_path)
+        .unwrap()
+        .contains("\"srv-committed\""));
+    assert!(h.paths.journal_path.exists());
+
+    h.db.conn()
+        .execute_batch("DROP TRIGGER fail_audit_tx;")
+        .unwrap();
+    let rec_committed = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_committed.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!h.paths.journal_path.exists());
+    assert!(fs::read_to_string(&cur_path)
+        .unwrap()
+        .contains("\"srv-committed\""));
 }

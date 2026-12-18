@@ -743,8 +743,20 @@ pub(crate) fn infer_remote_subtype_from_url(url: Option<&str>) -> RemoteTranspor
     if lower.starts_with("ws://") || lower.starts_with("wss://") {
         return RemoteTransportSubtype::WebSocket;
     }
-    let before_qf = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
-    let path_trimmed = before_qf.trim_end_matches('/');
+    let path = if let Ok(parsed) = url::Url::parse(raw) {
+        parsed.path().to_ascii_lowercase()
+    } else {
+        let before_qf = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
+        let after_scheme = before_qf
+            .find("://")
+            .map(|pos| &before_qf[pos + 3..])
+            .unwrap_or(before_qf);
+        match after_scheme.find('/') {
+            Some(slash) => after_scheme[slash..].to_string(),
+            None => String::new(),
+        }
+    };
+    let path_trimmed = path.trim_end_matches('/');
     if path_trimmed.ends_with("/sse") {
         return RemoteTransportSubtype::SseDeprecated;
     }

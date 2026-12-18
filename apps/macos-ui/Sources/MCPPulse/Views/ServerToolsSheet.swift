@@ -63,27 +63,74 @@ public enum ServerToolsFilterHelper: Sendable {
     }
 }
 
-/// Tracks live vs post-write-stale state for `ServerToolsSheet` so policy controls
-/// are locked whenever a write succeeded on the daemon but the subsequent reload failed.
+public enum ServerToolsBrokerSyncChannel: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case toolPolicy
+    case toolPin
+
+    public var id: String { rawValue }
+}
+
+public enum ServerToolsWriteIntent: Equatable, Sendable {
+    case toggleTool(toolName: String, enabled: Bool)
+    case updatePolicyMode(mode: String)
+    case updateStrictBlock(enabled: Bool)
+    case resetPolicy
+
+    public var brokerSyncChannel: ServerToolsBrokerSyncChannel {
+        switch self {
+        case .toggleTool, .updatePolicyMode, .resetPolicy:
+            return .toolPolicy
+        case .updateStrictBlock:
+            return .toolPin
+        }
+    }
+}
+
+public struct PendingBrokerSync: Equatable, Sendable, Identifiable {
+    public let intent: ServerToolsWriteIntent
+    public let warningMessage: String
+
+    public var id: ServerToolsBrokerSyncChannel { intent.brokerSyncChannel }
+
+    public init(intent: ServerToolsWriteIntent, warningMessage: String) {
+        self.intent = intent
+        self.warningMessage = warningMessage
+    }
+}
+
+/// Tracks live vs post-write-stale state and unconfirmed broker-enforcement syncs
+/// separately for `ServerToolsSheet` so DB refreshes never clear unconfirmed broker warnings
+/// and users can retry the exact original write intent without flipping controls backwards.
 public struct ServerToolsSheetState: Equatable, Sendable {
     public var response: ServerToolsResponseDto?
     public var isLoading: Bool
     public var isMutating: Bool
     public var isStaleAfterWrite: Bool
     public var errorMessage: String?
+    public var pendingBrokerSyncByChannel: [ServerToolsBrokerSyncChannel: PendingBrokerSync]
+
+    public var pendingBrokerSyncs: [PendingBrokerSync] {
+        ServerToolsBrokerSyncChannel.allCases.compactMap { pendingBrokerSyncByChannel[$0] }
+    }
+
+    public var hasUnconfirmedBrokerSync: Bool {
+        !pendingBrokerSyncByChannel.isEmpty
+    }
 
     public init(
         response: ServerToolsResponseDto? = nil,
         isLoading: Bool = true,
         isMutating: Bool = false,
         isStaleAfterWrite: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        pendingBrokerSyncByChannel: [ServerToolsBrokerSyncChannel: PendingBrokerSync] = [:]
     ) {
         self.response = response
         self.isLoading = isLoading
         self.isMutating = isMutating
         self.isStaleAfterWrite = isStaleAfterWrite
         self.errorMessage = errorMessage
+        self.pendingBrokerSyncByChannel = pendingBrokerSyncByChannel
     }
 
     public func controlsDisabled(isConnected: Bool) -> Bool {
@@ -100,6 +147,12 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         return !IntentIdempotencyTracker.isTerminalError(error)
     }
 
+    public mutating func applyWriteConfirmed(for intent: ServerToolsWriteIntent) {
+        pendingBrokerSyncByChannel.removeValue(forKey: intent.brokerSyncChannel)
+    }
+
+    /// Updates displayed DB policy without clearing any unconfirmed broker-sync warnings
+    /// (reading `state.db` does not confirm live broker enforcement).
     public mutating func applyReloadSucceeded(_ fresh: ServerToolsResponseDto) {
         response = fresh
         isStaleAfterWrite = false
@@ -108,7 +161,7 @@ public struct ServerToolsSheetState: Equatable, Sendable {
 
     public mutating func applyReloadAfterWriteErrorSucceeded(
         _ fresh: ServerToolsResponseDto,
-        preservingWarning warning: String
+        preservingWarning warning: String? = nil
     ) {
         response = fresh
         isStaleAfterWrite = false
@@ -122,15 +175,26 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         errorMessage = message
     }
 
-    public mutating func applyWriteFailed(message: String, mayFollowPersistence: Bool = false) {
+    public mutating func applyWriteFailed(
+        message: String,
+        intent: ServerToolsWriteIntent? = nil,
+        mayFollowPersistence: Bool = false
+    ) {
         if mayFollowPersistence {
             isStaleAfterWrite = true
+            if let intent {
+                pendingBrokerSyncByChannel[intent.brokerSyncChannel] = PendingBrokerSync(
+                    intent: intent,
+                    warningMessage: message
+                )
+            }
         }
         errorMessage = message
     }
 
     @MainActor
     public static func performWriteAndReload(
+        intent: ServerToolsWriteIntent,
         getState: () -> ServerToolsSheetState,
         setState: (ServerToolsSheetState) -> Void,
         l10n: L10n,
@@ -149,36 +213,41 @@ public struct ServerToolsSheetState: Equatable, Sendable {
 
         do {
             try await write()
+            var confirmed = getState()
+            confirmed.applyWriteConfirmed(for: intent)
+            setState(confirmed)
         } catch {
             let writeMessage = l10n.friendlyError(error)
             if writeErrorMayFollowPersistence(error) {
                 var stale = getState()
-                stale.applyWriteFailed(message: writeMessage, mayFollowPersistence: true)
+                stale.applyWriteFailed(
+                    message: writeMessage,
+                    intent: intent,
+                    mayFollowPersistence: true
+                )
                 setState(stale)
 
                 do {
                     let fresh = try await reload()
                     var refreshed = getState()
-                    refreshed.applyReloadAfterWriteErrorSucceeded(
-                        fresh,
-                        preservingWarning: writeMessage
-                    )
+                    refreshed.applyReloadAfterWriteErrorSucceeded(fresh, preservingWarning: nil)
                     setState(refreshed)
                 } catch {
                     let reloadDetail = l10n.friendlyError(error)
                     var failed = getState()
                     failed.applyReloadFailed(
-                        message: l10n.serverToolsWriteErrorReloadFailed(
-                            writeWarning: writeMessage,
-                            reloadDetail: reloadDetail
-                        ),
+                        message: l10n.serverToolsReloadRequiredError(detail: reloadDetail),
                         afterWrite: true
                     )
                     setState(failed)
                 }
             } else {
                 var failed = getState()
-                failed.applyWriteFailed(message: writeMessage, mayFollowPersistence: false)
+                failed.applyWriteFailed(
+                    message: writeMessage,
+                    intent: nil,
+                    mayFollowPersistence: false
+                )
                 setState(failed)
             }
             return
@@ -242,6 +311,30 @@ struct ServerToolsSheet: View {
             }
 
             controlsSection
+
+            ForEach(sheetState.pendingBrokerSyncs) { pending in
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(pending.warningMessage)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(l10n.serverToolsRetryBrokerSyncButton) {
+                        Task {
+                            await executeIntent(pending.intent)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(isLoading || isMutating || !coordinator.isConnected || !coordinator.supportsV25)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
 
             if let errorMessage {
                 let bannerColor: Color = isStaleAfterWrite ? .orange : .red
@@ -581,59 +674,63 @@ struct ServerToolsSheet: View {
         }
     }
 
-    private func applyWriteAndReload(_ write: () async throws -> Void) async {
+    private func executeIntent(_ intent: ServerToolsWriteIntent) async {
         await ServerToolsSheetState.performWriteAndReload(
+            intent: intent,
             getState: { self.sheetState },
             setState: { self.sheetState = $0 },
             l10n: l10n,
-            write: write,
+            write: {
+                switch intent {
+                case .toggleTool(let toolName, let enabled):
+                    try await coordinator.setServerToolPolicy(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        mode: nil,
+                        setTools: [ToolPolicyEntryDto(toolName: toolName, enabled: enabled)],
+                        reset: false
+                    )
+                case .updatePolicyMode(let mode):
+                    try await coordinator.setServerToolPolicy(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        mode: mode,
+                        setTools: [],
+                        reset: false
+                    )
+                case .updateStrictBlock(let enabled):
+                    try await coordinator.setToolPinStrictBlock(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        strictBlock: enabled
+                    )
+                case .resetPolicy:
+                    try await coordinator.setServerToolPolicy(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        mode: nil,
+                        setTools: [],
+                        reset: true
+                    )
+                }
+            },
             reload: { try await coordinator.listServerTools(serverId: serverId) }
         )
     }
 
     private func toggleTool(_ tool: ServerToolInfoDto, enabled: Bool) async {
-        await applyWriteAndReload {
-            try await coordinator.setServerToolPolicy(
-                serverId: serverId,
-                serverName: entry.name,
-                mode: nil,
-                setTools: [ToolPolicyEntryDto(toolName: tool.name, enabled: enabled)],
-                reset: false
-            )
-        }
+        await executeIntent(.toggleTool(toolName: tool.name, enabled: enabled))
     }
 
     private func updatePolicyMode(_ mode: String) async {
-        await applyWriteAndReload {
-            try await coordinator.setServerToolPolicy(
-                serverId: serverId,
-                serverName: entry.name,
-                mode: mode,
-                setTools: [],
-                reset: false
-            )
-        }
+        await executeIntent(.updatePolicyMode(mode: mode))
     }
 
     private func updateStrictBlock(_ enabled: Bool) async {
-        await applyWriteAndReload {
-            try await coordinator.setToolPinStrictBlock(
-                serverId: serverId,
-                serverName: entry.name,
-                strictBlock: enabled
-            )
-        }
+        await executeIntent(.updateStrictBlock(enabled: enabled))
     }
 
     private func resetPolicy() async {
-        await applyWriteAndReload {
-            try await coordinator.setServerToolPolicy(
-                serverId: serverId,
-                serverName: entry.name,
-                mode: nil,
-                setTools: [],
-                reset: true
-            )
-        }
+        await executeIntent(.resetPolicy)
     }
 }

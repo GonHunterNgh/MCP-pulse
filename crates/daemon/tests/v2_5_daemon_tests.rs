@@ -18,11 +18,11 @@ use mcp_pulse_ipc::broker_protocol::{BrokerControlCommand, BrokerControlReply, B
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
 use mcp_pulse_ipc::framing::{read_frame, write_frame, MAX_FRAME_SIZE};
 use mcp_pulse_ipc::protocol::{
-    Command, CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto, HandshakeReply,
-    ListDevPortsResponse, RemoteProbeResultDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
-    ServerToolsResponseDto, SyncServerResult, ToolCallMetaDto, ToolCallStatsResponseDto,
-    ToolPolicyEntryDto, VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
-    MAX_TOOL_DESCRIPTION_CHARS,
+    canonical_activity_tool_key, AuditRecordDto, Command, CompactMcpItem, CompactStatus,
+    DaemonEvent, FullSnapshotDto, HandshakeReply, ListDevPortsResponse, RemoteProbeResultDto,
+    RequestEnvelope, ResponseEnvelope, ResponsePayload, ServerToolsResponseDto, SyncServerResult,
+    ToolCallMetaDto, ToolCallStatsResponseDto, ToolPolicyEntryDto, VerificationCompletenessDto,
+    IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR, MAX_TOOL_DESCRIPTION_CHARS,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
@@ -2156,15 +2156,62 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
         })
         .await;
 
+    // Send broker-produced canonical keys (matching broker's `canonical_activity_tool_key`),
+    // NOT raw tool names, so daemon ingestion is proved not to double-encode `~`-prefixed keys.
+    let ts_long_1 = now_unix_ms().saturating_sub(2_000);
+    let ts_long_2 = now_unix_ms().saturating_sub(500);
+    let ts_tilde_1 = now_unix_ms().saturating_sub(3_000);
+    let ts_tilde_2 = now_unix_ms().saturating_sub(1_500);
+    let ts_tilde_3 = now_unix_ms().saturating_sub(250);
+    let long_key = canonical_activity_tool_key(&long_name);
+    let tilde_key = canonical_activity_tool_key(&tilde_name);
+    assert!(long_key.starts_with('~'));
+    assert!(tilde_key.starts_with('~'));
+    assert_ne!(long_key, tilde_key);
+
     handle
-        .send_broker_report_for_test(BrokerReport::ToolCallBatch(vec![ToolCallMetaDto {
-            ts_unix_ms: now_unix_ms(),
-            client: "cursor".into(),
-            server_id: "cursor__huge".into(),
-            tool_name: long_name.clone(),
-            duration_ms: 12,
-            outcome: "ok".into(),
-        }]))
+        .send_broker_report_for_test(BrokerReport::ToolCallBatch(vec![
+            ToolCallMetaDto {
+                ts_unix_ms: ts_long_1,
+                client: "cursor".into(),
+                server_id: "cursor__huge".into(),
+                tool_name: long_key.clone(),
+                duration_ms: 12,
+                outcome: "ok".into(),
+            },
+            ToolCallMetaDto {
+                ts_unix_ms: ts_long_2,
+                client: "cursor".into(),
+                server_id: "cursor__huge".into(),
+                tool_name: long_key.clone(),
+                duration_ms: 15,
+                outcome: "ok".into(),
+            },
+            ToolCallMetaDto {
+                ts_unix_ms: ts_tilde_1,
+                client: "cursor".into(),
+                server_id: "cursor__huge".into(),
+                tool_name: tilde_key.clone(),
+                duration_ms: 8,
+                outcome: "ok".into(),
+            },
+            ToolCallMetaDto {
+                ts_unix_ms: ts_tilde_2,
+                client: "cursor".into(),
+                server_id: "cursor__huge".into(),
+                tool_name: tilde_key.clone(),
+                duration_ms: 9,
+                outcome: "ok".into(),
+            },
+            ToolCallMetaDto {
+                ts_unix_ms: ts_tilde_3,
+                client: "cursor".into(),
+                server_id: "cursor__huge".into(),
+                tool_name: tilde_key.clone(),
+                duration_ms: 10,
+                outcome: "ok".into(),
+            },
+        ]))
         .await;
 
     let list_val = unwrap_ok(
@@ -2194,7 +2241,7 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
     assert_eq!(
         list_dto.tools.len(),
         650,
-        "all 650 tools fit inside the 768 KiB IPC budget and must NOT be silently dropped at 512"
+        "all 650 tools fit inside the IPC frame budget and must NOT be silently dropped at 512"
     );
     assert!(list_dto
         .tools
@@ -2206,18 +2253,60 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
         .find(|t| t.name == long_name)
         .expect("long_name tool included in full listing");
     assert_eq!(
-        long_tool.calls_24h, 1,
-        "hashed >128-char tool_name activity must match back to ListServerTools"
+        long_tool.calls_24h, 2,
+        "pre-flush: broker canonical key for >128-char tool must match without double-encoding"
     );
+    assert_eq!(long_tool.last_called_unix_ms, Some(ts_long_2));
     let tilde_tool = list_dto
         .tools
         .iter()
         .find(|t| t.name == tilde_name)
         .expect("tilde_name tool included in full listing");
     assert_eq!(
-        tilde_tool.calls_24h, 0,
-        "canonical_activity_tool_key must keep ~-prefixed short names disjoint from >128-char keys"
+        tilde_tool.calls_24h, 3,
+        "pre-flush: broker canonical key for ~-prefixed tool must match without double-encoding"
     );
+    assert_eq!(tilde_tool.last_called_unix_ms, Some(ts_tilde_3));
+
+    // Trigger threshold flush (>=100 rows) to SQLite and re-verify attribution post-flush.
+    let flush_batch: Vec<ToolCallMetaDto> = (0..100)
+        .map(|i| ToolCallMetaDto {
+            ts_unix_ms: now_unix_ms().saturating_sub(1000 + i),
+            client: "cursor".into(),
+            server_id: "cursor__huge".into(),
+            tool_name: "tool_0002".into(),
+            duration_ms: 1,
+            outcome: "ok".into(),
+        })
+        .collect();
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolCallBatch(flush_batch))
+        .await;
+    let flushed_dto: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ListServerTools {
+                server_id: "cursor__huge".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    let long_post = flushed_dto
+        .tools
+        .iter()
+        .find(|t| t.name == long_name)
+        .unwrap();
+    assert_eq!(long_post.calls_24h, 2);
+    assert_eq!(long_post.last_called_unix_ms, Some(ts_long_2));
+    let tilde_post = flushed_dto
+        .tools
+        .iter()
+        .find(|t| t.name == tilde_name)
+        .unwrap();
+    assert_eq!(tilde_post.calls_24h, 3);
+    assert_eq!(tilde_post.last_called_unix_ms, Some(ts_tilde_3));
 
     let policy_val = unwrap_ok(
         send_rpc(
@@ -2534,7 +2623,11 @@ async fn test_v2_5_r1_remote_sync_preflight_atomic_and_probe_edge_cases() {
     )
     .unwrap();
 
-    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    // Disable background OS telemetry so only the unsync transaction can advance snapshot seq
+    // past `snap_before_unsync.seq` for the completion fence below.
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
 
     let sync_err = send_rpc(
         &handle.socket_path,
@@ -2771,14 +2864,30 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
     let recorded_cmds: Arc<Mutex<Vec<BrokerControlCommand>>> = Arc::new(Mutex::new(Vec::new()));
     let allow_c = Arc::clone(&allow_reload);
     let cmds_c = Arc::clone(&recorded_cmds);
+    let db_path_mock = paths.state_db_path.clone();
     let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
         cmds_c.lock().unwrap().push(cmd.clone());
         match cmd {
-            BrokerControlCommand::ReloadToolPolicies { .. }
-            | BrokerControlCommand::ReloadToolPins { .. } => {
+            BrokerControlCommand::ReloadToolPolicies { .. } => {
                 if allow_c.load(Ordering::SeqCst) {
                     Ok(BrokerControlReply::Ack {
                         config_version: None,
+                    })
+                } else {
+                    Ok(BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        "simulated broker db reload failure",
+                    )))
+                }
+            }
+            BrokerControlCommand::ReloadToolPins { ref server_id } => {
+                if allow_c.load(Ordering::SeqCst) {
+                    let pin_rev = StateDb::open(&db_path_mock)
+                        .ok()
+                        .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                        .map(|p| p.updated_at.max(0) as u64);
+                    Ok(BrokerControlReply::Ack {
+                        config_version: pin_rev,
                     })
                 } else {
                     Ok(BrokerControlReply::Error(ApiError::new(
@@ -3252,14 +3361,28 @@ async fn test_v2_5_r2_older_drift_reload_does_not_delete_newer_drift_review_item
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
     let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let db_path_mock = paths.state_db_path.clone();
     let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
-        if matches!(cmd, BrokerControlCommand::ReloadToolPins { .. }) {
+        if let BrokerControlCommand::ReloadToolPins { ref server_id } = cmd {
+            // Read A's pin revision BEFORE waiting so the ACK reflects the exact pin A loaded.
+            let loaded_rev = StateDb::open(&db_path_mock)
+                .ok()
+                .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                .map(|p| p.updated_at.max(0) as u64);
             if let Some(tx) = entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
             if let Some(rx) = release_rx.lock().unwrap().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(2));
+                if let Err(e) = rx.recv_timeout(Duration::from_secs(5)) {
+                    return Err(Box::new(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        format!("test release channel failed before ack: {e}"),
+                    )));
+                }
             }
+            return Ok(BrokerControlReply::Ack {
+                config_version: loaded_rev,
+            });
         }
         Ok(BrokerControlReply::Ack {
             config_version: None,
@@ -3307,7 +3430,9 @@ async fn test_v2_5_r2_older_drift_reload_does_not_delete_newer_drift_review_item
         .await;
 
     // Release A's ReloadToolPins ACK -> CAS delete must NOT erase B's newer review queue item!
-    let _ = release_tx.send(());
+    release_tx
+        .send(())
+        .expect("release signal must reach paused ReloadToolPins mock");
     let resp_a = unwrap_ok(approve_task.await.unwrap());
     assert_eq!(resp_a["resolved"], false);
     assert_eq!(resp_a["superseded_by_newer_drift"], true);
@@ -3507,6 +3632,691 @@ async fn test_v2_5_r2_unwrapped_jsonc_comments_preserved_and_probe_hardening() {
         vec!["https://auth.example.com/oauth".to_string()]
     );
     assert_eq!(multi_probe.scopes_supported, vec!["mcp:read".to_string()]);
+
+    srv_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_drift_revision_cas_same_digest_reservation_and_stale_ack() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "r3drift");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let tools_v1 = vec![json!({"name": "a", "description": "A"})];
+    let tools_a = vec![
+        json!({"name": "a", "description": "A"}),
+        json!({"name": "b", "description": "B"}),
+    ];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let pin_a = compute_tool_set_hashes(&tools_a).unwrap();
+
+    for (tools, ts) in [(&tools_v1, 1_700_000_000u64), (&tools_a, 1_700_000_010u64)] {
+        handle
+            .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+                server_id: "cursor__r3drift".into(),
+                config_fingerprint: "fp-r3".into(),
+                protocol_version: "2025-11-25".into(),
+                capabilities_json: "{}".into(),
+                tools_json: serde_json::to_string(tools).unwrap(),
+                prompts_json: "[]".into(),
+                resources_json: "[]".into(),
+                captured_at: ts,
+                cache_key_hmac: String::new(),
+                hmac_epoch: 1,
+                share_profile: "lazy_only".into(),
+                binary_sha256: String::new(),
+                client_caps_hash: String::new(),
+                cwd_hash: String::new(),
+                roots_hash: String::new(),
+                client_info_hash: String::new(),
+                server_info_json: None,
+                instructions: None,
+                supports_server_discover: None,
+                list_meta_json: None,
+            })
+            .await;
+    }
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__r3drift".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_a.set_sha256.clone(),
+            added_tools: vec!["b".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_011,
+        })
+        .await;
+
+    // Part 1: Broker ACK lacking config_version (or returning stale revision) must NOT confirm
+    // drift resolution or delete the pending review row.
+    let stale_sup = BrokerSupervisorHandle::mock_for_test(move |_cmd| {
+        Ok(BrokerControlReply::Ack {
+            config_version: None,
+        })
+    });
+    handle.attach_broker_supervisor_for_test(stale_sup).await;
+    handle.send_broker_status_for_test(true, Some(9999)).await;
+
+    let stale_err = send_rpc(
+        &handle.socket_path,
+        Some("r3-stale-ack-1"),
+        Command::ResolveReviewItem {
+            instance_key: "drift:cursor__r3drift".into(),
+            approve: false,
+            expected_config_hmac: pin_a.set_sha256.clone(),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(stale_err), ErrorCode::ErrBrokerUnavailable);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert!(
+            db.get_review_queue_item("drift:cursor__r3drift")
+                .unwrap()
+                .is_some(),
+            "missing/stale config_version ACK must leave review row pending"
+        );
+    }
+
+    // Part 2: Concurrent approve while reject reload is in flight is blocked with ErrBusy
+    // (reservation), AND a newer review row with the SAME digest (new rowid) is NOT deleted when
+    // the older reload finishes!
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let db_path_mock = paths.state_db_path.clone();
+    let race_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        if let BrokerControlCommand::ReloadToolPins { ref server_id } = cmd {
+            let loaded_rev = StateDb::open(&db_path_mock)
+                .ok()
+                .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                .map(|p| p.updated_at.max(0) as u64);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+                    Box::new(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        format!("release failed: {e}"),
+                    ))
+                })?;
+            }
+            return Ok(BrokerControlReply::Ack {
+                config_version: loaded_rev,
+            });
+        }
+        Ok(BrokerControlReply::Ack {
+            config_version: None,
+        })
+    });
+    handle.attach_broker_supervisor_for_test(race_sup).await;
+
+    let sock_path = handle.socket_path.clone();
+    let hash_a = pin_a.set_sha256.clone();
+    let reject_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_path,
+            Some("r3-reject-inflight"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__r3drift".into(),
+                approve: false,
+                expected_config_hmac: hash_a,
+                idempotency_key: None,
+            },
+        )
+        .await
+    });
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reject ReloadToolPins should enter mock");
+    })
+    .await
+    .unwrap();
+
+    // Concurrent approve for the SAME server must fail closed with ErrBusy while reject is in flight.
+    let concurrent_approve = send_rpc(
+        &handle.socket_path,
+        Some("r3-concurrent-approve"),
+        Command::ResolveReviewItem {
+            instance_key: "drift:cursor__r3drift".into(),
+            approve: true,
+            expected_config_hmac: pin_a.set_sha256.clone(),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(concurrent_approve), ErrorCode::ErrBusy);
+
+    // Now emit a NEWER drift report with the EXACT SAME digest `pin_a` (advancing review rowid).
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__r3drift".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_a.set_sha256.clone(),
+            added_tools: vec!["b".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: vec!["prompt_injection_hint".into()],
+            detected_at: 1_700_000_030,
+        })
+        .await;
+
+    release_tx
+        .send(())
+        .expect("release must reach paused reject reload");
+    let reject_resp = unwrap_ok(reject_task.await.unwrap());
+    assert_eq!(reject_resp["resolved"], false);
+    assert_eq!(reject_resp["superseded_by_newer_drift"], true);
+
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let remaining = db
+            .get_review_queue_item("drift:cursor__r3drift")
+            .unwrap()
+            .expect("newer same-digest review row (new rowid) must NOT be deleted by stale reload");
+        assert_eq!(remaining.config_hmac, pin_a.set_sha256);
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_list_server_tools_850kib_fits_1mib_and_over_1mib_bounded_subset() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "mid850");
+        seed_wrapped_server(&db, home, ClientId::Cursor, "over1m");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+
+    // Case 1: ~864 KiB description-free DTO (> 768 KiB soft cap, < 1 MiB MAX_FRAME_SIZE).
+    let tools_850k: Vec<Value> = (0..4500)
+        .map(|i| {
+            json!({
+                "name": format!("t850_{i:04}_{}", "a".repeat(90)),
+                "description": "desc"
+            })
+        })
+        .collect();
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__mid850".into(),
+            config_fingerprint: "fp-mid850".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_850k).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    let mid_val = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ListServerTools {
+                server_id: "cursor__mid850".into(),
+            },
+        )
+        .await,
+    );
+    let mid_len = serde_json::to_vec(&mid_val).unwrap().len();
+    assert!(
+        mid_len > 768 * 1024 && mid_len < MAX_FRAME_SIZE,
+        "test fixture should land between 768 KiB and 1 MiB (got {mid_len} bytes)"
+    );
+    assert!(mid_val.get("tools_truncated").is_none());
+    let mid_dto: ServerToolsResponseDto = serde_json::from_value(mid_val).unwrap();
+    assert_eq!(
+        mid_dto.tools.len(),
+        4500,
+        "description-free catalog >768 KiB that fits within 1 MiB must return ALL tools"
+    );
+
+    // Case 2: >1.2 MiB description-free DTO (> MAX_FRAME_SIZE) must return a bounded subset
+    // fitting strictly within MAX_FRAME_SIZE with `tools_truncated: true`.
+    let tools_over1m: Vec<Value> = (0..6400)
+        .map(|i| {
+            json!({
+                "name": format!("tover_{i:04}_{}", "b".repeat(90)),
+                "description": "desc"
+            })
+        })
+        .collect();
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__over1m".into(),
+            config_fingerprint: "fp-over1m".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_over1m).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    let over_val = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ListServerTools {
+                server_id: "cursor__over1m".into(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(over_val["tools_truncated"], true);
+    assert_eq!(over_val["total_tools"], 6400);
+    let returned = over_val["returned_tools"].as_u64().unwrap() as usize;
+    assert!(
+        returned > 4500 && returned < 6400,
+        "bounded subset should return maximum tools fitting in 1 MiB (got {returned})"
+    );
+    let over_dto: ServerToolsResponseDto = serde_json::from_value(over_val).unwrap();
+    assert_eq!(over_dto.tools.len(), returned);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_watchdog_unsettled_keychain_bind_partial_remote_sync_and_post_commit_cleanup()
+{
+    // Part 1: Unsettled Keychain bind watchdog timeout must NOT claim rollback.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_cfg = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            json!({
+                "mcpServers": {
+                    "kc_slow": {
+                        "command": "/bin/echo",
+                        "args": [],
+                        "env": { "API_KEY": "plain" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = test_daemon_cfg(home);
+        cfg.tx_watchdog_timeout = Duration::from_millis(160);
+        cfg.test_tx_delay = Some(Duration::from_millis(500));
+        cfg.test_tx_ignore_cancel = true;
+        cfg.test_disable_telemetry = true;
+        let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+        let err = match send_rpc(
+            &handle.socket_path,
+            Some("r3-kc-timeout-1"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "kc_slow".into(),
+                env_key: "API_KEY".into(),
+                keychain_ref: "keychain://kc_slow_api_key".into(),
+                dry_run: false,
+            },
+        )
+        .await
+        .payload
+        {
+            ResponsePayload::Error(e) => e,
+            other => panic!("expected ErrTxTimeout, got {other:?}"),
+        };
+        assert_eq!(err.code, ErrorCode::ErrTxTimeout);
+        assert!(
+            !err.message.to_ascii_lowercase().contains("rolled back"),
+            "unsettled watchdog timeout must NOT claim rollback: {}",
+            err.message
+        );
+        let summary = err
+            .reconcile_summary
+            .expect("unsettled timeout must carry reconcile_summary");
+        assert_eq!(summary["outcome"], "unknown_unsettled");
+        assert_eq!(summary["rollback_confirmed"], false);
+        assert_eq!(summary["reconcile_required"], true);
+        assert!(summary["tx_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let audit: Vec<AuditRecordDto> = serde_json::from_value(unwrap_ok(
+            send_rpc(&handle.socket_path, None, Command::GetAudit { limit: 20 }).await,
+        ))
+        .unwrap();
+        assert!(
+            audit.iter().any(|a| a.action == "tx_timeout"
+                && a.summary.contains("still settling")
+                && !a.summary.to_ascii_lowercase().contains("rolled back")),
+            "unsettled timeout audit must not claim rollback: {audit:?}"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part 2: Multi-target remote sync hitting shared timeout AFTER target #1 committed must
+    // report target #1 in reconcile_summary.committed_links and NOT claim full rollback.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_cfg = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            json!({
+                "mcpServers": {
+                    "remote_two": {
+                        "type": "streamable-http",
+                        "url": "https://api.example.com/mcp"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ws_cfg = ClientId::Windsurf.default_config_path(home);
+        fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        fs::write(&ws_cfg, json!({ "mcpServers": {} }).to_string()).unwrap();
+
+        let cc_cfg = ClientId::ClaudeCode.default_config_path(home);
+        fs::create_dir_all(cc_cfg.parent().unwrap()).unwrap();
+        let cc_initial = json!({ "mcpServers": {} }).to_string();
+        fs::write(&cc_cfg, &cc_initial).unwrap();
+
+        let mut cfg = test_daemon_cfg(home);
+        cfg.tx_watchdog_timeout = Duration::from_millis(220);
+        cfg.test_sync_per_target_delay = Some(Duration::from_millis(650));
+        cfg.test_disable_telemetry = true;
+        let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+        let err = match send_rpc(
+            &handle.socket_path,
+            Some("r3-remote-partial-timeout"),
+            Command::SyncServerToClients {
+                source_client: "cursor".into(),
+                source_server: "remote_two".into(),
+                target_clients: vec!["windsurf".into(), "claude_code".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .payload
+        {
+            ResponsePayload::Error(e) => e,
+            other => panic!("expected ErrTxTimeout, got {other:?}"),
+        };
+        assert_eq!(err.code, ErrorCode::ErrTxTimeout);
+        assert!(
+            !err.message.to_ascii_lowercase().contains("rolled back"),
+            "partial remote sync timeout must NOT claim rollback: {}",
+            err.message
+        );
+        let summary = err
+            .reconcile_summary
+            .expect("partial remote sync timeout must carry reconcile_summary");
+        assert_eq!(summary["rollback_confirmed"], false);
+        let committed = summary["committed_links"]
+            .as_array()
+            .expect("reconcile_summary must include committed_links");
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0]["target_client"], "windsurf");
+        assert_eq!(committed[0]["target_server_name"], "remote_two");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(fs::read_to_string(&cc_cfg).unwrap(), cc_initial);
+        let audit: Vec<AuditRecordDto> = serde_json::from_value(unwrap_ok(
+            send_rpc(&handle.socket_path, None, Command::GetAudit { limit: 20 }).await,
+        ))
+        .unwrap();
+        assert!(
+            audit.iter().any(|a| a.action == "tx_timeout"
+                && a.summary
+                    .contains("settled after timeout with 1 committed target")
+                && a.summary.contains("windsurf:remote_two")),
+            "late sync settlement must audit committed target windsurf:remote_two: {audit:?}"
+        );
+        handle.shutdown().await;
+    }
+
+    // Part 3: Post-commit audit write failure reports committed=true + tx_id + cleanup_warning
+    // and reconciles remaining Committed journal on next WAL command without reapplying edit.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_cfg = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            json!({
+                "mcpServers": {
+                    "kc_cleanup": {
+                        "command": "/bin/echo",
+                        "args": [],
+                        "env": { "TOKEN_A": "plain_a", "TOKEN_B": "plain_b" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = test_daemon_cfg(home);
+        cfg.test_disable_telemetry = true;
+        let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+        // Force post-commit audit append failure by replacing audit_dir with a regular file.
+        fs::remove_dir_all(&handle.paths.audit_dir).unwrap();
+        fs::write(&handle.paths.audit_dir, b"audit-dir-blocker").unwrap();
+
+        let bind_val = unwrap_ok(
+            send_rpc(
+                &handle.socket_path,
+                Some("r3-kc-post-commit-cleanup"),
+                Command::BindKeychainEnv {
+                    client: "cursor".into(),
+                    server_name: "kc_cleanup".into(),
+                    env_key: "TOKEN_A".into(),
+                    keychain_ref: "keychain://token_a".into(),
+                    dry_run: false,
+                },
+            )
+            .await,
+        );
+        assert_eq!(bind_val["ok"], true);
+        assert_eq!(bind_val["committed"], true);
+        assert_eq!(bind_val["cleanup_reconciled"], false);
+        assert!(bind_val["tx_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(bind_val["cleanup_warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("committed tx")));
+        assert!(
+            handle.paths.journal_path.exists(),
+            "Committed journal must remain for reconciliation when audit dir is unwritable"
+        );
+        let cfg_after_a = fs::read_to_string(&cursor_cfg).unwrap();
+        assert!(cfg_after_a.contains("keychain://dev.mcppulse.secrets/token_a"));
+
+        // Restore audit_dir -> next WAL mutation reconciles leftover Committed journal
+        // cleanly without reapplying TOKEN_A and commits TOKEN_B.
+        fs::remove_file(&handle.paths.audit_dir).unwrap();
+        fs::create_dir_all(&handle.paths.audit_dir).unwrap();
+        let bind_b = unwrap_ok(
+            send_rpc(
+                &handle.socket_path,
+                Some("r3-kc-after-reconcile"),
+                Command::BindKeychainEnv {
+                    client: "cursor".into(),
+                    server_name: "kc_cleanup".into(),
+                    env_key: "TOKEN_B".into(),
+                    keychain_ref: "keychain://token_b".into(),
+                    dry_run: false,
+                },
+            )
+            .await,
+        );
+        assert_eq!(bind_b["committed"], true);
+        assert!(bind_b.get("cleanup_warning").is_none());
+        assert!(!handle.paths.journal_path.exists());
+        let cfg_after_b = fs::read_to_string(&cursor_cfg).unwrap();
+        assert!(cfg_after_b.contains("keychain://dev.mcppulse.secrets/token_a"));
+        assert!(cfg_after_b.contains("keychain://dev.mcppulse.secrets/token_b"));
+
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn test_v2_5_r3_probe_rejects_query_metadata_candidate_without_stripping() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stripped_hits = Arc::new(AtomicUsize::new(0));
+    let clean_hits = Arc::new(AtomicUsize::new(0));
+    let stripped_srv = Arc::clone(&stripped_hits);
+    let clean_srv = Arc::clone(&clean_hits);
+
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let s_hits = Arc::clone(&stripped_srv);
+            let c_hits = Arc::clone(&clean_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 512];
+                while req_buf.len() < 8192 && !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let req_line = req.lines().next().unwrap_or("");
+                let resp = if req_line.contains("GET /mcp ") {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"/metadata?version=2\", Bearer resource_metadata=\"/.well-known/query-free-meta\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if req_line.contains("GET /metadata") {
+                    s_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "authorization_servers": ["https://wrong.example.com/oauth"],
+                        "scopes_supported": ["wrong:scope"]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req_line.contains("GET /.well-known/query-free-meta ") {
+                    c_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "authorization_servers": ["https://auth.example.com/oauth"],
+                        "scopes_supported": ["mcp:read"]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "query_meta": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/mcp")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "query_meta".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(probe.oauth_required);
+    assert_eq!(
+        stripped_hits.load(Ordering::SeqCst),
+        0,
+        "query-bearing resource_metadata candidate must be rejected, NEVER fetched after stripping query"
+    );
+    assert_eq!(clean_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe.authorization_servers,
+        vec!["https://auth.example.com/oauth".to_string()]
+    );
+    assert_eq!(probe.scopes_supported, vec!["mcp:read".to_string()]);
 
     srv_task.abort();
     handle.shutdown().await;

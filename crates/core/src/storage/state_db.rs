@@ -2389,39 +2389,77 @@ impl StateDb {
         } else {
             rec.kind.as_str()
         };
-        self.conn.execute(
-            "INSERT INTO review_queue
-                 (instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
-                  reason_codes_json, redacted_preview_json, created_at, updated_at,
-                  kind, drift_detail_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(instance_key) DO UPDATE SET
-                 client = excluded.client,
-                 server_name = excluded.server_name,
-                 config_path = excluded.config_path,
-                 config_hmac = excluded.config_hmac,
-                 hmac_epoch = excluded.hmac_epoch,
-                 reason_codes_json = excluded.reason_codes_json,
-                 redacted_preview_json = excluded.redacted_preview_json,
-                 updated_at = excluded.updated_at,
-                 kind = excluded.kind,
-                 drift_detail_json = excluded.drift_detail_json",
-            params![
-                rec.instance_key,
-                rec.client.slug(),
-                rec.server_name,
-                rec.config_path,
-                rec.config_hmac,
-                rec.hmac_epoch,
-                rec.reason_codes_json,
-                rec.redacted_preview_json,
-                rec.created_at,
-                rec.updated_at,
-                kind,
-                rec.drift_detail_json,
-            ],
-        )?;
-        Ok(())
+        self.conn.execute_batch("SAVEPOINT sp_upsert_rq;")?;
+        let tx_res = (|| -> Result<()> {
+            let existing_created_at: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT created_at FROM review_queue WHERE instance_key = ?1",
+                    params![rec.instance_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let stored_rev: i64 = self
+                .conn
+                .query_row(
+                    "SELECT value_json FROM daemon_meta WHERE key = 'review_queue_revision'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let max_rowid: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM review_queue",
+                [],
+                |r| r.get(0),
+            )?;
+            let next_rev = stored_rev.max(max_rowid).saturating_add(1);
+
+            self.conn.execute(
+                "INSERT INTO daemon_meta (key, value_json, updated_at)
+                 VALUES ('review_queue_revision', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+                params![next_rev.to_string(), rec.updated_at],
+            )?;
+            self.conn.execute(
+                "DELETE FROM review_queue WHERE instance_key = ?1",
+                params![rec.instance_key],
+            )?;
+            self.conn.execute(
+                "INSERT INTO review_queue
+                     (rowid, instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                      reason_codes_json, redacted_preview_json, created_at, updated_at,
+                      kind, drift_detail_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    next_rev,
+                    rec.instance_key,
+                    rec.client.slug(),
+                    rec.server_name,
+                    rec.config_path,
+                    rec.config_hmac,
+                    rec.hmac_epoch,
+                    rec.reason_codes_json,
+                    rec.redacted_preview_json,
+                    existing_created_at.unwrap_or(rec.created_at),
+                    rec.updated_at,
+                    kind,
+                    rec.drift_detail_json,
+                ],
+            )?;
+            self.conn.execute_batch("RELEASE SAVEPOINT sp_upsert_rq;")?;
+            Ok(())
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_upsert_rq; RELEASE SAVEPOINT sp_upsert_rq;",
+            );
+        }
+        tx_res
     }
 
     pub fn get_review_queue_item(&self, instance_key: &str) -> Result<Option<ReviewQueueRecord>> {
@@ -2434,6 +2472,31 @@ impl StateDb {
                  FROM review_queue WHERE instance_key = ?1",
                 params![instance_key],
                 row_to_review_queue_item,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Reads a `review_queue` item together with its strictly monotonic revision token (`rowid`),
+    /// which advances on every insert, update, or re-insert so CAS deletes can distinguish newer
+    /// review items even when they share the same `config_hmac`.
+    pub fn get_review_queue_item_with_rowid(
+        &self,
+        instance_key: &str,
+    ) -> Result<Option<(ReviewQueueRecord, i64)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                        reason_codes_json, redacted_preview_json, created_at, updated_at,
+                        kind, drift_detail_json, rowid
+                 FROM review_queue WHERE instance_key = ?1",
+                params![instance_key],
+                |r| {
+                    let rec_res = row_to_review_queue_item(r)?;
+                    let rowid: i64 = r.get(12)?;
+                    Ok(rec_res.map(|rec| (rec, rowid)))
+                },
             )
             .optional()?;
         row.transpose()
@@ -2497,6 +2560,24 @@ impl StateDb {
             "DELETE FROM review_queue
              WHERE instance_key = ?1 AND kind = ?2 AND config_hmac = ?3",
             params![instance_key, kind, expected_config_hmac],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Conditionally deletes a `review_queue` row only when `instance_key`, `kind`,
+    /// `config_hmac`, AND the monotonic revision token (`rowid`) all match, ensuring a stale
+    /// reload cannot erase a newer review row even if it carries the same digest.
+    pub fn delete_review_queue_item_by_kind_hmac_and_rowid(
+        &self,
+        instance_key: &str,
+        kind: &str,
+        expected_config_hmac: &str,
+        expected_rowid: i64,
+    ) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM review_queue
+             WHERE instance_key = ?1 AND kind = ?2 AND config_hmac = ?3 AND rowid = ?4",
+            params![instance_key, kind, expected_config_hmac, expected_rowid],
         )?;
         Ok(count > 0)
     }
@@ -6095,5 +6176,83 @@ mod tests {
             authoritative_remote_link_owner(&target_links, ClientId::GeminiCli, "linear"),
             Some(&link_z)
         );
+
+        // 5. Monotonic review revision (`rowid`) prevents a stale reload from deleting a newer
+        //    review row even when `instance_key`, `kind`, `config_hmac`, and `updated_at` match!
+        let drift_a1 = ReviewQueueRecord {
+            instance_key: "drift:cursor__demo".into(),
+            client: ClientId::Cursor,
+            server_name: "demo".into(),
+            config_path: "/home/dev/.cursor/mcp.json".into(),
+            config_hmac: "digest-same-a".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"tool_drift\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 1_700_000_600,
+            updated_at: 1_700_000_600,
+            kind: "tool_drift".into(),
+            drift_detail_json: Some("{\"risk_flags\":[]}".into()),
+        };
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a1) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+
+        // Intervening drift B and re-emitted drift A2 at the EXACT same wall-clock second.
+        let mut drift_b = drift_a1.clone();
+        drift_b.config_hmac = "digest-b".into();
+        db.upsert_review_queue_item(&drift_b).unwrap();
+        let (_, rev_b) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_b > rev_a1);
+
+        let mut drift_a2 = drift_a1.clone();
+        drift_a2.drift_detail_json = Some("{\"risk_flags\":[\"poison_hidden_unicode\"]}".into());
+        db.upsert_review_queue_item(&drift_a2).unwrap();
+        let (loaded_a2, rev_a2) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a2 > rev_b);
+        assert_eq!(loaded_a2.created_at, 1_700_000_600);
+
+        // Stale reload carrying `(digest-same-a, rev_a1)` MUST NOT delete `drift_a2`!
+        assert!(!db
+            .delete_review_queue_item_by_kind_hmac_and_rowid(
+                "drift:cursor__demo",
+                "tool_drift",
+                "digest-same-a",
+                rev_a1,
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__demo")
+            .unwrap()
+            .is_some());
+
+        // Matching `(digest-same-a, rev_a2)` deletes cleanly!
+        assert!(db
+            .delete_review_queue_item_by_kind_hmac_and_rowid(
+                "drift:cursor__demo",
+                "tool_drift",
+                "digest-same-a",
+                rev_a2,
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__demo")
+            .unwrap()
+            .is_none());
+
+        // Re-inserting after empty-table delete still advances revision strictly past `rev_a2`!
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a3) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a3 > rev_a2);
     }
 }

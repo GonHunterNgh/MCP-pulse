@@ -87,7 +87,9 @@ pub struct WalJournal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigPatchHookPoint {
     BeforeRename,
+    AfterRenameBeforeTargetRenamed,
     AfterRenameBeforeCommit,
+    AfterCommittedBeforeAudit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +123,11 @@ pub struct ConfigPatchOutcome {
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
     pub sha256_after: String,
+    /// When `Some`, `WalState::Committed` was durably written (the config patch took effect),
+    /// but post-commit audit append or journal cleanup failed and immediate reconciliation did
+    /// not clear the `Committed` journal. Callers should report the bind as committed with `tx_id`
+    /// and reconcile the remaining `Committed` journal without reapplying the config edit.
+    pub post_commit_cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,6 +761,7 @@ impl<'a> WalEngine<'a> {
                 backup_path: None,
                 sha256_before,
                 sha256_after,
+                post_commit_cleanup_error: None,
             });
         }
 
@@ -808,6 +816,7 @@ impl<'a> WalEngine<'a> {
 
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
+            &sha256_before,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
             |dev, ino| {
@@ -822,13 +831,23 @@ impl<'a> WalEngine<'a> {
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => {
-                // Leave journal intact so startup recovery reconciles the post-rename state.
-                return Err(err);
+                return Err(self.reconcile_post_rename_failure(
+                    tx_id,
+                    "post-rename failure during config patch",
+                    err,
+                ));
             }
         };
         let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
+        hook(ConfigPatchHookPoint::AfterRenameBeforeTargetRenamed)?;
         journal.state = WalState::TargetRenamed;
-        self.write_journal_atomic(&journal)?;
+        if let Err(err) = self.write_journal_atomic(&journal) {
+            return Err(self.reconcile_post_rename_failure(
+                tx_id,
+                "failed to persist TargetRenamed journal after config rename",
+                err,
+            ));
+        }
 
         hook(ConfigPatchHookPoint::AfterRenameBeforeCommit)?;
 
@@ -845,9 +864,53 @@ impl<'a> WalEngine<'a> {
         }
 
         journal.state = WalState::Committed;
-        self.write_journal_atomic(&journal)?;
-        self.write_commit_audit(&journal, AuditAction::ProfileApply)?;
-        self.unlink_journal()?;
+        if let Err(err) = self.write_journal_atomic(&journal) {
+            return Err(self.reconcile_post_rename_failure(
+                tx_id,
+                "failed to persist Committed journal after config rename",
+                err,
+            ));
+        }
+        hook(ConfigPatchHookPoint::AfterCommittedBeforeAudit)?;
+
+        let mut post_commit_cleanup_error: Option<String> = None;
+        if let Err(audit_err) = self.write_commit_audit(&journal, AuditAction::ProfileApply) {
+            match self.recover_on_startup() {
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    ..
+                }) => {}
+                Ok(other) => {
+                    post_commit_cleanup_error = Some(format!(
+                        "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation returned {:?}",
+                        other.outcome
+                    ));
+                }
+                Err(rec_err) => {
+                    post_commit_cleanup_error = Some(format!(
+                        "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+                    ));
+                }
+            }
+        } else if let Err(unlink_err) = self.unlink_journal() {
+            match self.recover_on_startup() {
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    ..
+                }) => {}
+                Ok(other) => {
+                    post_commit_cleanup_error = Some(format!(
+                        "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation returned {:?}",
+                        other.outcome
+                    ));
+                }
+                Err(rec_err) => {
+                    post_commit_cleanup_error = Some(format!(
+                        "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+                    ));
+                }
+            }
+        }
 
         Ok(ConfigPatchOutcome {
             tx_id: tx_id.to_string(),
@@ -858,6 +921,7 @@ impl<'a> WalEngine<'a> {
             backup_path: Some(backup_path),
             sha256_before,
             sha256_after,
+            post_commit_cleanup_error,
         })
     }
 
@@ -987,11 +1051,31 @@ impl<'a> WalEngine<'a> {
                 };
 
             if current_hash_opt.as_deref() == Some(journal.sha256_after.as_str()) {
-                return self.rollback_uncommitted_after_image(
-                    &mut journal,
-                    &rec_target,
-                    "TargetRenamed",
-                );
+                match journal.staged_dev.zip(journal.staged_ino) {
+                    Some(staged) if rec_target.identity == Some(staged) => {
+                        return self.rollback_uncommitted_after_image(
+                            &mut journal,
+                            &rec_target,
+                            "TargetRenamed",
+                        );
+                    }
+                    Some(staged) => {
+                        let detail = format!(
+                            "external modification matching sha256_after detected on {} during TargetRenamed at different inode (expected {:?}, live {:?})",
+                            journal.target_path.display(),
+                            Some(staged),
+                            rec_target.identity,
+                        );
+                        return self.enter_manual_review(&mut journal, detail);
+                    }
+                    None => {
+                        let detail = format!(
+                            "legacy TargetRenamed journal for {} lacks staged inode identity; manual review required before rolling back matching after-image",
+                            journal.target_path.display(),
+                        );
+                        return self.enter_manual_review(&mut journal, detail);
+                    }
+                }
             }
 
             let already_before = current_hash_opt.as_deref()
@@ -1208,6 +1292,36 @@ impl<'a> WalEngine<'a> {
                 .untombstone_remote_synced_links_for_tx(&journal.tx_id)?;
         }
         Ok(())
+    }
+
+    fn reconcile_post_rename_failure(
+        &self,
+        tx_id: &str,
+        context: &str,
+        err: CoreError,
+    ) -> CoreError {
+        match self.recover_on_startup() {
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::RolledBack,
+                ..
+            }) => err,
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+                ..
+            }) => CoreError::NeedsManualReview { tx_id, detail },
+            Ok(RecoveryReport { outcome, .. }) => CoreError::NeedsManualReview {
+                tx_id: tx_id.to_string(),
+                detail: format!(
+                    "{context} ({err}); immediate WAL recovery returned unexpected outcome {outcome:?}"
+                ),
+            },
+            Err(rec_err) => CoreError::NeedsManualReview {
+                tx_id: tx_id.to_string(),
+                detail: format!(
+                    "{context} ({err}) and immediate WAL recovery failed ({rec_err}); journal retained for manual recovery"
+                ),
+            },
+        }
     }
 
     fn rollback_post_rename_or_manual_review(
@@ -1697,13 +1811,29 @@ pub(crate) fn atomic_write_target_bound(
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
 ) -> std::result::Result<(u64, u64), AtomicWriteError> {
-    atomic_write_target_bound_staged(target, bytes, adapter, |_, _| Ok(()))
+    atomic_write_target_bound_inner(target, None, bytes, adapter, |_, _| Ok(()))
 }
 
 /// Same as [`atomic_write_target_bound`], invoking `on_staged(dev, ino)` after the staged temp
-/// file is `F_FULLFSYNC`'d and validated, immediately before `rename(2)`.
+/// file is `F_FULLFSYNC`'d and validated, and re-verifying BOTH target `(dev, ino)` identity AND
+/// `expected_sha_before` content SHA-256 after `on_staged` immediately prior to `rename(2)` so
+/// even an in-place editor save preserving the same inode cannot be overwritten.
 pub(crate) fn atomic_write_target_bound_staged<F>(
     target: &ResolvedTarget,
+    expected_sha_before: &str,
+    bytes: &[u8],
+    adapter: Option<&dyn ConfigAdapter>,
+    on_staged: F,
+) -> std::result::Result<(u64, u64), AtomicWriteError>
+where
+    F: FnOnce(u64, u64) -> Result<()>,
+{
+    atomic_write_target_bound_inner(target, Some(expected_sha_before), bytes, adapter, on_staged)
+}
+
+fn atomic_write_target_bound_inner<F>(
+    target: &ResolvedTarget,
+    expected_sha_before: Option<&str>,
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
     on_staged: F,
@@ -1747,12 +1877,21 @@ where
             ad.validate_syntax(&verify_raw)?;
         }
 
-        // Re-validate symlink and `(dev, ino)` identity before persisting staged identity
-        // and once more immediately prior to `rename(2)` so an external symlink retarget
-        // (`A -> B`) or inode replacement cannot overwrite `B`.
-        verify_target_identity_unchanged(target)?;
+        // Re-validate symlink, `(dev, ino)` identity, and (when provided) target content SHA-256
+        // before persisting staged identity AND once more immediately prior to `rename(2)` so
+        // neither an external symlink retarget nor an in-place edit during `on_staged` can be
+        // overwritten.
+        if let Some(sha) = expected_sha_before {
+            verify_target_cas_and_identity(target, sha)?;
+        } else {
+            verify_target_identity_unchanged(target)?;
+        }
         on_staged(new_id.0, new_id.1)?;
-        verify_target_identity_unchanged(target)?;
+        if let Some(sha) = expected_sha_before {
+            verify_target_cas_and_identity(target, sha)?;
+        } else {
+            verify_target_identity_unchanged(target)?;
+        }
 
         fs::rename(&tmp_path, effective_target)?;
         Ok(new_id)
@@ -1872,6 +2011,48 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&file_b).unwrap(),
             "{\"mcpServers\":{\"b\":{\"command\":\"b\"}}}\n"
+        );
+    }
+
+    #[test]
+    fn atomic_write_bound_staged_rejects_in_place_edit_during_on_staged_keeping_same_inode() {
+        let tmp = TempDir::new().unwrap();
+        let target_path = tmp.path().join("mcp.json");
+        let orig = b"{\"mcpServers\":{\"a\":{\"command\":\"node\"}}}\n";
+        fs::write(&target_path, orig).unwrap();
+
+        let (resolved, _) = read_resolved_target(&target_path, false).unwrap();
+        let sha_before = sha256_hex(orig);
+        let orig_id = resolved.identity.unwrap();
+
+        let in_place_edit = b"{\"mcpServers\":{\"a\":{\"command\":\"python3\"}}}\n";
+        let err = atomic_write_target_bound_staged(
+            &resolved,
+            &sha_before,
+            b"{\"mcpServers\":{\"a\":{\"command\":\"patched\"}}}\n",
+            None,
+            |_, _| {
+                // Simulate an editor saving in-place (truncate+write on the same inode!).
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target_path)?;
+                f.write_all(in_place_edit)?;
+                f.flush()?;
+                let meta = fs::metadata(&target_path)?;
+                assert_eq!((meta.dev(), meta.ino()), orig_id);
+                Ok(())
+            },
+        )
+        .expect_err("in-place edit during on_staged must fail post-stage CAS recheck");
+        assert!(matches!(
+            err,
+            AtomicWriteError::PreRename(CoreError::CasMismatch { .. })
+        ));
+        assert_eq!(
+            fs::read(&target_path).unwrap(),
+            in_place_edit,
+            "in-place edit MUST NOT be overwritten by rename"
         );
     }
 }

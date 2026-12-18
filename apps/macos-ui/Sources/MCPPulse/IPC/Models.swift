@@ -76,6 +76,11 @@ public enum JSONValue: Sendable, Codable, Equatable {
         return s
     }
 
+    public var boolValue: Bool? {
+        guard case .bool(let b) = self else { return nil }
+        return b
+    }
+
     public var uint64Value: UInt64? {
         switch self {
         case .uint(let v): return v
