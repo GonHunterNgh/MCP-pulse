@@ -439,6 +439,10 @@ pub fn compute_wrap_eligibility_v2_3(
                 ambiguous: false,
                 project_scoped: false,
                 blocked_reason_code: None,
+                wrap_blocked_reason: None,
+                remote_transport: None,
+                remote_url_display: None,
+                remote_has_headers: false,
             };
             if let Some(reason) = wrap_denylist_reason(&pseudo) {
                 return (
@@ -482,6 +486,10 @@ pub fn compute_restart_action(client: Option<ClientId>) -> (String, Option<Strin
             "quit_and_relaunch".to_string(),
             Some("com.microsoft.VSCode".to_string()),
         ),
+        ClientId::VsCodeInsiders => (
+            "quit_and_relaunch".to_string(),
+            Some("com.microsoft.VSCodeInsiders".to_string()),
+        ),
         ClientId::Windsurf => (
             "quit_and_relaunch".to_string(),
             Some("com.exafunction.windsurf".to_string()),
@@ -494,7 +502,10 @@ pub fn compute_restart_action(client: Option<ClientId>) -> (String, Option<Strin
         | ClientId::Codex
         | ClientId::OpenCodeJsonc
         | ClientId::OpenCodeJson
-        | ClientId::Hermes => ("cli_reload_hint".to_string(), None),
+        | ClientId::Hermes
+        | ClientId::GeminiCli
+        | ClientId::Cline
+        | ClientId::RooCode => ("cli_reload_hint".to_string(), None),
     }
 }
 
@@ -545,7 +556,9 @@ pub fn collect_client_host_instances(
         ClientId::Hermes => "Hermes",
         ClientId::ClaudeDesktop | ClientId::ClaudeCode => "Claude",
         ClientId::Codex => "Codex",
-        ClientId::VsCode => "VS Code",
+        ClientId::VsCode | ClientId::Cline | ClientId::RooCode => "VS Code",
+        ClientId::VsCodeInsiders => "VS Code Insiders",
+        ClientId::GeminiCli => "Gemini CLI",
         ClientId::Cursor => "Cursor",
         ClientId::Windsurf => "Windsurf",
     };
@@ -796,6 +809,11 @@ pub fn build_review_queue_dtos(db: &StateDb) -> Vec<ReviewQueueItemDto> {
                 redacted_command_preview: preview.redacted_command_preview,
                 created_at: r.created_at,
                 updated_at: r.updated_at,
+                kind: r.kind,
+                drift_detail: r
+                    .drift_detail_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
             }
         })
         .collect()
@@ -921,7 +939,10 @@ pub fn run_auto_wrap_pass_for_client(
         let is_synced_stub = synced_targets.contains(&(client, server_name.clone()));
 
         if already_wrapped || is_synced_stub || !parsed.enabled {
-            if db.delete_review_queue_item(&instance_key).unwrap_or(false) {
+            if db
+                .delete_review_queue_item_by_kind(&instance_key, "auto_wrap")
+                .unwrap_or(false)
+            {
                 db_changed = true;
             }
             continue;
@@ -985,7 +1006,7 @@ pub fn run_auto_wrap_pass_for_client(
                 ) {
                     Ok(out) => {
                         recent_writes.record(&cfg_path, out.sha256_after.clone());
-                        let _ = db.delete_review_queue_item(&instance_key);
+                        let _ = db.delete_review_queue_item_by_kind(&instance_key, "auto_wrap");
                         let approved_hashes_json = compute_approved_arg_hashes_json(&parsed.args);
                         let _ = db.update_wrapped_binary_metadata(
                             &out.server_id,
@@ -1086,6 +1107,8 @@ pub fn run_auto_wrap_pass_for_client(
                         redacted_preview_json: preview_json,
                         created_at,
                         updated_at: now_secs,
+                        kind: "auto_wrap".to_string(),
+                        drift_detail_json: None,
                     })
                     .is_ok()
                     && changed_item
@@ -1094,7 +1117,10 @@ pub fn run_auto_wrap_pass_for_client(
                 }
             }
             AutoWrapClassification::Excluded { .. } => {
-                if db.delete_review_queue_item(&instance_key).unwrap_or(false) {
+                if db
+                    .delete_review_queue_item_by_kind(&instance_key, "auto_wrap")
+                    .unwrap_or(false)
+                {
                     db_changed = true;
                 }
             }

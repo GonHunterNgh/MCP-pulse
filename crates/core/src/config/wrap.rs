@@ -15,15 +15,18 @@ use crate::config::wal::{
     EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
 };
 use crate::config::{
-    adapter_for, attach_config_path, detect_pulse_proxy_entry, extract_pulse_proxy_server_id,
-    matches_canonical_proxy_stub_exact, matches_equivalent_proxy_stub,
-    proxy_args_mention_server_id, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
+    adapter_for, attach_config_path, detect_pulse_proxy_entry, detect_wrap_block_reason,
+    extract_pulse_proxy_server_id, matches_canonical_proxy_stub_exact,
+    matches_equivalent_proxy_stub, parse_original_env_json_pairs, proxy_args_mention_server_id,
+    wrap_block_reason_message, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
     TransportKind,
 };
 use crate::model::classifier::classify_safety_class;
 use crate::paths::{validate_server_id, AppPaths, MAX_SERVER_ID_LEN};
 use crate::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
-use crate::storage::state_db::{StateDb, SyncedLinkRecord, WrappedServerRecord};
+use crate::storage::state_db::{
+    RemoteSyncedLinkRecord, StateDb, SyncedLinkRecord, WrappedServerRecord,
+};
 use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,33 @@ pub struct UnwrapOutcome {
     pub server_name: String,
     pub status: String,
     pub dry_run: bool,
+    pub backup_path: Option<PathBuf>,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSyncLinkOutcome {
+    pub link: RemoteSyncedLinkRecord,
+    pub dry_run: bool,
+    pub already_synced: bool,
+    pub backup_path: Option<PathBuf>,
+    pub sha256_before: String,
+    pub sha256_after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUnsyncOutcome {
+    pub source_client: ClientId,
+    pub source_server_name: String,
+    pub target_client: ClientId,
+    pub target_server_name: String,
+    pub dry_run: bool,
+    pub removed_from_config: bool,
+    pub skipped_user_modified: bool,
+    pub skipped_not_found: bool,
+    pub detail: Option<String>,
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
     pub sha256_after: String,
@@ -157,9 +187,13 @@ pub fn client_cli_flag(client: ClientId) -> Result<&'static str> {
         ClientId::ClaudeDesktop => Ok("claude_desktop"),
         ClientId::ClaudeCode => Ok("claude_code"),
         ClientId::VsCode => Ok("vscode"),
+        ClientId::VsCodeInsiders => Ok("vscode_insiders"),
         ClientId::Codex => Ok("codex"),
         ClientId::Cursor => Ok("cursor"),
         ClientId::Windsurf => Ok("windsurf"),
+        ClientId::GeminiCli => Ok("gemini_cli"),
+        ClientId::Cline => Ok("cline"),
+        ClientId::RooCode => Ok("roo_code"),
         ClientId::Hermes => Err(CoreError::UnsupportedOperation {
             client: ClientId::Hermes.slug().to_string(),
             detail: "Hermes YAML is NO_WRAP_V2".to_string(),
@@ -178,6 +212,23 @@ pub fn wrap_denylist_reason(server: &ParsedServer) -> Option<&'static str> {
     }
     if server.transport == TransportKind::Remote {
         return Some("remote MCP entries are never wrapped");
+    }
+    if let Some(code) = server
+        .wrap_blocked_reason
+        .as_deref()
+        .or(server.blocked_reason_code.as_deref())
+    {
+        if matches!(
+            code,
+            "unexpanded_host_vars" | "unsupported_env_file" | "unsupported_codex_env_vars"
+        ) {
+            return Some(wrap_block_reason_message(code));
+        }
+    }
+    if let Some(code) =
+        detect_wrap_block_reason(server.command.as_deref(), &server.args, &[], false, false)
+    {
+        return Some(wrap_block_reason_message(code));
     }
     if server.transport == TransportKind::InvalidOrEmpty || !server.wrappable {
         return Some("non-wrappable MCP entry (missing command or non-array args)");
@@ -821,6 +872,17 @@ impl<'a> WrapEngine<'a> {
             }
         };
         let server_id = rec.server_id.clone();
+        let has_keychain_refs = has_keychain_env_ref(rec.original_env_json.expose_secret());
+        let keychain_warning = has_keychain_refs.then(|| {
+            "Restored config contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy (Keychain items were preserved).".to_string()
+        });
+        let audit_detail_for_unwrap = |base: String| -> String {
+            if has_keychain_refs {
+                format!("{base}; keychain_refs_preserved=true")
+            } else {
+                base
+            }
+        };
 
         let adapter = adapter_for(client);
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
@@ -865,6 +927,7 @@ impl<'a> WrapEngine<'a> {
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
                     sha256_after: sha256_before,
+                    warning: keychain_warning,
                 });
             }
 
@@ -890,7 +953,7 @@ impl<'a> WrapEngine<'a> {
                     pid: None,
                     freed_bytes: None,
                     outcome: "UNWRAPPED_STASHED".to_string(),
-                    detail: Some(format!("server_id={server_id}")),
+                    detail: Some(audit_detail_for_unwrap(format!("server_id={server_id}"))),
                 },
             )?;
             return Ok(UnwrapOutcome {
@@ -902,6 +965,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before: sha256_before.clone(),
                 sha256_after: sha256_before,
+                warning: keychain_warning,
             });
         }
 
@@ -958,9 +1022,9 @@ impl<'a> WrapEngine<'a> {
                             pid: None,
                             freed_bytes: None,
                             outcome: "USER_MODIFIED_SKIPPED".to_string(),
-                            detail: Some(format!(
+                            detail: Some(audit_detail_for_unwrap(format!(
                                 "server_id={server_id}; live entry was manually modified and no longer matches wrapped proxy stub"
-                            )),
+                            ))),
                         },
                     )?;
                 }
@@ -973,6 +1037,7 @@ impl<'a> WrapEngine<'a> {
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
                     sha256_after: sha256_before,
+                    warning: keychain_warning,
                 });
             }
         }
@@ -1009,6 +1074,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before,
                 sha256_after,
+                warning: keychain_warning,
             });
         }
 
@@ -1110,7 +1176,7 @@ impl<'a> WrapEngine<'a> {
                 pid: None,
                 freed_bytes: None,
                 outcome: "UNWRAPPED".to_string(),
-                detail: Some(format!("server_id={server_id}")),
+                detail: Some(audit_detail_for_unwrap(format!("server_id={server_id}"))),
             },
         )?;
         wal.unlink_journal()?;
@@ -1124,6 +1190,7 @@ impl<'a> WrapEngine<'a> {
             backup_path: Some(backup_path),
             sha256_before,
             sha256_after,
+            warning: keychain_warning,
         })
     }
 
@@ -2010,6 +2077,827 @@ impl<'a> WrapEngine<'a> {
             sha256_after,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_remote_server_to_client(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        source_path: &Path,
+        target_client: ClientId,
+        target_path: &Path,
+        conflict_policy: &str,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+    ) -> Result<std::result::Result<RemoteSyncLinkOutcome, SyncConflictInfo>> {
+        self.sync_remote_server_to_client_with_hooks(
+            tx_id,
+            source_client,
+            source_server_name,
+            source_path,
+            target_client,
+            target_path,
+            conflict_policy,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_remote_server_to_client_cancellable(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        source_path: &Path,
+        target_client: ClientId,
+        target_path: &Path,
+        conflict_policy: &str,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<std::result::Result<RemoteSyncLinkOutcome, SyncConflictInfo>> {
+        self.sync_remote_server_to_client_with_hooks(
+            tx_id,
+            source_client,
+            source_server_name,
+            source_path,
+            target_client,
+            target_path,
+            conflict_policy,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn sync_remote_server_to_client_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        source_path: &Path,
+        target_client: ClientId,
+        target_path: &Path,
+        conflict_policy: &str,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<std::result::Result<RemoteSyncLinkOutcome, SyncConflictInfo>>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
+        if source_client == ClientId::Hermes {
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::Hermes.slug().to_string(),
+                detail: "Hermes YAML is NO_SYNC_V2".to_string(),
+            });
+        }
+        if target_client == ClientId::Hermes {
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::Hermes.slug().to_string(),
+                detail: "Hermes YAML is NO_SYNC_V2".to_string(),
+            });
+        }
+        if target_client == ClientId::ClaudeDesktop {
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::ClaudeDesktop.slug().to_string(),
+                detail: "Claude Desktop local config is stdio-only; remote MCP servers cannot be synced into claude_desktop_config.json".to_string(),
+            });
+        }
+        if !matches!(conflict_policy, "skip" | "alias") {
+            return Err(CoreError::InvalidState(format!(
+                "invalid conflict_policy '{conflict_policy}' (expected 'skip' or 'alias')"
+            )));
+        }
+
+        let source_adapter = adapter_for(source_client);
+        let (_, source_bytes_opt) = read_resolved_target(source_path, false)?;
+        let source_raw = String::from_utf8(source_bytes_opt.unwrap_or_default()).map_err(|e| {
+            CoreError::ConfigParse {
+                client: source_client.slug().to_string(),
+                detail: format!("{}: non-UTF-8 config file: {e}", source_path.display()),
+            }
+        })?;
+        let spec = source_adapter
+            .extract_remote_server_spec(&source_raw, source_server_name)
+            .map_err(|e| attach_config_path(e, source_path))?
+            .ok_or_else(|| CoreError::UnsupportedOperation {
+                client: source_client.slug().to_string(),
+                detail: format!(
+                    "server '{source_server_name}' in {} is not a remote MCP server",
+                    source_client.slug()
+                ),
+            })?;
+
+        let target_adapter = adapter_for(target_client);
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
+        let target_existed = raw_before_opt.is_some();
+        let (raw_before_bytes, sha256_before, raw_before) = if let Some(bytes) = raw_before_opt {
+            let sha = sha256_hex(&bytes);
+            let txt = String::from_utf8(bytes.clone()).map_err(|e| CoreError::ConfigParse {
+                client: target_client.slug().to_string(),
+                detail: format!("{}: non-UTF-8 config file: {e}", target_path.display()),
+            })?;
+            if !txt.trim().is_empty() {
+                target_adapter
+                    .validate_syntax(&txt)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+            }
+            (bytes, sha, txt)
+        } else {
+            (Vec::new(), EMPTY_NEW_FILE_SHA.to_string(), String::new())
+        };
+
+        let existing_remote_links = self.db.list_remote_synced_links()?;
+        let find_same_source_link = |name: &str| -> Option<RemoteSyncedLinkRecord> {
+            existing_remote_links
+                .iter()
+                .find(|l| {
+                    l.source_client == source_client
+                        && l.source_server_name == source_server_name
+                        && l.target_client == target_client
+                        && l.target_server_name == name
+                })
+                .cloned()
+        };
+        let find_other_link_at_target = |name: &str| -> Option<RemoteSyncedLinkRecord> {
+            existing_remote_links
+                .iter()
+                .find(|l| {
+                    l.target_client == target_client
+                        && l.target_server_name == name
+                        && !(l.source_client == source_client
+                            && l.source_server_name == source_server_name)
+                })
+                .cloned()
+        };
+
+        let existing_sha = if raw_before.trim().is_empty() {
+            None
+        } else {
+            target_adapter
+                .extract_server_node_sha256(&raw_before, source_server_name)
+                .map_err(|e| attach_config_path(e, target_path))?
+        };
+
+        let target_server_name = match existing_sha {
+            None => source_server_name.to_string(),
+            Some(live_sha) => {
+                if let Some(existing_link) = find_same_source_link(source_server_name) {
+                    if existing_link.injected_node_sha256 == live_sha {
+                        return Ok(Ok(RemoteSyncLinkOutcome {
+                            link: existing_link,
+                            dry_run,
+                            already_synced: true,
+                            backup_path: None,
+                            sha256_before: sha256_before.clone(),
+                            sha256_after: sha256_before,
+                        }));
+                    }
+                }
+
+                let (existing_kind, existing_source_id) =
+                    if let Some(other) = find_other_link_at_target(source_server_name) {
+                        (
+                            "other_pulse_link".to_string(),
+                            Some(format!(
+                                "{}:{}",
+                                other.source_client.slug(),
+                                other.source_server_name
+                            )),
+                        )
+                    } else {
+                        ("user_server".to_string(), None)
+                    };
+
+                if conflict_policy == "skip" {
+                    return Ok(Err(SyncConflictInfo {
+                        target_client,
+                        target_server_name: source_server_name.to_string(),
+                        existing_kind,
+                        existing_source_id,
+                    }));
+                }
+
+                let mut chosen: Option<String> = None;
+                for idx in 1..=99u32 {
+                    let cand = if idx == 1 {
+                        format!("{source_server_name}-shared")
+                    } else {
+                        format!("{source_server_name}-shared-{idx}")
+                    };
+                    match target_adapter
+                        .extract_server_node_sha256(&raw_before, &cand)
+                        .map_err(|e| attach_config_path(e, target_path))?
+                    {
+                        None => {
+                            chosen = Some(cand);
+                            break;
+                        }
+                        Some(cand_sha) => {
+                            if let Some(existing_link) = find_same_source_link(&cand) {
+                                if existing_link.injected_node_sha256 == cand_sha {
+                                    return Ok(Ok(RemoteSyncLinkOutcome {
+                                        link: existing_link,
+                                        dry_run,
+                                        already_synced: true,
+                                        backup_path: None,
+                                        sha256_before: sha256_before.clone(),
+                                        sha256_after: sha256_before,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let Some(alias_name) = chosen else {
+                    return Ok(Err(SyncConflictInfo {
+                        target_client,
+                        target_server_name: source_server_name.to_string(),
+                        existing_kind,
+                        existing_source_id,
+                    }));
+                };
+                alias_name
+            }
+        };
+
+        let (patched_text, injected_node_sha256) = target_adapter
+            .patch_inject_remote_server(&raw_before, &target_server_name, &spec)
+            .map_err(|e| attach_config_path(e, target_path))?;
+        target_adapter
+            .validate_syntax(&patched_text)
+            .map_err(|e| attach_config_path(e, target_path))?;
+        let sha256_after = sha256_hex(patched_text.as_bytes());
+
+        let link_id = format!("rlink-{}", Uuid::new_v4());
+        let link = RemoteSyncedLinkRecord {
+            link_id: link_id.clone(),
+            source_client,
+            source_server_name: source_server_name.to_string(),
+            target_client,
+            target_server_name: target_server_name.clone(),
+            injected_node_sha256: injected_node_sha256.clone(),
+            created_at: now_secs,
+            tombstoned_tx_id: None,
+        };
+
+        if dry_run {
+            return Ok(Ok(RemoteSyncLinkOutcome {
+                link,
+                dry_run: true,
+                already_synced: false,
+                backup_path: None,
+                sha256_before,
+                sha256_after,
+            }));
+        }
+
+        let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
+        wal.ensure_no_active_tx()?;
+
+        if !target_existed {
+            if let Some(parent) = resolved_target.resolved_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+        }
+
+        let backup_path = if target_existed {
+            Some(self.stash.create_backup(
+                target_client,
+                &resolved_target.resolved_path,
+                &raw_before_bytes,
+            )?)
+        } else {
+            None
+        };
+
+        let mut journal = WalJournal {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            tx_id: tx_id.to_string(),
+            op: WalOpKind::SyncLink,
+            state: WalState::IntentWritten,
+            client: target_client,
+            server_name: target_server_name.clone(),
+            target_path: resolved_target.resolved_path.clone(),
+            backup_path: backup_path.clone(),
+            stash_path: None,
+            sha256_before: sha256_before.clone(),
+            sha256_after: sha256_after.clone(),
+            expected_server_exists_after: true,
+            expected_enabled_after: None,
+            caller_exe: caller_exe.to_string(),
+            created_at_epoch_secs: now_secs,
+            wrap_server_id: None,
+            sync_link_id: Some(link_id.clone()),
+        };
+        wal.write_journal_atomic(&journal)?;
+
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        if is_cancelled(cancel_flag) {
+            let _ = wal.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "remote sync cancelled before target rename".into(),
+            ));
+        }
+
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
+            let _ = wal.unlink_journal();
+            return Err(err);
+        }
+
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(target_adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
+        journal.state = WalState::TargetRenamed;
+        wal.write_journal_atomic(&journal)?;
+
+        self.db.upsert_remote_synced_link(&link)?;
+
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        if is_cancelled(cancel_flag) {
+            let live_bytes = match verify_target_cas_and_identity(&after_target, &sha256_after) {
+                Ok(b) => b,
+                Err(err) => {
+                    let detail = format!(
+                        "external modification detected during post-rename remote sync rollback on {}: {err}",
+                        after_target.resolved_path.display(),
+                    );
+                    let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                    return Err(CoreError::NeedsManualReview {
+                        tx_id: tx_id.to_string(),
+                        detail,
+                    });
+                }
+            };
+            if !target_existed {
+                if after_target.resolved_path.exists() {
+                    fs::remove_file(&after_target.resolved_path)?;
+                }
+            } else {
+                let live_str =
+                    String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
+                        client: target_client.slug().to_string(),
+                        detail: e.to_string(),
+                    })?;
+                if let StubRemovalOutcome::Removed {
+                    patched_text: rolled_back,
+                } = target_adapter.patch_remove_node_if_sha256(
+                    &live_str,
+                    &target_server_name,
+                    &injected_node_sha256,
+                )? {
+                    atomic_write_target_bound(
+                        &after_target,
+                        rolled_back.as_bytes(),
+                        Some(target_adapter.as_ref()),
+                    )
+                    .map_err(AtomicWriteError::into_core_error)?;
+                } else {
+                    atomic_write_target_bound(&after_target, &raw_before_bytes, None)
+                        .map_err(AtomicWriteError::into_core_error)?;
+                }
+            }
+            let _ = self.db.delete_remote_synced_link(&link_id);
+            wal.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "remote sync cancelled post-rename before commit; rolled back cleanly".into(),
+            ));
+        }
+
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
+
+        self.audit.append_idempotent(
+            self.db,
+            &AuditEntry {
+                tx_id: tx_id.to_string(),
+                timestamp_utc: AuditEntry::format_utc(now_secs),
+                epoch_secs: now_secs,
+                action: AuditAction::CrossAppSync,
+                client: Some(target_client),
+                server_name: Some(target_server_name),
+                caller_exe: caller_exe.to_string(),
+                pid: None,
+                freed_bytes: None,
+                outcome: "REMOTE_SYNCED".to_string(),
+                detail: Some(format!(
+                    "source={}:{};link_id={link_id}",
+                    source_client.slug(),
+                    source_server_name
+                )),
+            },
+        )?;
+        wal.unlink_journal()?;
+
+        Ok(Ok(RemoteSyncLinkOutcome {
+            link,
+            dry_run: false,
+            already_synced: false,
+            backup_path,
+            sha256_before,
+            sha256_after,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unsync_remote_server(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        target_client: ClientId,
+        target_server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+    ) -> Result<RemoteUnsyncOutcome> {
+        self.unsync_remote_server_with_hooks(
+            tx_id,
+            source_client,
+            source_server_name,
+            target_client,
+            target_server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unsync_remote_server_cancellable(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        target_client: ClientId,
+        target_server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<RemoteUnsyncOutcome> {
+        self.unsync_remote_server_with_hooks(
+            tx_id,
+            source_client,
+            source_server_name,
+            target_client,
+            target_server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_secs,
+            cancel_flag,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn unsync_remote_server_with_hooks<F>(
+        &self,
+        tx_id: &str,
+        source_client: ClientId,
+        source_server_name: &str,
+        target_client: ClientId,
+        target_server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        mut hook: F,
+    ) -> Result<RemoteUnsyncOutcome>
+    where
+        F: FnMut(WrapMutationHookPoint) -> Result<()>,
+    {
+        if target_client == ClientId::Hermes {
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::Hermes.slug().to_string(),
+                detail: "Hermes YAML is NO_SYNC_V2".to_string(),
+            });
+        }
+
+        let Some(link) = self
+            .db
+            .list_remote_synced_links_for_source(source_client, source_server_name)?
+            .into_iter()
+            .find(|l| {
+                l.target_client == target_client && l.target_server_name == target_server_name
+            })
+        else {
+            return Ok(RemoteUnsyncOutcome {
+                source_client,
+                source_server_name: source_server_name.to_string(),
+                target_client,
+                target_server_name: target_server_name.to_string(),
+                dry_run,
+                removed_from_config: false,
+                skipped_user_modified: false,
+                skipped_not_found: true,
+                detail: Some("remote synced link record not found".to_string()),
+                backup_path: None,
+                sha256_before: EMPTY_NEW_FILE_SHA.to_string(),
+                sha256_after: EMPTY_NEW_FILE_SHA.to_string(),
+            });
+        };
+
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
+        let Some(raw_before_bytes) = raw_before_opt else {
+            if !dry_run {
+                self.db.delete_remote_synced_link(&link.link_id)?;
+            }
+            return Ok(RemoteUnsyncOutcome {
+                source_client,
+                source_server_name: source_server_name.to_string(),
+                target_client,
+                target_server_name: target_server_name.to_string(),
+                dry_run,
+                removed_from_config: false,
+                skipped_user_modified: false,
+                skipped_not_found: true,
+                detail: Some("target config file not found".to_string()),
+                backup_path: None,
+                sha256_before: EMPTY_NEW_FILE_SHA.to_string(),
+                sha256_after: EMPTY_NEW_FILE_SHA.to_string(),
+            });
+        };
+
+        let adapter = adapter_for(target_client);
+        let sha256_before = sha256_hex(&raw_before_bytes);
+        let raw_before =
+            String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
+                client: target_client.slug().to_string(),
+                detail: format!("{}: non-UTF-8 config file: {e}", target_path.display()),
+            })?;
+
+        let patched_text = match adapter
+            .patch_remove_node_if_sha256(
+                &raw_before,
+                target_server_name,
+                &link.injected_node_sha256,
+            )
+            .map_err(|e| attach_config_path(e, target_path))?
+        {
+            StubRemovalOutcome::NotFound => {
+                if !dry_run {
+                    self.db.delete_remote_synced_link(&link.link_id)?;
+                }
+                return Ok(RemoteUnsyncOutcome {
+                    source_client,
+                    source_server_name: source_server_name.to_string(),
+                    target_client,
+                    target_server_name: target_server_name.to_string(),
+                    dry_run,
+                    removed_from_config: false,
+                    skipped_user_modified: false,
+                    skipped_not_found: true,
+                    detail: Some(format!(
+                        "server '{target_server_name}' not found in {}",
+                        target_client.slug()
+                    )),
+                    backup_path: None,
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: sha256_before,
+                });
+            }
+            StubRemovalOutcome::UserModifiedSkipped { detail } => {
+                if !dry_run {
+                    self.db.delete_remote_synced_link(&link.link_id)?;
+                    self.audit.append_idempotent(
+                        self.db,
+                        &AuditEntry {
+                            tx_id: tx_id.to_string(),
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::CrossAppUnsync,
+                            client: Some(target_client),
+                            server_name: Some(target_server_name.to_string()),
+                            caller_exe: caller_exe.to_string(),
+                            pid: None,
+                            freed_bytes: None,
+                            outcome: "SKIPPED_USER_MODIFIED".to_string(),
+                            detail: Some(detail.clone()),
+                        },
+                    )?;
+                }
+                return Ok(RemoteUnsyncOutcome {
+                    source_client,
+                    source_server_name: source_server_name.to_string(),
+                    target_client,
+                    target_server_name: target_server_name.to_string(),
+                    dry_run,
+                    removed_from_config: false,
+                    skipped_user_modified: true,
+                    skipped_not_found: false,
+                    detail: Some(detail),
+                    backup_path: None,
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: sha256_before,
+                });
+            }
+            StubRemovalOutcome::Removed { patched_text } => patched_text,
+        };
+
+        adapter
+            .validate_syntax(&patched_text)
+            .map_err(|e| attach_config_path(e, target_path))?;
+        let sha256_after = sha256_hex(patched_text.as_bytes());
+
+        if dry_run {
+            return Ok(RemoteUnsyncOutcome {
+                source_client,
+                source_server_name: source_server_name.to_string(),
+                target_client,
+                target_server_name: target_server_name.to_string(),
+                dry_run: true,
+                removed_from_config: true,
+                skipped_user_modified: false,
+                skipped_not_found: false,
+                detail: None,
+                backup_path: None,
+                sha256_before,
+                sha256_after,
+            });
+        }
+
+        let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
+        wal.ensure_no_active_tx()?;
+
+        let backup_path = self.stash.create_backup(
+            target_client,
+            &resolved_target.resolved_path,
+            &raw_before_bytes,
+        )?;
+
+        let mut journal = WalJournal {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            tx_id: tx_id.to_string(),
+            op: WalOpKind::UnsyncLink,
+            state: WalState::IntentWritten,
+            client: target_client,
+            server_name: target_server_name.to_string(),
+            target_path: resolved_target.resolved_path.clone(),
+            backup_path: Some(backup_path.clone()),
+            stash_path: None,
+            sha256_before: sha256_before.clone(),
+            sha256_after: sha256_after.clone(),
+            expected_server_exists_after: false,
+            expected_enabled_after: None,
+            caller_exe: caller_exe.to_string(),
+            created_at_epoch_secs: now_secs,
+            wrap_server_id: None,
+            sync_link_id: Some(link.link_id.clone()),
+        };
+        wal.write_journal_atomic(&journal)?;
+
+        self.db.tombstone_remote_synced_link(&link.link_id, tx_id)?;
+
+        hook(WrapMutationHookPoint::BeforeRename)?;
+
+        if is_cancelled(cancel_flag) {
+            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
+            let _ = wal.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "remote unsync cancelled before target rename".into(),
+            ));
+        }
+
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
+            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
+            let _ = wal.unlink_journal();
+            return Err(err);
+        }
+
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
+        journal.state = WalState::TargetRenamed;
+        wal.write_journal_atomic(&journal)?;
+
+        hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
+
+        if is_cancelled(cancel_flag) {
+            if let Err(err) = verify_target_cas_and_identity(&after_target, &sha256_after) {
+                let detail = format!(
+                    "external modification detected during post-rename remote unsync cancel on {}: {err}",
+                    after_target.resolved_path.display(),
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
+            atomic_write_target_bound(&after_target, &raw_before_bytes, None)
+                .map_err(AtomicWriteError::into_core_error)?;
+            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
+            wal.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "remote unsync cancelled post-rename before commit; rolled back cleanly".into(),
+            ));
+        }
+
+        journal.state = WalState::Committed;
+        wal.write_journal_atomic(&journal)?;
+        hook(WrapMutationHookPoint::AfterCommitted)?;
+
+        self.db
+            .delete_tombstoned_remote_synced_links_for_tx(tx_id)?;
+        self.db.delete_remote_synced_link(&link.link_id)?;
+
+        self.audit.append_idempotent(
+            self.db,
+            &AuditEntry {
+                tx_id: tx_id.to_string(),
+                timestamp_utc: AuditEntry::format_utc(now_secs),
+                epoch_secs: now_secs,
+                action: AuditAction::CrossAppUnsync,
+                client: Some(target_client),
+                server_name: Some(target_server_name.to_string()),
+                caller_exe: caller_exe.to_string(),
+                pid: None,
+                freed_bytes: None,
+                outcome: "REMOTE_UNSYNCED".to_string(),
+                detail: Some(format!(
+                    "source={}:{};link_id={}",
+                    source_client.slug(),
+                    source_server_name,
+                    link.link_id
+                )),
+            },
+        )?;
+        wal.unlink_journal()?;
+
+        Ok(RemoteUnsyncOutcome {
+            source_client,
+            source_server_name: source_server_name.to_string(),
+            target_client,
+            target_server_name: target_server_name.to_string(),
+            dry_run: false,
+            removed_from_config: true,
+            skipped_user_modified: false,
+            skipped_not_found: false,
+            detail: None,
+            backup_path: Some(backup_path),
+            sha256_before,
+            sha256_after,
+        })
+    }
+}
+
+fn has_keychain_env_ref(original_env_json: &str) -> bool {
+    if let Ok(pairs) = parse_original_env_json_pairs(original_env_json) {
+        return pairs
+            .iter()
+            .any(|(_, v)| v.trim().starts_with("keychain://"));
+    }
+    original_env_json.contains("keychain://")
 }
 
 pub fn scan_dangling_proxy_entries(home: &Path) -> Vec<(ClientId, String, String)> {

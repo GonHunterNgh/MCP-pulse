@@ -9,12 +9,14 @@ use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
 use mcp_pulse_ipc::framing::{read_frame, write_frame};
 use mcp_pulse_ipc::protocol::{
-    BindExposureDto, Command, CompactStatus, DevPortGroupDto, DevPortOwnerDto, DevPortSocketDto,
-    HandshakeReply, IpFamilyDto, KillJobAccepted, KillJobResult, KillJobState, KillPortOutcomeDto,
-    KillPortPlanDto, KillPortResponse, ListDevPortsResponse, OwnerKillOutcomeDto,
-    OwnerSignalResultDto, PartialScanReasonDto, PortEndpointDto, PrepareKillPortResponse,
-    ProtectionCompletenessDto, ProtectionTierDto, RequestEnvelope, ResponseEnvelope,
-    ResponsePayload, RuntimeHintDto, SupervisorTierDto, VerificationCompletenessDto,
+    BindExposureDto, Command, CompactMcpItem, CompactStatus, DevPortGroupDto, DevPortOwnerDto,
+    DevPortSocketDto, HandshakeReply, IpFamilyDto, KillJobAccepted, KillJobResult, KillJobState,
+    KillPortOutcomeDto, KillPortPlanDto, KillPortResponse, ListDevPortsResponse,
+    OwnerKillOutcomeDto, OwnerSignalResultDto, PartialScanReasonDto, PortEndpointDto,
+    PrepareKillPortResponse, ProtectionCompletenessDto, ProtectionTierDto, RemoteProbeResultDto,
+    RequestEnvelope, ResponseEnvelope, ResponsePayload, RuntimeHintDto, ServerCallSummaryDto,
+    ServerToolInfoDto, ServerToolsResponseDto, SupervisorTierDto, ToolCallMetaDto,
+    ToolCallStatsResponseDto, ToolPolicyEntryDto, VerificationCompletenessDto,
     VerifiedPortOwnerDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR, VERIFICATION_SCOPE_SAME_UID,
 };
 use serde_json::json;
@@ -153,6 +155,8 @@ async fn test_cli_status_compact_and_mcp_disable_dry_run_and_kill_wait() {
                             sleeping: 1,
                             saved_mb: 120,
                             broker_alive: true,
+                            tok_total: 0,
+                            tok_grade: String::new(),
                         },
                     )
                     .unwrap(),
@@ -1389,6 +1393,7 @@ fn sample_port_owner_dto(
         collateral_ports_count: 18,
         other_listening_ports: (4001..=4016).collect(),
         other_listening_ports_truncated: true,
+        cwd_snippet: None,
     }
 }
 
@@ -2157,4 +2162,730 @@ async fn test_cli_kill_port_yes_stderr_key_replay_probe_first_and_exit_codes_0_2
         task_c.abort();
         let _ = fs::remove_file(&sock_c);
     }
+}
+
+#[tokio::test]
+async fn test_v2_5_tools_cli_list_policy_reset_and_strict_block() {
+    let tmp = TempDir::new().unwrap();
+    let sample_resp = ServerToolsResponseDto {
+        server_id: "cursor__fs".into(),
+        mode: "denylist".into(),
+        strict_block: true,
+        drift_state: "drifted".into(),
+        raw_tokens: 4000,
+        enabled_tokens: 2500,
+        saved_tokens: 1500,
+        token_grade: "B".into(),
+        tools: vec![
+            ServerToolInfoDto {
+                name: "read_file".into(),
+                description: "Read a local file".into(),
+                estimated_tokens: 2500,
+                enabled: true,
+                pin_status: "pinned".into(),
+                risk_flags: vec![],
+                calls_24h: 14,
+                last_called_unix_ms: Some(1_700_000_000_000),
+            },
+            ServerToolInfoDto {
+                name: "write_file".into(),
+                description: "Write a local file".into(),
+                estimated_tokens: 1500,
+                enabled: false,
+                pin_status: "modified".into(),
+                risk_flags: vec!["poison_credential_exfil".into()],
+                calls_24h: 0,
+                last_called_unix_ms: None,
+            },
+        ],
+    };
+    let sample_clone = sample_resp.clone();
+    let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), move |req| match &req.command {
+        Command::ListServerTools { .. } | Command::SetServerToolPolicy { .. } => {
+            ResponsePayload::Ok(serde_json::to_value(&sample_clone).unwrap())
+        }
+        Command::SetToolPinStrictBlock {
+            server_id,
+            strict_block,
+        } => ResponsePayload::Ok(json!({
+            "server_id": server_id,
+            "strict_block": strict_block,
+        })),
+        other => panic!("unexpected command: {other:?}"),
+    })
+    .await;
+
+    // 1. Human table view
+    let out_table = run_cli(tmp.path(), &["tools", "list", "cursor__fs"]).await;
+    assert_eq!(out_table.status.code(), Some(0));
+    let table_str = String::from_utf8_lossy(&out_table.stdout);
+    assert!(table_str.contains("Mode: denylist"), "stdout={table_str}");
+    assert!(table_str.contains("Strict-Block: on"), "stdout={table_str}");
+    assert!(table_str.contains("saved: ~1500"), "stdout={table_str}");
+    assert!(table_str.contains("read_file"), "stdout={table_str}");
+    assert!(
+        table_str.contains("poison_credential_exfil"),
+        "stdout={table_str}"
+    );
+
+    // 2. Compact LLM view
+    let out_compact = run_cli(tmp.path(), &["tools", "list", "cursor__fs", "--compact"]).await;
+    assert_eq!(out_compact.status.code(), Some(0));
+    let compact_str = String::from_utf8_lossy(&out_compact.stdout);
+    assert!(
+        compact_str.contains("server=cursor__fs mode=denylist strict_block=true"),
+        "stdout={compact_str}"
+    );
+    assert!(
+        compact_str.contains("off\twrite_file\t~1500\t0c\tmodified\tpoison_credential_exfil"),
+        "stdout={compact_str}"
+    );
+
+    // 3. JSON view
+    let out_json = run_cli(tmp.path(), &["tools", "list", "cursor__fs", "--json"]).await;
+    assert_eq!(out_json.status.code(), Some(0));
+    let decoded: ServerToolsResponseDto = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(decoded, sample_resp);
+
+    // 4. disable / enable / mode / reset / strict-block
+    for args in [
+        &[
+            "tools",
+            "disable",
+            "cursor__fs",
+            "write_file",
+            "delete_file",
+        ][..],
+        &["tools", "enable", "cursor__fs", "write_file"][..],
+        &["tools", "mode", "cursor__fs", "allowlist"][..],
+        &["tools", "reset", "cursor__fs"][..],
+        &[
+            "tools",
+            "strict-block",
+            "cursor__fs",
+            "--enabled",
+            "false",
+            "--json",
+        ][..],
+    ] {
+        let out = run_cli(tmp.path(), args).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 8);
+    assert!(matches!(
+        &recorded[3],
+        (
+            Command::SetServerToolPolicy {
+                server_id,
+                mode: None,
+                set_tools,
+                reset: false,
+            },
+            Some(_),
+        ) if server_id == "cursor__fs"
+            && set_tools == &vec![
+                ToolPolicyEntryDto { tool_name: "write_file".into(), enabled: false },
+                ToolPolicyEntryDto { tool_name: "delete_file".into(), enabled: false },
+            ]
+    ));
+    assert!(matches!(
+        &recorded[4],
+        (
+            Command::SetServerToolPolicy {
+                server_id,
+                mode: None,
+                set_tools,
+                reset: false,
+            },
+            Some(_),
+        ) if server_id == "cursor__fs"
+            && set_tools == &vec![ToolPolicyEntryDto { tool_name: "write_file".into(), enabled: true }]
+    ));
+    assert!(matches!(
+        &recorded[5],
+        (
+            Command::SetServerToolPolicy {
+                server_id,
+                mode: Some(m),
+                set_tools,
+                reset: false,
+            },
+            Some(_),
+        ) if server_id == "cursor__fs" && m == "allowlist" && set_tools.is_empty()
+    ));
+    assert!(matches!(
+        &recorded[6],
+        (
+            Command::SetServerToolPolicy {
+                server_id,
+                mode: None,
+                set_tools,
+                reset: true,
+            },
+            Some(_),
+        ) if server_id == "cursor__fs" && set_tools.is_empty()
+    ));
+    assert!(matches!(
+        &recorded[7],
+        (
+            Command::SetToolPinStrictBlock {
+                server_id,
+                strict_block: false,
+            },
+            Some(_),
+        ) if server_id == "cursor__fs"
+    ));
+
+    task.abort();
+    let _ = fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn test_v2_5_keychain_cli_local_guards_and_bind_ipc() {
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), |req| match &req.command {
+        Command::BindKeychainEnv {
+            client,
+            server_name,
+            env_key,
+            keychain_ref,
+            dry_run,
+        } => ResponsePayload::Ok(json!({
+            "client": client,
+            "server_name": server_name,
+            "env_key": env_key,
+            "keychain_ref": keychain_ref,
+            "dry_run": dry_run,
+        })),
+        other => panic!("unexpected IPC command during keychain test: {other:?}"),
+    })
+    .await;
+
+    // 1. Positional secret argument & invalid source combos rejected before touching IPC or Keychain.
+    for bad_args in [
+        &["keychain", "set", "gh_tok", "super_secret_argv"][..],
+        &["keychain", "set", "gh_tok"][..],
+        &["keychain", "set", "gh_tok", "--stdin", "--env", "GH_TOK"][..],
+    ] {
+        let out = run_cli(tmp.path(), bad_args).await;
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+    }
+
+    // 2. Unset env var, empty stdin, and invalid target URI rejected locally with exit 3 (0 IPC frames).
+    let unset_out = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "set",
+            "gh_tok",
+            "--env",
+            "MCP_PULSE_DEFINITELY_UNSET_VAR_V25",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(unset_out.status.code(), Some(3));
+    let unset_json: serde_json::Value = serde_json::from_slice(&unset_out.stdout).unwrap();
+    assert_eq!(unset_json["code"], "ERR_INVALID_ARGUMENT");
+
+    let empty_stdin_out = {
+        let home_buf = tmp.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            StdCommand::new(cli_bin())
+                .args(["keychain", "set", "gh_tok", "--stdin", "--json"])
+                .env("MCP_PULSE_HOME", &home_buf)
+                .env("HOME", &home_buf)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("execute keychain set --stdin")
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(empty_stdin_out.status.code(), Some(3));
+    let empty_stdin_json: serde_json::Value =
+        serde_json::from_slice(&empty_stdin_out.stdout).unwrap();
+    assert_eq!(empty_stdin_json["code"], "ERR_INVALID_ARGUMENT");
+
+    let bad_uri_out = run_cli(
+        tmp.path(),
+        &["keychain", "set", "../escape", "--stdin", "--json"],
+    )
+    .await;
+    assert_eq!(bad_uri_out.status.code(), Some(3));
+    let bad_uri_json: serde_json::Value = serde_json::from_slice(&bad_uri_out.stdout).unwrap();
+    assert_eq!(bad_uri_json["code"], "ERR_INVALID_ARGUMENT");
+
+    // 3. `keychain delete` without `--yes` fails cleanly with exit 3 without deleting or using IPC.
+    let del_no_yes = run_cli(tmp.path(), &["keychain", "delete", "gh_tok", "--json"]).await;
+    assert_eq!(del_no_yes.status.code(), Some(3));
+    let del_json: serde_json::Value = serde_json::from_slice(&del_no_yes.stdout).unwrap();
+    assert_eq!(del_json["code"], "ERR_INVALID_ARGUMENT");
+
+    // 4. `keychain list` on an ephemeral nonexistent service runs locally via Security.framework FFI (0 IPC frames).
+    let ephemeral_svc = format!("dev.mcppulse.nonexistent.cli.e2e.{}", std::process::id());
+    let list_out = run_cli(
+        tmp.path(),
+        &["keychain", "list", "--service", &ephemeral_svc, "--json"],
+    )
+    .await;
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    if list_out.status.success() {
+        assert_eq!(list_json["service"], ephemeral_svc);
+        assert_eq!(list_json["accounts"], json!([]));
+    } else {
+        // Headless CI with locked login Keychain may return ERR_KEYCHAIN_LOCKED.
+        assert_eq!(list_json["code"], "ERR_KEYCHAIN_LOCKED");
+    }
+
+    // 5. `keychain bind` rejects plaintext secret (missing `keychain://`) locally with exit 3 (0 IPC frames!).
+    let bad_bind = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "bind",
+            "gemini-cli",
+            "github",
+            "GITHUB_TOKEN",
+            "ghp_raw_plaintext_secret",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(bad_bind.status.code(), Some(3));
+    let bad_bind_json: serde_json::Value = serde_json::from_slice(&bad_bind.stdout).unwrap();
+    assert_eq!(bad_bind_json["code"], "ERR_INVALID_ARGUMENT");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        0,
+        "local keychain commands and rejected bind must send ZERO IPC frames"
+    );
+
+    // 6. Valid `keychain bind` dry-run & apply send ONLY `keychain://...` URI over IPC + normalize client slugs.
+    let bind_dry = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "bind",
+            "gemini-cli",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://github_token",
+            "--dry-run",
+        ],
+    )
+    .await;
+    assert_eq!(bind_dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bind_dry.stdout).contains(
+        "Dry-run: would bind gemini_cli/github env GITHUB_TOKEN -> keychain://github_token"
+    ));
+
+    let bind_apply = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "bind",
+            "vscode-insiders",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://dev.mcppulse.secrets/github_token",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(bind_apply.status.code(), Some(0));
+    let bind_json: serde_json::Value = serde_json::from_slice(&bind_apply.stdout).unwrap();
+    assert_eq!(bind_json["client"], "vscode_insiders");
+    assert_eq!(
+        bind_json["keychain_ref"],
+        "keychain://dev.mcppulse.secrets/github_token"
+    );
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(matches!(
+        &recorded[0],
+        (
+            Command::BindKeychainEnv {
+                client,
+                server_name,
+                env_key,
+                keychain_ref,
+                dry_run: true,
+            },
+            None,
+        ) if client == "gemini_cli"
+            && server_name == "github"
+            && env_key == "GITHUB_TOKEN"
+            && keychain_ref == "keychain://github_token"
+    ));
+    assert!(matches!(
+        &recorded[1],
+        (
+            Command::BindKeychainEnv {
+                client,
+                dry_run: false,
+                ..
+            },
+            Some(_),
+        ) if client == "vscode_insiders"
+    ));
+
+    task.abort();
+    let _ = fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn test_v2_5_proxy_stats_sleep_all_and_mcp_probe() {
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), |req| match &req.command {
+        Command::GetToolCallStats { .. } => ResponsePayload::Ok(
+            serde_json::to_value(ToolCallStatsResponseDto {
+                total_calls_24h: 22,
+                by_server: vec![ServerCallSummaryDto {
+                    server_id: "cursor__fs".into(),
+                    calls_24h: 22,
+                    error_calls_24h: 1,
+                    blocked_calls_24h: 3,
+                    last_call_unix_ms: Some(1_700_000_000_000),
+                    avg_duration_ms: 48,
+                }],
+                recent: vec![ToolCallMetaDto {
+                    ts_unix_ms: 1_700_000_000_000,
+                    client: "cursor".into(),
+                    server_id: "cursor__fs".into(),
+                    tool_name: "read_file".into(),
+                    duration_ms: 30,
+                    outcome: "ok".into(),
+                }],
+            })
+            .unwrap(),
+        ),
+        Command::ProxySleepAll => ResponsePayload::Ok(json!({
+            "slept_count": 3,
+            "skipped_busy": 1,
+        })),
+        Command::ProbeRemoteMcp {
+            client,
+            server_name,
+        } => ResponsePayload::Ok(
+            serde_json::to_value(RemoteProbeResultDto {
+                client: client.clone(),
+                server_name: server_name.clone(),
+                url_display: "https://mcp.linear.app/sse".into(),
+                reachable: true,
+                status_code: Some(401),
+                latency_ms: 74,
+                detected_transport: "sse_deprecated".into(),
+                deprecated_sse: true,
+                oauth_required: true,
+                authorization_servers: vec!["https://auth.linear.app".into()],
+                scopes_supported: vec!["read".into(), "write".into()],
+                error: None,
+            })
+            .unwrap(),
+        ),
+        other => panic!("unexpected command: {other:?}"),
+    })
+    .await;
+
+    let stats_compact = run_cli(
+        tmp.path(),
+        &[
+            "proxy",
+            "stats",
+            "--server",
+            "cursor__fs",
+            "--limit",
+            "10",
+            "--compact",
+        ],
+    )
+    .await;
+    assert_eq!(stats_compact.status.code(), Some(0));
+    let stats_str = String::from_utf8_lossy(&stats_compact.stdout);
+    assert!(
+        stats_str.contains("total_calls_24h=22"),
+        "stdout={stats_str}"
+    );
+    assert!(
+        stats_str.contains("srv\tcursor__fs\t22c\terr=1\tblk=3\tavg=48ms"),
+        "stdout={stats_str}"
+    );
+    assert!(
+        stats_str.contains("call\t1700000000000\tcursor\tcursor__fs\tread_file\t30ms\tok"),
+        "stdout={stats_str}"
+    );
+
+    let sleep_all = run_cli(tmp.path(), &["proxy", "sleep-all"]).await;
+    assert_eq!(sleep_all.status.code(), Some(0));
+    let sleep_str = String::from_utf8_lossy(&sleep_all.stdout);
+    assert!(
+        sleep_str.contains("Slept 3 active proxy server(s) (1 busy server(s) skipped)."),
+        "stdout={sleep_str}"
+    );
+
+    let probe_human = run_cli(tmp.path(), &["mcp", "probe", "roo-code", "linear"]).await;
+    assert_eq!(probe_human.status.code(), Some(0));
+    let probe_str = String::from_utf8_lossy(&probe_human.stdout);
+    assert!(
+        probe_str.contains("Remote MCP Probe: roo_code/linear"),
+        "stdout={probe_str}"
+    );
+    assert!(
+        probe_str.contains("Reachable:    yes (HTTP 401, 74ms)"),
+        "stdout={probe_str}"
+    );
+    assert!(
+        probe_str.contains("sse_deprecated [DEPRECATED SSE]"),
+        "stdout={probe_str}"
+    );
+    assert!(
+        probe_str.contains("https://auth.linear.app"),
+        "stdout={probe_str}"
+    );
+    assert!(probe_str.contains("read, write"), "stdout={probe_str}");
+
+    let probe_json = run_cli(tmp.path(), &["mcp", "probe", "cline", "docs", "--json"]).await;
+    assert_eq!(probe_json.status.code(), Some(0));
+    let pj: RemoteProbeResultDto = serde_json::from_slice(&probe_json.stdout).unwrap();
+    assert_eq!(pj.client, "cline");
+    assert_eq!(pj.server_name, "docs");
+    assert!(pj.oauth_required);
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    assert!(matches!(
+        &recorded[0],
+        (
+            Command::GetToolCallStats {
+                server_id: Some(sid),
+                limit: Some(10),
+            },
+            None,
+        ) if sid == "cursor__fs"
+    ));
+    assert!(matches!(&recorded[1], (Command::ProxySleepAll, Some(_))));
+    assert!(matches!(
+        &recorded[2],
+        (
+            Command::ProbeRemoteMcp {
+                client,
+                server_name,
+            },
+            None,
+        ) if client == "roo_code" && server_name == "linear"
+    ));
+    assert!(matches!(
+        &recorded[3],
+        (
+            Command::ProbeRemoteMcp {
+                client,
+                server_name,
+            },
+            None,
+        ) if client == "cline" && server_name == "docs"
+    ));
+
+    task.abort();
+    let _ = fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn test_v2_5_status_list_compact_token_tax_and_sort() {
+    let tmp = TempDir::new().unwrap();
+    let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), |req| match &req.command {
+        Command::Status { compact: true } => ResponsePayload::Ok(
+            serde_json::to_value(CompactStatus {
+                ram: "14.2/24GB".into(),
+                pressure: "green".into(),
+                mcp_on: 4,
+                dup: 0,
+                dup_mb: 0,
+                orphan: 0,
+                can_free_mb: 0,
+                seq: 11,
+                summary: "4 MCP running; system healthy".into(),
+                sleeping: 2,
+                saved_mb: 180,
+                broker_alive: true,
+                tok_total: 12400,
+                tok_grade: "B".into(),
+            })
+            .unwrap(),
+        ),
+        Command::ListMcps {
+            compact: true,
+            fields,
+            ..
+        } => {
+            let want = |k: &str| {
+                fields
+                    .as_ref()
+                    .is_none_or(|f| f.is_empty() || f.iter().any(|x| x == k))
+            };
+            let items = vec![
+                CompactMcpItem {
+                    n: "low_tok".into(),
+                    client: want("client").then(|| "cursor".into()),
+                    pid: want("pid").then_some(101),
+                    start: None,
+                    mb: want("mb").then_some(120),
+                    tree_mb: None,
+                    st: None,
+                    vi: None,
+                    en: None,
+                    remote: None,
+                    host: None,
+                    dup_group: None,
+                    stale_cwd: None,
+                    proxy: None,
+                    tok: want("tok").then_some(450),
+                    grade: want("grade").then(|| "A".into()),
+                    calls: want("calls").then_some(50),
+                    remote_type: None,
+                    project: false,
+                },
+                CompactMcpItem {
+                    n: "heavy_tok".into(),
+                    client: want("client").then(|| "gemini_cli".into()),
+                    pid: None,
+                    start: None,
+                    mb: None,
+                    tree_mb: None,
+                    st: None,
+                    vi: None,
+                    en: None,
+                    remote: Some(true),
+                    host: None,
+                    dup_group: None,
+                    stale_cwd: None,
+                    proxy: want("proxy").then(|| "sleeping".into()),
+                    tok: want("tok").then_some(18400),
+                    grade: want("grade").then(|| "F".into()),
+                    calls: want("calls").then_some(5),
+                    remote_type: want("remote_type").then(|| "streamable_http".into()),
+                    project: true,
+                },
+                CompactMcpItem {
+                    n: "mid_tok".into(),
+                    client: want("client").then(|| "cline".into()),
+                    pid: want("pid").then_some(103),
+                    start: None,
+                    mb: want("mb").then_some(240),
+                    tree_mb: None,
+                    st: None,
+                    vi: None,
+                    en: None,
+                    remote: None,
+                    host: None,
+                    dup_group: None,
+                    stale_cwd: None,
+                    proxy: None,
+                    tok: want("tok").then_some(3200),
+                    grade: want("grade").then(|| "C".into()),
+                    calls: want("calls").then_some(18),
+                    remote_type: None,
+                    project: false,
+                },
+            ];
+            ResponsePayload::Ok(serde_json::to_value(items).unwrap())
+        }
+        Command::ListMcps { compact: false, .. } => ResponsePayload::Ok(json!([
+            { "name": "s_small", "estimated_tokens": 500, "self_phys_footprint_mb": 200, "tool_calls_24h": 3 },
+            { "name": "s_large", "estimated_tokens": 9500, "self_phys_footprint_mb": 40, "tool_calls_24h": 42 }
+        ])),
+        other => panic!("unexpected command: {other:?}"),
+    })
+    .await;
+
+    // 1. status --compact surfaces tok_total & tok_grade while staying < 300 bytes.
+    let st_out = run_cli(tmp.path(), &["status", "--compact"]).await;
+    assert_eq!(st_out.status.code(), Some(0));
+    let st_str = String::from_utf8_lossy(&st_out.stdout).trim().to_string();
+    assert!(
+        st_str.len() < 300,
+        "status --compact must stay < 300 bytes, got {}: {st_str}",
+        st_str.len()
+    );
+    let st_json: serde_json::Value = serde_json::from_str(&st_str).unwrap();
+    assert_eq!(st_json["tok_total"], 12400);
+    assert_eq!(st_json["tok_grade"], "B");
+
+    // 2. list --compact default preserves daemon order & surfaces tok/grade/calls/remote_type/project.
+    let list_def = run_cli(tmp.path(), &["list", "--compact"]).await;
+    assert_eq!(list_def.status.code(), Some(0));
+    let def_json: serde_json::Value = serde_json::from_slice(&list_def.stdout).unwrap();
+    assert_eq!(def_json[0]["n"], "low_tok");
+    assert!(def_json[0].get("project").is_none());
+    assert_eq!(def_json[1]["n"], "heavy_tok");
+    assert!(def_json[1].get("pid").is_none());
+    assert!(def_json[1].get("mb").is_none());
+    assert_eq!(def_json[1]["proxy"], "sleeping");
+    assert_eq!(def_json[1]["tok"], 18400);
+    assert_eq!(def_json[1]["grade"], "F");
+    assert_eq!(def_json[1]["calls"], 5);
+    assert_eq!(def_json[1]["remote_type"], "streamable_http");
+    assert_eq!(def_json[1]["project"], true);
+
+    // 3. list --compact --sort tokens --limit 2 sorts BEFORE truncating.
+    let list_tok = run_cli(
+        tmp.path(),
+        &["list", "--compact", "--sort", "tokens", "--limit", "2"],
+    )
+    .await;
+    assert_eq!(list_tok.status.code(), Some(0));
+    let tok_json: serde_json::Value = serde_json::from_slice(&list_tok.stdout).unwrap();
+    assert_eq!(tok_json.as_array().unwrap().len(), 2);
+    assert_eq!(tok_json[0]["n"], "heavy_tok");
+    assert_eq!(tok_json[1]["n"], "mid_tok");
+
+    // 4. list --compact --sort mb sorts descending by RAM.
+    let list_mb = run_cli(tmp.path(), &["list", "--compact", "--sort", "mb"]).await;
+    assert_eq!(list_mb.status.code(), Some(0));
+    let mb_json: serde_json::Value = serde_json::from_slice(&list_mb.stdout).unwrap();
+    assert_eq!(mb_json[0]["n"], "mid_tok");
+    assert_eq!(mb_json[1]["n"], "low_tok");
+    assert_eq!(mb_json[2]["n"], "heavy_tok");
+
+    // 5. list --compact --sort calls --fields n injects `calls` for sorting then strips it cleanly.
+    let list_calls = run_cli(
+        tmp.path(),
+        &["list", "--compact", "--sort", "calls", "--fields", "n"],
+    )
+    .await;
+    assert_eq!(list_calls.status.code(), Some(0));
+    let calls_json: serde_json::Value = serde_json::from_slice(&list_calls.stdout).unwrap();
+    assert_eq!(calls_json[0]["n"], "low_tok");
+    assert_eq!(calls_json[1]["n"], "mid_tok");
+    assert_eq!(calls_json[2]["n"], "heavy_tok");
+    assert!(calls_json[0].get("calls").is_none());
+
+    // 6. Non-compact list --sort tokens sorts full McpEntryDto by `estimated_tokens`.
+    let list_full = run_cli(tmp.path(), &["list", "--sort", "tokens"]).await;
+    assert_eq!(list_full.status.code(), Some(0));
+    let full_json: serde_json::Value = serde_json::from_slice(&list_full.stdout).unwrap();
+    assert_eq!(full_json[0]["name"], "s_large");
+    assert_eq!(full_json[1]["name"], "s_small");
+
+    // Verify sort requested elevated fetch limit so sorting runs across full list before truncation.
+    let recorded = seen.lock().unwrap().clone();
+    assert!(matches!(
+        &recorded[2].0,
+        Command::ListMcps {
+            compact: true,
+            limit: Some(10_000),
+            ..
+        }
+    ));
+
+    task.abort();
+    let _ = fs::remove_file(&sock);
 }

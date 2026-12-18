@@ -4752,6 +4752,7 @@ fn evaluated_socket_to_dto(
                 collateral_ports_count: o.collateral_ports_count,
                 other_listening_ports: o.other_listening_ports.clone(),
                 other_listening_ports_truncated: o.other_listening_ports_truncated,
+                cwd_snippet: o.cwd_snippet.clone(),
             })
             .collect(),
     }

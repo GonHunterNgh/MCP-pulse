@@ -92,6 +92,13 @@ pub fn classify_env(key: &str, value: &str) -> EnvClassification {
         return EnvClassification::Secret;
     }
 
+    if value
+        .trim_start()
+        .starts_with(crate::macos::keychain::KEYCHAIN_URI_PREFIX)
+    {
+        return EnvClassification::Secret;
+    }
+
     if url_has_sensitive_parts(value) {
         return EnvClassification::Secret;
     }
@@ -769,4 +776,40 @@ fn url_has_sensitive_parts(raw: &str) -> bool {
         let ku = k.to_ascii_uppercase();
         URL_QUERY_SECRET_PATTERNS.iter().any(|pat| ku.contains(pat))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_env_always_marks_keychain_uris_as_secret() {
+        // Overrides IdentityAllowlist (`_PORT`, `HOST`, etc.) and KeyOnly names.
+        assert_eq!(
+            classify_env("DB_PORT", "keychain://dev.mcppulse.secrets/db_port"),
+            EnvClassification::Secret
+        );
+        assert_eq!(
+            classify_env("HOST", "keychain://my_host_secret"),
+            EnvClassification::Secret
+        );
+        assert_eq!(
+            classify_env("CUSTOM_VALUE", "keychain://custom_item"),
+            EnvClassification::Secret
+        );
+        assert_eq!(
+            classify_env("CUSTOM_VALUE", "  keychain://trimmed_item"),
+            EnvClassification::Secret
+        );
+
+        // Non-keychain values preserve existing classification behavior.
+        assert_eq!(
+            classify_env("DB_PORT", "5432"),
+            EnvClassification::IdentityAllowlist
+        );
+        assert_eq!(
+            classify_env("CUSTOM_VALUE", "plain_text"),
+            EnvClassification::KeyOnly
+        );
+    }
 }

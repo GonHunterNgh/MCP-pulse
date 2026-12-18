@@ -63,6 +63,7 @@ public enum AppTerminator {
         "opencode_jsonc",
         "opencode_json",
         "hermes",
+        "gemini_cli",
     ]
 
     public typealias ProcessInspector = @MainActor (pid_t) -> InspectedRunningApp?

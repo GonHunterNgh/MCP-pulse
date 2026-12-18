@@ -32,6 +32,14 @@ struct ProfilesAutoTabView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    sectionHeader(
+                        title: l10n.settingsInstantSectionHeader,
+                        badge: l10n.settingsInstantSectionBadge,
+                        subtitle: l10n.settingsInstantSectionSubtitle,
+                        icon: "bolt.circle.fill",
+                        color: .teal
+                    )
+
                     recommendedSetupCard
                     if coordinator.settingsEditor.showRecommendedSavedNotice {
                         recommendedNoticeCard(
@@ -46,23 +54,41 @@ struct ProfilesAutoTabView: View {
                             color: .green
                         )
                     }
+                    menuBarStyleSection
+                    profilesSection
+                    autoWrapQuickControlsSection
+                    pathSnapshotSection
+                    backgroundHelperSection
+
+                    Divider()
+                        .padding(.vertical, 4)
+
+                    sectionHeader(
+                        title: l10n.settingsDraftSectionHeader,
+                        badge: l10n.settingsDraftSectionBadge,
+                        subtitle: l10n.settingsDraftSectionSubtitle,
+                        icon: "doc.badge.gearshape.fill",
+                        color: coordinator.settingsEditor.isDirty ? .orange : .accentColor
+                    )
+
                     if coordinator.settingsEditor.isDirty || coordinator.settingsEditor.showRecommendedBanner {
                         pendingDiffCard
                     }
-                    profilesSection
-                    autoWrapSafeModeSection
+                    autoWrapDraftPoliciesSection
                     startOnDemandSection
                     cleanupSection
                     protectedAppsSection
                     openCodeAutoSleepSection
-                    pathSnapshotSection
-                    backgroundHelperSection
                 }
                 .padding(16)
             }
 
             Divider()
             stickyBottomBar
+        }
+        .onChange(of: coordinator.dashboardViewModel?.saveSettingsNonce) { _, newValue in
+            guard let newValue, newValue > 0 else { return }
+            triggerSaveWithKillSwitchCheck()
         }
         .confirmationDialog(
             l10n.settingsKillSwitchDialogTitle,
@@ -110,6 +136,79 @@ struct ProfilesAutoTabView: View {
         }
         .sheet(isPresented: $showSaveProfileSheet) {
             SaveProfileSheet(coordinator: coordinator)
+        }
+    }
+
+    private func sectionHeader(
+        title: String,
+        badge: String,
+        subtitle: String,
+        icon: String,
+        color: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: icon)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(color)
+                Text(badge)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.15))
+                    .foregroundStyle(color)
+                    .clipShape(Capsule())
+                Spacer()
+            }
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var menuBarStyleSection: some View {
+        GroupBox(l10n.settingsMenuBarStyleTitle) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(l10n.settingsMenuBarStyleSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 6) {
+                            Text(l10n.settingsMenuBarPreviewLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 4) {
+                                Image(systemName: coordinator.menuBarIconName)
+                                    .font(.caption)
+                                if !coordinator.menuBarTitle.isEmpty {
+                                    Text(coordinator.menuBarTitle)
+                                        .font(.caption.monospacedDigit())
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+
+                    Spacer()
+
+                    Picker("", selection: $coordinator.menuBarDisplayStyle) {
+                        ForEach(MenuBarDisplayStyle.allCases) { style in
+                            Text(l10n.menuBarStyleLabel(style)).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+            }
+            .padding(8)
         }
     }
 
@@ -343,9 +442,11 @@ struct ProfilesAutoTabView: View {
     }
 
     @ViewBuilder
-    private var autoWrapSafeModeSection: some View {
+    private var autoWrapQuickControlsSection: some View {
         let summary = coordinator.snapshot?.autoWrap
-        GroupBox(l10n.autoWrapSectionTitle) {
+        let trippedClients = (summary?.clients ?? []).filter(\.isCircuitBreakerTripped)
+        let decisions = summary?.rejectedDecisions ?? []
+        GroupBox(l10n.settingsAutoWrapQuickTitle) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -370,44 +471,32 @@ struct ProfilesAutoTabView: View {
                     .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                 }
 
-                if let clients = summary?.clients, !clients.isEmpty {
+                if !trippedClients.isEmpty {
                     Divider()
-                    ForEach(clients) { policy in
+                    ForEach(trippedClients) { policy in
                         HStack(spacing: 10) {
-                            Toggle(
-                                l10n.clientDisplayName(policy.client),
-                                isOn: Binding(
-                                    get: {
-                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] ?? policy.enabled
-                                    },
-                                    set: { newValue in
-                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] = newValue
-                                    }
-                                )
-                            )
+                            Text(l10n.clientDisplayName(policy.client))
+                                .font(.caption.weight(.semibold))
+                            Text(l10n.autoWrapCircuitBreakerBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.16))
+                                .foregroundStyle(.orange)
+                                .clipShape(Capsule())
+                                .help(policy.circuitBrokenReason ?? "")
                             Spacer()
-                            if policy.isCircuitBreakerTripped {
-                                Text(l10n.autoWrapCircuitBreakerBadge)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.16))
-                                    .foregroundStyle(.orange)
-                                    .clipShape(Capsule())
-                                    .help(policy.circuitBrokenReason ?? "")
-
-                                Button(l10n.autoWrapResetBreakerButton) {
-                                    coordinator.resetAutoWrapCircuitBreaker(client: policy.client)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                            Button(l10n.autoWrapResetBreakerButton) {
+                                coordinator.resetAutoWrapCircuitBreaker(client: policy.client)
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                         }
                     }
                 }
 
-                if let decisions = summary?.rejectedDecisions, !decisions.isEmpty {
+                if !decisions.isEmpty {
                     Divider()
                     Text(l10n.autoWrapOptOutSectionTitle)
                         .font(.caption.weight(.bold))
@@ -431,6 +520,43 @@ struct ProfilesAutoTabView: View {
                 }
             }
             .padding(8)
+        }
+    }
+
+    @ViewBuilder
+    private var autoWrapDraftPoliciesSection: some View {
+        if let clients = coordinator.snapshot?.autoWrap?.clients, !clients.isEmpty {
+            GroupBox(l10n.settingsAutoWrapDraftTitle) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(clients) { policy in
+                        HStack(spacing: 10) {
+                            Toggle(
+                                l10n.clientDisplayName(policy.client),
+                                isOn: Binding(
+                                    get: {
+                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] ?? policy.enabled
+                                    },
+                                    set: { newValue in
+                                        coordinator.settingsEditor.draft.autoWrapPolicies[policy.client] = newValue
+                                    }
+                                )
+                            )
+                            Spacer()
+                            if policy.isCircuitBreakerTripped {
+                                Text(l10n.autoWrapCircuitBreakerBadge)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.16))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                                    .help(policy.circuitBrokenReason ?? "")
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+            }
         }
     }
 
@@ -848,9 +974,13 @@ struct ProfilesAutoTabView: View {
                 Circle()
                     .fill(coordinator.settingsEditor.isDirty ? Color.orange : Color.green)
                     .frame(width: 8, height: 8)
-                Text(coordinator.settingsEditor.isDirty ? l10n.settingsUnsavedIndicator : l10n.settingsSavedIndicator)
-                    .font(.callout)
-                    .foregroundStyle(coordinator.settingsEditor.isDirty ? .primary : .secondary)
+                Text(
+                    coordinator.settingsEditor.isDirty
+                        ? l10n.settingsDraftUnsavedBar(count: diffItems.count)
+                        : l10n.settingsDraftSavedBar
+                )
+                .font(.callout)
+                .foregroundStyle(coordinator.settingsEditor.isDirty ? .primary : .secondary)
             }
 
             Spacer()
@@ -863,11 +993,7 @@ struct ProfilesAutoTabView: View {
             .disabled(!coordinator.settingsEditor.isDirty || coordinator.isBusyAction)
 
             Button(l10n.settingsSaveChanges) {
-                if coordinator.settingsEditor.draft.v2KillSwitchActive && !coordinator.settingsEditor.committed.v2KillSwitchActive {
-                    showKillSwitchConfirm = true
-                } else {
-                    commitSaveDraft()
-                }
+                triggerSaveWithKillSwitchCheck()
             }
             .buttonStyle(.borderedProminent)
             .disabled(!coordinator.settingsEditor.isDirty || !coordinator.isConnected || coordinator.isBusyAction)
@@ -875,6 +1001,17 @@ struct ProfilesAutoTabView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.bar)
+    }
+
+    private func triggerSaveWithKillSwitchCheck() {
+        guard coordinator.settingsEditor.isDirty, coordinator.isConnected, !coordinator.isBusyAction else {
+            return
+        }
+        if coordinator.settingsEditor.draft.v2KillSwitchActive && !coordinator.settingsEditor.committed.v2KillSwitchActive {
+            showKillSwitchConfirm = true
+        } else {
+            commitSaveDraft()
+        }
     }
 
     private func commitSaveDraft() {

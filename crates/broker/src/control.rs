@@ -517,6 +517,10 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
                 }
                 _ = core_writer.reports.notified() => {}
                 _ = metrics_tick.tick() => {
+                    let activity_batch = core_writer.drain_activity_buffer();
+                    if !activity_batch.is_empty() {
+                        core_writer.reports.push(BrokerReport::ToolCallBatch(activity_batch));
+                    }
                     let stats = core_writer.pool_stats();
                     core_writer.reports.push(BrokerReport::PoolMetricsSnapshot(stats));
                 }
@@ -724,6 +728,51 @@ async fn dispatch_control_command(
             (
                 BrokerControlReply::Ack {
                     config_version: None,
+                },
+                false,
+            )
+        }
+        BrokerControlCommand::ReloadToolPolicies { server_id } => {
+            if let Err(e) = validate_server_id(&server_id) {
+                return (
+                    BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInvalidJson,
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+            core.reload_tool_policies(&server_id);
+            (
+                BrokerControlReply::Ack {
+                    config_version: None,
+                },
+                false,
+            )
+        }
+        BrokerControlCommand::ReloadToolPins { server_id } => {
+            if let Err(e) = validate_server_id(&server_id) {
+                return (
+                    BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInvalidJson,
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+            core.reload_tool_pins(&server_id);
+            (
+                BrokerControlReply::Ack {
+                    config_version: None,
+                },
+                false,
+            )
+        }
+        BrokerControlCommand::SleepAllActive => {
+            let slept = core.sleep_all_active();
+            (
+                BrokerControlReply::Ack {
+                    config_version: Some(slept as u64),
                 },
                 false,
             )

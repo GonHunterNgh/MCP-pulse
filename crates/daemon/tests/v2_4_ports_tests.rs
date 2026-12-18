@@ -3192,6 +3192,7 @@ fn test_enforce_list_dev_ports_frame_budget_caps_strings_and_groups_under_1mib()
                     collateral_ports_count: 0,
                     other_listening_ports: Vec::new(),
                     other_listening_ports_truncated: false,
+                    cwd_snippet: None,
                 }],
             }],
             total_rss_mb: 32,

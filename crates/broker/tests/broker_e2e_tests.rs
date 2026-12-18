@@ -397,6 +397,10 @@ for line in sys.stdin:
             tools: json!([{"name": "echo", "description": "echo", "inputSchema": {"type": "object"}}]),
             prompts: json!([]),
             resources: json!([]),
+            server_info: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta: None,
         },
     )
     .unwrap();
@@ -1201,6 +1205,10 @@ for line in sys.stdin:
             ]),
             prompts: json!([]),
             resources: json!([]),
+            server_info: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta: None,
         },
     )
     .unwrap();

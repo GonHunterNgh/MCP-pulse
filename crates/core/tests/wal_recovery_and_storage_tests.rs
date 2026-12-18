@@ -714,6 +714,10 @@ fn test_flag_verifier_lazy_respawn_rearm_and_external_clear() {
         ambiguous: false,
         project_scoped: false,
         blocked_reason_code: None,
+        wrap_blocked_reason: None,
+        remote_transport: None,
+        remote_url_display: None,
+        remote_has_headers: false,
     }];
     let cleared = verifier
         .on_external_config_reload(&env.db, ClientId::OpenCodeJsonc, &manual_enabled)

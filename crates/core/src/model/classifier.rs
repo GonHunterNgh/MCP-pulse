@@ -686,6 +686,16 @@ pub fn match_host_signature(proc: &RawProcess) -> Option<&'static str> {
         return Some("Codex");
     }
 
+    if exe_lower.contains("/visual studio code - insiders.app/")
+        || exe_lower.contains("/code - insiders helper")
+        || comm_lower.starts_with("code - insiders helper")
+        || ((base == "code-insiders" || comm_lower == "code-insiders")
+            && (exe_lower.contains("visual studio code - insiders")
+                || exe_lower.contains("/code - insiders.app/")))
+    {
+        return Some("VS Code Insiders");
+    }
+
     if exe_lower.contains("/visual studio code.app/")
         || exe_lower.contains("/code helper")
         || comm_lower.starts_with("code helper")
@@ -693,6 +703,20 @@ pub fn match_host_signature(proc: &RawProcess) -> Option<&'static str> {
             && (exe_lower.contains("visual studio code") || exe_lower.contains("/code.app/")))
     {
         return Some("VS Code");
+    }
+
+    if base == "gemini"
+        || comm_lower == "gemini"
+        || ((base == "node" || base == "bun" || base == "npx")
+            && proc.args.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                al.contains("@google/gemini-cli")
+                    || al.ends_with("/gemini-cli")
+                    || al.contains("/gemini-cli/")
+                    || al.ends_with("/bin/gemini")
+            }))
+    {
+        return Some("Gemini CLI");
     }
 
     None
@@ -705,7 +729,12 @@ fn real_host_matches_client(real_host: &str, client: ClientId) -> bool {
         "Hermes" => client == ClientId::Hermes,
         "Claude" => matches!(client, ClientId::ClaudeDesktop | ClientId::ClaudeCode),
         "Codex" => client == ClientId::Codex,
-        "VS Code" => client == ClientId::VsCode,
+        "VS Code" => matches!(
+            client,
+            ClientId::VsCode | ClientId::Cline | ClientId::RooCode
+        ),
+        "VS Code Insiders" => client == ClientId::VsCodeInsiders,
+        "Gemini CLI" => client == ClientId::GeminiCli,
         "Cursor" => client == ClientId::Cursor,
         "Windsurf" => client == ClientId::Windsurf,
         "Orca" => false,

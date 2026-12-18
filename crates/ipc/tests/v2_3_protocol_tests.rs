@@ -244,6 +244,8 @@ fn v2_3_new_dtos_round_trip_and_default_from_empty_json() {
         redacted_command_preview: "npx".to_string(),
         created_at: 1_700_000_000,
         updated_at: 1_700_000_100,
+        kind: "auto_wrap".to_string(),
+        drift_detail: None,
     };
     let policy = AutoWrapClientPolicyDto {
         client: "cursor".to_string(),

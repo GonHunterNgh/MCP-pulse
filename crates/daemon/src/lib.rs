@@ -4,6 +4,7 @@ pub mod engine_v2_3;
 pub mod logging;
 pub mod ports_manager;
 pub mod reaper;
+pub mod remote_probe;
 pub mod server;
 pub mod startup;
 pub mod watcher;
@@ -136,6 +137,19 @@ impl TestDaemonHandle {
             pid,
             stats: None,
         });
+        let (tx, rx) = oneshot::channel();
+        let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+        let _ = rx.await;
+    }
+
+    #[doc(hidden)]
+    pub async fn send_broker_report_for_test(
+        &self,
+        report: mcp_pulse_ipc::broker_protocol::BrokerReport,
+    ) {
+        let _ = self
+            .internal_tx
+            .send(InternalMsg::BrokerReportReceived(report));
         let (tx, rx) = oneshot::channel();
         let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
         let _ = rx.await;

@@ -13,6 +13,10 @@ use std::time::Duration;
 use mcp_pulse_core::config::parse_original_env_json_pairs;
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
 use mcp_pulse_core::macos::code_sign::static_signing_identifier;
+use mcp_pulse_core::macos::keychain::{
+    is_keychain_uri, parse_keychain_uri, read_secret as read_keychain_secret, KeychainRef,
+    KeychainResult,
+};
 use mcp_pulse_core::macos::proc_collect::{
     collect_descendants_via_proc_listchildpids, is_pid_alive_non_zombie, kill_pgid_and_descendants,
     read_process_pidpath, verify_pid_identity,
@@ -30,6 +34,7 @@ use mcp_pulse_core::policy::path_probe::{
 use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord};
 use mcp_pulse_ipc::framing_v2::HARD_MAX_MESSAGE_SIZE;
+use secrecy::zeroize::Zeroize;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -591,6 +596,28 @@ impl UpstreamChildHandle {
     }
 }
 
+pub type KeychainSecretResolver =
+    Arc<dyn Fn(&KeychainRef) -> KeychainResult<SecretString> + Send + Sync>;
+
+/// Optional override hook for resolving `keychain://...` environment references at child spawn
+/// time. Production leaves this `None` (calling `mcp_pulse_core::macos::keychain::read_secret`);
+/// tests inject a deterministic in-memory closure without touching the host login Keychain.
+#[derive(Clone)]
+pub struct KeychainResolverHook(pub KeychainSecretResolver);
+
+impl std::fmt::Debug for KeychainResolverHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeychainResolverHook(<fn>)")
+    }
+}
+
+fn zeroize_env_vec(env_vec: &mut Vec<(String, String)>) {
+    for (_, val) in env_vec.iter_mut() {
+        val.zeroize();
+    }
+    env_vec.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_upstream_child(
     spec: &UpstreamLaunchSpec,
@@ -602,22 +629,94 @@ pub fn spawn_upstream_child(
     stderr_logger: RotatingLogWriter,
     stdout_tx: mpsc::UnboundedSender<UpstreamStdoutEvent>,
 ) -> Result<UpstreamChildHandle, String> {
-    // VF1: Atomically persist epoch record (F_FULLFSYNC) BEFORE spawning child!
-    epoch_file
-        .record_server_before_spawn(ExpectedServerEpoch {
-            server_id: spec.record.server_id.clone(),
-            exe_path: spec.exe_realpath.clone(),
-            logical_fingerprint: spec.logical_fingerprint.clone(),
-        })
-        .map_err(|e| format!("failed to write epoch file before spawn: {e}"))?;
+    spawn_upstream_child_with_resolver(
+        spec,
+        cwd,
+        epoch,
+        epoch_file,
+        paths,
+        soft_stdout_limit,
+        stderr_logger,
+        stdout_tx,
+        None,
+    )
+}
 
-    let mut clean_env: Vec<(String, String)> = spec
-        .env_map
-        .iter()
-        .filter(|(k, _)| k.as_str() != "PATH" && k.as_str() != "MCP_PULSE_BROKER_EPOCH")
-        .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
-        .collect();
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_upstream_child_with_resolver(
+    spec: &UpstreamLaunchSpec,
+    cwd: Option<&str>,
+    epoch: &str,
+    epoch_file: &BrokerEpochFile,
+    paths: &AppPaths,
+    soft_stdout_limit: usize,
+    stderr_logger: RotatingLogWriter,
+    stdout_tx: mpsc::UnboundedSender<UpstreamStdoutEvent>,
+    keychain_resolver: Option<&KeychainResolverHook>,
+) -> Result<UpstreamChildHandle, String> {
+    // Resolve `keychain://...` references ONLY at spawn time (never on sleeping discovery!)
+    // so `config_hmac` stays stable across secret rotation and Keychain is never touched idle.
+    let mut clean_env: Vec<(String, String)> = Vec::with_capacity(spec.env_map.len() + 1);
+    let mut resolved_keychain_secrets: Vec<SecretString> = Vec::new();
+    for (k, v) in &spec.env_map {
+        if k.as_str() == "PATH" || k.as_str() == "MCP_PULSE_BROKER_EPOCH" {
+            continue;
+        }
+        let raw_val = v.expose_secret();
+        if spec.server_only_env_map.contains_key(k) && is_keychain_uri(raw_val) {
+            let kref = match parse_keychain_uri(raw_val) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    zeroize_env_vec(&mut clean_env);
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: invalid keychain URI for env '{k}'"
+                    ));
+                }
+                Err(e) => {
+                    zeroize_env_vec(&mut clean_env);
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: invalid keychain URI for env '{k}': {e}"
+                    ));
+                }
+            };
+            let resolved = match keychain_resolver {
+                Some(hook) => (hook.0)(&kref),
+                None => read_keychain_secret(&kref),
+            };
+            match resolved {
+                Ok(secret) => {
+                    clean_env.push((k.clone(), secret.expose_secret().to_string()));
+                    resolved_keychain_secrets.push(secret);
+                }
+                Err(err) => {
+                    zeroize_env_vec(&mut clean_env);
+                    if err.is_locked() {
+                        return Err(format!(
+                            "ERR_KEYCHAIN_LOCKED: failed resolving Keychain env '{k}' ({}): {err}",
+                            kref.format_keychain_uri()
+                        ));
+                    }
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: failed resolving Keychain env '{k}' ({}): {err}",
+                        kref.format_keychain_uri()
+                    ));
+                }
+            }
+        } else {
+            clean_env.push((k.clone(), raw_val.to_string()));
+        }
+    }
     clean_env.push(("MCP_PULSE_BROKER_EPOCH".to_string(), epoch.to_string()));
+
+    // VF1: Atomically persist epoch record (F_FULLFSYNC) BEFORE spawning child!
+    if let Err(e) = epoch_file.record_server_before_spawn(ExpectedServerEpoch {
+        server_id: spec.record.server_id.clone(),
+        exe_path: spec.exe_realpath.clone(),
+        logical_fingerprint: spec.logical_fingerprint.clone(),
+    }) {
+        zeroize_env_vec(&mut clean_env);
+        return Err(format!("failed to write epoch file before spawn: {e}"));
+    }
 
     let valid_cwd = cwd.map(PathBuf::from).filter(|p| p.is_dir());
 
@@ -628,7 +727,7 @@ pub fn spawn_upstream_child(
             None
         };
 
-    let clean_spec = CleanSpawnSpec {
+    let mut clean_spec = CleanSpawnSpec {
         program: PathBuf::from(&spec.command),
         args: spec.args.clone(),
         cwd: valid_cwd,
@@ -641,7 +740,11 @@ pub fn spawn_upstream_child(
         new_process_group: true,
     };
 
-    let mut std_child = spawn_clean(&clean_spec, &[]).map_err(|e| {
+    let spawn_res = spawn_clean(&clean_spec, &[]);
+    // Immediately zeroize spawned environment buffers (including resolved Keychain secrets).
+    zeroize_env_vec(&mut clean_spec.env);
+
+    let mut std_child = spawn_res.map_err(|e| {
         format!(
             "failed to spawn upstream '{}' via spawn_clean: {e}",
             spec.command
@@ -736,7 +839,8 @@ pub fn spawn_upstream_child(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let server_label = spec.record.server_id.clone();
-    let literal_secrets = spec.server_only_env_secrets.clone();
+    let mut literal_secrets = spec.server_only_env_secrets.clone();
+    literal_secrets.extend(resolved_keychain_secrets);
 
     let stderr_task = tokio::spawn(async move {
         let mut stderr = stderr;

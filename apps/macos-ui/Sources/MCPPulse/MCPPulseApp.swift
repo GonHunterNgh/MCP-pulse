@@ -23,6 +23,85 @@ struct MCPPulseApp: App {
             DashboardView(coordinator: coordinator)
         }
         .defaultSize(width: 960, height: 640)
+        .commands {
+            DashboardCommands(coordinator: coordinator)
+        }
+    }
+}
+
+private struct DashboardCommands: Commands {
+    let coordinator: AppCoordinator
+    @Environment(\.openWindow) private var openWindow
+
+    private var l10n: L10n { coordinator.l10n }
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(l10n.menuShortcutSettings) {
+                coordinator.openSettingsTab()
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "dashboard")
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+
+        CommandMenu(l10n.menuNavigateTitle) {
+            Button(l10n.tabTitle(.mcp)) {
+                openTab(.mcp)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+
+            Button(l10n.tabTitle(.apps)) {
+                openTab(.apps)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+
+            Button(l10n.tabTitle(.profiles)) {
+                openTab(.profiles)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+
+            Button(l10n.tabTitle(.audit)) {
+                openTab(.audit)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+
+            Button(l10n.tabTitle(.ports)) {
+                openTab(.ports)
+            }
+            .keyboardShortcut("5", modifiers: .command)
+
+            Divider()
+
+            Button(l10n.menuShortcutFocusSearch) {
+                coordinator.requestFocusSearch()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(coordinator.dashboardViewModel == nil)
+
+            Button(l10n.menuShortcutRefresh) {
+                coordinator.refreshCurrentTab()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(!coordinator.isConnected || coordinator.dashboardViewModel == nil)
+
+            Button(l10n.menuShortcutSaveSettings) {
+                coordinator.requestSaveSettingsDraft()
+            }
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(
+                !coordinator.isConnected
+                    || coordinator.isBusyAction
+                    || !coordinator.settingsEditor.isDirty
+                    || coordinator.dashboardViewModel?.selectedTab != .profiles
+            )
+        }
+    }
+
+    private func openTab(_ tab: DashboardTab) {
+        coordinator.selectOrOpenTab(tab)
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "dashboard")
     }
 }
 
@@ -34,8 +113,10 @@ private struct MenuBarLabelView: View {
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: coordinator.menuBarIconName)
-            Text(coordinator.menuBarTitle)
-                .monospacedDigit()
+            if !coordinator.menuBarTitle.isEmpty {
+                Text(coordinator.menuBarTitle)
+                    .monospacedDigit()
+            }
         }
     }
 }

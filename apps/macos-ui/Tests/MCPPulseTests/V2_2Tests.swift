@@ -574,11 +574,11 @@ final class V2_2Tests: XCTestCase {
 
     func testSyncTargetsExcludeSourceAndHermesAndConflictAliasNaming() {
         let targetsExcludingCursor = SyncClientTarget.availableTargets(excluding: "cursor")
-        XCTAssertEqual(targetsExcludingCursor.count, 8)
+        XCTAssertEqual(targetsExcludingCursor.count, 12)
         XCTAssertFalse(targetsExcludingCursor.contains { $0.slug == "cursor" })
         XCTAssertFalse(targetsExcludingCursor.contains { $0.slug == "hermes" })
 
-        XCTAssertEqual(SyncClientTarget.availableTargets(excluding: "opencode").count, 7)
+        XCTAssertEqual(SyncClientTarget.availableTargets(excluding: "opencode").count, 11)
         XCTAssertEqual(SyncClientTarget.proxyClientFlag(for: "opencode_jsonc"), "opencode")
         XCTAssertEqual(SyncClientTarget.proxyClientFlag(for: "claude_desktop"), "claude_desktop")
         XCTAssertEqual(SyncClientTarget.suggestedAlias(for: "context7"), "context7-shared")

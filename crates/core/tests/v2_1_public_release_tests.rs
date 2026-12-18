@@ -144,6 +144,10 @@ fn test_cursor_and_windsurf_jsonc_adapters_and_remote_truth_table() {
         ambiguous: false,
         project_scoped: false,
         blocked_reason_code: None,
+        wrap_blocked_reason: None,
+        remote_transport: None,
+        remote_url_display: None,
+        remote_has_headers: false,
     };
     assert!(wrap_denylist_reason(&self_wrap).is_some());
 
@@ -161,6 +165,10 @@ fn test_cursor_and_windsurf_jsonc_adapters_and_remote_truth_table() {
         ambiguous: false,
         project_scoped: false,
         blocked_reason_code: None,
+        wrap_blocked_reason: None,
+        remote_transport: None,
+        remote_url_display: None,
+        remote_has_headers: false,
     };
     assert!(wrap_denylist_reason(&opencode_serve).is_some());
 
@@ -423,7 +431,7 @@ fn test_state_db_v2_to_v3_migration_creates_backup_and_preserves_data() {
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("state.db.pre-v5.")
+                .starts_with(&format!("state.db.pre-v{STATE_DB_SCHEMA_VERSION}."))
         })
         .collect();
     assert_eq!(

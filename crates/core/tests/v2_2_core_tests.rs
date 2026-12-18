@@ -282,7 +282,8 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("state.db.pre-v5.") && name.ends_with(&pid_suffix)
+            name.starts_with(&format!("state.db.pre-v{STATE_DB_SCHEMA_VERSION}."))
+                && name.ends_with(&pid_suffix)
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected exactly 1 v3 backup");
@@ -300,7 +301,7 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
             .unwrap()
     };
     assert_eq!(ver, STATE_DB_SCHEMA_VERSION);
-    assert_eq!(STATE_DB_SCHEMA_VERSION, 5);
+    const { assert!(STATE_DB_SCHEMA_VERSION >= 5) };
 
     assert_eq!(
         db.get_wrapped_server("antigravity__pw")

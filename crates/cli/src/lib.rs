@@ -1,6 +1,7 @@
 pub mod client;
 pub mod launchd;
 pub mod proxy_stub;
+pub mod v2_5;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -17,12 +18,17 @@ use mcp_pulse_ipc::protocol::{
     validate_port_idempotency_key, BindExposureDto, Command, DevPortGroupDto, HandshakeReply,
     IpFamilyDto, KillJobAccepted, KillJobResult, KillJobState, KillPortOutcomeDto, KillPortPlanDto,
     KillPortResponse, ListDevPortsResponse, PortOwnerRef, PrepareKillPortResponse,
-    ProtectionCompletenessDto, ProtectionTierDto, RuntimeHintDto, VerificationCompletenessDto,
-    IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    ProtectionCompletenessDto, ProtectionTierDto, RemoteProbeResultDto, RuntimeHintDto,
+    ServerToolsResponseDto, ToolCallStatsResponseDto, ToolPolicyEntryDto,
+    VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
 };
 use uuid::Uuid;
 
 use client::{resolve_home, CliClientError, DaemonSession};
+pub use v2_5::{
+    parse_client_slug_arg, resolve_keychain_target, trim_single_trailing_newline, ListSortBy,
+    ToolPolicyMode,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,6 +64,9 @@ pub enum TopCommand {
         since_seq: Option<u64>,
         #[arg(long)]
         limit: Option<usize>,
+        /// Sort results descending by `tokens`, `mb`, or `calls` (default preserves daemon order)
+        #[arg(long, value_enum)]
+        sort: Option<ListSortBy>,
     },
     /// List grouped user applications and AI hosts
     Apps {
@@ -101,7 +110,7 @@ pub enum TopCommand {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Inspect or toggle 9-client MCP configurations via WAL
+    /// Inspect, toggle, or probe 13-client MCP configurations via WAL
     Mcp {
         #[command(subcommand)]
         action: McpSubcommand,
@@ -182,12 +191,23 @@ pub enum TopCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect and govern per-server MCP tools, Token Tax, and rug-pull drift pinning
+    Tools {
+        #[command(subcommand)]
+        action: ToolsSubcommand,
+    },
+    /// Manage macOS Keychain secret references locally (secrets never cross IPC or CLI argv)
+    Keychain {
+        #[command(subcommand)]
+        action: KeychainSubcommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum McpSubcommand {
     List,
     Enable {
+        #[arg(value_parser = parse_client_slug_arg)]
         client: String,
         server: String,
         #[arg(long)]
@@ -196,6 +216,7 @@ pub enum McpSubcommand {
         idempotency_key: Option<String>,
     },
     Disable {
+        #[arg(value_parser = parse_client_slug_arg)]
         client: String,
         server: String,
         #[arg(long)]
@@ -204,9 +225,138 @@ pub enum McpSubcommand {
         idempotency_key: Option<String>,
     },
     DismissRestart {
+        #[arg(value_parser = parse_client_slug_arg)]
         client: String,
         #[arg(long)]
         idempotency_key: Option<String>,
+    },
+    /// Probe a configured remote MCP server endpoint on-demand (transport & RFC 9728 OAuth)
+    Probe {
+        #[arg(value_parser = parse_client_slug_arg)]
+        client: String,
+        server: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ToolsSubcommand {
+    /// List cached tools, Token Tax, 24h call counts, policy mode, and poisoning flags
+    List {
+        server_id: String,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable one or more tools for a wrapped server
+    Disable {
+        server_id: String,
+        #[arg(required = true, num_args = 1..)]
+        tool_names: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable one or more tools for a wrapped server
+    Enable {
+        server_id: String,
+        #[arg(required = true, num_args = 1..)]
+        tool_names: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch a wrapped server's tool filter mode between `denylist` and `allowlist`
+    Mode {
+        server_id: String,
+        #[arg(value_enum)]
+        mode: ToolPolicyMode,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset all per-tool filters for a wrapped server back to defaults
+    Reset {
+        server_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable or disable strict rug-pull drift blocking for a wrapped server
+    StrictBlock {
+        server_id: String,
+        #[arg(long, action = ArgAction::Set)]
+        enabled: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeychainSubcommand {
+    /// Store a secret locally in macOS Keychain via --stdin or --env (NEVER as a positional arg)
+    Set {
+        /// Account name or full `keychain://<service>/<account>` URI
+        name: String,
+        /// Read secret value from stdin (strips a single trailing \r\n or \n)
+        #[arg(long, conflicts_with = "env", required_unless_present = "env")]
+        stdin: bool,
+        /// Read secret value from an environment variable
+        #[arg(
+            long,
+            value_name = "VAR",
+            conflicts_with = "stdin",
+            required_unless_present = "stdin"
+        )]
+        env: Option<String>,
+        /// Keychain service name (defaults to `dev.mcppulse.secrets`)
+        #[arg(long, value_name = "SERVICE")]
+        service: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Keychain item names under a service locally (names only, zero secret data)
+    List {
+        /// Keychain service name (defaults to `dev.mcppulse.secrets`)
+        #[arg(long, value_name = "SERVICE")]
+        service: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a secret locally from macOS Keychain (requires explicit --yes)
+    Delete {
+        /// Account name or full `keychain://<service>/<account>` URI
+        name: String,
+        /// Confirm permanent deletion of the Keychain item
+        #[arg(long)]
+        yes: bool,
+        /// Keychain service name (defaults to `dev.mcppulse.secrets`)
+        #[arg(long, value_name = "SERVICE")]
+        service: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bind an MCP server env key to a validated `keychain://...` reference via daemon WAL
+    Bind {
+        #[arg(value_parser = parse_client_slug_arg)]
+        client: String,
+        server: String,
+        env_key: String,
+        keychain_ref: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -273,7 +423,7 @@ pub enum ConfigSubcommand {
     },
     /// Configure per-client Auto-Wrap policy, circuit-breaker reset, or opt-out clearing
     AutoWrap {
-        #[arg(long)]
+        #[arg(long, value_parser = parse_client_slug_arg)]
         client: String,
         #[arg(long, action = ArgAction::Set)]
         enabled: bool,
@@ -287,7 +437,7 @@ pub enum ConfigSubcommand {
     /// Pause Auto-Wrap globally or for one client for 24h (or resume early)
     #[command(name = "auto-wrap-pause-24h")]
     AutoWrapPause24h {
-        #[arg(long)]
+        #[arg(long, value_parser = parse_client_slug_arg)]
         client: Option<String>,
         #[arg(long)]
         resume: bool,
@@ -377,6 +527,7 @@ pub enum DaemonSubcommand {
 #[derive(Debug, Subcommand)]
 pub enum ProxySubcommand {
     Wrap {
+        #[arg(value_parser = parse_client_slug_arg)]
         client: String,
         server: String,
         #[arg(long)]
@@ -387,6 +538,7 @@ pub enum ProxySubcommand {
         idempotency_key: Option<String>,
     },
     Unwrap {
+        #[arg(value_parser = parse_client_slug_arg)]
         client: String,
         server: String,
         #[arg(long)]
@@ -406,9 +558,15 @@ pub enum ProxySubcommand {
         idempotency_key: Option<String>,
     },
     Sync {
+        #[arg(value_parser = parse_client_slug_arg)]
         source_client: String,
         source_server: String,
-        #[arg(long = "to", value_delimiter = ',', required = true)]
+        #[arg(
+            long = "to",
+            value_delimiter = ',',
+            required = true,
+            value_parser = parse_client_slug_arg
+        )]
         to: Vec<String>,
         #[arg(long, default_value = "skip")]
         conflict: String,
@@ -421,6 +579,7 @@ pub enum ProxySubcommand {
     },
     Unsync {
         source_server_id: String,
+        #[arg(value_parser = parse_client_slug_arg)]
         target_client: String,
         target_server_name: String,
         #[arg(long)]
@@ -444,6 +603,24 @@ pub enum ProxySubcommand {
         server_id: String,
         #[arg(long)]
         idempotency_key: Option<String>,
+    },
+    /// Sleep all idle active wrapped proxy instances immediately
+    SleepAll {
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show metadata-only 24h tool call statistics and recent calls (zero args/bodies)
+    Stats {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        json: bool,
     },
     Refresh {
         server_id: String,
@@ -504,12 +681,22 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
             fields,
             since_seq,
             limit,
-        } => Some(Command::ListMcps {
-            compact: *compact,
-            fields: fields.clone(),
-            since_seq: *since_seq,
-            limit: limit.or_else(|| compact.then_some(10)),
-        }),
+            sort,
+        } => {
+            let (eff_fields, _) =
+                v2_5::prepare_list_fields_for_sort(fields.clone(), *compact, *sort);
+            let eff_limit = if sort.is_some() {
+                compact.then_some(v2_5::LIST_SORT_FETCH_LIMIT)
+            } else {
+                limit.or_else(|| compact.then_some(10))
+            };
+            Some(Command::ListMcps {
+                compact: *compact,
+                fields: eff_fields,
+                since_seq: *since_seq,
+                limit: eff_limit,
+            })
+        }
         TopCommand::Apps {
             compact,
             include_system,
@@ -581,6 +768,10 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
             }),
             McpSubcommand::DismissRestart { client, .. } => Some(Command::DismissRestartBanner {
                 client: client.clone(),
+            }),
+            McpSubcommand::Probe { client, server, .. } => Some(Command::ProbeRemoteMcp {
+                client: client.clone(),
+                server_name: server.clone(),
             }),
         },
         TopCommand::Profile { action } => match action {
@@ -796,6 +987,11 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
             ProxySubcommand::Sleep { server_id, .. } => Some(Command::ProxySleep {
                 server_id: server_id.clone(),
             }),
+            ProxySubcommand::SleepAll { .. } => Some(Command::ProxySleepAll),
+            ProxySubcommand::Stats { server, limit, .. } => Some(Command::GetToolCallStats {
+                server_id: server.clone(),
+                limit: *limit,
+            }),
             ProxySubcommand::Refresh { server_id, .. } => Some(Command::ProxyRefresh {
                 server_id: server_id.clone(),
             }),
@@ -861,20 +1057,96 @@ pub fn command_preview_for_contract(cmd: &TopCommand) -> Option<Command> {
                 })
             }
         }
+        TopCommand::Tools { action } => match action {
+            ToolsSubcommand::List { server_id, .. } => Some(Command::ListServerTools {
+                server_id: server_id.clone(),
+            }),
+            ToolsSubcommand::Disable {
+                server_id,
+                tool_names,
+                ..
+            } => Some(Command::SetServerToolPolicy {
+                server_id: server_id.clone(),
+                mode: None,
+                set_tools: tool_names
+                    .iter()
+                    .map(|name| ToolPolicyEntryDto {
+                        tool_name: name.clone(),
+                        enabled: false,
+                    })
+                    .collect(),
+                reset: false,
+            }),
+            ToolsSubcommand::Enable {
+                server_id,
+                tool_names,
+                ..
+            } => Some(Command::SetServerToolPolicy {
+                server_id: server_id.clone(),
+                mode: None,
+                set_tools: tool_names
+                    .iter()
+                    .map(|name| ToolPolicyEntryDto {
+                        tool_name: name.clone(),
+                        enabled: true,
+                    })
+                    .collect(),
+                reset: false,
+            }),
+            ToolsSubcommand::Mode {
+                server_id, mode, ..
+            } => Some(Command::SetServerToolPolicy {
+                server_id: server_id.clone(),
+                mode: Some(mode.as_str().to_string()),
+                set_tools: Vec::new(),
+                reset: false,
+            }),
+            ToolsSubcommand::Reset { server_id, .. } => Some(Command::SetServerToolPolicy {
+                server_id: server_id.clone(),
+                mode: None,
+                set_tools: Vec::new(),
+                reset: true,
+            }),
+            ToolsSubcommand::StrictBlock {
+                server_id, enabled, ..
+            } => Some(Command::SetToolPinStrictBlock {
+                server_id: server_id.clone(),
+                strict_block: *enabled,
+            }),
+        },
+        TopCommand::Keychain { action } => match action {
+            KeychainSubcommand::Set { .. }
+            | KeychainSubcommand::List { .. }
+            | KeychainSubcommand::Delete { .. } => None,
+            KeychainSubcommand::Bind {
+                client,
+                server,
+                env_key,
+                keychain_ref,
+                dry_run,
+                ..
+            } => Some(Command::BindKeychainEnv {
+                client: client.clone(),
+                server_name: server.clone(),
+                env_key: env_key.clone(),
+                keychain_ref: keychain_ref.clone(),
+                dry_run: *dry_run,
+            }),
+        },
     }
 }
 
 fn split_client_server_guess(target: &str, server_name: Option<&str>) -> (String, String) {
     if let Some(s) = server_name {
-        return (target.to_string(), s.to_string());
+        return (v2_5::normalize_client_slug_lossy(target), s.to_string());
     }
     if let Some((c, s)) = target.split_once(':') {
-        return (c.to_string(), s.to_string());
+        return (v2_5::normalize_client_slug_lossy(c), s.to_string());
     }
     if let Some((c, s)) = target.split_once("__") {
-        return (c.to_string(), s.to_string());
+        return (v2_5::normalize_client_slug_lossy(c), s.to_string());
     }
-    (target.to_string(), String::new())
+    (v2_5::normalize_client_slug_lossy(target), String::new())
 }
 
 pub fn run_cli_entrypoint() -> i32 {
@@ -890,6 +1162,39 @@ pub fn run_cli_entrypoint() -> i32 {
         eprintln!();
         return 2;
     };
+
+    // Local-only macOS Keychain FFI fast path: raw secrets NEVER start Tokio or touch IPC.
+    if let TopCommand::Keychain { action } = &command {
+        match action {
+            KeychainSubcommand::Set {
+                name,
+                stdin,
+                env,
+                service,
+                json,
+            } => {
+                return v2_5::handle_keychain_set_local(
+                    name,
+                    *stdin,
+                    env.as_deref(),
+                    service.as_deref(),
+                    *json,
+                );
+            }
+            KeychainSubcommand::List { service, json } => {
+                return v2_5::handle_keychain_list_local(service.as_deref(), *json);
+            }
+            KeychainSubcommand::Delete {
+                name,
+                yes,
+                service,
+                json,
+            } => {
+                return v2_5::handle_keychain_delete_local(name, *yes, service.as_deref(), *json);
+            }
+            KeychainSubcommand::Bind { .. } => {}
+        }
+    }
 
     let home = match resolve_home() {
         Ok(h) => h,
@@ -1012,6 +1317,74 @@ async fn async_main(home: std::path::PathBuf, command: TopCommand) -> i32 {
         .await;
     }
 
+    if let TopCommand::Tools { action } = command {
+        return handle_tools_cli(&home, action).await;
+    }
+
+    if let TopCommand::Keychain {
+        action:
+            KeychainSubcommand::Bind {
+                client,
+                server,
+                env_key,
+                keychain_ref,
+                dry_run,
+                idempotency_key,
+                json,
+            },
+    } = command
+    {
+        return handle_keychain_bind_cli(
+            &home,
+            client,
+            server,
+            env_key,
+            keychain_ref,
+            dry_run,
+            idempotency_key,
+            json,
+        )
+        .await;
+    }
+
+    if let TopCommand::Mcp {
+        action:
+            McpSubcommand::Probe {
+                client,
+                server,
+                json,
+            },
+    } = command
+    {
+        return handle_mcp_probe_cli(&home, client, server, json).await;
+    }
+
+    if let TopCommand::Proxy {
+        action:
+            Some(ProxySubcommand::Stats {
+                server,
+                limit,
+                compact,
+                json,
+            }),
+        ..
+    } = command
+    {
+        return handle_proxy_stats_cli(&home, server, limit, compact, json).await;
+    }
+
+    if let TopCommand::Proxy {
+        action:
+            Some(ProxySubcommand::SleepAll {
+                idempotency_key,
+                json,
+            }),
+        ..
+    } = command
+    {
+        return handle_proxy_sleep_all_cli(&home, idempotency_key, json).await;
+    }
+
     let mut session = match DaemonSession::connect_or_kickstart(&home).await {
         Ok(s) => s,
         Err(err) => {
@@ -1050,10 +1423,10 @@ async fn resolve_wrapped_target(
     server_name: Option<String>,
 ) -> Result<(String, String), CliClientError> {
     if let Some(s) = server_name {
-        return Ok((target.to_string(), s));
+        return Ok((v2_5::normalize_client_slug_lossy(target), s));
     }
     if let Some((c, s)) = target.split_once(':') {
-        return Ok((c.to_string(), s.to_string()));
+        return Ok((v2_5::normalize_client_slug_lossy(c), s.to_string()));
     }
     if let Ok(snap) = session.send(Command::GetSnapshot, None).await {
         if let Some(servers) = snap.get("servers").and_then(|v| v.as_array()) {
@@ -1070,7 +1443,7 @@ async fn resolve_wrapped_target(
         }
     }
     if let Some((c, s)) = target.split_once("__") {
-        return Ok((c.to_string(), s.to_string()));
+        return Ok((v2_5::normalize_client_slug_lossy(c), s.to_string()));
     }
     Err(CliClientError::Transport(format!(
         "could not resolve client & server_name from target '{target}'; pass `<client> <server_name>`"
@@ -1084,26 +1457,54 @@ async fn dispatch(
 ) -> Result<serde_json::Value, CliClientError> {
     match cmd {
         TopCommand::Status { compact, json: _ } => {
-            session.send(Command::Status { compact }, None).await
+            let val = session.send(Command::Status { compact }, None).await?;
+            Ok(if compact {
+                v2_5::prune_compact_status_value(val)
+            } else {
+                val
+            })
         }
         TopCommand::List {
             compact,
             fields,
             since_seq,
             limit,
+            sort,
         } => {
-            let eff_limit = limit.or_else(|| compact.then_some(10));
-            session
+            let final_limit = limit.or_else(|| compact.then_some(10));
+            let (req_fields, strip_field) =
+                v2_5::prepare_list_fields_for_sort(fields, compact, sort);
+            let req_limit = if sort.is_some() {
+                compact.then_some(v2_5::LIST_SORT_FETCH_LIMIT)
+            } else {
+                final_limit
+            };
+            let val = session
                 .send(
                     Command::ListMcps {
                         compact,
-                        fields,
+                        fields: req_fields,
                         since_seq,
-                        limit: eff_limit,
+                        limit: req_limit,
                     },
                     None,
                 )
-                .await
+                .await?;
+            let val = if compact {
+                v2_5::prune_compact_list_value(val)
+            } else {
+                val
+            };
+            if sort.is_some() {
+                Ok(v2_5::apply_list_sort_and_limit(
+                    val,
+                    sort,
+                    final_limit,
+                    strip_field,
+                ))
+            } else {
+                Ok(val)
+            }
         }
         TopCommand::Apps {
             compact,
@@ -1270,6 +1671,9 @@ async fn dispatch(
                 session
                     .send(Command::DismissRestartBanner { client }, key)
                     .await
+            }
+            McpSubcommand::Probe { .. } => {
+                unreachable!("handled before generic dispatch")
             }
         },
         TopCommand::Profile { action } => match action {
@@ -1676,6 +2080,9 @@ async fn dispatch(
                 let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
                 session.send(Command::ProxySleep { server_id }, key).await
             }
+            ProxySubcommand::SleepAll { .. } | ProxySubcommand::Stats { .. } => {
+                unreachable!("handled before generic dispatch")
+            }
             ProxySubcommand::Refresh {
                 server_id,
                 idempotency_key,
@@ -1740,8 +2147,456 @@ async fn dispatch(
             let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
             session.send(Command::UnwrapAll { dry_run }, key).await
         }
-        TopCommand::Ports { .. } | TopCommand::KillPort { .. } => {
+        TopCommand::Ports { .. }
+        | TopCommand::KillPort { .. }
+        | TopCommand::Tools { .. }
+        | TopCommand::Keychain { .. } => {
             unreachable!("handled before generic dispatch")
+        }
+    }
+}
+
+fn emit_v25_client_error(json_output: bool, err: &CliClientError) -> i32 {
+    let exit_code = match err {
+        CliClientError::Api(api) => match api.code {
+            ErrorCode::ErrIdempotencyReconcileRequired | ErrorCode::ErrTxReconcileRequired => 4,
+            ErrorCode::ErrInvalidArgument => 3,
+            _ => 1,
+        },
+        _ => 1,
+    };
+    if json_output {
+        println!("{}", err.to_json_value());
+    } else {
+        match err {
+            CliClientError::Api(api) => {
+                eprintln!("{:?}: {}", api.code, api.message);
+                if let Some(ref hint) = api.hint {
+                    eprintln!("hint: {hint}");
+                }
+            }
+            other => {
+                let v = other.to_json_value();
+                eprintln!(
+                    "{}",
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("daemon client error")
+                );
+            }
+        }
+    }
+    exit_code
+}
+
+async fn handle_tools_cli(home: &Path, action: ToolsSubcommand) -> i32 {
+    let json = match &action {
+        ToolsSubcommand::List { json, .. }
+        | ToolsSubcommand::Disable { json, .. }
+        | ToolsSubcommand::Enable { json, .. }
+        | ToolsSubcommand::Mode { json, .. }
+        | ToolsSubcommand::Reset { json, .. }
+        | ToolsSubcommand::StrictBlock { json, .. } => *json,
+    };
+    let server_id_ref = match &action {
+        ToolsSubcommand::List { server_id, .. }
+        | ToolsSubcommand::Disable { server_id, .. }
+        | ToolsSubcommand::Enable { server_id, .. }
+        | ToolsSubcommand::Mode { server_id, .. }
+        | ToolsSubcommand::Reset { server_id, .. }
+        | ToolsSubcommand::StrictBlock { server_id, .. } => server_id.as_str(),
+    };
+    if server_id_ref.trim().is_empty() {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "server_id must not be empty",
+        );
+        return 3;
+    }
+
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+
+    match action {
+        ToolsSubcommand::List {
+            server_id,
+            compact,
+            json,
+        } => {
+            let val = match session
+                .send(Command::ListServerTools { server_id }, None)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+                return 0;
+            }
+            match serde_json::from_value::<ServerToolsResponseDto>(val) {
+                Ok(resp) => {
+                    println!("{}", v2_5::format_server_tools_human(&resp, compact));
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error_value(
+                        false,
+                        ErrorCode::ErrInternal,
+                        &format!("failed to decode ServerToolsResponseDto: {e}"),
+                    );
+                    1
+                }
+            }
+        }
+        ToolsSubcommand::Disable {
+            server_id,
+            tool_names,
+            idempotency_key,
+            json,
+        } => {
+            let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+            let set_tools = tool_names
+                .into_iter()
+                .map(|tool_name| ToolPolicyEntryDto {
+                    tool_name,
+                    enabled: false,
+                })
+                .collect();
+            let val = match session
+                .send(
+                    Command::SetServerToolPolicy {
+                        server_id: server_id.clone(),
+                        mode: None,
+                        set_tools,
+                        reset: false,
+                    },
+                    key,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+            } else {
+                println!(
+                    "{}",
+                    v2_5::format_tool_policy_update_human(&server_id, &val)
+                );
+            }
+            0
+        }
+        ToolsSubcommand::Enable {
+            server_id,
+            tool_names,
+            idempotency_key,
+            json,
+        } => {
+            let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+            let set_tools = tool_names
+                .into_iter()
+                .map(|tool_name| ToolPolicyEntryDto {
+                    tool_name,
+                    enabled: true,
+                })
+                .collect();
+            let val = match session
+                .send(
+                    Command::SetServerToolPolicy {
+                        server_id: server_id.clone(),
+                        mode: None,
+                        set_tools,
+                        reset: false,
+                    },
+                    key,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+            } else {
+                println!(
+                    "{}",
+                    v2_5::format_tool_policy_update_human(&server_id, &val)
+                );
+            }
+            0
+        }
+        ToolsSubcommand::Mode {
+            server_id,
+            mode,
+            idempotency_key,
+            json,
+        } => {
+            let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+            let val = match session
+                .send(
+                    Command::SetServerToolPolicy {
+                        server_id: server_id.clone(),
+                        mode: Some(mode.as_str().to_string()),
+                        set_tools: Vec::new(),
+                        reset: false,
+                    },
+                    key,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+            } else {
+                println!(
+                    "{}",
+                    v2_5::format_tool_policy_update_human(&server_id, &val)
+                );
+            }
+            0
+        }
+        ToolsSubcommand::Reset {
+            server_id,
+            idempotency_key,
+            json,
+        } => {
+            let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+            let val = match session
+                .send(
+                    Command::SetServerToolPolicy {
+                        server_id: server_id.clone(),
+                        mode: None,
+                        set_tools: Vec::new(),
+                        reset: true,
+                    },
+                    key,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+            } else {
+                println!(
+                    "{}",
+                    v2_5::format_tool_policy_update_human(&server_id, &val)
+                );
+            }
+            0
+        }
+        ToolsSubcommand::StrictBlock {
+            server_id,
+            enabled,
+            idempotency_key,
+            json,
+        } => {
+            let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+            let val = match session
+                .send(
+                    Command::SetToolPinStrictBlock {
+                        server_id: server_id.clone(),
+                        strict_block: enabled,
+                    },
+                    key,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return emit_v25_client_error(json, &err),
+            };
+            if json {
+                println!("{val}");
+            } else {
+                println!(
+                    "Updated strict rug-pull blocking for {server_id}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_keychain_bind_cli(
+    home: &Path,
+    client: String,
+    server: String,
+    env_key: String,
+    keychain_ref: String,
+    dry_run: bool,
+    idempotency_key: Option<String>,
+    json: bool,
+) -> i32 {
+    if server.trim().is_empty() {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "server name must not be empty",
+        );
+        return 3;
+    }
+    if let Err(msg) = v2_5::validate_env_key(&env_key) {
+        emit_cli_error_value(json, ErrorCode::ErrInvalidArgument, &msg);
+        return 3;
+    }
+    // Validate `keychain://...` URI locally BEFORE touching IPC.
+    if let Err(msg) = v2_5::validate_keychain_bind_ref(&keychain_ref) {
+        emit_cli_error_value(json, ErrorCode::ErrInvalidArgument, &msg);
+        return 3;
+    }
+
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
+    let trimmed_ref = keychain_ref.trim().to_string();
+    let trimmed_env = env_key.trim().to_string();
+    let val = match session
+        .send(
+            Command::BindKeychainEnv {
+                client: client.clone(),
+                server_name: server.clone(),
+                env_key: trimmed_env.clone(),
+                keychain_ref: trimmed_ref.clone(),
+                dry_run,
+            },
+            key,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    if json {
+        println!("{val}");
+    } else {
+        println!(
+            "{}",
+            v2_5::format_keychain_bind_human(&client, &server, &trimmed_env, &trimmed_ref, dry_run)
+        );
+    }
+    0
+}
+
+async fn handle_proxy_stats_cli(
+    home: &Path,
+    server: Option<String>,
+    limit: Option<u32>,
+    compact: bool,
+    json: bool,
+) -> i32 {
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    let val = match session
+        .send(
+            Command::GetToolCallStats {
+                server_id: server,
+                limit,
+            },
+            None,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    if json {
+        println!("{val}");
+        return 0;
+    }
+    match serde_json::from_value::<ToolCallStatsResponseDto>(val) {
+        Ok(resp) => {
+            println!("{}", v2_5::format_tool_call_stats_human(&resp, compact));
+            0
+        }
+        Err(e) => {
+            emit_cli_error_value(
+                false,
+                ErrorCode::ErrInternal,
+                &format!("failed to decode ToolCallStatsResponseDto: {e}"),
+            );
+            1
+        }
+    }
+}
+
+async fn handle_proxy_sleep_all_cli(
+    home: &Path,
+    idempotency_key: Option<String>,
+    json: bool,
+) -> i32 {
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    let key = Some(idempotency_key.unwrap_or_else(new_idem_key));
+    let val = match session.send(Command::ProxySleepAll, key).await {
+        Ok(v) => v,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    if json {
+        println!("{val}");
+    } else {
+        println!("{}", v2_5::format_proxy_sleep_all_human(&val));
+    }
+    0
+}
+
+async fn handle_mcp_probe_cli(home: &Path, client: String, server: String, json: bool) -> i32 {
+    if server.trim().is_empty() {
+        emit_cli_error_value(
+            json,
+            ErrorCode::ErrInvalidArgument,
+            "server name must not be empty",
+        );
+        return 3;
+    }
+    let mut session = match DaemonSession::connect_or_kickstart(home).await {
+        Ok(s) => s,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    let val = match session
+        .send(
+            Command::ProbeRemoteMcp {
+                client,
+                server_name: server,
+            },
+            None,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return emit_v25_client_error(json, &err),
+    };
+    if json {
+        println!("{val}");
+        return 0;
+    }
+    match serde_json::from_value::<RemoteProbeResultDto>(val) {
+        Ok(resp) => {
+            println!("{}", v2_5::format_remote_probe_human(&resp));
+            0
+        }
+        Err(e) => {
+            emit_cli_error_value(
+                false,
+                ErrorCode::ErrInternal,
+                &format!("failed to decode RemoteProbeResultDto: {e}"),
+            );
+            1
         }
     }
 }
@@ -1857,7 +2712,7 @@ fn map_kill_port_response_exit_code(resp: &KillPortResponse) -> i32 {
     }
 }
 
-fn emit_cli_error_value(json_output: bool, code: ErrorCode, message: &str) {
+pub(crate) fn emit_cli_error_value(json_output: bool, code: ErrorCode, message: &str) {
     if json_output {
         let code_val = serde_json::to_value(code)
             .unwrap_or_else(|_| serde_json::Value::String("ERR_INTERNAL".into()));

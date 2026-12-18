@@ -16,14 +16,16 @@ use crate::macos::code_sign::static_signing_identifier;
 use crate::macos::fd_probe::probe_process_listening_tcp_fds;
 use crate::macos::proc_collect::{
     mach_ticks_to_ns, query_argmax, read_bsdinfo_result, read_pidpath, read_procargs2,
-    read_rusage_v4, read_taskinfo,
+    read_process_cwd, read_rusage_v4, read_taskinfo,
 };
+use crate::model::fingerprint::redact_log_line;
 use crate::{CoreError, Result};
 
 pub const MAX_FDS_PER_PID: usize = 4096;
 pub const MAX_TOTAL_LISTENERS: usize = 1024;
 pub const SCAN_TIMEOUT_MS: u64 = 2000;
 pub const DISPLAY_OTHER_PORTS_CAP: usize = 16;
+pub const MAX_CWD_SNIPPET_CHARS: usize = 80;
 
 const PROC_UID_ONLY: u32 = 4;
 const SZOMB: u32 = 5;
@@ -161,6 +163,8 @@ pub struct DevPortOwner {
     /// Display-capped (`<= 16`) sorted distinct listening ports OTHER than this group's port.
     pub other_listening_ports: Vec<u16>,
     pub other_listening_ports_truncated: bool,
+    /// Sanitized home-relative or last-2-component CWD snippet (`<= 80` chars, zero secrets).
+    pub cwd_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,6 +500,8 @@ fn scan_ports_internal(
     let mut processes_by_pid: BTreeMap<u32, ScannedProcessMeta> = BTreeMap::new();
     // Per-scan local cache keyed by `(pid, start_abstime)` to avoid duplicate metadata work within one scan.
     let mut meta_cache: HashMap<(u32, u64), ScannedProcessMeta> = HashMap::new();
+    let mut cwd_snippets_by_pid: HashMap<u32, Option<String>> = HashMap::new();
+    let home_dir = std::env::var("HOME").ok();
     let mut scratch_args_buf: Vec<u8> = Vec::new();
 
     // (pid, start_abstime) -> BTreeSet<ListenerEndpoint>
@@ -618,6 +624,10 @@ fn scan_ports_internal(
                 })
                 .clone();
             processes_by_pid.insert(pid, meta);
+            cwd_snippets_by_pid.entry(pid).or_insert_with(|| {
+                read_process_cwd(pid)
+                    .and_then(|raw| sanitize_cwd_snippet(&raw, home_dir.as_deref()))
+            });
             owner_endpoints.insert((pid, start_abstime), pid_endpoints);
             listener_pids_to_include.insert((pid, start_abstime));
         }
@@ -634,6 +644,7 @@ fn scan_ports_internal(
         &owner_endpoints,
         &listener_pids_to_include,
         &processes_by_pid,
+        &cwd_snippets_by_pid,
     );
 
     Ok(ListeningPortScanResult {
@@ -658,6 +669,7 @@ fn build_port_groups(
     owner_endpoints: &BTreeMap<OwnerKey, BTreeSet<ListenerEndpoint>>,
     listener_pids: &BTreeSet<OwnerKey>,
     processes_by_pid: &BTreeMap<u32, ScannedProcessMeta>,
+    cwd_snippets_by_pid: &HashMap<u32, Option<String>>,
 ) -> Vec<DevPortGroup> {
     let mut by_port: PortSocketOwnerMap = BTreeMap::new();
 
@@ -743,6 +755,7 @@ fn build_port_groups(
                     collateral_ports_count,
                     other_listening_ports,
                     other_listening_ports_truncated,
+                    cwd_snippet: cwd_snippets_by_pid.get(&pid).and_then(Clone::clone),
                 });
             }
 
@@ -1127,6 +1140,119 @@ pub fn classify_bind_exposure(ip: IpAddr) -> BindExposure {
     }
 }
 
+/// Sanitizes a raw process CWD path into a compact, secret-free display snippet:
+/// - Inside `$HOME`: `~` or `~/...` (compacting to `~/…/<parent>/<leaf>` when exceeding 80 chars).
+/// - Outside `$HOME`: keeps 1–2 component paths (e.g. `/tmp`, `/opt/app`) or compacts deeper paths
+///   to `…/<parent>/<leaf>` (last 2 components only).
+/// - Strips control chars, redacts secret-looking path segments, and clamps to `<= 80` chars.
+pub fn sanitize_cwd_snippet(raw: &str, home: Option<&str>) -> Option<String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let normalized = if cleaned == "/" {
+        "/".to_string()
+    } else {
+        let stripped = cleaned.trim_end_matches('/');
+        if stripped.is_empty() {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        }
+    };
+
+    let home_norm = home
+        .map(|h| h.trim().trim_end_matches('/'))
+        .filter(|h| !h.is_empty() && *h != "/");
+
+    let candidate = if let Some(h) = home_norm {
+        if normalized == h {
+            "~".to_string()
+        } else if let Some(rel) = normalized
+            .strip_prefix(h)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let parts: Vec<String> = rel
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .map(|seg| redact_log_line(seg, ""))
+                .collect();
+            if parts.is_empty() {
+                "~".to_string()
+            } else {
+                let full_rel = format!("~/{}", parts.join("/"));
+                if full_rel.chars().count() <= MAX_CWD_SNIPPET_CHARS || parts.len() <= 2 {
+                    full_rel
+                } else {
+                    let n = parts.len();
+                    format!("~/…/{}/{}", parts[n - 2], parts[n - 1])
+                }
+            }
+        } else {
+            format_non_home_path(&normalized)
+        }
+    } else {
+        format_non_home_path(&normalized)
+    };
+
+    let clamped = clamp_cwd_tail(&candidate, MAX_CWD_SNIPPET_CHARS);
+    if clamped.is_empty() {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+fn format_non_home_path(normalized: &str) -> String {
+    if normalized == "/" {
+        return "/".to_string();
+    }
+    let is_abs = normalized.starts_with('/');
+    let parts: Vec<String> = normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| redact_log_line(seg, ""))
+        .collect();
+    match parts.as_slice() {
+        [] => String::new(),
+        [a] => {
+            if is_abs {
+                format!("/{a}")
+            } else {
+                a.clone()
+            }
+        }
+        [a, b] => {
+            if is_abs {
+                format!("/{a}/{b}")
+            } else {
+                format!("{a}/{b}")
+            }
+        }
+        many => {
+            let n = many.len();
+            format!("…/{}/{}", many[n - 2], many[n - 1])
+        }
+    }
+}
+
+fn clamp_cwd_tail(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let keep = max_chars - 1;
+    let tail: String = s.chars().skip(total - keep).collect();
+    format!("…{tail}")
+}
+
 /// Pure display hint ONLY — NEVER treated as safety evidence (`SPEC_V2_4.md §3.1`).
 pub fn is_known_dev_port(port: u16) -> bool {
     matches!(
@@ -1291,5 +1417,70 @@ mod tests {
 
         assert_eq!(classify_proc_list_result(0, 0).unwrap(), 0);
         assert_eq!(classify_proc_list_result(64, 0).unwrap(), 64);
+    }
+
+    #[test]
+    fn test_sanitize_cwd_snippet_home_relative_non_home_clamp_and_redaction() {
+        let home = Some("/Users/example");
+
+        assert_eq!(sanitize_cwd_snippet("", home), None);
+        assert_eq!(sanitize_cwd_snippet("   \n\t ", home), None);
+        assert_eq!(sanitize_cwd_snippet("/", home).as_deref(), Some("/"));
+        assert_eq!(
+            sanitize_cwd_snippet("/Users/example", home).as_deref(),
+            Some("~")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/Users/example/", home).as_deref(),
+            Some("~")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/Users/example/dev/webapp/", home).as_deref(),
+            Some("~/dev/webapp")
+        );
+
+        // Sibling prefix `/Users/example-other/...` must NOT match `/Users/example`
+        assert_eq!(
+            sanitize_cwd_snippet("/Users/example-other/work/my-service", home).as_deref(),
+            Some("…/work/my-service")
+        );
+
+        // Outside $HOME: 1-2 components kept, >=3 compacted to last 2 components
+        assert_eq!(sanitize_cwd_snippet("/tmp", home).as_deref(), Some("/tmp"));
+        assert_eq!(
+            sanitize_cwd_snippet("/opt/app", home).as_deref(),
+            Some("/opt/app")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/opt/homebrew/var/www/frontend", home).as_deref(),
+            Some("…/www/frontend")
+        );
+
+        // Long path inside $HOME (>80 chars) compacts to `~/…/<parent>/<leaf>`
+        let deep_home = "/Users/example/very/long/workspace/hierarchy/with/many/deeply/nested/subfolders/services/billing-api";
+        let deep_snip = sanitize_cwd_snippet(deep_home, home).unwrap();
+        assert_eq!(deep_snip, "~/…/services/billing-api");
+        assert!(deep_snip.chars().count() <= MAX_CWD_SNIPPET_CHARS);
+
+        // Overlong single leaf clamps to <= 80 chars safely (including multibyte UTF-8)
+        let long_utf8 = format!("/Users/example/{}", "đ".repeat(120));
+        let clamped = sanitize_cwd_snippet(&long_utf8, home).unwrap();
+        assert_eq!(clamped.chars().count(), MAX_CWD_SNIPPET_CHARS);
+        assert!(clamped.starts_with('…'));
+
+        // Secret-looking segments are redacted and control chars stripped
+        let secret_dir = "/Users/example/dev/token=supersecret99/sk-live123456\n/app";
+        let redacted = sanitize_cwd_snippet(secret_dir, home).unwrap();
+        assert!(!redacted.contains("supersecret99"));
+        assert!(!redacted.contains("sk-live123456"));
+        assert!(!redacted.contains('\n'));
+        assert!(redacted.ends_with("/app"));
+
+        // Live PROC_PIDVNODEPATHINFO read on current process succeeds and sanitizes cleanly
+        let self_cwd = read_process_cwd(std::process::id()).expect("current process cwd");
+        let self_home = std::env::var("HOME").ok();
+        let self_snip = sanitize_cwd_snippet(&self_cwd, self_home.as_deref()).unwrap();
+        assert!(!self_snip.is_empty());
+        assert!(self_snip.chars().count() <= MAX_CWD_SNIPPET_CHARS);
     }
 }

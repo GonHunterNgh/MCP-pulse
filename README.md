@@ -3,19 +3,19 @@
 
 [Tiếng Việt (README.vi.md)](README.vi.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
 
-[![Release v2.4.1](https://img.shields.io/badge/release-v2.4.1-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.4.1)
+[![Release v2.5.0](https://img.shields.io/badge/release-v2.5.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.5.0)
 [![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#platform-support)
 [![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#architecture-overview)
 [![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Native macOS (Apple Silicon) **MCP, Application RAM & Dev Ports Control Center** built with a single-writer **Rust** daemon (`mcp-pulsed`), a crash-isolated lazy proxy broker (`mcp-pulse-broker`), a zero-Tokio stdio shim / ultra-low-token **Rust CLI** (`mcp-pulse`), and a native **SwiftUI** Menu Bar + 5-tab Dashboard app (`MCPPulse.app`).
+Native macOS (Apple Silicon) **MCP Governance, Context Token Tax, Application RAM & Dev Ports Control Center** built with a single-writer **Rust** daemon (`mcp-pulsed`), a crash-isolated lazy proxy broker (`mcp-pulse-broker`), a zero-Tokio stdio shim / ultra-low-token **Rust CLI** (`mcp-pulse`), and a native **SwiftUI** Menu Bar + 5-tab Dashboard app (`MCPPulse.app`).
 
 ---
 
 <!-- section:platform-support -->
 ## Platform Support
 
-MCP Pulse relies directly on Apple Silicon macOS kernel APIs (`libproc`, `proc_pid_rusage`, `PROC_PIDFDSOCKETINFO`, `audit_token_t` / `LOCAL_PEERTOKEN`, `launchd`, and SwiftUI 6). No cross-platform ports are promised.
+MCP Pulse relies directly on Apple Silicon macOS kernel and security APIs (`libproc`, `proc_pid_rusage`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDVNODEPATHINFO`, `audit_token_t` / `LOCAL_PEERTOKEN`, `Security.framework` Keychain FFI, `launchd`, and SwiftUI 6). No cross-platform ports are promised.
 
 | Platform | Architecture | Status | Notes |
 |---|---|---|---|
@@ -29,69 +29,78 @@ MCP Pulse relies directly on Apple Silicon macOS kernel APIs (`libproc`, `proc_p
 <!-- section:why-mcp-pulse -->
 ## Why MCP Pulse?
 
-Running multiple AI coding apps (`Cursor`, `Windsurf`, `Claude Desktop`, `Claude Code`, `VS Code`, `Codex`, `OpenCode`, `Antigravity`, `Hermes`) spawns dozens of duplicate Node/Python MCP servers (`filesystem`, `github`, `playwright`, etc.) and leaves orphaned local dev listeners holding gigabytes of RAM and conflicting localhost ports.
+Running multiple AI coding apps (`Cursor`, `Windsurf`, `Claude Desktop`, `Claude Code`, `VS Code`, `VS Code Insiders`, `Codex`, `OpenCode`, `Antigravity`, `Hermes`, `Gemini CLI`, `Cline`, `Roo Code`) spawns dozens of duplicate Node/Python MCP servers (`filesystem`, `github`, `playwright`, etc.), bloats every model prompt with tens of thousands of unused tool-schema tokens, exposes plaintext API keys in JSON configs, and leaves orphaned local dev listeners holding gigabytes of RAM and conflicting localhost ports.
 
 ### Two Core Pillars
 
-1. **MCP Control Center & Lazy Proxy (`mcp-pulse-broker` + 9-Client WAL):** Answers `initialize` and `tools/list` in `<50 ms` from a local `0600` manifest cache, wakes the real upstream server only on the first `tools/call`, sleeps idle servers automatically (`5–120` min) without dropping IDE connections, and mutates client configs via 2-phase `F_FULLFSYNC` WAL + CAS guards.
-2. **macOS RAM & Dev Ports Control (`MCPPulse.app` + `mcp-pulse ports`):** Tracks real process memory with 16-level `.app` bundle-ID host attribution and adds an on-demand **Dev Ports Manager** with zero background polling, full uncapped collateral-port visibility, safe loopback **Open in Browser**, and two-phase identity-bound port stopping.
+1. **MCP Governance, Token Tax & Lazy Proxy (`mcp-pulse-broker` + 13-Client WAL):** Answers `initialize`, `tools/list`, and MCP `2026-07-28` `server/discover` in `<50 ms` from a local `0600` HMAC-verified manifest cache (zero wake), trims unused tools per server to cut context token tax, pins tool schemas offline against rug-pull/prompt-injection drift, injects opt-in `keychain://` secrets strictly at spawn time, wakes real upstreams only on `tools/call`, sleeps idle servers automatically (`5–120` min), and mutates 13 client configs via 2-phase `F_FULLFSYNC` WAL + CAS guards.
+2. **macOS RAM & Dev Ports Control (`MCPPulse.app` + `mcp-pulse ports`):** Tracks real process memory with 16-level `.app` bundle-ID host attribution and provides an on-demand **Dev Ports Manager** with zero background polling, sanitized `cwd` snippets, full uncapped collateral-port visibility, safe loopback **Open in Browser**, **Copy URL / Copy PID**, and two-phase identity-bound port stopping.
 
 ### Who Is It For / Who Doesn't Need It?
 
 | User Profile | Fit | Why |
 |---|---|---|
-| **AI & Coding Power Users on Apple Silicon** | **Great fit** | Runs 2+ AI IDEs/CLIs (`Cursor`, `Claude Code`, `Codex`, `OpenCode`, etc.) and local dev servers (`vite`, `next`, `uvicorn`, Docker, DBs) and wants unified RAM + config + port control. |
-| **General macOS Users / Single-Client / Non-ARM64** | **Probably unnecessary** | If you only run one MCP server in a single client, rarely hit RAM or port conflicts, or use Intel Mac / Windows / Linux, native Activity Monitor or manual IDE settings are simpler. |
+| **AI & Coding Power Users on Apple Silicon** | **Great fit** | Runs 2+ AI IDEs/CLIs (`Cursor`, `Claude Code`, `Gemini CLI`, `Codex`, `OpenCode`, `Cline`, `Roo Code`, etc.) and local dev servers (`vite`, `next`, `uvicorn`, Docker, DBs) and wants unified RAM, context token budget, tool governance, secret hygiene, and port control. |
+| **General macOS Users / Single-Client / Non-ARM64** | **Probably unnecessary** | If you only run one MCP server in a single client, rarely hit RAM/context-token bloat or port conflicts, or use Intel Mac / Windows / Linux, native Activity Monitor or manual IDE settings are simpler. |
 
 ---
 
 <!-- section:features -->
-## Features (`v2.3.0` + `v2.4.0`)
+## Features (`v2.3.0` + `v2.4.0` + `v2.5.0`)
 
-- **0 MB Idle MCP RAM & Cross-App Sync:** `mcp-pulse-broker` defaults to strict per-session isolation (`LAZY_ONLY_NO_SHARE`) and supports explicit opt-in `SHARED_GLOBAL` pooling (`proxy sync` / `unsync`) while keeping Remote MCPs (`sse`, `http`, `streamable-http`, `ws`) excluded from wrapping and reaping.
+- **MCP `2026-07-28` Stateless Stdio Readiness (`v2.5.0`):** Zero-wake `server/discover` handling from HMAC-verified `server_manifests` cache (including cached `-32601` fallback with 0 wake for v1 servers), dynamic upstream `protocolVersion` propagation, and full preservation of top-level + per-item `_meta` (including `io.modelcontextprotocol/ui` `_meta.ui.resourceUri`) and `capabilities.extensions`.
+- **Context Token Tax Meter (`v2.5.0`):** Deterministic zero-dependency integer estimator computing per-server (`A–F`) and per-client aggregate (`A–F`) context token footprint across enabled tools, instructions, prompts, and resources — plus `saved_tokens` reclaimed by tool filtering — surfaced in `status --compact` (`tok_total`, `tok_grade`), `list --compact --sort tokens|mb|calls`, and the macOS UI.
+- **Per-Tool Allowlist / Denylist Governance (`v2.5.0`):** Always persists unfiltered raw tool manifests so toggling tools is instant (0 wake). Enforces per-server `denylist` or `allowlist` filtering across all `tools/list` paths, `server/discover`, and `tools/call` (returning `-32602` / `ERR_TOOL_DISABLED` without waking sleeping upstreams) and pushes live `notifications/tools/list_changed` to attached clients.
+- **Offline Rug-Pull & Poisoning Drift Guard (`v2.5.0`):** Canonical JCS SHA-256 tool-definition pinning (`TOFU` auto-pin on clean capture) paired with 4 pure-Rust offline prompt-injection heuristics (`poison_hidden_unicode`, `poison_concealment_override`, `poison_credential_exfil`, `poison_suspicious_passthrough` — 0 cloud calls). Schema mutations emit `tool_drift` Review Queue cards with CAS-checked approval, and per-server strict mode (`tools strict-block --enabled true`) immediately blocks drifted tools (`ERR_TOOL_DRIFT_BLOCKED`) until approved.
+- **Opt-In macOS Keychain Secret Injection (`v2.5.0`):** Uses direct `Security.framework` FFI (zero `security` CLI subprocesses; fail-fast `kSecUseAuthenticationUIFail` prevents headless LaunchAgent modal hangs). `mcp-pulse keychain set (--stdin|--env) | list | delete --yes` executes locally so raw secrets never cross Unix socket IPC; `keychain bind` stores `keychain://<item>` or `keychain://<service>/<account>` refs via WAL; `mcp-pulse-broker` resolves secrets strictly at upstream spawn time into `SecretString`, scrubs resolved values from stderr, and zeroizes buffers.
+- **Metadata-Only Tool-Call Activity Log (`v2.5.0`):** Captures `(ts, client, server_id, tool_name, duration_ms, outcome)` with **zero arguments, zero error bodies, and zero responses**. Batches writes in a single `BEGIN IMMEDIATE ... COMMIT` transaction to SQLite v6 (pruned to last `10,000` rows) with **0 SQLite writes / 0 fsyncs when idle**, exposed via `mcp-pulse proxy stats` and static snapshot UI captions.
+- **First-Class Remote MCP Hygiene, Cross-App Sync & RFC 9728 Probe (`v2.5.0`):** Classifies `streamable_http`, deprecated `sse`, `http`, and `websocket` with secret-free `remote_url_display` (scheme + host + path only). Syncs remote MCPs directly across compatible clients via WAL (`remote_synced_links`, never wrapped in the stdio broker), and supports on-demand `mcp-pulse mcp probe <client> <server>` (5s timeout, 64 KiB cap, 0 background polling) checking reachability, transport, deprecated SSE, and RFC 9728 OAuth protected-resource metadata.
+- **0 MB Idle MCP RAM & Cross-App Sync:** `mcp-pulse-broker` defaults to strict per-session isolation (`LAZY_ONLY_NO_SHARE`), supports explicit opt-in `SHARED_GLOBAL` pooling (`proxy sync` / `unsync`) and instant `proxy sleep-all`, and guards manual `wrap` / `wrap-all` against unexpanded variable placeholders (`${VAR}`, `${env:VAR}`, `${input:...}`, `envFile`, `env_vars`) while allowing `keychain://...`.
 - **Auto-Wrap Safe Mode + Review Queue + Pause 24h:** Per-client opt-in (`auto_wrap != auto_share`) wraps only allowlisted standalone Mach-O binaries with safe flags and Tier-1 env keys into `LAZY_ONLY_NO_SHARE`. Scripts, runners (`npx`/`uvx`), custom envs, and ambiguous servers route to a 1-click **Review Queue** (`review list|approve|reject`) bound by `config_hmac`, `binary_sha256`, and `approved_arg_hashes_json`, backed by self-write suppression, circuit breakers, and global or per-client `auto-wrap-pause-24h`.
 - **LaunchAgent Live `PATH` Snapshot & `spawn_clean`:** Deterministic macOS base `PATH` discovery (plus optional non-interactive `<shell> -l -c` probe) persisted in `daemon_meta['user_path_snapshot']`, synced to the LaunchAgent plist, and pushed live to `mcp-pulse-broker` over `broker-ctl.sock`. Every child spawn passes through `spawn_clean` with `FD_CLOEXEC` sweeps, target-FD remapping, and `setpgid(0, 0)` isolation.
-- **3-Layer Identity & `0..100` Correlation:** Uses a dedicated `0600` `hmac.key` with domain-separated tags (`mcpp.v5.id`, `mcpp.v5.cfg`, `mcpp.v5.args`, `mcpp.v5.manifest`), preserves `CwdState::Unknown`, and scores processes `0..100` (`Exact >= 90`, `Strong 60..89`, `Ambiguous < 60` or tied within `10` pts) to avoid double cards and unsafe auto-actions.
-- **Daemon-Owned Idle Engine (`5..120m`) + Sleep-Wake Grace:** Evaluates whole-tree CPU/IO/TCP activity (`5..=120` min) 24/7 even when the GUI is closed. Compares `CLOCK_UPTIME_RAW` vs `CLOCK_MONOTONIC_RAW` at every tick to arm a `120s` post-wake grace period pushed live to `mcp-pulse-broker`, plus opt-in dry-run-default `opencode-cli serve` Auto-Sleep.
-- **SQLite v5 3-Connection Online Backup:** Atomic schema migration holds `BEGIN IMMEDIATE` on `Connection A`, reads `Connection B`, and streams a bounded online backup to an `O_EXCL` `0600` pinned file (`Connection C`), validated via structural schema fingerprints, Canonical Logical-Content SHA-256, and pre-commit `foreign_key_check` / `integrity_check`.
-- **Dev Ports Manager (`v2.4.0`):**
-  - **Zero-Background-Polling Discovery:** Probes `TSI_S_LISTEN` TCP sockets on demand via `proc_listallpids` + `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (zero `lsof` spawns; `0` background scans when the `Ports` tab is closed; `>= 10s` UI refresh only while `Ports` is visible and key).
-  - **Two-Phase Capability-Bound Kill:** `ListDevPorts` (`60s` caller-bound `snapshot_id`) → `PrepareKillPort` (per-owner consent snapshot + canonical `risk_digest`) → `KillPort` (durable SQLite v5 replay-first `idempotency_cache`, reservation-first actor guard, `PreSignalBaseline` + final Step 8b revalidation, graceful `SIGTERM → 3s → SIGKILL` or `--immediate-kill`, and post-kill verification).
-  - **Endpoint-Level Open in Browser & Frozen Confirmation Sheet:** Normalizes `0.0.0.0 → http://127.0.0.1:<port>`, `:: → http://[::1]:<port>`, preserves exact loopback addresses (`127.0.0.2`, `::1`), and hides non-loopback LAN buttons. `KillConfirmationSheet` freezes `PrepareKillPort` results (all `target_endpoints`, uncapped `collateral_ports_count`, `subset_leaves_remaining_owners` warnings) and locks confirm on expiry until explicit Re-Review.
-- **100% EN / VI UI & VoiceOver Parity:** Native 5-tab SwiftUI Dashboard (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`) and Menu Bar popover (deep-link only to `Ports`, zero misclick kill button in the popover) with instant English / Vietnamese switching.
+- **3-Layer Identity, Daemon Auto-Idle (`5..120m`) & SQLite v6 Atomic Migration:** Uses a dedicated `0600` `hmac.key` with domain-separated tags, `0..100` process correlation, `120s` post-wake grace, and **SQLite v6** 3-connection Online Backup (`BEGIN IMMEDIATE` on `Connection A`, read `Connection B`, bounded `O_EXCL` `0600` `.pre-v6.` backup on `Connection C`, validated with historical schema fingerprints, Canonical Logical-Content SHA-256, `foreign_key_check`, and `integrity_check`).
+- **Dev Ports Manager (`v2.4.0` + `v2.5.0`):**
+  - **Zero-Background-Polling Discovery:** Probes `TSI_S_LISTEN` TCP sockets on demand via `libproc` (`0` `lsof` spawns; `0` background scans when the `Ports` tab is closed), now including sanitized on-demand `cwd_snippet` (`PROC_PIDVNODEPATHINFO`), **Copy URL**, and **Copy PID**.
+  - **Two-Phase Capability-Bound Kill:** `ListDevPorts` (`60s` caller-bound `snapshot_id`) → `PrepareKillPort` (per-owner consent snapshot + canonical `risk_digest`) → `KillPort` (durable SQLite v6 replay-first `idempotency_cache`, reservation-first actor guard, `PreSignalBaseline` + final Step 8b revalidation, graceful `SIGTERM → 3s → SIGKILL` or `--immediate-kill`, and post-kill verification).
+  - **Endpoint-Level Open in Browser & Frozen Confirmation Sheet:** Normalizes `0.0.0.0 → http://127.0.0.1:<port>`, `:: → http://[::1]:<port>`, preserves exact loopback addresses (`127.0.0.2`, `::1`), hides non-loopback LAN buttons, and locks `KillConfirmationSheet` on expiry until explicit Re-Review.
+- **macOS Power-User UX & 100% EN / VI Parity (`v2.5.0`):** Native 5-tab SwiftUI Dashboard (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`) with `⌘1–⌘5` tab switching, `⌘,` Settings, `⌘F` tab search, `⌘R` refresh, `⌘S` Settings save, `Full` / `Compact` / `Icon Only` Menu Bar styles (for notched MacBooks, `~0.0%` idle CPU), clickable `Review Queue (N)` popover badge (red on `tool_drift`), `ServerToolsSheet`, **Reveal Config in Finder**, **Sleep All Active**, native `BadgeFlowLayout`, and clear Settings separation between Instant Actions vs Draft Policy Settings.
 
 ---
 
 <!-- section:supported-clients -->
-## Supported Clients (9 Total)
+## Supported Clients (13 Total)
 
-| Client | Global Config Path | Format | Toggle Strategy | Lazy Proxy Wrap |
+| Client | Global Config Path | Format | Toggle Strategy | Lazy Proxy Wrap & Remote Sync |
 |---|---|---|---|---|
-| **Cursor** | `~/.cursor/mcp.json` | JSONC | `StashAndRemove` | Stdio only (`Remote` excluded) |
-| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | JSONC | `StashAndRemove` | Stdio only (`Remote` excluded) |
-| **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` | JSON | `StashAndRemove` | Stdio only |
-| **Claude Code** | `~/.claude.json` (+ read-only `projects[...].mcpServers` discovery) | JSON | `StashAndRemove` | Stdio only (global entries) |
-| **VS Code** | `~/Library/Application Support/Code/User/mcp.json` | JSONC | `StashAndRemove` (preserves `inputs`) | Stdio only |
-| **Codex** | `~/.codex/config.toml` | TOML | `StashAndRemove` (`toml_edit`) | Stdio only |
-| **OpenCode** | `~/.config/opencode/opencode.jsonc` / `.json` | JSONC / JSON | Native `enabled: false` (dual-schema `mcp.<name>` + `mcp.servers.<name>`) | Array-form Stdio only |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | JSON | `StashAndRemove` | Stdio only |
+| **Cursor** | `~/.cursor/mcp.json` | JSONC | `StashAndRemove` | Stdio wrap + Remote WAL sync |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | JSONC | `StashAndRemove` | Stdio wrap + Remote WAL sync |
+| **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` | JSON | `StashAndRemove` | Stdio wrap only |
+| **Claude Code** | `~/.claude.json` (+ read-only `projects[...].mcpServers` discovery) | JSON | `StashAndRemove` | Stdio wrap (global) + Remote WAL sync |
+| **VS Code** | `~/Library/Application Support/Code/User/mcp.json` | JSONC | `StashAndRemove` (preserves `inputs`) | Stdio wrap + Remote WAL sync |
+| **VS Code Insiders** | `~/Library/Application Support/Code - Insiders/User/mcp.json` | JSONC | `StashAndRemove` (preserves `inputs`) | Stdio wrap + Remote WAL sync |
+| **Codex** | `~/.codex/config.toml` | TOML | `StashAndRemove` (`toml_edit`) | Stdio wrap + Remote WAL sync (`http_headers`) |
+| **OpenCode** | `~/.config/opencode/opencode.jsonc` / `.json` | JSONC / JSON | Native `enabled: false` (dual-schema `mcp.<name>` + `mcp.servers.<name>`) | Array-form Stdio wrap + Remote WAL sync (`type: "remote"`) |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | JSON | `StashAndRemove` | Stdio wrap + Remote WAL sync (`serverUrl`) |
+| **Gemini CLI** | `~/.gemini/settings.json` | JSON | `StashAndRemove` | Stdio wrap + Remote WAL sync (`httpUrl`/`url`) |
+| **Cline** | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | JSON | Native `disabled: true` (`ToggleFlag`) | Stdio wrap + Remote WAL sync |
+| **Roo Code** | `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | JSON | Native `disabled: true` (`ToggleFlag`) | Stdio wrap + Remote WAL sync |
 | **Hermes** | `~/.hermes/config.yaml` | YAML | In-place `enabled` toggle | **`NO_WRAP_V2`** / **`NO_SYNC_V2`** (safe toggle only) |
 
-> **Note:** Project-scoped configs (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`, `~/.claude.json -> projects[...].mcpServers`) are never mutated, and MCP Pulse never crawls `$HOME` for project configs.
+> **Note:** Project-scoped configs (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, `.opencode/opencode.jsonc`, `.agents/mcp_config.json`, and `~/.claude.json -> projects[...].mcpServers`) are surfaced read-only without mutating files or crawling `$HOME`. Entries containing unexpanded variables (`${VAR}`, `${env:VAR}`, `${input:...}`, `envFile`, `env_vars`) are safely blocked from manual wrap (`keychain://...` references are explicitly allowed).
 
 ---
 
 <!-- section:comparison -->
 ## Honest Comparison: MCP Pulse vs Alternatives
 
-| Tool | Primary Focus | Native macOS RAM, `.app` & Dev Ports | 9-Client Lossless Config + WAL | Lazy Broker + Stdio Stub | Native Menu Bar UI + Compact CLI |
+| Tool | Primary Focus | Native macOS RAM, `.app` & Dev Ports | 13-Client Lossless Config + WAL | Token Tax, Tool Filter, Drift Guard & Keychain | Native Menu Bar UI + Compact CLI |
 |---|---|---|---|---|---|
-| **MCP Pulse** | macOS MCP, RAM & Dev Ports control center | Yes (`proc_pid_rusage`, 16-level bundle ID, native `libproc` `TSI_S_LISTEN` ports) | Yes (JSONC/TOML/YAML + `F_FULLFSYNC` WAL + Auto-Wrap Safe Mode) | Yes (crash-isolated broker + zero-Tokio stub) | Yes (SwiftUI 5-tab + `status`/`ports --compact`) |
-| **Moor** | Cross-platform MCP proxy/multiplexer | No | Focused on proxy routing, not multi-client WAL | Yes (proxy multiplexing) | CLI/proxy focused |
-| **lazy-mcp** | On-demand tool/schema lazy loading | No | Focused on lazy MCP tool loading | Yes (lazy tool loading) | CLI/proxy focused |
-| **mcp-gate** | MCP gateway, policy & auth proxy | No | Gateway rules, not local IDE config manager | Gateway proxy | Gateway/server focused |
+| **MCP Pulse** | macOS MCP governance, RAM & Dev Ports control center | Yes (`proc_pid_rusage`, 16-level bundle ID, native `libproc` `TSI_S_LISTEN` ports) | Yes (JSONC/TOML/YAML + `F_FULLFSYNC` WAL + Auto-Wrap Safe Mode + Remote sync) | Yes (zero-wake `server/discover`, per-tool filter, JCS rug-pull guard, `Security.framework` Keychain FFI) | Yes (SwiftUI 5-tab + `⌘1–⌘5` + `status`/`list`/`ports --compact`) |
+| **Moor** | Cross-platform MCP proxy/multiplexer | No | Focused on proxy routing, not multi-client WAL | Proxy multiplexing | CLI/proxy focused |
+| **lazy-mcp** | On-demand tool/schema lazy loading | No | Focused on lazy MCP tool loading | On-demand tool loading | CLI/proxy focused |
+| **mcp-gate** | MCP gateway, policy & auth proxy | No | Gateway rules, not local IDE config manager | Server-side gateway policy | Gateway/server focused |
 
-**Bottom line:** Choose `Moor`, `lazy-mcp`, or `mcp-gate` if you want cross-platform or server-side gateway routing. Choose **MCP Pulse** if you work on macOS Apple Silicon with multiple AI IDEs/agents and local dev servers and want unified RAM visibility, safe config management, lazy wrapping, and dev port control.
+**Bottom line:** Choose `Moor`, `lazy-mcp`, or `mcp-gate` if you want cross-platform or server-side gateway routing. Choose **MCP Pulse** if you work on macOS Apple Silicon with multiple AI IDEs/agents and local dev servers and want unified RAM visibility, context token tax governance, offline rug-pull defense, opt-in Keychain secret injection, safe 13-client WAL config management, and dev port control.
 
 ---
 
@@ -115,12 +124,12 @@ Locally compiled binaries do not receive `com.apple.quarantine`, so macOS Gateke
 
 ### Path 2: Prebuilt `.zip` (macOS 15+ Gatekeeper Steps)
 
-1. Download `MCPPulse-v2.4.1-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Download `MCPPulse-v2.5.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Verify download integrity (**note:** `SHA256SUMS.txt` is an integrity checksum only, **not** an Apple Notarization or cryptographic signature):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Unzip (`ditto -x -k MCPPulse-v2.4.1-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
+3. Unzip (`ditto -x -k MCPPulse-v2.5.0-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
 4. **Before opening `MCPPulse.app` for the first time**, strip the quarantine attribute in Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app
@@ -134,19 +143,19 @@ Locally compiled binaries do not receive `com.apple.quarantine`, so macOS Gateke
 ---
 
 <!-- section:cli-reference -->
-## CLI Quick Reference
+## CLI Quick Reference (18 Top-Level Commands)
 
-All CLI commands communicate with `mcp-pulsed` over Unix domain sockets (except `daemon install|uninstall|start|stop|status|resolve-quarantine` and the zero-Tokio `proxy` stdio shim) and emit structured, secret-free JSON/compact output.
+All CLI commands communicate with `mcp-pulsed` over Unix domain sockets (except `daemon install|uninstall|start|stop|status|resolve-quarantine`, local `keychain set|list|delete`, and the zero-Tokio `proxy` stdio shim) and emit structured, secret-free JSON/compact output.
 
-### Telemetry, Cleanup & Dev Ports
+### Telemetry, Token Tax, Cleanup & Dev Ports
 
 ```bash
-mcp-pulse status --compact                   # Low-token RAM & MCP summary (--json supported)
-mcp-pulse list --compact                     # Active/duplicate/orphan MCPs (--fields, --since-seq, --limit)
+mcp-pulse status --compact                   # Low-token RAM, MCP & Token Tax (`tok_total`, `tok_grade`) summary (--json supported)
+mcp-pulse list --compact --sort tokens       # Sort MCPs by `tokens`, `mb`, or `calls` (--fields, --since-seq, --limit)
 mcp-pulse apps --compact --limit 10          # Grouped user .app RAM usage (--include-system)
 mcp-pulse snapshot                           # Full daemon snapshot JSON
 
-# Dev Ports Manager (v2.4.0)
+# Dev Ports Manager (on-demand, zero background polling)
 mcp-pulse ports --compact                    # Listening dev/notable TCP ports (add --all, --refresh, --json, --strict)
 mcp-pulse kill-port 3000                     # Dry-run preview ONLY (prints --owner & --expect-risk digest)
 mcp-pulse kill-port 3000 \
@@ -176,29 +185,47 @@ mcp-pulse clean --orphans --apply --plan-hash <HASH>
 | `5` | Post-signal non-freed outcome (`StillListeningSameOwner`, `InheritedSocketOwner`, `PartiallyFreed`, `NewOwnerListening`, `UnverifiedPartial`), or `ports --strict` encountering `SameUidPartial`. |
 | `6` | `PortBusyRetryable` (transient pre-signal DB/scan-worker contention; safe to retry with the exact same `--idempotency-key`). |
 
-### Configs, Lazy Proxy, Profiles, Review, Audit & Daemon
+### Tool Governance, Keychain, 13-Client Configs, Lazy Proxy, Review & Daemon
 
 ```bash
-# 9-Client WAL Config Control
+# Per-Tool Allowlist/Denylist Governance & Rug-Pull Pinning (v2.5.0)
+mcp-pulse tools list <server_id> --compact   # Cached tools, Token Tax, 24h calls, policy mode, poisoning flags (--json)
+mcp-pulse tools disable <server_id> write_file delete_file
+mcp-pulse tools enable <server_id> write_file
+mcp-pulse tools mode <server_id> allowlist   # Switch between `denylist` and `allowlist`
+mcp-pulse tools reset <server_id>            # Reset per-tool overrides to defaults
+mcp-pulse tools strict-block <server_id> --enabled true
+
+# Opt-In macOS Keychain Secret Injection (v2.5.0 — local FFI, NEVER positional secret arg)
+printf '%s' "$TOKEN" | mcp-pulse keychain set github_token --stdin
+mcp-pulse keychain set github_token --env GITHUB_TOKEN
+mcp-pulse keychain list                      # Account names only (zero secret values; --service, --json)
+mcp-pulse keychain delete github_token --yes
+mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run
+
+# 13-Client WAL Config Control & On-Demand Remote Probe
 mcp-pulse mcp list
 mcp-pulse mcp disable cursor context7 --dry-run
-mcp-pulse mcp enable cursor context7 --dry-run
+mcp-pulse mcp enable gemini_cli github --dry-run
+mcp-pulse mcp probe cursor linear --json     # On-demand remote transport & RFC 9728 OAuth probe
 mcp-pulse mcp dismiss-restart cursor
 
-# Lazy Proxy & Cross-Client Sync
+# Lazy Proxy, Cross-Client Sync & Metadata-Only Call Stats
 mcp-pulse proxy list                         # Shared Pool & lock state (`proxy status` alias)
+mcp-pulse proxy stats --compact              # 24h metadata-only tool call stats (--server <id>, --limit <n>)
 mcp-pulse proxy wrap cursor context7 --dry-run
 mcp-pulse proxy wrap-all --targets claude-desktop,cursor --dry-run
-mcp-pulse proxy sync cursor context7 --to antigravity,opencode_jsonc --dry-run
+mcp-pulse proxy sync cursor context7 --to antigravity,gemini_cli,opencode_jsonc --dry-run
 mcp-pulse proxy unsync cursor__context7 antigravity context7 --dry-run
 mcp-pulse proxy unwrap cursor context7 --cascade-links --dry-run
 mcp-pulse proxy break-lock cursor__context7
 mcp-pulse proxy wake <server_id>             # Also: sleep, refresh
+mcp-pulse proxy sleep-all                    # Immediately sleep all idle active wrapped instances
 mcp-pulse proxy re-resolve cursor context7   # Re-hash upgraded binary/interpreter
 mcp-pulse proxy auto-sleep cursor context7 --eligible true
 mcp-pulse unwrap --all --dry-run
 
-# Auto-Wrap Review Queue, Policy, Profiles, Audit & Daemon
+# Review Queue (Auto-Wrap & Tool Drift), Policy, Profiles, Audit & Daemon
 mcp-pulse review list
 mcp-pulse review approve <instance_key> --expected-hmac <hmac>
 mcp-pulse review reject <instance_key> --expected-hmac <hmac>
@@ -232,11 +259,12 @@ mcp-pulse daemon job-status <job_uuid>
 See [SECURITY.md](SECURITY.md) for full details on both signing modes and invariants:
 
 - **`adhoc-oss` vs `release-codesign`:** Community/source builds are ad-hoc signed and operate strictly as a **same-UID local tool** (same-UID defense-in-depth, not cryptographic isolation from other same-UID processes). `--features release-codesign` compiles in Team-ID-pinned Designated Requirements, `strict_peer_auth = true`, startup signature self-checks, and post-sign `spctl` + hardened-runtime verification.
+- **Zero-Secret Keychain & Tool-Call Invariants (`v2.5.0`):** `keychain set|list|delete` runs directly in the CLI against `Security.framework` (never crosses IPC, never accepts positional secrets); `mcp-pulse-broker` resolves `keychain://...` strictly at upstream spawn with `kSecUseAuthenticationUIFail`, scrubs resolved values from stderr, and zeroizes buffers. `tool_call_activity` stores metadata only (zero arguments, error strings, or response bodies).
 - **Dev Ports 3-Tier Identity Protection (Recomputed Fresh at Kill Time):**
   1. **`AbsoluteHardDeny` (Never killable by CLI or UI):** `pid <= 1`, `uid != geteuid()` (including `uid == 0`/root), `/System/*`, `/usr/libexec/*`, self-protection (`mcp-pulsed`, `mcp-pulse-broker`, `mcp-pulse`, `MCPPulse.app`), ancestors/descendants of daemon/broker/connected peer, managed MCP servers and their descendants, and fail-closed `IdentityOrRegistryUnknown` (stale/unreadable registry, broken/cyclic ancestry, unreadable exe identity — **no caller may override**).
   2. **`ProtectedOverrideableByUi` (CLI always rejects with `ERR_PORT_PROTECTED`; UI requires single-use `ConfirmNonce` + explicit consequence copy):** Protected AI hosts, IDEs/language servers, browsers (`Chrome`, `Edge`, `Safari`, `Firefox`, `Arc`, `Brave`, including debug port `:9222`), containers/VMs (`Docker Desktop`, `OrbStack`, `Colima`), databases (`postgres`, `mysqld`, `mariadbd`, `mongod`, `redis-server`, `valkey-server`, etc.), terminals/shells, `ConfirmedSupervisor` `launchd`/Homebrew services, and privileged/system ports `< 1024` (evaluated across both target endpoints and the owner's full uncapped collateral listening ports).
   3. **`Unprotected`:** User-owned dev runtimes (`node`, `bun`, `deno`, `python`, `ruby`, `java`, `go`, `php`, etc.) matching neither tier above with `protection_completeness == Complete`.
-- **Zero-Secret DTO Guarantee:** `mcp-pulse`, `mcp-pulsed`, and `mcp-pulse-broker` never emit raw `argv`, `env`, full `cwd`, LaunchAgent script paths, or raw capability tokens/nonces in IPC responses, CLI `--json`/`--compact` output, `server_manifests`, `idempotency_cache`, or `audit-*.jsonl`. `runtime_hint` is a closed static allowlist.
+- **Zero-Secret DTO Guarantee:** `mcp-pulse`, `mcp-pulsed`, and `mcp-pulse-broker` never emit raw `argv`, `env`, full `cwd`, LaunchAgent script paths, or raw capability tokens/nonces in IPC responses, CLI `--json`/`--compact` output, `server_manifests`, `idempotency_cache`, `tool_call_activity`, or `audit-*.jsonl`. `runtime_hint` is a closed static allowlist.
 - **`same_uid_processes` Visibility Scope:** Dev Ports discovery inspects only processes running under `uid == geteuid()`; root and other-UID processes are never probed or signaled and are reported as `other_uid_pids_skipped`.
 - **Honest Residual macOS `pidfd` TOCTOU Disclosure:** Unlike Linux `pidfd_send_signal`, macOS exposes no file-descriptor-atomic `kill(2)` syscall. A microsecond TOCTOU window remains between final per-owner `(pid, start_abstime, exe_dev, exe_ino)` + socket revalidation and `kill(2)` (minimized by tight revalidation immediately prior to signaling, never claimed zero).
 
@@ -245,18 +273,20 @@ See [SECURITY.md](SECURITY.md) for full details on both signing modes and invari
 <!-- section:architecture -->
 ## Architecture Overview
 
-- `crates/ipc`: Binary length-prefixed framing v1 (`pulse.sock`, IPC `2.4` with `2.3 ↔ 2.4` negotiation) and Chunked Binary Framing v2 (`broker.sock`, `broker-ctl.sock`, 256 MiB RAII `BytePermit`).
-- `crates/core`: macOS telemetry (`proc_pid_rusage`, `host_statistics64`, `PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`, `KERN_PROCARGS2`, `LOCAL_PEERTOKEN`), 16-level `.app` bundle-ID host attribution, remote truth table, 9-client lossless adapters, 2-phase `F_FULLFSYNC` WAL, **SQLite v5** 3-connection Online Backup + `idempotency_cache` CAS primitives, `spawn_clean`, port policy engine, and `OpenCodeSleepGuard`.
-- `crates/broker` (`mcp-pulse-broker`): Crash-isolated Data Plane serving `0600` HMAC-verified `server_manifests`, enforcing `LAZY_ONLY_NO_SHARE` / `SHARED_GLOBAL` invariants, live `PATH` updates, and post-wake grace.
-- `crates/daemon` (`mcp-pulsed`): Single-writer Control Plane (`state.db` SQLite v5), LaunchAgent supervisor, bounded Dev Ports scan/kill coordinator, epoch orphan reaper, and `250 ms` kill-switch watcher.
-- `crates/cli` (`mcp-pulse`): Socket-only CLI (`status`, `ports`, `kill-port`, etc.) and zero-Tokio (`std::thread` + `libc::poll`) `mcp-pulse proxy` stdio stub.
-- `apps/macos-ui` (`MCPPulse.app`): Native Swift 6 / SwiftUI Menu Bar + 5-tab Dashboard (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`) + `PortUrlBuilder` + atomic `HelperInstaller` + reactive EN/VI `L10n`.
+- `crates/ipc`: Binary length-prefixed framing v1 (`pulse.sock`, IPC `2.5` with `2.3 / 2.4 ↔ 2.5` backwards-compatible negotiation) and Chunked Binary Framing v2 (`broker.sock`, `broker-ctl.sock`, 256 MiB RAII `BytePermit`).
+- `crates/core`: macOS telemetry (`proc_pid_rusage`, `host_statistics64`, `PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`, `PROC_PIDVNODEPATHINFO`, `KERN_PROCARGS2`, `LOCAL_PEERTOKEN`), `Security.framework` Keychain FFI (`macos/keychain.rs`), deterministic Context Token Tax estimator (`model/token_tax.rs`), canonical JCS tool pinning & 4 offline prompt-injection heuristics (`model/tool_guard.rs`), 16-level `.app` bundle-ID host attribution, remote transport classifier, 13-client lossless adapters, 2-phase `F_FULLFSYNC` WAL, **SQLite v6** 3-connection Online Backup + `idempotency_cache` CAS primitives, `spawn_clean`, port policy engine, and `OpenCodeSleepGuard`.
+- `crates/broker` (`mcp-pulse-broker`): Crash-isolated Data Plane serving `0600` HMAC-verified `server_manifests` (including zero-wake MCP `2026-07-28` `server/discover` and `_meta`), enforcing `LAZY_ONLY_NO_SHARE` / `SHARED_GLOBAL`, per-tool allowlist/denylist & strict rug-pull blocking, spawn-time `keychain://` resolution + stderr scrubbing, metadata-only tool-call batching, live `PATH` updates, and post-wake grace.
+- `crates/daemon` (`mcp-pulsed`): Single-writer Control Plane (`state.db` SQLite v6 with 0 idle fsyncs), LaunchAgent supervisor, on-demand remote RFC 9728 probe (`remote_probe.rs`), bounded Dev Ports scan/kill coordinator, epoch orphan reaper, and `250 ms` kill-switch watcher.
+- `crates/cli` (`mcp-pulse`): 18-command socket CLI (`status`, `list`, `ports`, `kill-port`, `tools`, `mcp probe`, `proxy stats|sleep-all`, etc.), local Keychain FFI CLI (`keychain set|list|delete`), and zero-Tokio (`std::thread` + `libc::poll`) `mcp-pulse proxy` stdio stub.
+- `apps/macos-ui` (`MCPPulse.app`): Native Swift 6 / SwiftUI Menu Bar (`Full` / `Compact` / `Icon Only`) + 5-tab Dashboard (`MCPs`, `Apps`, `Profiles & Auto`, `Audit`, `Ports`) with `⌘1–⌘5`/`⌘,`/`⌘F`/`⌘R`/`⌘S`, `ServerToolsSheet`, `BadgeFlowLayout`, `PortUrlBuilder`, atomic `HelperInstaller`, and reactive EN/VI `L10n`.
 
 ---
 
 <!-- section:troubleshooting-faq -->
 ## Troubleshooting & FAQ
 
+- **Keychain item fails with `ERR_KEYCHAIN_LOCKED` or `errSecInteractionNotAllowed`:** `mcp-pulse-broker` calls `SecItemCopyMatching` with `kSecUseAuthenticationUIFail` so headless LaunchAgents fail fast instead of hanging on hidden modal dialogs. Unlock your login Keychain (or grant the signed binary access in Keychain Access) and re-try `tools/call`; `unwrap` always preserves your Keychain items untouched.
+- **Tool calls return `ERR_TOOL_DISABLED` or `ERR_TOOL_DRIFT_BLOCKED`:** Either the tool was disabled via `mcp-pulse tools disable` / `allowlist` mode (inspect with `mcp-pulse tools list <server_id>` or reset with `mcp-pulse tools reset <server_id>`), or the upstream server changed a tool schema while `strict-block` is enabled — review the diff in `MCPPulse.app` Review Queue or `mcp-pulse review list` before approving.
 - **`TIME_WAIT` sockets vs listening ports:** `mcp-pulse ports` discovers TCP `LISTEN` (`TSI_S_LISTEN`) sockets only. After killing a server, lingering client `TIME_WAIT` entries may appear briefly in `lsof`/`netstat`; the kernel expires them automatically, and `kill-port` does not touch `ESTABLISHED` or `TIME_WAIT` sockets.
 - **Process immediately respawns (`Respawned` / `NewOwnerListening`):** If a killed listener restarts under a new PID (`launchd` `KeepAlive`, `nodemon`, `vite --watch`, Docker, Homebrew service), `kill-port` sets `NewOwnerListening` (exit `5`) and `respawn_suspected` after a single settle check rather than looping. Stop the parent supervisor via `launchctl bootout`, `brew services stop`, or `docker stop`.
 - **`Protected` target rejected on CLI (`ERR_PORT_PROTECTED`, exit `2`):** CLI callers cannot kill `AbsoluteHardDeny` targets, `IdentityOrRegistryUnknown` targets, or `ProtectedOverrideableByUi` targets (such as Chrome `:9222`, Docker, databases, IDEs, or AI hosts). For `ProtectedOverrideableByUi`, use the **Ports** tab in `MCPPulse.app` with explicit risk review and single-use `ConfirmNonce`.
@@ -290,4 +320,4 @@ mcp-pulse unwrap --all
   rm -f ~/.local/bin/mcp-pulse ~/.local/bin/mcp-pulsed ~/.local/bin/mcp-pulse-broker
   rm -rf /Applications/MCPPulse.app ~/Applications/MCPPulse.app
   ```
-  Rolling backups under `~/.local/share/mcp-pulse/backups/` are preserved by default; delete `~/.config/mcp-pulse` and `~/.local/share/mcp-pulse` manually if you want a complete state wipe.
+  Rolling backups under `~/.local/share/mcp-pulse/backups/` and any opt-in macOS Keychain items under `dev.mcppulse.secrets` are preserved by default; delete `~/.config/mcp-pulse` and `~/.local/share/mcp-pulse` manually if you want a complete state wipe.

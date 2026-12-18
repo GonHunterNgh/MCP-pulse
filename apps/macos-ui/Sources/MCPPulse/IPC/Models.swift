@@ -133,6 +133,11 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
     case errPortPartialScan
     case errPortRateLimited
     case errPortBusyRetryable
+    case errToolDisabled
+    case errToolDriftBlocked
+    case errKeychainUnavailable
+    case errKeychainLocked
+    case errRemoteProbeFailed
     case unknown(String)
 
     public init(wireValue: String) {
@@ -182,6 +187,11 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
         case "ERR_PORT_PARTIAL_SCAN": self = .errPortPartialScan
         case "ERR_PORT_RATE_LIMITED": self = .errPortRateLimited
         case "ERR_PORT_BUSY_RETRYABLE": self = .errPortBusyRetryable
+        case "ERR_TOOL_DISABLED": self = .errToolDisabled
+        case "ERR_TOOL_DRIFT_BLOCKED": self = .errToolDriftBlocked
+        case "ERR_KEYCHAIN_UNAVAILABLE": self = .errKeychainUnavailable
+        case "ERR_KEYCHAIN_LOCKED": self = .errKeychainLocked
+        case "ERR_REMOTE_PROBE_FAILED": self = .errRemoteProbeFailed
         default: self = .unknown(wireValue)
         }
     }
@@ -237,6 +247,11 @@ public enum ErrorCode: RawRepresentable, Sendable, Codable, Equatable, Hashable 
         case .errPortPartialScan: return "ERR_PORT_PARTIAL_SCAN"
         case .errPortRateLimited: return "ERR_PORT_RATE_LIMITED"
         case .errPortBusyRetryable: return "ERR_PORT_BUSY_RETRYABLE"
+        case .errToolDisabled: return "ERR_TOOL_DISABLED"
+        case .errToolDriftBlocked: return "ERR_TOOL_DRIFT_BLOCKED"
+        case .errKeychainUnavailable: return "ERR_KEYCHAIN_UNAVAILABLE"
+        case .errKeychainLocked: return "ERR_KEYCHAIN_LOCKED"
+        case .errRemoteProbeFailed: return "ERR_REMOTE_PROBE_FAILED"
         case .unknown(let raw): return raw
         }
     }
@@ -462,6 +477,24 @@ public enum Command: Sendable, Codable, Equatable {
         planId: String,
         confirmNonce: String? = nil
     )
+    case listServerTools(serverId: String)
+    case setServerToolPolicy(
+        serverId: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false
+    )
+    case setToolPinStrictBlock(serverId: String, strictBlock: Bool)
+    case proxySleepAll
+    case getToolCallStats(serverId: String? = nil, limit: UInt32? = nil)
+    case probeRemoteMcp(client: String, serverName: String)
+    case bindKeychainEnv(
+        client: String,
+        serverName: String,
+        envKey: String,
+        keychainRef: String,
+        dryRun: Bool = false
+    )
 
     public var isMutation: Bool {
         switch self {
@@ -475,7 +508,8 @@ public enum Command: Sendable, Codable, Equatable {
              .wrapAllSafe(let dryRun, _),
              .syncServerToClients(_, _, _, _, _, let dryRun),
              .unsyncServer(_, _, _, let dryRun),
-             .undoAuditEntry(_, _, let dryRun):
+             .undoAuditEntry(_, _, let dryRun),
+             .bindKeychainEnv(_, _, _, _, let dryRun):
             return !dryRun
         case .updateAutoReap,
              .proxyWake,
@@ -494,7 +528,10 @@ public enum Command: Sendable, Codable, Equatable {
              .setServerAutoSleepEligible,
              .refreshPathSnapshot,
              .reconcileLegacyIdempotency,
-             .killPort:
+             .killPort,
+             .setServerToolPolicy,
+             .setToolPinStrictBlock,
+             .proxySleepAll:
             return true
         case .status,
              .listMcps,
@@ -509,7 +546,10 @@ public enum Command: Sendable, Codable, Equatable {
              .proxyList,
              .handshake,
              .listDevPorts,
-             .prepareKillPort:
+             .prepareKillPort,
+             .listServerTools,
+             .getToolCallStats,
+             .probeRemoteMcp:
             return false
         }
     }
@@ -584,6 +624,12 @@ public enum Command: Sendable, Codable, Equatable {
         case replayProbeOnly = "replay_probe_only"
         case expectRiskDigest = "expect_risk_digest"
         case planId = "plan_id"
+        case mode
+        case setTools = "set_tools"
+        case reset
+        case strictBlock = "strict_block"
+        case envKey = "env_key"
+        case keychainRef = "keychain_ref"
     }
 
     public init(from decoder: Decoder) throws {
@@ -809,6 +855,42 @@ public enum Command: Sendable, Codable, Equatable {
             self = .killPort(
                 planId: try c.decode(String.self, forKey: .planId),
                 confirmNonce: try c.decodeIfPresent(String.self, forKey: .confirmNonce)
+            )
+        case "list_server_tools":
+            self = .listServerTools(
+                serverId: try c.decode(String.self, forKey: .serverId)
+            )
+        case "set_server_tool_policy":
+            self = .setServerToolPolicy(
+                serverId: try c.decode(String.self, forKey: .serverId),
+                mode: try c.decodeIfPresent(String.self, forKey: .mode),
+                setTools: try c.decodeIfPresent([ToolPolicyEntryDto].self, forKey: .setTools) ?? [],
+                reset: try c.decodeIfPresent(Bool.self, forKey: .reset) ?? false
+            )
+        case "set_tool_pin_strict_block":
+            self = .setToolPinStrictBlock(
+                serverId: try c.decode(String.self, forKey: .serverId),
+                strictBlock: try c.decode(Bool.self, forKey: .strictBlock)
+            )
+        case "proxy_sleep_all":
+            self = .proxySleepAll
+        case "get_tool_call_stats":
+            self = .getToolCallStats(
+                serverId: try c.decodeIfPresent(String.self, forKey: .serverId),
+                limit: try c.decodeIfPresent(UInt32.self, forKey: .limit)
+            )
+        case "probe_remote_mcp":
+            self = .probeRemoteMcp(
+                client: try c.decode(String.self, forKey: .client),
+                serverName: try c.decode(String.self, forKey: .serverName)
+            )
+        case "bind_keychain_env":
+            self = .bindKeychainEnv(
+                client: try c.decode(String.self, forKey: .client),
+                serverName: try c.decode(String.self, forKey: .serverName),
+                envKey: try c.decode(String.self, forKey: .envKey),
+                keychainRef: try c.decode(String.self, forKey: .keychainRef),
+                dryRun: try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
             )
         default:
             throw DecodingError.dataCorruptedError(
@@ -1061,6 +1143,38 @@ public enum Command: Sendable, Codable, Equatable {
             try c.encode("kill_port", forKey: .type)
             try c.encode(planId, forKey: .planId)
             try c.encodeIfPresent(confirmNonce, forKey: .confirmNonce)
+        case .listServerTools(let serverId):
+            try c.encode("list_server_tools", forKey: .type)
+            try c.encode(serverId, forKey: .serverId)
+        case .setServerToolPolicy(let serverId, let mode, let setTools, let reset):
+            try c.encode("set_server_tool_policy", forKey: .type)
+            try c.encode(serverId, forKey: .serverId)
+            try c.encodeIfPresent(mode, forKey: .mode)
+            if !setTools.isEmpty {
+                try c.encode(setTools, forKey: .setTools)
+            }
+            try c.encode(reset, forKey: .reset)
+        case .setToolPinStrictBlock(let serverId, let strictBlock):
+            try c.encode("set_tool_pin_strict_block", forKey: .type)
+            try c.encode(serverId, forKey: .serverId)
+            try c.encode(strictBlock, forKey: .strictBlock)
+        case .proxySleepAll:
+            try c.encode("proxy_sleep_all", forKey: .type)
+        case .getToolCallStats(let serverId, let limit):
+            try c.encode("get_tool_call_stats", forKey: .type)
+            try c.encodeIfPresent(serverId, forKey: .serverId)
+            try c.encodeIfPresent(limit, forKey: .limit)
+        case .probeRemoteMcp(let client, let serverName):
+            try c.encode("probe_remote_mcp", forKey: .type)
+            try c.encode(client, forKey: .client)
+            try c.encode(serverName, forKey: .serverName)
+        case .bindKeychainEnv(let client, let serverName, let envKey, let keychainRef, let dryRun):
+            try c.encode("bind_keychain_env", forKey: .type)
+            try c.encode(client, forKey: .client)
+            try c.encode(serverName, forKey: .serverName)
+            try c.encode(envKey, forKey: .envKey)
+            try c.encode(keychainRef, forKey: .keychainRef)
+            try c.encode(dryRun, forKey: .dryRun)
         }
     }
 }
@@ -1181,6 +1295,8 @@ public struct CompactStatus: Sendable, Codable, Equatable {
     public let sleeping: Int
     public let savedMb: UInt64
     public let brokerAlive: Bool
+    public let tokTotal: UInt32
+    public let tokGrade: String
 
     public enum CodingKeys: String, CodingKey {
         case ram
@@ -1195,6 +1311,8 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         case sleeping
         case savedMb = "saved_mb"
         case brokerAlive = "broker_alive"
+        case tokTotal = "tok_total"
+        case tokGrade = "tok_grade"
     }
 
     public init(
@@ -1209,7 +1327,9 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         summary: String = "",
         sleeping: Int = 0,
         savedMb: UInt64 = 0,
-        brokerAlive: Bool = false
+        brokerAlive: Bool = false,
+        tokTotal: UInt32 = 0,
+        tokGrade: String = ""
     ) {
         self.ram = ram
         self.pressure = pressure
@@ -1223,6 +1343,8 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         self.sleeping = sleeping
         self.savedMb = savedMb
         self.brokerAlive = brokerAlive
+        self.tokTotal = tokTotal
+        self.tokGrade = tokGrade
     }
 
     public init(from decoder: Decoder) throws {
@@ -1239,6 +1361,8 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         sleeping = try c.decodeIfPresent(Int.self, forKey: .sleeping) ?? 0
         savedMb = try c.decodeIfPresent(UInt64.self, forKey: .savedMb) ?? 0
         brokerAlive = try c.decodeIfPresent(Bool.self, forKey: .brokerAlive) ?? false
+        tokTotal = try c.decodeIfPresent(UInt32.self, forKey: .tokTotal) ?? 0
+        tokGrade = try c.decodeIfPresent(String.self, forKey: .tokGrade) ?? ""
     }
 }
 
@@ -1257,6 +1381,11 @@ public struct CompactMcpItem: Sendable, Codable, Equatable {
     public let dupGroup: Int?
     public let staleCwd: Bool?
     public let proxy: String?
+    public let tok: UInt32?
+    public let grade: String?
+    public let calls: UInt32?
+    public let remoteType: String?
+    public let project: Bool
 
     public enum CodingKeys: String, CodingKey {
         case n
@@ -1273,6 +1402,76 @@ public struct CompactMcpItem: Sendable, Codable, Equatable {
         case dupGroup = "dup_group"
         case staleCwd = "stale_cwd"
         case proxy
+        case tok
+        case grade
+        case calls
+        case remoteType = "remote_type"
+        case project
+    }
+
+    public init(
+        n: String,
+        client: String? = nil,
+        pid: UInt32? = nil,
+        start: UInt64? = nil,
+        mb: UInt64? = nil,
+        treeMb: UInt64? = nil,
+        st: String? = nil,
+        vi: String? = nil,
+        en: String? = nil,
+        remote: Bool? = nil,
+        host: String? = nil,
+        dupGroup: Int? = nil,
+        staleCwd: Bool? = nil,
+        proxy: String? = nil,
+        tok: UInt32? = nil,
+        grade: String? = nil,
+        calls: UInt32? = nil,
+        remoteType: String? = nil,
+        project: Bool = false
+    ) {
+        self.n = n
+        self.client = client
+        self.pid = pid
+        self.start = start
+        self.mb = mb
+        self.treeMb = treeMb
+        self.st = st
+        self.vi = vi
+        self.en = en
+        self.remote = remote
+        self.host = host
+        self.dupGroup = dupGroup
+        self.staleCwd = staleCwd
+        self.proxy = proxy
+        self.tok = tok
+        self.grade = grade
+        self.calls = calls
+        self.remoteType = remoteType
+        self.project = project
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        n = try c.decode(String.self, forKey: .n)
+        client = try c.decodeIfPresent(String.self, forKey: .client)
+        pid = try c.decodeIfPresent(UInt32.self, forKey: .pid)
+        start = try c.decodeIfPresent(UInt64.self, forKey: .start)
+        mb = try c.decodeIfPresent(UInt64.self, forKey: .mb)
+        treeMb = try c.decodeIfPresent(UInt64.self, forKey: .treeMb)
+        st = try c.decodeIfPresent(String.self, forKey: .st)
+        vi = try c.decodeIfPresent(String.self, forKey: .vi)
+        en = try c.decodeIfPresent(String.self, forKey: .en)
+        remote = try c.decodeIfPresent(Bool.self, forKey: .remote)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        dupGroup = try c.decodeIfPresent(Int.self, forKey: .dupGroup)
+        staleCwd = try c.decodeIfPresent(Bool.self, forKey: .staleCwd)
+        proxy = try c.decodeIfPresent(String.self, forKey: .proxy)
+        tok = try c.decodeIfPresent(UInt32.self, forKey: .tok)
+        grade = try c.decodeIfPresent(String.self, forKey: .grade)
+        calls = try c.decodeIfPresent(UInt32.self, forKey: .calls)
+        remoteType = try c.decodeIfPresent(String.self, forKey: .remoteType)
+        project = try c.decodeIfPresent(Bool.self, forKey: .project) ?? false
     }
 }
 
@@ -1885,7 +2084,7 @@ public enum SyncClientTarget: Sendable, Equatable {
         }
     }
 
-    /// All 9 wrappable/syncable config targets matching `crates/core/src/config/mod.rs`.
+    /// All 13 wrappable/syncable config targets matching `crates/core/src/config/mod.rs`.
     public static let wrappableTargets: [TargetInfo] = [
         TargetInfo(slug: "antigravity", displayName: "Antigravity", proxyClientFlag: "antigravity"),
         TargetInfo(slug: "opencode_jsonc", displayName: "OpenCode (JSONC)", proxyClientFlag: "opencode"),
@@ -1895,7 +2094,11 @@ public enum SyncClientTarget: Sendable, Equatable {
         TargetInfo(slug: "claude_desktop", displayName: "Claude Desktop", proxyClientFlag: "claude_desktop"),
         TargetInfo(slug: "claude_code", displayName: "Claude Code", proxyClientFlag: "claude_code"),
         TargetInfo(slug: "vscode", displayName: "VS Code", proxyClientFlag: "vscode"),
+        TargetInfo(slug: "vscode_insiders", displayName: "VS Code Insiders", proxyClientFlag: "vscode_insiders"),
         TargetInfo(slug: "codex", displayName: "Codex", proxyClientFlag: "codex"),
+        TargetInfo(slug: "gemini_cli", displayName: "Gemini CLI", proxyClientFlag: "gemini_cli"),
+        TargetInfo(slug: "cline", displayName: "Cline", proxyClientFlag: "cline"),
+        TargetInfo(slug: "roo_code", displayName: "Roo Code", proxyClientFlag: "roo_code"),
     ]
 
     public static func canonicalSlug(_ raw: String) -> String {
@@ -1905,6 +2108,10 @@ public enum SyncClientTarget: Sendable, Equatable {
         case "opencode-jsonc": return "opencode_jsonc"
         case "opencode-json": return "opencode_json"
         case "vs-code", "vs code": return "vscode"
+        case "vscode-insiders", "vs-code-insiders", "vs code insiders", "vscode insiders":
+            return "vscode_insiders"
+        case "gemini-cli", "gemini cli", "gemini": return "gemini_cli"
+        case "roo-code", "roo code", "roocode": return "roo_code"
         default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
     }
@@ -2212,8 +2419,11 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
     public let redactedCommandPreview: String
     public let createdAt: Int64
     public let updatedAt: Int64
+    public let kind: String
+    public let driftDetail: ToolDriftDetailDto?
 
     public var id: String { instanceKey }
+    public var isToolDrift: Bool { kind == "tool_drift" }
 
     public enum CodingKeys: String, CodingKey {
         case instanceKey = "instance_key"
@@ -2227,6 +2437,8 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
         case redactedCommandPreview = "redacted_command_preview"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case kind
+        case driftDetail = "drift_detail"
     }
 
     public init(
@@ -2240,7 +2452,9 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
         redactedArgsPreview: [String] = [],
         redactedCommandPreview: String = "",
         createdAt: Int64 = 0,
-        updatedAt: Int64 = 0
+        updatedAt: Int64 = 0,
+        kind: String = "auto_wrap",
+        driftDetail: ToolDriftDetailDto? = nil
     ) {
         self.instanceKey = instanceKey
         self.client = client
@@ -2253,6 +2467,8 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
         self.redactedCommandPreview = redactedCommandPreview
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.kind = kind
+        self.driftDetail = driftDetail
     }
 
     public init(from decoder: Decoder) throws {
@@ -2268,6 +2484,8 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
         redactedCommandPreview = try c.decodeIfPresent(String.self, forKey: .redactedCommandPreview) ?? ""
         createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "auto_wrap"
+        driftDetail = try c.decodeIfPresent(ToolDriftDetailDto.self, forKey: .driftDetail)
     }
 }
 
@@ -2662,6 +2880,7 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
     public let pathSnapshot: PathSnapshotDto?
     public let postWakeGraceUntilUnixMs: Int64?
     public let pendingUnwrapRestarts: [PendingUnwrapRestartDto]
+    public let clientTokenTax: [ClientTokenTaxDto]
 
     public enum CodingKeys: String, CodingKey {
         case seq
@@ -2687,6 +2906,7 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         case pathSnapshot = "path_snapshot"
         case postWakeGraceUntilUnixMs = "post_wake_grace_until_unix_ms"
         case pendingUnwrapRestarts = "pending_unwrap_restarts"
+        case clientTokenTax = "client_token_tax"
     }
 
     public init(
@@ -2712,7 +2932,8 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         autoWrap: AutoWrapSummaryDto? = nil,
         pathSnapshot: PathSnapshotDto? = nil,
         postWakeGraceUntilUnixMs: Int64? = nil,
-        pendingUnwrapRestarts: [PendingUnwrapRestartDto] = []
+        pendingUnwrapRestarts: [PendingUnwrapRestartDto] = [],
+        clientTokenTax: [ClientTokenTaxDto] = []
     ) {
         self.seq = seq
         self.timestampUnixMs = timestampUnixMs
@@ -2737,6 +2958,7 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         self.pathSnapshot = pathSnapshot
         self.postWakeGraceUntilUnixMs = postWakeGraceUntilUnixMs
         self.pendingUnwrapRestarts = pendingUnwrapRestarts
+        self.clientTokenTax = clientTokenTax
     }
 
     public init(from decoder: Decoder) throws {
@@ -2768,6 +2990,8 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         postWakeGraceUntilUnixMs = try c.decodeIfPresent(Int64.self, forKey: .postWakeGraceUntilUnixMs)
         pendingUnwrapRestarts =
             try c.decodeIfPresent([PendingUnwrapRestartDto].self, forKey: .pendingUnwrapRestarts) ?? []
+        clientTokenTax =
+            try c.decodeIfPresent([ClientTokenTaxDto].self, forKey: .clientTokenTax) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2797,6 +3021,9 @@ public struct FullSnapshotDto: Sendable, Codable, Equatable {
         try c.encodeIfPresent(pathSnapshot, forKey: .pathSnapshot)
         try c.encodeIfPresent(postWakeGraceUntilUnixMs, forKey: .postWakeGraceUntilUnixMs)
         try c.encode(pendingUnwrapRestarts, forKey: .pendingUnwrapRestarts)
+        if !clientTokenTax.isEmpty {
+            try c.encode(clientTokenTax, forKey: .clientTokenTax)
+        }
     }
 }
 
@@ -2987,6 +3214,18 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let idleSleepDeadlineUnixMs: Int64?
     public let legacyDirectPid: UInt32?
     public let autoSleepEligible: Bool?
+    public let estimatedTokens: UInt32?
+    public let tokenGrade: String?
+    public let disabledToolsCount: UInt32
+    public let savedTokens: UInt32
+    public let lastToolCallUnixMs: UInt64?
+    public let toolCalls24h: UInt32
+    public let driftStatus: String?
+    public let configPath: String?
+    public let keychainEnvKeys: [String]
+    public let remoteTransport: String?
+    public let remoteUrlDisplay: String?
+    public let remoteHasHeaders: Bool
 
     public var id: String {
         "\(client):\(name):\(serverId ?? ""):\(projectConfigPath ?? ""):\(pid ?? 0):\(startAbstime ?? 0)"
@@ -3043,6 +3282,18 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         case idleSleepDeadlineUnixMs = "idle_sleep_deadline_unix_ms"
         case legacyDirectPid = "legacy_direct_pid"
         case autoSleepEligible = "auto_sleep_eligible"
+        case estimatedTokens = "estimated_tokens"
+        case tokenGrade = "token_grade"
+        case disabledToolsCount = "disabled_tools_count"
+        case savedTokens = "saved_tokens"
+        case lastToolCallUnixMs = "last_tool_call_unix_ms"
+        case toolCalls24h = "tool_calls_24h"
+        case driftStatus = "drift_status"
+        case configPath = "config_path"
+        case keychainEnvKeys = "keychain_env_keys"
+        case remoteTransport = "remote_transport"
+        case remoteUrlDisplay = "remote_url_display"
+        case remoteHasHeaders = "remote_has_headers"
     }
 
     public init(
@@ -3095,7 +3346,19 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         activeStubCount: UInt32 = 0,
         idleSleepDeadlineUnixMs: Int64? = nil,
         legacyDirectPid: UInt32? = nil,
-        autoSleepEligible: Bool? = nil
+        autoSleepEligible: Bool? = nil,
+        estimatedTokens: UInt32? = nil,
+        tokenGrade: String? = nil,
+        disabledToolsCount: UInt32 = 0,
+        savedTokens: UInt32 = 0,
+        lastToolCallUnixMs: UInt64? = nil,
+        toolCalls24h: UInt32 = 0,
+        driftStatus: String? = nil,
+        configPath: String? = nil,
+        keychainEnvKeys: [String] = [],
+        remoteTransport: String? = nil,
+        remoteUrlDisplay: String? = nil,
+        remoteHasHeaders: Bool = false
     ) {
         self.name = name
         self.client = client
@@ -3147,6 +3410,18 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         self.idleSleepDeadlineUnixMs = idleSleepDeadlineUnixMs
         self.legacyDirectPid = legacyDirectPid
         self.autoSleepEligible = autoSleepEligible
+        self.estimatedTokens = estimatedTokens
+        self.tokenGrade = tokenGrade
+        self.disabledToolsCount = disabledToolsCount
+        self.savedTokens = savedTokens
+        self.lastToolCallUnixMs = lastToolCallUnixMs
+        self.toolCalls24h = toolCalls24h
+        self.driftStatus = driftStatus
+        self.configPath = configPath
+        self.keychainEnvKeys = keychainEnvKeys
+        self.remoteTransport = remoteTransport
+        self.remoteUrlDisplay = remoteUrlDisplay
+        self.remoteHasHeaders = remoteHasHeaders
     }
 
     public init(from decoder: Decoder) throws {
@@ -3201,6 +3476,18 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         idleSleepDeadlineUnixMs = try c.decodeIfPresent(Int64.self, forKey: .idleSleepDeadlineUnixMs)
         legacyDirectPid = try c.decodeIfPresent(UInt32.self, forKey: .legacyDirectPid)
         autoSleepEligible = try c.decodeIfPresent(Bool.self, forKey: .autoSleepEligible)
+        estimatedTokens = try c.decodeIfPresent(UInt32.self, forKey: .estimatedTokens)
+        tokenGrade = try c.decodeIfPresent(String.self, forKey: .tokenGrade)
+        disabledToolsCount = try c.decodeIfPresent(UInt32.self, forKey: .disabledToolsCount) ?? 0
+        savedTokens = try c.decodeIfPresent(UInt32.self, forKey: .savedTokens) ?? 0
+        lastToolCallUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .lastToolCallUnixMs)
+        toolCalls24h = try c.decodeIfPresent(UInt32.self, forKey: .toolCalls24h) ?? 0
+        driftStatus = try c.decodeIfPresent(String.self, forKey: .driftStatus)
+        configPath = try c.decodeIfPresent(String.self, forKey: .configPath)
+        keychainEnvKeys = try c.decodeIfPresent([String].self, forKey: .keychainEnvKeys) ?? []
+        remoteTransport = try c.decodeIfPresent(String.self, forKey: .remoteTransport)
+        remoteUrlDisplay = try c.decodeIfPresent(String.self, forKey: .remoteUrlDisplay)
+        remoteHasHeaders = try c.decodeIfPresent(Bool.self, forKey: .remoteHasHeaders) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -3265,6 +3552,28 @@ public struct McpEntryDto: Sendable, Codable, Equatable, Identifiable {
         try c.encodeIfPresent(idleSleepDeadlineUnixMs, forKey: .idleSleepDeadlineUnixMs)
         try c.encodeIfPresent(legacyDirectPid, forKey: .legacyDirectPid)
         try c.encodeIfPresent(autoSleepEligible, forKey: .autoSleepEligible)
+        try c.encodeIfPresent(estimatedTokens, forKey: .estimatedTokens)
+        try c.encodeIfPresent(tokenGrade, forKey: .tokenGrade)
+        if disabledToolsCount != 0 {
+            try c.encode(disabledToolsCount, forKey: .disabledToolsCount)
+        }
+        if savedTokens != 0 {
+            try c.encode(savedTokens, forKey: .savedTokens)
+        }
+        try c.encodeIfPresent(lastToolCallUnixMs, forKey: .lastToolCallUnixMs)
+        if toolCalls24h != 0 {
+            try c.encode(toolCalls24h, forKey: .toolCalls24h)
+        }
+        try c.encodeIfPresent(driftStatus, forKey: .driftStatus)
+        try c.encodeIfPresent(configPath, forKey: .configPath)
+        if !keychainEnvKeys.isEmpty {
+            try c.encode(keychainEnvKeys, forKey: .keychainEnvKeys)
+        }
+        try c.encodeIfPresent(remoteTransport, forKey: .remoteTransport)
+        try c.encodeIfPresent(remoteUrlDisplay, forKey: .remoteUrlDisplay)
+        if remoteHasHeaders {
+            try c.encode(remoteHasHeaders, forKey: .remoteHasHeaders)
+        }
     }
 }
 
@@ -4165,6 +4474,7 @@ public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
     public let collateralPortsCount: Int
     public let otherListeningPorts: [UInt16]
     public let otherListeningPortsTruncated: Bool
+    public let cwdSnippet: String?
 
     public var id: String { "\(pid):\(startAbstime)" }
 
@@ -4187,6 +4497,7 @@ public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
         case collateralPortsCount = "collateral_ports_count"
         case otherListeningPorts = "other_listening_ports"
         case otherListeningPortsTruncated = "other_listening_ports_truncated"
+        case cwdSnippet = "cwd_snippet"
     }
 
     public init(
@@ -4207,7 +4518,8 @@ public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
         supervisorHintCode: String? = nil,
         collateralPortsCount: Int = 0,
         otherListeningPorts: [UInt16] = [],
-        otherListeningPortsTruncated: Bool = false
+        otherListeningPortsTruncated: Bool = false,
+        cwdSnippet: String? = nil
     ) {
         self.pid = pid
         self.startAbstime = startAbstime
@@ -4227,6 +4539,7 @@ public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
         self.collateralPortsCount = collateralPortsCount
         self.otherListeningPorts = otherListeningPorts
         self.otherListeningPortsTruncated = otherListeningPortsTruncated
+        self.cwdSnippet = cwdSnippet
     }
 
     public init(from decoder: Decoder) throws {
@@ -4249,6 +4562,7 @@ public struct DevPortOwnerDto: Sendable, Codable, Equatable, Identifiable {
         collateralPortsCount = try c.decode(Int.self, forKey: .collateralPortsCount)
         otherListeningPorts = try c.decodeIfPresent([UInt16].self, forKey: .otherListeningPorts) ?? []
         otherListeningPortsTruncated = try c.decodeIfPresent(Bool.self, forKey: .otherListeningPortsTruncated) ?? false
+        cwdSnippet = try c.decodeIfPresent(String.self, forKey: .cwdSnippet)
     }
 }
 
@@ -4821,5 +5135,443 @@ public enum PrepareKillPortResponse: Sendable, Codable, Equatable {
         case .unknown(let raw):
             try c.encode(raw, forKey: .kind)
         }
+    }
+}
+
+// MARK: - IPC v2.5 — Tool Governance, Token Tax, Drift Guard, Activity & Remote Probes
+
+public struct ToolPolicyEntryDto: Sendable, Codable, Equatable {
+    public let toolName: String
+    public let enabled: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case toolName = "tool_name"
+        case enabled
+    }
+
+    public init(toolName: String, enabled: Bool) {
+        self.toolName = toolName
+        self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+    }
+}
+
+public struct ServerToolInfoDto: Sendable, Codable, Equatable, Identifiable {
+    public let name: String
+    public let description: String
+    public let estimatedTokens: UInt32
+    public let enabled: Bool
+    public let pinStatus: String
+    public let riskFlags: [String]
+    public let calls24h: UInt32
+    public let lastCalledUnixMs: UInt64?
+
+    public var id: String { name }
+
+    public enum CodingKeys: String, CodingKey {
+        case name
+        case description
+        case estimatedTokens = "estimated_tokens"
+        case enabled
+        case pinStatus = "pin_status"
+        case riskFlags = "risk_flags"
+        case calls24h = "calls_24h"
+        case lastCalledUnixMs = "last_called_unix_ms"
+    }
+
+    public init(
+        name: String = "",
+        description: String = "",
+        estimatedTokens: UInt32 = 0,
+        enabled: Bool = true,
+        pinStatus: String = "clean",
+        riskFlags: [String] = [],
+        calls24h: UInt32 = 0,
+        lastCalledUnixMs: UInt64? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.estimatedTokens = estimatedTokens
+        self.enabled = enabled
+        self.pinStatus = pinStatus
+        self.riskFlags = riskFlags
+        self.calls24h = calls24h
+        self.lastCalledUnixMs = lastCalledUnixMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        estimatedTokens = try c.decodeIfPresent(UInt32.self, forKey: .estimatedTokens) ?? 0
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        pinStatus = try c.decodeIfPresent(String.self, forKey: .pinStatus) ?? ""
+        riskFlags = try c.decodeIfPresent([String].self, forKey: .riskFlags) ?? []
+        calls24h = try c.decodeIfPresent(UInt32.self, forKey: .calls24h) ?? 0
+        lastCalledUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .lastCalledUnixMs)
+    }
+}
+
+public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
+    public let serverId: String
+    public let mode: String
+    public let strictBlock: Bool
+    public let driftState: String
+    public let rawTokens: UInt32
+    public let enabledTokens: UInt32
+    public let savedTokens: UInt32
+    public let tokenGrade: String
+    public let tools: [ServerToolInfoDto]
+
+    public enum CodingKeys: String, CodingKey {
+        case serverId = "server_id"
+        case mode
+        case strictBlock = "strict_block"
+        case driftState = "drift_state"
+        case rawTokens = "raw_tokens"
+        case enabledTokens = "enabled_tokens"
+        case savedTokens = "saved_tokens"
+        case tokenGrade = "token_grade"
+        case tools
+    }
+
+    public init(
+        serverId: String = "",
+        mode: String = "denylist",
+        strictBlock: Bool = false,
+        driftState: String = "clean",
+        rawTokens: UInt32 = 0,
+        enabledTokens: UInt32 = 0,
+        savedTokens: UInt32 = 0,
+        tokenGrade: String = "A",
+        tools: [ServerToolInfoDto] = []
+    ) {
+        self.serverId = serverId
+        self.mode = mode
+        self.strictBlock = strictBlock
+        self.driftState = driftState
+        self.rawTokens = rawTokens
+        self.enabledTokens = enabledTokens
+        self.savedTokens = savedTokens
+        self.tokenGrade = tokenGrade
+        self.tools = tools
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "denylist"
+        strictBlock = try c.decodeIfPresent(Bool.self, forKey: .strictBlock) ?? false
+        driftState = try c.decodeIfPresent(String.self, forKey: .driftState) ?? "clean"
+        rawTokens = try c.decodeIfPresent(UInt32.self, forKey: .rawTokens) ?? 0
+        enabledTokens = try c.decodeIfPresent(UInt32.self, forKey: .enabledTokens) ?? 0
+        savedTokens = try c.decodeIfPresent(UInt32.self, forKey: .savedTokens) ?? 0
+        tokenGrade = try c.decodeIfPresent(String.self, forKey: .tokenGrade) ?? ""
+        tools = try c.decodeIfPresent([ServerToolInfoDto].self, forKey: .tools) ?? []
+    }
+}
+
+public struct ClientTokenTaxDto: Sendable, Codable, Equatable, Identifiable {
+    public let client: String
+    public let enabledServers: UInt32
+    public let totalTools: UInt32
+    public let disabledTools: UInt32
+    public let estimatedTokens: UInt32
+    public let savedTokens: UInt32
+    public let grade: String
+
+    public var id: String { client }
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case enabledServers = "enabled_servers"
+        case totalTools = "total_tools"
+        case disabledTools = "disabled_tools"
+        case estimatedTokens = "estimated_tokens"
+        case savedTokens = "saved_tokens"
+        case grade
+    }
+
+    public init(
+        client: String = "",
+        enabledServers: UInt32 = 0,
+        totalTools: UInt32 = 0,
+        disabledTools: UInt32 = 0,
+        estimatedTokens: UInt32 = 0,
+        savedTokens: UInt32 = 0,
+        grade: String = "A"
+    ) {
+        self.client = client
+        self.enabledServers = enabledServers
+        self.totalTools = totalTools
+        self.disabledTools = disabledTools
+        self.estimatedTokens = estimatedTokens
+        self.savedTokens = savedTokens
+        self.grade = grade
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        enabledServers = try c.decodeIfPresent(UInt32.self, forKey: .enabledServers) ?? 0
+        totalTools = try c.decodeIfPresent(UInt32.self, forKey: .totalTools) ?? 0
+        disabledTools = try c.decodeIfPresent(UInt32.self, forKey: .disabledTools) ?? 0
+        estimatedTokens = try c.decodeIfPresent(UInt32.self, forKey: .estimatedTokens) ?? 0
+        savedTokens = try c.decodeIfPresent(UInt32.self, forKey: .savedTokens) ?? 0
+        grade = try c.decodeIfPresent(String.self, forKey: .grade) ?? ""
+    }
+}
+
+public struct ToolDriftDetailDto: Sendable, Codable, Equatable {
+    public let serverId: String
+    public let prevSha256: String
+    public let observedSha256: String
+    public let addedTools: [String]
+    public let modifiedTools: [String]
+    public let removedTools: [String]
+    public let riskFlags: [String]
+    public let strictBlock: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case serverId = "server_id"
+        case prevSha256 = "prev_sha256"
+        case observedSha256 = "observed_sha256"
+        case addedTools = "added_tools"
+        case modifiedTools = "modified_tools"
+        case removedTools = "removed_tools"
+        case riskFlags = "risk_flags"
+        case strictBlock = "strict_block"
+    }
+
+    public init(
+        serverId: String = "",
+        prevSha256: String = "",
+        observedSha256: String = "",
+        addedTools: [String] = [],
+        modifiedTools: [String] = [],
+        removedTools: [String] = [],
+        riskFlags: [String] = [],
+        strictBlock: Bool = false
+    ) {
+        self.serverId = serverId
+        self.prevSha256 = prevSha256
+        self.observedSha256 = observedSha256
+        self.addedTools = addedTools
+        self.modifiedTools = modifiedTools
+        self.removedTools = removedTools
+        self.riskFlags = riskFlags
+        self.strictBlock = strictBlock
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        prevSha256 = try c.decodeIfPresent(String.self, forKey: .prevSha256) ?? ""
+        observedSha256 = try c.decodeIfPresent(String.self, forKey: .observedSha256) ?? ""
+        addedTools = try c.decodeIfPresent([String].self, forKey: .addedTools) ?? []
+        modifiedTools = try c.decodeIfPresent([String].self, forKey: .modifiedTools) ?? []
+        removedTools = try c.decodeIfPresent([String].self, forKey: .removedTools) ?? []
+        riskFlags = try c.decodeIfPresent([String].self, forKey: .riskFlags) ?? []
+        strictBlock = try c.decodeIfPresent(Bool.self, forKey: .strictBlock) ?? false
+    }
+}
+
+public struct ToolCallMetaDto: Sendable, Codable, Equatable, Identifiable {
+    public let tsUnixMs: UInt64
+    public let client: String
+    public let serverId: String
+    public let toolName: String
+    public let durationMs: UInt32
+    public let outcome: String
+
+    public var id: String { "\(tsUnixMs):\(client):\(serverId):\(toolName):\(outcome)" }
+
+    public enum CodingKeys: String, CodingKey {
+        case tsUnixMs = "ts_unix_ms"
+        case client
+        case serverId = "server_id"
+        case toolName = "tool_name"
+        case durationMs = "duration_ms"
+        case outcome
+    }
+
+    public init(
+        tsUnixMs: UInt64 = 0,
+        client: String = "",
+        serverId: String = "",
+        toolName: String = "",
+        durationMs: UInt32 = 0,
+        outcome: String = "ok"
+    ) {
+        self.tsUnixMs = tsUnixMs
+        self.client = client
+        self.serverId = serverId
+        self.toolName = toolName
+        self.durationMs = durationMs
+        self.outcome = outcome
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tsUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .tsUnixMs) ?? 0
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? ""
+        durationMs = try c.decodeIfPresent(UInt32.self, forKey: .durationMs) ?? 0
+        outcome = try c.decodeIfPresent(String.self, forKey: .outcome) ?? ""
+    }
+}
+
+public struct ServerCallSummaryDto: Sendable, Codable, Equatable, Identifiable {
+    public let serverId: String
+    public let calls24h: UInt32
+    public let errorCalls24h: UInt32
+    public let blockedCalls24h: UInt32
+    public let lastCallUnixMs: UInt64?
+    public let avgDurationMs: UInt32
+
+    public var id: String { serverId }
+
+    public enum CodingKeys: String, CodingKey {
+        case serverId = "server_id"
+        case calls24h = "calls_24h"
+        case errorCalls24h = "error_calls_24h"
+        case blockedCalls24h = "blocked_calls_24h"
+        case lastCallUnixMs = "last_call_unix_ms"
+        case avgDurationMs = "avg_duration_ms"
+    }
+
+    public init(
+        serverId: String = "",
+        calls24h: UInt32 = 0,
+        errorCalls24h: UInt32 = 0,
+        blockedCalls24h: UInt32 = 0,
+        lastCallUnixMs: UInt64? = nil,
+        avgDurationMs: UInt32 = 0
+    ) {
+        self.serverId = serverId
+        self.calls24h = calls24h
+        self.errorCalls24h = errorCalls24h
+        self.blockedCalls24h = blockedCalls24h
+        self.lastCallUnixMs = lastCallUnixMs
+        self.avgDurationMs = avgDurationMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        calls24h = try c.decodeIfPresent(UInt32.self, forKey: .calls24h) ?? 0
+        errorCalls24h = try c.decodeIfPresent(UInt32.self, forKey: .errorCalls24h) ?? 0
+        blockedCalls24h = try c.decodeIfPresent(UInt32.self, forKey: .blockedCalls24h) ?? 0
+        lastCallUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .lastCallUnixMs)
+        avgDurationMs = try c.decodeIfPresent(UInt32.self, forKey: .avgDurationMs) ?? 0
+    }
+}
+
+public struct ToolCallStatsResponseDto: Sendable, Codable, Equatable {
+    public let totalCalls24h: UInt32
+    public let byServer: [ServerCallSummaryDto]
+    public let recent: [ToolCallMetaDto]
+
+    public enum CodingKeys: String, CodingKey {
+        case totalCalls24h = "total_calls_24h"
+        case byServer = "by_server"
+        case recent
+    }
+
+    public init(
+        totalCalls24h: UInt32 = 0,
+        byServer: [ServerCallSummaryDto] = [],
+        recent: [ToolCallMetaDto] = []
+    ) {
+        self.totalCalls24h = totalCalls24h
+        self.byServer = byServer
+        self.recent = recent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        totalCalls24h = try c.decodeIfPresent(UInt32.self, forKey: .totalCalls24h) ?? 0
+        byServer = try c.decodeIfPresent([ServerCallSummaryDto].self, forKey: .byServer) ?? []
+        recent = try c.decodeIfPresent([ToolCallMetaDto].self, forKey: .recent) ?? []
+    }
+}
+
+public struct RemoteProbeResultDto: Sendable, Codable, Equatable {
+    public let client: String
+    public let serverName: String
+    public let urlDisplay: String
+    public let reachable: Bool
+    public let statusCode: UInt16?
+    public let latencyMs: UInt32
+    public let detectedTransport: String
+    public let deprecatedSse: Bool
+    public let oauthRequired: Bool
+    public let authorizationServers: [String]
+    public let scopesSupported: [String]
+    public let error: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case client
+        case serverName = "server_name"
+        case urlDisplay = "url_display"
+        case reachable
+        case statusCode = "status_code"
+        case latencyMs = "latency_ms"
+        case detectedTransport = "detected_transport"
+        case deprecatedSse = "deprecated_sse"
+        case oauthRequired = "oauth_required"
+        case authorizationServers = "authorization_servers"
+        case scopesSupported = "scopes_supported"
+        case error
+    }
+
+    public init(
+        client: String = "",
+        serverName: String = "",
+        urlDisplay: String = "",
+        reachable: Bool = false,
+        statusCode: UInt16? = nil,
+        latencyMs: UInt32 = 0,
+        detectedTransport: String = "",
+        deprecatedSse: Bool = false,
+        oauthRequired: Bool = false,
+        authorizationServers: [String] = [],
+        scopesSupported: [String] = [],
+        error: String? = nil
+    ) {
+        self.client = client
+        self.serverName = serverName
+        self.urlDisplay = urlDisplay
+        self.reachable = reachable
+        self.statusCode = statusCode
+        self.latencyMs = latencyMs
+        self.detectedTransport = detectedTransport
+        self.deprecatedSse = deprecatedSse
+        self.oauthRequired = oauthRequired
+        self.authorizationServers = authorizationServers
+        self.scopesSupported = scopesSupported
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        client = try c.decodeIfPresent(String.self, forKey: .client) ?? ""
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName) ?? ""
+        urlDisplay = try c.decodeIfPresent(String.self, forKey: .urlDisplay) ?? ""
+        reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? false
+        statusCode = try c.decodeIfPresent(UInt16.self, forKey: .statusCode)
+        latencyMs = try c.decodeIfPresent(UInt32.self, forKey: .latencyMs) ?? 0
+        detectedTransport = try c.decodeIfPresent(String.self, forKey: .detectedTransport) ?? ""
+        deprecatedSse = try c.decodeIfPresent(Bool.self, forKey: .deprecatedSse) ?? false
+        oauthRequired = try c.decodeIfPresent(Bool.self, forKey: .oauthRequired) ?? false
+        authorizationServers = try c.decodeIfPresent([String].self, forKey: .authorizationServers) ?? []
+        scopesSupported = try c.decodeIfPresent([String].self, forKey: .scopesSupported) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }

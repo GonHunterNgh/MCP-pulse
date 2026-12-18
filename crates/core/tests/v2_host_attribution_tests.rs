@@ -666,3 +666,158 @@ fn test_antigravity_ide_and_agy_cli_host_attribution_and_denylist() {
         .expect("child_mcp");
     assert_eq!(mcp.real_host, "Antigravity");
 }
+
+#[test]
+fn test_v2_5_vscode_insiders_gemini_cli_and_cline_roo_host_attribution() {
+    use mcp_pulse_core::macos::bundle::{map_bundle_id_to_host, VSCODE_INSIDERS_BUNDLE_ID};
+
+    assert_eq!(
+        map_bundle_id_to_host(VSCODE_INSIDERS_BUNDLE_ID),
+        Some("VS Code Insiders")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let live_cwd = tmp.path().to_str().unwrap();
+
+    let configured = vec![
+        ConfiguredServer {
+            client: ClientId::VsCode,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::VsCodeInsiders,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::GeminiCli,
+            server_name: "gemini-tool".into(),
+            command: Some("/usr/local/bin/gemini-tool-mcp".into()),
+            args: vec![],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::Cline,
+            server_name: "cline-tool".into(),
+            command: Some("/usr/local/bin/cline-tool-mcp".into()),
+            args: vec![],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+    ];
+
+    let insiders_helper = make_proc(
+        1100,
+        1,
+        1100,
+        "Code - Insiders Helper (Plugin)",
+        "/Applications/Visual Studio Code - Insiders.app/Contents/Frameworks/Code - Insiders Helper (Plugin).app/Contents/MacOS/Code - Insiders Helper (Plugin)",
+        &["Code - Insiders Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let insiders_mcp = make_proc(
+        1101,
+        1100,
+        1101,
+        "codegraph-mcp",
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp", "--stdio"],
+        Some(live_cwd),
+        vec![],
+        30_000_000,
+    );
+
+    let gemini_cli = make_proc(
+        1200,
+        1,
+        1200,
+        "node",
+        "/opt/homebrew/bin/node",
+        &[
+            "node",
+            "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js",
+        ],
+        None,
+        vec![],
+        90_000_000,
+    );
+    let gemini_mcp = make_proc(
+        1201,
+        1200,
+        1201,
+        "gemini-tool-mcp",
+        "/usr/local/bin/gemini-tool-mcp",
+        &["gemini-tool-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let vscode_helper = make_proc(
+        1300,
+        1,
+        1300,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let cline_mcp = make_proc(
+        1301,
+        1300,
+        1301,
+        "cline-tool-mcp",
+        "/usr/local/bin/cline-tool-mcp",
+        &["cline-tool-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            insiders_helper,
+            insiders_mcp,
+            gemini_cli,
+            gemini_mcp,
+            vscode_helper,
+            cline_mcp,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x55u8; 32],
+            include_system: false,
+        },
+    );
+
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find(1101).real_host, "VS Code Insiders");
+    assert_eq!(find(1101).client, Some(ClientId::VsCodeInsiders));
+    assert_eq!(find(1201).real_host, "Gemini CLI");
+    assert_eq!(find(1201).client, Some(ClientId::GeminiCli));
+    assert_eq!(find(1301).real_host, "VS Code");
+    assert_eq!(find(1301).client, Some(ClientId::Cline));
+}

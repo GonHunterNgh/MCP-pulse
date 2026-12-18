@@ -250,9 +250,14 @@ public struct L10n: Sendable {
         case "claude-desktop", "claude_desktop": return "Claude Desktop"
         case "claude-code", "claude_code": return "Claude Code"
         case "vscode", "vs-code", "vs code": return "VS Code"
+        case "vscode_insiders", "vscode-insiders", "vs-code-insiders", "vs code insiders", "vscode insiders":
+            return "VS Code Insiders"
         case "codex": return "Codex"
         case "cursor": return "Cursor"
         case "windsurf": return "Windsurf"
+        case "gemini_cli", "gemini-cli", "gemini cli", "gemini": return "Gemini CLI"
+        case "cline": return "Cline"
+        case "roo_code", "roo-code", "roo code", "roocode": return "Roo Code"
         default: return raw
         }
     }
@@ -558,6 +563,31 @@ public struct L10n: Sendable {
             return t(
                 "Background helper is temporarily busy verifying sockets. You can safely retry with the same confirmation.",
                 "Trình nền đang tạm bận xác minh socket. Bạn có thể bấm thử lại an toàn với cùng phiên xác nhận này."
+            )
+        case .errToolDisabled:
+            return t(
+                "This tool is disabled by your per-server tool filter policy\(suffix)",
+                "Tool này đang bị tắt theo bộ lọc tool của server\(suffix)"
+            )
+        case .errToolDriftBlocked:
+            return t(
+                "Tool call blocked because server tool definitions changed (Rug-Pull Guard). Review and approve in Review Queue\(suffix)",
+                "Lệnh gọi tool bị chặn vì định nghĩa tool vừa thay đổi (Chống Rug-Pull). Hãy kiểm tra và duyệt trong Hàng đợi cần duyệt\(suffix)"
+            )
+        case .errKeychainUnavailable:
+            return t(
+                "macOS Keychain secret could not be accessed\(suffix)",
+                "Không thể truy cập bí mật trong macOS Keychain\(suffix)"
+            )
+        case .errKeychainLocked:
+            return t(
+                "macOS Keychain is locked. Unlock your login Keychain and retry\(suffix)",
+                "macOS Keychain đang bị khóa. Hãy mở khóa Keychain đăng nhập và thử lại\(suffix)"
+            )
+        case .errRemoteProbeFailed:
+            return t(
+                "Remote MCP endpoint probe failed\(suffix)",
+                "Kiểm tra kết nối máy chủ MCP từ xa thất bại\(suffix)"
             )
         case .unknown(let raw):
             if fallback.isEmpty {
@@ -1664,8 +1694,8 @@ public struct L10n: Sendable {
 
     public func handshakeMinorCompatibilityNotice(daemonVersion: String) -> String {
         t(
-            "Connected to older v\(daemonVersion) helper in compatibility mode — some v2.4 controls may be unavailable.",
-            "Đang kết nối trình nền cũ v\(daemonVersion) ở chế độ tương thích — một số tính năng v2.4 có thể chưa khả dụng."
+            "Connected to older v\(daemonVersion) helper in compatibility mode — some v2.5 controls may be unavailable.",
+            "Đang kết nối trình nền cũ v\(daemonVersion) ở chế độ tương thích — một số tính năng v2.5 có thể chưa khả dụng."
         )
     }
 
@@ -1825,6 +1855,12 @@ public struct L10n: Sendable {
             return t("Linked from another app (manage on primary host).", "Liên kết đồng bộ từ app khác (quản lý ở host chính).")
         case "missing_command":
             return t("Missing executable command in config.", "Thiếu lệnh thực thi trong cấu hình.")
+        case "unexpanded_host_vars", "unexpanded_variable", "unexpanded_env_var":
+            return t("Contains unexpanded variable/placeholder (${VAR}) — cannot wrap safely.", "Chứa biến chưa giải giá trị (${VAR}) — không thể bọc an toàn.")
+        case "unsupported_env_file", "env_file_unsupported":
+            return t("Uses envFile directive — wrap disabled to avoid losing variables.", "Dùng chỉ thị envFile — tắt bọc để tránh mất biến môi trường.")
+        case "unsupported_codex_env_vars", "codex_env_vars_unsupported":
+            return t("Uses Codex env_vars pass-through — cannot wrap safely.", "Dùng env_vars của Codex — không thể bọc an toàn.")
         default:
             return fallback ?? code
         }
@@ -1858,6 +1894,10 @@ public struct L10n: Sendable {
             return t("Contains environment variables requiring review", "Chứa biến môi trường cần duyệt thủ công")
         case "browser_or_stateful_safety_class":
             return t("Browser or stateful MCP server", "MCP dạng trình duyệt hoặc có trạng thái riêng")
+        case "tool_drift", "tool_definition_drift":
+            return t("Tool definitions changed since last approved pin", "Định nghĩa tool đã thay đổi so với bản ghim trước")
+        case "poison_hidden_unicode", "poison_concealment_override", "poison_credential_exfil", "poison_suspicious_passthrough":
+            return serverToolsPoisonFlagLabel(code)
         default:
             return code
         }
@@ -2528,5 +2568,359 @@ public struct L10n: Sendable {
         case .identityChangedBeforeKill: return t("Skipped (identity changed)", "Bỏ qua (đổi tiến trình)")
         case .unknown(let raw): return raw
         }
+    }
+
+    // MARK: - v2.5 Token Tax, Tool Governance, Rug-Pull Drift, Remote Probes & Power-User UX
+
+    public func formatTokenCount(_ tokens: UInt32) -> String {
+        if tokens >= 1000 {
+            let k = Double(tokens) / 1000.0
+            return "\(formatDecimal(k, fractionDigits: 1))k"
+        }
+        return formatInt(Int(tokens))
+    }
+
+    public func tokenTaxPillLabel(
+        toolsCount: UInt32?,
+        disabledCount: UInt32,
+        estimatedTokens: UInt32?,
+        grade: String?,
+        cached: Bool
+    ) -> String {
+        var parts: [String] = []
+        if let total = toolsCount {
+            if disabledCount > 0 {
+                let enabled = total > disabledCount ? (total - disabledCount) : 0
+                parts.append(t("\(enabled)/\(total) tools", "\(enabled)/\(total) tool"))
+            } else {
+                parts.append(t("\(total) tools", "\(total) tool"))
+            }
+        }
+        if let tokens = estimatedTokens {
+            parts.append("~\(formatTokenCount(tokens)) tok")
+        }
+        if let grade, !grade.isEmpty {
+            parts.append(grade)
+        }
+        if parts.isEmpty {
+            return toolCount(toolsCount ?? 0, cached: cached)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public func tokenSavedShortLabel(_ savedTokens: UInt32) -> String {
+        t("-\(formatTokenCount(savedTokens)) tok saved", "giảm \(formatTokenCount(savedTokens)) tok")
+    }
+
+    public func tokenGradeLabel(_ grade: String) -> String {
+        t("Grade \(grade)", "Hạng \(grade)")
+    }
+
+    public func clientTokenTaxSummary(_ tax: ClientTokenTaxDto) -> String {
+        let base = "~\(formatTokenCount(tax.estimatedTokens)) tok"
+        if !tax.grade.isEmpty {
+            return "\(base) · \(tokenGradeLabel(tax.grade))"
+        }
+        return base
+    }
+
+    public func formatRelativeAge(fromUnixMs: UInt64, nowUnixMs: UInt64) -> String {
+        let diffSecs: UInt64 = nowUnixMs > fromUnixMs ? (nowUnixMs - fromUnixMs) / 1000 : 0
+        if diffSecs < 60 {
+            return t("just now", "vừa xong")
+        }
+        if diffSecs < 3600 {
+            let mins = diffSecs / 60
+            return t("\(mins)m ago", "\(mins)p trước")
+        }
+        if diffSecs < 86_400 {
+            let hours = diffSecs / 3600
+            return t("\(hours)h ago", "\(hours)g trước")
+        }
+        let days = diffSecs / 86_400
+        return t("\(days)d ago", "\(days)ng trước")
+    }
+
+    public func toolCallActivityCaption(
+        calls24h: UInt32,
+        lastCallUnixMs: UInt64?,
+        referenceUnixMs: UInt64
+    ) -> String {
+        let callsText: String = {
+            if language == .en {
+                return calls24h == 1 ? "1 call" : "\(formatInt(Int(calls24h))) calls"
+            }
+            return "\(formatInt(Int(calls24h))) lượt gọi"
+        }()
+        if let lastCallUnixMs, lastCallUnixMs > 0 {
+            let age = formatRelativeAge(fromUnixMs: lastCallUnixMs, nowUnixMs: referenceUnixMs)
+            return "\(callsText) · \(age)"
+        }
+        return callsText
+    }
+
+    public var serverToolsClickHint: String {
+        t("Click to inspect, filter tools, and configure Rug-Pull guard", "Nhấn để xem chi tiết, lọc từng tool và cấu hình chống Rug-Pull")
+    }
+
+    public func serverToolsSheetTitle(serverName: String) -> String {
+        t("Tools & Token Tax — \(serverName)", "Tool & Chi phí Token — \(serverName)")
+    }
+    public var serverToolsSearchPlaceholder: String {
+        t("Search tool name or description...", "Tìm tên tool hoặc mô tả...")
+    }
+    public var serverToolsSortLabel: String { t("Sort", "Sắp xếp") }
+    public var serverToolsSortTokens: String { t("Token Cost", "Chi phí Token") }
+    public var serverToolsSortCalls: String { t("Calls (24h)", "Lượt gọi (24g)") }
+    public var serverToolsSortName: String { t("Name", "Tên") }
+    public var serverToolsModeLabel: String { t("Filter Mode", "Chế độ lọc") }
+    public var serverToolsModeDenylist: String { t("Denylist (allow new)", "Chặn chọn lọc (mở tool mới)") }
+    public var serverToolsModeAllowlist: String { t("Allowlist (block new)", "Chỉ cho phép (khóa tool mới)") }
+    public var serverToolsStrictBlockToggle: String {
+        t("Strict Rug-Pull Block", "Chặn cứng Rug-Pull")
+    }
+    public var serverToolsStrictBlockHint: String {
+        t(
+            "Automatically block calls to added or modified tools until approved in Review Queue.",
+            "Tự động chặn lệnh gọi các tool mới thêm hoặc bị sửa đổi cho đến khi bạn duyệt trong Hàng đợi."
+        )
+    }
+    public var serverToolsResetButton: String { t("Reset Policy", "Đặt lại mặc định") }
+    public var serverToolsRefreshButton: String { t("Refresh", "Làm mới") }
+    public var serverToolsLoading: String { t("Loading server tools...", "Đang tải danh sách tool...") }
+    public var serverToolsEmpty: String {
+        t("No cached tools available for this server yet. Wake or refresh the server first.", "Chưa có danh sách tool lưu đệm cho server này. Hãy đánh thức hoặc làm mới server trước.")
+    }
+    public var serverToolsNoMatches: String {
+        t("No tools match your search query.", "Không có tool nào khớp từ khóa tìm kiếm.")
+    }
+    public func serverToolsSummaryTokens(enabled: UInt32, raw: UInt32, saved: UInt32) -> String {
+        if saved > 0 {
+            return t(
+                "Active: ~\(formatTokenCount(enabled)) tok (raw ~\(formatTokenCount(raw)) · saved ~\(formatTokenCount(saved)))",
+                "Đang dùng: ~\(formatTokenCount(enabled)) tok (gốc ~\(formatTokenCount(raw)) · giảm ~\(formatTokenCount(saved)))"
+            )
+        }
+        return t(
+            "Active context cost: ~\(formatTokenCount(enabled)) tok",
+            "Chi phí ngữ cảnh: ~\(formatTokenCount(enabled)) tok"
+        )
+    }
+    public func serverToolsEnabledCount(enabled: Int, total: Int) -> String {
+        t("\(enabled)/\(total) enabled", "Đang bật \(enabled)/\(total)")
+    }
+    public func serverToolsDriftBanner(state: String) -> String {
+        switch state.lowercased() {
+        case "blocked":
+            return t(
+                "Tool definitions drifted and calls are currently BLOCKED under Strict Rug-Pull mode. Review and approve in MCP Review Queue.",
+                "Định nghĩa tool đã bị biến đổi và lệnh gọi đang BỊ CHẶN ở chế độ Chống Rug-Pull. Hãy duyệt trong Hàng đợi cần duyệt."
+            )
+        default:
+            return t(
+                "Tool definitions drifted from pinned baseline. Review the diff in MCP Review Queue.",
+                "Định nghĩa tool đã thay đổi so với bản gốc đã ghim. Hãy kiểm tra trong Hàng đợi cần duyệt."
+            )
+        }
+    }
+    public func serverToolsPinStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "clean", "pinned", "": return t("Pinned", "Đã ghim")
+        case "added": return t("New Tool", "Tool mới")
+        case "modified", "drifted": return t("Modified", "Đã bị sửa")
+        case "blocked": return t("Blocked", "Đang khóa")
+        default: return status
+        }
+    }
+    public func serverToolsPoisonFlagLabel(_ flag: String) -> String {
+        switch flag {
+        case "poison_hidden_unicode":
+            return t("Hidden Unicode / BiDi", "Ký tự Unicode ẩn / BiDi")
+        case "poison_concealment_override":
+            return t("Prompt Override / Concealment", "Ghi đè chỉ dẫn / Che giấu")
+        case "poison_credential_exfil":
+            return t("Credential Exfil Pattern", "Nghi vấn lộ bí mật")
+        case "poison_suspicious_passthrough":
+            return t("Suspicious Context Param", "Tham số hút ngữ cảnh khả nghi")
+        default:
+            return flag
+        }
+    }
+    public func noticeToolPolicyUpdated(serverName: String) -> String {
+        t("Updated tool filter policy for \(serverName)", "Đã cập nhật bộ lọc tool cho \(serverName)")
+    }
+    public func noticeToolPolicyReset(serverName: String) -> String {
+        t("Reset tool filter policy for \(serverName)", "Đã đặt lại bộ lọc tool về mặc định cho \(serverName)")
+    }
+    public func noticeStrictBlockUpdated(serverName: String, enabled: Bool) -> String {
+        enabled
+            ? t("Enabled Strict Rug-Pull Block for \(serverName)", "Đã bật Chặn cứng Rug-Pull cho \(serverName)")
+            : t("Disabled Strict Rug-Pull Block for \(serverName)", "Đã tắt Chặn cứng Rug-Pull cho \(serverName)")
+    }
+
+    // Rug-Pull Drift & Review Queue
+    public var reviewDriftCardTitle: String {
+        t("Rug-Pull / Tool Drift Alert", "Cảnh báo Biến đổi Tool (Rug-Pull)")
+    }
+    public var reviewDriftApproveButton: String {
+        t("Approve Pin", "Duyệt bản mới")
+    }
+    public var reviewDriftBlockButton: String {
+        t("Block", "Chặn")
+    }
+    public var reviewDriftStrictBlockedBadge: String {
+        t("Strict Blocked", "Đã chặn cứng")
+    }
+    public func reviewDriftAddedLabel(_ tools: [String]) -> String {
+        t("Added (\(tools.count)): \(tools.joined(separator: ", "))", "Thêm mới (\(tools.count)): \(tools.joined(separator: ", "))")
+    }
+    public func reviewDriftModifiedLabel(_ tools: [String]) -> String {
+        t("Modified (\(tools.count)): \(tools.joined(separator: ", "))", "Bị chỉnh sửa (\(tools.count)): \(tools.joined(separator: ", "))")
+    }
+    public func reviewDriftRemovedLabel(_ tools: [String]) -> String {
+        t("Removed (\(tools.count)): \(tools.joined(separator: ", "))", "Đã xóa (\(tools.count)): \(tools.joined(separator: ", "))")
+    }
+    public func reviewDriftHashDiff(prev: String, observed: String) -> String {
+        let p = prev.isEmpty ? "none" : String(prev.prefix(8))
+        let o = observed.isEmpty ? "none" : String(observed.prefix(8))
+        return t("Pin SHA-256: \(p) → \(o)", "Mã ghim SHA-256: \(p) → \(o)")
+    }
+    public func mcpDriftBadge(_ status: String) -> String {
+        switch status.lowercased() {
+        case "blocked": return t("Drift Blocked", "Khóa Drift")
+        case "drifted": return t("Tool Drift", "Tool thay đổi")
+        default: return status
+        }
+    }
+    public func mcpKeychainBadge(count: Int) -> String {
+        t("Keychain: \(count)", "Keychain: \(count)")
+    }
+    public func menuBarReviewQueueBadge(count: Int, hasDrift: Bool) -> String {
+        if hasDrift {
+            return t("Tool Drift (\(count))", "Cảnh báo Drift (\(count))")
+        }
+        return t("Review Queue (\(count))", "Cần duyệt (\(count))")
+    }
+
+    // Remote MCP Hygiene & Probe
+    public func remoteTransportBadge(_ transport: String) -> String {
+        switch transport.lowercased() {
+        case "streamable_http": return "Streamable HTTP"
+        case "sse_deprecated", "sse": return t("SSE (Deprecated)", "SSE (Lỗi thời)")
+        case "http", "http_generic": return "HTTP"
+        case "websocket", "ws": return "WebSocket"
+        default: return transport
+        }
+    }
+    public var remoteHeadersBadge: String { t("Auth Headers", "Header xác thực") }
+    public var remoteProbeButton: String { t("Probe", "Kiểm tra") }
+    public var remoteProbingLabel: String { t("Probing...", "Đang kiểm tra...") }
+    public var remoteProbeReachable: String { t("Reachable", "Kết nối OK") }
+    public var remoteProbeUnreachable: String { t("Unreachable", "Không kết nối được") }
+    public var remoteProbeDeprecatedSseWarning: String {
+        t("Deprecated HTTP+SSE transport detected — consider migrating to Streamable HTTP.", "Phát hiện giao thức HTTP+SSE đã lỗi thời — nên chuyển sang Streamable HTTP.")
+    }
+    public var remoteProbeOAuthRequired: String {
+        t("OAuth Required (RFC 9728)", "Yêu cầu OAuth (RFC 9728)")
+    }
+    public func remoteProbeAuthServers(_ servers: [String]) -> String {
+        t("Auth servers: \(servers.joined(separator: ", "))", "Máy chủ xác thực: \(servers.joined(separator: ", "))")
+    }
+    public func remoteProbeScopes(_ scopes: [String]) -> String {
+        t("Scopes: \(scopes.joined(separator: ", "))", "Phạm vi quyền: \(scopes.joined(separator: ", "))")
+    }
+
+    // MCP Tab Reveal & Sleep All
+    public var mcpRevealConfigButton: String { t("Reveal Config", "Mở tệp cấu hình") }
+    public func mcpRevealConfigHelp(_ path: String) -> String {
+        t("Reveal in Finder: \(path)", "Hiển thị trong Finder: \(path)")
+    }
+    public func mcpSleepAllActiveButton(count: Int) -> String {
+        t("Sleep All Active (\(formatInt(count)))", "Cho ngủ tất cả (\(formatInt(count)))")
+    }
+    public func noticeProxySleepAll(count: UInt64?) -> String {
+        if let count {
+            return t("Put \(formatInt(Int(count))) active MCP server(s) to sleep", "Đã cho ngủ \(formatInt(Int(count))) MCP server đang hoạt động")
+        }
+        return t("Sent sleep signal to all active MCP servers", "Đã gửi lệnh cho ngủ tới toàn bộ MCP server đang chạy")
+    }
+
+    // Ports Tab Copy URL, Copy PID & CWD
+    public var portsCopyUrlButton: String { t("Copy URL", "Chép URL") }
+    public func portsCopyUrlHelp(_ url: String) -> String {
+        t("Copy \(url)", "Sao chép \(url)")
+    }
+    public func portsCopyPidHelp(_ pid: UInt32) -> String {
+        t("Copy PID \(pid)", "Sao chép PID \(pid)")
+    }
+    public func portsCopiedPidNotice(_ pid: UInt32) -> String {
+        t("Copied PID \(pid)", "Đã sao chép PID \(pid)")
+    }
+    public func portsCopiedUrlNotice(_ url: String) -> String {
+        t("Copied \(url)", "Đã sao chép \(url)")
+    }
+    public func portsCwdHelp(_ cwd: String) -> String {
+        t("Working directory: \(cwd)", "Thư mục làm việc: \(cwd)")
+    }
+
+    // Keyboard Shortcuts Menu
+    public var menuNavigateTitle: String { t("Navigate", "Điều hướng") }
+    public var menuShortcutSettings: String { t("Settings...", "Cài đặt...") }
+    public var menuShortcutFocusSearch: String { t("Focus Search", "Tìm kiếm") }
+    public var menuShortcutRefresh: String { t("Refresh Current Tab", "Làm mới tab hiện tại") }
+    public var menuShortcutSaveSettings: String { t("Save Policy Settings", "Lưu cài đặt chính sách") }
+
+    // Menu Bar Style & Settings Draft vs Instant Separation
+    public var settingsMenuBarStyleTitle: String { t("Menu Bar Display Style", "Kiểu hiển thị trên thanh Menu") }
+    public var settingsMenuBarStyleSubtitle: String {
+        t(
+            "Choose a tighter layout for notched MacBook menu bars. Applies immediately.",
+            "Chọn kiểu gọn hơn cho thanh menu trên MacBook có tai thỏ. Áp dụng ngay lập tức."
+        )
+    }
+    public var settingsMenuBarPreviewLabel: String { t("Preview:", "Xem trước:") }
+    public func menuBarStyleLabel(_ style: MenuBarDisplayStyle) -> String {
+        switch style {
+        case .full: return t("Full", "Đầy đủ")
+        case .compact: return t("Compact", "Gọn")
+        case .iconOnly: return t("Icon Only", "Chỉ biểu tượng")
+        }
+    }
+
+    public var settingsInstantSectionHeader: String {
+        t("Instant Actions & Preferences", "Thao tác tức thì & Tùy chọn hiển thị")
+    }
+    public var settingsInstantSectionBadge: String {
+        t("Applies Immediately", "Áp dụng ngay")
+    }
+    public var settingsInstantSectionSubtitle: String {
+        t(
+            "Recommended setup, menu bar style, profiles, auto-wrap pause/reset, Shell PATH, and helper controls take effect right away.",
+            "Thiết lập khuyến nghị, kiểu thanh Menu, profile, tạm dừng/đặt lại tự bọc, Shell PATH và quản lý helper có hiệu lực ngay lập tức."
+        )
+    }
+    public var settingsDraftSectionHeader: String {
+        t("Policy Settings · Draft (⌘S)", "Cài đặt chính sách · Bản nháp (⌘S)")
+    }
+    public var settingsDraftSectionBadge: String {
+        t("Requires Save", "Cần bấm Lưu")
+    }
+    public var settingsDraftSectionSubtitle: String {
+        t(
+            "Edits below stay in draft until you click Save Changes or press ⌘S.",
+            "Các thay đổi bên dưới được giữ ở bản nháp cho tới khi bạn bấm Lưu hoặc nhấn ⌘S."
+        )
+    }
+    public var settingsAutoWrapQuickTitle: String {
+        t("Auto-Wrap Controls & Opt-Outs", "Điều khiển nhanh Tự động bọc")
+    }
+    public var settingsAutoWrapDraftTitle: String {
+        t("Auto-Wrap Per-Client Policy (Draft)", "Bật Tự động bọc theo từng ứng dụng (Nháp)")
+    }
+    public func settingsDraftUnsavedBar(count: Int) -> String {
+        t("Policy Draft: \(formatInt(count)) unsaved change(s) · ⌘S to Save", "Bản nháp chính sách: \(formatInt(count)) thay đổi chưa lưu · ⌘S để lưu")
+    }
+    public var settingsDraftSavedBar: String {
+        t("All policy settings saved", "Đã lưu toàn bộ cài đặt chính sách")
     }
 }

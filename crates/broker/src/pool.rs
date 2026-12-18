@@ -212,12 +212,27 @@ pub fn check_6_share_gates(
 }
 
 /// Bounded ring queue (`cap = 100`) for Broker -> Daemon reports.
-/// `ManifestCaptured`, `DeShareNotice`, `SharedIneligibleDetected`, and `ServerUnhealthy` have priority
-/// over droppable `PoolMetricsSnapshot`s so JSON-RPC never blocks.
+/// `ManifestCaptured`, `ToolDriftDetected`, `DeShareNotice`, `SharedIneligibleDetected`, and
+/// `ServerUnhealthy` have priority over droppable `PoolMetricsSnapshot` and `ToolCallBatch`
+/// reports so JSON-RPC never blocks and security/manifest events are never evicted by telemetry.
 #[derive(Debug)]
 pub struct ReportQueue {
     inner: std::sync::Mutex<VecDeque<BrokerReport>>,
     notify: Notify,
+}
+
+fn is_droppable_report(report: &BrokerReport) -> bool {
+    matches!(
+        report,
+        BrokerReport::PoolMetricsSnapshot(_) | BrokerReport::ToolCallBatch(_)
+    )
+}
+
+fn is_critical_non_droppable_report(report: &BrokerReport) -> bool {
+    matches!(
+        report,
+        BrokerReport::ManifestCaptured { .. } | BrokerReport::ToolDriftDetected { .. }
+    )
 }
 
 impl Default for ReportQueue {
@@ -240,12 +255,14 @@ impl ReportQueue {
             Err(e) => e.into_inner(),
         };
         if guard.len() >= REPORT_QUEUE_CAP {
-            if matches!(report, BrokerReport::PoolMetricsSnapshot(_)) {
+            if is_droppable_report(&report) {
                 return;
             }
-            if let Some(pos) = guard
+            if let Some(pos) = guard.iter().position(is_droppable_report) {
+                guard.remove(pos);
+            } else if let Some(pos) = guard
                 .iter()
-                .position(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+                .position(|r| !is_critical_non_droppable_report(r))
             {
                 guard.remove(pos);
             } else {
@@ -275,7 +292,9 @@ pub struct QueuedCall {
     pub session_id: Uuid,
     pub stream_id: u32,
     pub downstream_id: Value,
+    pub client: String,
     pub method: String,
+    pub tool_name: Option<String>,
     pub payload_json: Value,
     pub progress_token: Option<Value>,
     pub queued_at: Instant,
@@ -291,7 +310,9 @@ pub struct InFlightCall {
     pub session_id: Uuid,
     pub stream_id: u32,
     pub downstream_id: Value,
+    pub client: String,
     pub method: String,
+    pub tool_name: Option<String>,
     pub downstream_progress_token: Option<Value>,
     pub upstream_progress_token: Option<String>,
     pub cancelled: bool,

@@ -50,6 +50,11 @@ pub enum ErrorCode {
     ErrPortPartialScan,
     ErrPortRateLimited,
     ErrPortBusyRetryable,
+    ErrToolDisabled,
+    ErrToolDriftBlocked,
+    ErrKeychainUnavailable,
+    ErrKeychainLocked,
+    ErrRemoteProbeFailed,
 }
 
 /// Structured conflict detail returned on `ERR_CONFIG_CONFLICT` during sync or unwrap.

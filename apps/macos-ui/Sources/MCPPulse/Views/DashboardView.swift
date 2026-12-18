@@ -236,11 +236,7 @@ struct DashboardView: View {
                 .help(l10n.setupGuideButton)
 
                 Button {
-                    coordinator.refreshSnapshot()
-                    coordinator.refreshAudit()
-                    if coordinator.dashboardViewModel?.selectedTab == .ports {
-                        coordinator.refreshDevPorts(refresh: true)
-                    }
+                    coordinator.refreshCurrentTab()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }

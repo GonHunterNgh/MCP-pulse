@@ -12,6 +12,7 @@ pub const WINDSURF_BUNDLE_ID: &str = "com.exafunction.windsurf";
 pub const ORCA_BUNDLE_ID: &str = "com.stablyai.orca";
 pub const CHATGPT_BUNDLE_ID: &str = "com.openai.chat";
 pub const CODEX_BUNDLE_ID: &str = "com.openai.codex";
+pub const VSCODE_INSIDERS_BUNDLE_ID: &str = "com.microsoft.VSCodeInsiders";
 
 const MAX_CACHE_ENTRIES: usize = 2048;
 
@@ -211,6 +212,7 @@ pub fn map_bundle_id_to_host(bundle_id: &str) -> Option<&'static str> {
         WINDSURF_BUNDLE_ID => Some("Windsurf"),
         ORCA_BUNDLE_ID => Some("Orca"),
         CHATGPT_BUNDLE_ID | CODEX_BUNDLE_ID => Some("Codex"),
+        VSCODE_INSIDERS_BUNDLE_ID => Some("VS Code Insiders"),
         _ => None,
     }
 }
@@ -307,6 +309,8 @@ fn trusted_unreadable_fallback(canon_app_root: &Path) -> Option<&'static str> {
         Some("Orca")
     } else if matches_app("ChatGPT") || matches_app("Codex") {
         Some("Codex")
+    } else if matches_app("Visual Studio Code - Insiders") {
+        Some("VS Code Insiders")
     } else {
         None
     }

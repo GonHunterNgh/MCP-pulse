@@ -28,6 +28,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::auth::{authenticate_stub_connection, read_peer_pid_best_effort};
+pub use crate::child::{KeychainResolverHook, KeychainSecretResolver};
 use crate::control::{run_control_task, CtlToken};
 use crate::epoch::BrokerEpochFile;
 use crate::router::{handle_stub_connection, run_idle_and_timeout_loop, BrokerCore};
@@ -57,6 +58,7 @@ pub struct BrokerConfig {
     pub soft_stdout_limit: usize,
     pub metrics_push_interval: Duration,
     pub contended_idle_release: Duration,
+    pub keychain_resolver: Option<KeychainResolverHook>,
 }
 
 impl BrokerConfig {
@@ -85,6 +87,7 @@ impl BrokerConfig {
             soft_stdout_limit: mcp_pulse_ipc::DEFAULT_MAX_MESSAGE_SIZE,
             metrics_push_interval: Duration::from_secs(2),
             contended_idle_release: Duration::from_secs(60),
+            keychain_resolver: None,
         }
     }
 
@@ -657,6 +660,8 @@ pub async fn spawn_broker_for_test(config: BrokerConfig) -> Result<TestBrokerHan
         accept_task.abort();
         ctl_task.abort();
         idle_task.abort();
+        let _ = accept_task.await;
+        drop(_lock);
     });
 
     Ok(TestBrokerHandle {

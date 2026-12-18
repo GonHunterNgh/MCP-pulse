@@ -108,6 +108,10 @@ fn make_parsed_server(
         ambiguous: false,
         project_scoped: false,
         blocked_reason_code: None,
+        wrap_blocked_reason: None,
+        remote_transport: None,
+        remote_url_display: None,
+        remote_has_headers: false,
     }
 }
 

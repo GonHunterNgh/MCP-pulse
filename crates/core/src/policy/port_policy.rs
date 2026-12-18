@@ -236,6 +236,7 @@ pub struct EvaluatedDevPortOwner {
     pub collateral_ports_count: usize,
     pub other_listening_ports: Vec<u16>,
     pub other_listening_ports_truncated: bool,
+    pub cwd_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,6 +761,7 @@ fn evaluate_single_group(
                         collateral_ports_count: o.collateral_ports_count,
                         other_listening_ports: o.other_listening_ports.clone(),
                         other_listening_ports_truncated: o.other_listening_ports_truncated,
+                        cwd_snippet: o.cwd_snippet.clone(),
                     }
                 })
                 .collect();
@@ -2193,6 +2195,7 @@ mod tests {
             collateral_ports_count: 0,
             other_listening_ports: vec![],
             other_listening_ports_truncated: false,
+            cwd_snippet: None,
             meta,
         }
     }
@@ -2404,6 +2407,7 @@ mod tests {
             collateral_ports_count: 0,
             other_listening_ports: vec![],
             other_listening_ports_truncated: false,
+            cwd_snippet: None,
         };
 
         let groups = vec![

@@ -446,7 +446,7 @@ mcp_servers:
 fn test_discover_client_configs_and_detect_project_level_configs() {
     let home = TempDir::new().unwrap();
     let locs = discover_client_configs(home.path());
-    assert_eq!(locs.len(), 10);
+    assert_eq!(locs.len(), 14);
     assert!(locs.iter().all(|l| l.path.starts_with(home.path())));
     assert_eq!(
         locs.iter()
@@ -475,6 +475,34 @@ fn test_discover_client_configs_and_detect_project_level_configs() {
             .unwrap()
             .strategy,
         DisableStrategy::StashAndRemove
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::GeminiCli)
+            .unwrap()
+            .strategy,
+        DisableStrategy::StashAndRemove
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::VsCodeInsiders)
+            .unwrap()
+            .strategy,
+        DisableStrategy::StashAndRemove
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::Cline)
+            .unwrap()
+            .strategy,
+        DisableStrategy::ToggleFlag
+    );
+    assert_eq!(
+        locs.iter()
+            .find(|l| l.client == ClientId::RooCode)
+            .unwrap()
+            .strategy,
+        DisableStrategy::ToggleFlag
     );
 
     let proj = TempDir::new().unwrap();
@@ -631,4 +659,420 @@ fn test_opencode_jsonc_fresh_insert_targets_top_level_mcp_while_preserving_legac
     assert!(legacy_val["mcp"]["servers"].get("existing").is_some());
     assert!(legacy_val["mcp"]["servers"].get("added").is_some());
     assert!(legacy_val["mcp"].get("added").is_none());
+}
+
+#[test]
+fn test_v2_5_four_new_clients_and_cline_roo_native_disabled_flag() {
+    use mcp_pulse_core::config::{ConfigFormat, RemoteTransportSubtype, TransportKind};
+
+    assert_eq!(ClientId::GeminiCli.slug(), "gemini_cli");
+    assert_eq!(ClientId::from_slug("gemini_cli"), Some(ClientId::GeminiCli));
+    assert_eq!(ClientId::GeminiCli.display_name(), "Gemini CLI");
+    assert_eq!(ClientId::GeminiCli.format(), ConfigFormat::Json);
+    assert_eq!(
+        ClientId::GeminiCli.default_strategy(),
+        DisableStrategy::StashAndRemove
+    );
+
+    assert_eq!(ClientId::VsCodeInsiders.slug(), "vscode_insiders");
+    assert_eq!(
+        ClientId::from_slug("vscode_insiders"),
+        Some(ClientId::VsCodeInsiders)
+    );
+    assert_eq!(ClientId::VsCodeInsiders.display_name(), "VS Code Insiders");
+    assert_eq!(ClientId::VsCodeInsiders.format(), ConfigFormat::Jsonc);
+    assert_eq!(
+        ClientId::VsCodeInsiders.default_strategy(),
+        DisableStrategy::StashAndRemove
+    );
+
+    assert_eq!(ClientId::Cline.slug(), "cline");
+    assert_eq!(ClientId::from_slug("cline"), Some(ClientId::Cline));
+    assert_eq!(ClientId::Cline.display_name(), "Cline");
+    assert_eq!(ClientId::Cline.format(), ConfigFormat::Json);
+    assert_eq!(
+        ClientId::Cline.default_strategy(),
+        DisableStrategy::ToggleFlag
+    );
+
+    assert_eq!(ClientId::RooCode.slug(), "roo_code");
+    assert_eq!(ClientId::from_slug("roo_code"), Some(ClientId::RooCode));
+    assert_eq!(ClientId::RooCode.display_name(), "Roo Code");
+    assert_eq!(ClientId::RooCode.format(), ConfigFormat::Json);
+    assert_eq!(
+        ClientId::RooCode.default_strategy(),
+        DisableStrategy::ToggleFlag
+    );
+
+    // 1. Gemini CLI: stdio + httpUrl (StreamableHttp) + url (/sse -> SseDeprecated)
+    let gemini = adapter_for(ClientId::GeminiCli);
+    let gemini_raw = r#"{
+  "mcpServers": {
+    "local": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"]
+    },
+    "streamable": {
+      "httpUrl": "https://user:pass@mcp.example.com/mcp?api_key=secret123",
+      "headers": { "Authorization": "Bearer secret-hdr" }
+    },
+    "legacy_sse": {
+      "url": "https://legacy.example.com/sse?token=topsecret"
+    }
+  }
+}"#;
+    let g_servers = gemini.list_servers(gemini_raw).unwrap();
+    assert_eq!(g_servers.len(), 3);
+    let g_stream = g_servers.iter().find(|s| s.name == "streamable").unwrap();
+    assert_eq!(g_stream.transport, TransportKind::Remote);
+    assert_eq!(
+        g_stream.remote_transport,
+        Some(RemoteTransportSubtype::StreamableHttp)
+    );
+    assert_eq!(
+        g_stream.remote_url_display.as_deref(),
+        Some("https://mcp.example.com/mcp")
+    );
+    assert!(g_stream.remote_has_headers);
+
+    let g_sse = g_servers.iter().find(|s| s.name == "legacy_sse").unwrap();
+    assert_eq!(
+        g_sse.remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+    assert_eq!(
+        g_sse.remote_url_display.as_deref(),
+        Some("https://legacy.example.com/sse")
+    );
+    assert!(!g_sse.remote_has_headers);
+
+    // 2. VS Code Insiders JSONC (`servers` container, comments + trailing comma)
+    let insiders = adapter_for(ClientId::VsCodeInsiders);
+    let insiders_raw = r#"{
+  // VS Code Insiders MCP config
+  "servers": {
+    "codegraph": {
+      "type": "stdio",
+      "command": "codegraph-mcp",
+      "args": ["--stdio",],
+    },
+  },
+}
+"#;
+    let ins_list = insiders.list_servers(insiders_raw).unwrap();
+    assert_eq!(ins_list.len(), 1);
+    assert_eq!(ins_list[0].name, "codegraph");
+    let (ins_rm, ins_stash) = insiders
+        .patch_remove_for_stash(insiders_raw, "codegraph")
+        .unwrap();
+    assert!(ins_rm.contains("// VS Code Insiders MCP config"));
+    assert!(insiders.list_servers(&ins_rm).unwrap().is_empty());
+    let ins_restored = insiders
+        .patch_restore_from_stash(&ins_rm, "codegraph", &ins_stash)
+        .unwrap();
+    assert_eq!(insiders.list_servers(&ins_restored).unwrap().len(), 1);
+
+    // 3. Cline & Roo Code MUST write native `"disabled": !enabled` (and never `"enabled"`!)
+    for client in [ClientId::Cline, ClientId::RooCode] {
+        let adapter = adapter_for(client);
+        let raw = r#"{
+  "mcpServers": {
+    "plain": {
+      "command": "npx",
+      "args": ["demo-mcp"]
+    },
+    "mixed": {
+      "command": "node",
+      "args": ["s.js"],
+      "enabled": true,
+      "disabled": false
+    }
+  }
+}"#;
+        // Disable `plain` (which had neither flag) -> must append `"disabled": true`
+        let dis_plain = adapter.patch_toggle_flag(raw, "plain", false).unwrap();
+        let v_dis: serde_json::Value = serde_json::from_str(&dis_plain).unwrap();
+        assert_eq!(v_dis["mcpServers"]["plain"]["disabled"], true);
+        assert!(v_dis["mcpServers"]["plain"].get("enabled").is_none());
+        let parsed_dis = adapter.list_servers(&dis_plain).unwrap();
+        assert!(
+            !parsed_dis
+                .iter()
+                .find(|s| s.name == "plain")
+                .unwrap()
+                .enabled
+        );
+
+        // Re-enable `plain` -> must set `"disabled": false`
+        let en_plain = adapter
+            .patch_toggle_flag(&dis_plain, "plain", true)
+            .unwrap();
+        let v_en: serde_json::Value = serde_json::from_str(&en_plain).unwrap();
+        assert_eq!(v_en["mcpServers"]["plain"]["disabled"], false);
+        assert!(v_en["mcpServers"]["plain"].get("enabled").is_none());
+        let parsed_en = adapter.list_servers(&en_plain).unwrap();
+        assert!(
+            parsed_en
+                .iter()
+                .find(|s| s.name == "plain")
+                .unwrap()
+                .enabled
+        );
+
+        // Disable `mixed` (which had both) -> must drop `"enabled"` and set `"disabled": true`
+        let dis_mixed = adapter.patch_toggle_flag(raw, "mixed", false).unwrap();
+        let v_mix: serde_json::Value = serde_json::from_str(&dis_mixed).unwrap();
+        assert_eq!(v_mix["mcpServers"]["mixed"]["disabled"], true);
+        assert!(v_mix["mcpServers"]["mixed"].get("enabled").is_none());
+    }
+}
+
+#[test]
+fn test_v2_5_expanded_project_level_configs_and_claude_project_from_str() {
+    use mcp_pulse_core::config::{
+        list_claude_code_project_servers_from_str, project_hint_client_for_kind,
+    };
+
+    let proj = TempDir::new().unwrap();
+    let nested = proj.path().join("services/api");
+    fs::create_dir_all(&nested).unwrap();
+    for dir in [
+        ".vscode",
+        ".opencode",
+        ".cursor",
+        ".codex",
+        ".gemini",
+        ".agents",
+    ] {
+        fs::create_dir_all(proj.path().join(dir)).unwrap();
+    }
+
+    fs::write(
+        proj.path().join(".mcp.json"),
+        r#"{"mcpServers":{"cc-srv":{"command":"node","args":["a.js"],"disabled":true,"env":{"API_KEY":"secret-val"}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".vscode/mcp.json"),
+        r#"{"servers":{"vs-remote":{"type":"streamable_http","url":"https://mcp.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".opencode/opencode.json"),
+        r#"{"mcp":{"oc-json":{"type":"local","command":["npx","oc-mcp"],"enabled":true}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".opencode/opencode.jsonc"),
+        "{\n  // jsonc project config\n  \"mcp\": { \"oc-jsonc\": { \"type\": \"remote\", \"url\": \"https://oc.example.com/mcp\", \"enabled\": false, }, },\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"cur-srv":{"command":"npx","args":["cur-mcp"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".codex/config.toml"),
+        "[mcp_servers.codex-srv]\nurl = \"https://codex.example.com/mcp\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".gemini/settings.json"),
+        r#"{"mcpServers":{"gem-srv":{"httpUrl":"https://gem.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.path().join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"ag-srv":{"serverUrl":"https://ag.example.com/sse"}}}"#,
+    )
+    .unwrap();
+
+    let hints = detect_project_level_configs(&[LiveMcpHint {
+        server_name: "cc-srv".into(),
+        cwd: Some(nested.display().to_string()),
+    }]);
+    assert_eq!(hints.len(), 8);
+
+    let find_kind = |kind: &str| hints.iter().find(|h| h.kind == kind).unwrap();
+
+    let cc = find_kind("claude_code_project");
+    assert_eq!(cc.server_names, vec!["cc-srv"]);
+    assert_eq!(cc.parsed_servers.len(), 1);
+    assert!(!cc.parsed_servers[0].enabled);
+    assert!(!cc.parsed_servers[0].is_remote);
+    assert_eq!(cc.parsed_servers[0].env_refs, vec!["API_KEY"]);
+
+    let oc_jsonc = find_kind("opencode_project_jsonc");
+    assert_eq!(
+        project_hint_client_for_kind(oc_jsonc.kind),
+        ClientId::OpenCodeJsonc
+    );
+    assert_eq!(oc_jsonc.parsed_servers.len(), 1);
+    assert!(!oc_jsonc.parsed_servers[0].enabled);
+    assert!(oc_jsonc.parsed_servers[0].is_remote);
+
+    assert_eq!(
+        project_hint_client_for_kind(find_kind("cursor_project").kind),
+        ClientId::Cursor
+    );
+    assert_eq!(
+        project_hint_client_for_kind(find_kind("codex_project").kind),
+        ClientId::Codex
+    );
+    assert!(find_kind("codex_project").parsed_servers[0].is_remote);
+    assert_eq!(
+        project_hint_client_for_kind(find_kind("gemini_project").kind),
+        ClientId::GeminiCli
+    );
+    assert!(find_kind("gemini_project").parsed_servers[0].is_remote);
+    assert_eq!(
+        project_hint_client_for_kind(find_kind("agents_project").kind),
+        ClientId::Antigravity
+    );
+    assert!(find_kind("agents_project").parsed_servers[0].is_remote);
+
+    let serialized = serde_json::to_string(&hints).unwrap();
+    assert!(!serialized.contains("secret-val"));
+
+    // Claude Code `~/.claude.json` projects helper from raw string
+    let claude_json = r#"{
+      "projects": {
+        "/Users/dev/repo": {
+          "mcpServers": {
+            "linear": { "url": "https://mcp.linear.app/mcp" },
+            "local_tool": { "command": "node", "args": ["tool.js"] }
+          },
+          "disabledMcpjsonServers": ["local_tool"]
+        }
+      }
+    }"#;
+    let proj_servers = list_claude_code_project_servers_from_str(claude_json);
+    assert_eq!(proj_servers.len(), 2);
+    assert!(
+        proj_servers
+            .iter()
+            .find(|s| s.name == "linear")
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !proj_servers
+            .iter()
+            .find(|s| s.name == "local_tool")
+            .unwrap()
+            .enabled
+    );
+    assert!(list_claude_code_project_servers_from_str("{ invalid json").is_empty());
+}
+
+#[test]
+fn test_v2_5_remote_url_sanitization_and_schema_translation_across_clients() {
+    use mcp_pulse_core::config::{
+        sanitize_remote_url_display, RemoteServerSpec, RemoteTransportSubtype,
+    };
+    use secrecy::SecretString;
+
+    assert_eq!(
+        sanitize_remote_url_display(
+            "https://alice:super-secret@mcp.example.com:8443/v1/@org/mcp?api_key=sk-123#frag"
+        ),
+        "https://mcp.example.com:8443/v1/@org/mcp"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://user:pw@[::1]:8080/sse?token=abc"),
+        "https://[::1]:8080/sse"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("wss://tok@ws.example.com/socket?auth=1"),
+        "wss://ws.example.com/socket"
+    );
+
+    let spec = RemoteServerSpec {
+        url: "https://user:pass@mcp.example.com/v1/mcp?token=secret999".to_string(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: Some(SecretString::from(
+            r#"{"Authorization":"Bearer top-secret-token"}"#.to_string(),
+        )),
+        enabled: true,
+    };
+    let dbg_str = format!("{spec:?}");
+    assert!(!dbg_str.contains("pass"));
+    assert!(!dbg_str.contains("secret999"));
+    assert!(!dbg_str.contains("top-secret-token"));
+    assert!(dbg_str.contains("https://mcp.example.com/v1/mcp"));
+
+    // Translate into GeminiCli (httpUrl), OpenCode (type: remote), Antigravity (serverUrl),
+    // VS Code Insiders (servers + type: http), Cline (disabled: false), Codex (url + http_headers).
+    let (gem_out, _) = adapter_for(ClientId::GeminiCli)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let gem_v: serde_json::Value = serde_json::from_str(&gem_out).unwrap();
+    assert!(gem_v["mcpServers"]["linear"]["httpUrl"].is_string());
+    assert_eq!(
+        gem_v["mcpServers"]["linear"]["headers"]["Authorization"],
+        "Bearer top-secret-token"
+    );
+
+    let sse_spec = RemoteServerSpec {
+        url: "https://mcp.example.com/sse".to_string(),
+        transport_subtype: RemoteTransportSubtype::SseDeprecated,
+        headers_json: None,
+        enabled: true,
+    };
+    let (gem_sse_out, _) = adapter_for(ClientId::GeminiCli)
+        .patch_inject_remote_server("{}\n", "legacy", &sse_spec)
+        .unwrap();
+    let gem_sse_v: serde_json::Value = serde_json::from_str(&gem_sse_out).unwrap();
+    assert_eq!(
+        gem_sse_v["mcpServers"]["legacy"]["url"],
+        "https://mcp.example.com/sse"
+    );
+    assert!(gem_sse_v["mcpServers"]["legacy"].get("httpUrl").is_none());
+
+    let (oc_out, _) = adapter_for(ClientId::OpenCodeJsonc)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let oc_v: serde_json::Value = serde_json::from_str(&oc_out).unwrap();
+    assert_eq!(oc_v["mcp"]["linear"]["type"], "remote");
+    assert_eq!(oc_v["mcp"]["linear"]["enabled"], true);
+
+    let (ag_out, _) = adapter_for(ClientId::Antigravity)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let ag_v: serde_json::Value = serde_json::from_str(&ag_out).unwrap();
+    assert!(ag_v["mcpServers"]["linear"]["serverUrl"].is_string());
+
+    let (ins_out, _) = adapter_for(ClientId::VsCodeInsiders)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let ins_v: serde_json::Value = serde_json::from_str(&ins_out).unwrap();
+    assert_eq!(ins_v["servers"]["linear"]["type"], "http");
+
+    let (cline_out, _) = adapter_for(ClientId::Cline)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let cline_v: serde_json::Value = serde_json::from_str(&cline_out).unwrap();
+    assert_eq!(cline_v["mcpServers"]["linear"]["type"], "http");
+    assert_eq!(cline_v["mcpServers"]["linear"]["disabled"], false);
+
+    let (codex_out, _) = adapter_for(ClientId::Codex)
+        .patch_inject_remote_server("", "linear", &spec)
+        .unwrap();
+    assert!(codex_out.contains("[mcp_servers.linear]"));
+    assert!(codex_out.contains("http_headers"));
+    let roundtrip = adapter_for(ClientId::Codex)
+        .extract_remote_server_spec(&codex_out, "linear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(roundtrip.url, spec.url);
+    assert!(roundtrip.headers_json.is_some());
+
+    // Claude Desktop & Hermes MUST reject remote injection cleanly!
+    for unsupported in [ClientId::ClaudeDesktop, ClientId::Hermes] {
+        let err = adapter_for(unsupported)
+            .patch_inject_remote_server("{}\n", "linear", &spec)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedOperation { .. }));
+    }
 }

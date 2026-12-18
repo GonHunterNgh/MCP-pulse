@@ -111,6 +111,7 @@ fn make_dev_owner(meta: ScannedProcessMeta, port: u16, other_ports: &[u16]) -> D
         collateral_ports_count,
         other_listening_ports,
         other_listening_ports_truncated,
+        cwd_snippet: None,
     }
 }
 
@@ -1118,7 +1119,7 @@ fn test_canonical_risk_digest_and_per_owner_consent_regression_precedence() {
 
 #[test]
 fn test_sqlite_v5_db_cas_idempotency_aba_and_busy_timeout_guard() {
-    assert_eq!(STATE_DB_SCHEMA_VERSION, 5);
+    const { assert!(STATE_DB_SCHEMA_VERSION >= 5) };
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("state.db");
     let db = StateDb::open(&db_path).unwrap();

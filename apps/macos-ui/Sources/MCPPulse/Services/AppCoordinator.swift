@@ -122,7 +122,12 @@ public struct IntentIdempotencyTracker: Sendable {
              .errPortMultiOwner,
              .errPortProtected,
              .errPortNotFound,
-             .errPortPartialScan:
+             .errPortPartialScan,
+             .errToolDisabled,
+             .errToolDriftBlocked,
+             .errKeychainUnavailable,
+             .errKeychainLocked,
+             .errRemoteProbeFailed:
             return true
         case .errInternal,
              .errBusy,
@@ -164,6 +169,25 @@ public enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
     case ports = "Cổng Dev"
 
     public var id: String { rawValue }
+}
+
+public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
+    case full
+    case compact
+    case iconOnly
+
+    public static let userDefaultsKey = "mcp_pulse.menu_bar_display_style"
+
+    public var id: String { rawValue }
+
+    public static func resolveInitial(defaults: UserDefaults = .standard) -> MenuBarDisplayStyle {
+        if let raw = defaults.string(forKey: userDefaultsKey),
+           let parsed = MenuBarDisplayStyle(rawValue: raw)
+        {
+            return parsed
+        }
+        return .full
+    }
 }
 
 public enum HelperInstallUIState: Sendable, Equatable {
@@ -456,6 +480,11 @@ public final class DashboardViewModel {
     public var portKillModal: PortKillModalState?
     public var lastPortKillOutcome: KillPortResponse?
     public var activeJobs: [UUID: KillJobResult] = [:]
+    public var searchFocusNonce: UInt64 = 0
+    public var saveSettingsNonce: UInt64 = 0
+    public var reviewQueueScrollNonce: UInt64 = 0
+    public var remoteProbeResults: [String: RemoteProbeResultDto] = [:]
+    public var probingRemoteKeys: Set<String> = []
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
 
@@ -513,6 +542,8 @@ public final class DashboardViewModel {
         portKillModal = nil
         lastPortKillOutcome = nil
         activeJobs.removeAll()
+        remoteProbeResults.removeAll()
+        probingRemoteKeys.removeAll()
     }
 }
 
@@ -579,6 +610,13 @@ public final class AppCoordinator {
             userDefaults.set(language.rawValue, forKey: AppLanguage.userDefaultsKey)
         }
     }
+    public var menuBarDisplayStyle: MenuBarDisplayStyle {
+        didSet {
+            guard menuBarDisplayStyle != oldValue else { return }
+            userDefaults.set(menuBarDisplayStyle.rawValue, forKey: MenuBarDisplayStyle.userDefaultsKey)
+            recomputeMenuBarTitleForCurrentState()
+        }
+    }
     public var showOnboardingSheet: Bool
     public var helperInstallState: HelperInstallUIState = .idle
     public var daemonStartupError: DaemonStartupError?
@@ -623,6 +661,19 @@ public final class AppCoordinator {
     public var supportsDevPorts: Bool {
         guard let reply = handshakeReply else { return false }
         return reply.daemonMajor == SocketClient.supportedClientMajor && reply.daemonMinor >= 4
+    }
+
+    public var supportsV25: Bool {
+        guard let reply = handshakeReply else { return false }
+        return reply.daemonMajor == SocketClient.supportedClientMajor && reply.daemonMinor >= 5
+    }
+
+    public var reviewQueueCount: Int {
+        snapshot?.reviewQueue.count ?? 0
+    }
+
+    public var hasToolDriftInReviewQueue: Bool {
+        snapshot?.reviewQueue.contains(where: \.isToolDrift) ?? false
     }
 
     public var portsSearchText: String {
@@ -677,6 +728,10 @@ public final class AppCoordinator {
     private var workspaceObserver: NSObjectProtocol?
     private var appActivityObservers: [NSObjectProtocol] = []
     private var pendingInitialDashboardTab: DashboardTab?
+    @ObservationIgnored private var pendingScrollToReviewQueue: Bool = false
+    @ObservationIgnored private var lastMenuBarUsedPercent: Int?
+    @ObservationIgnored private var lastMenuBarActiveMcpCount: Int?
+    @ObservationIgnored private var lastMenuBarFallbackRam: String?
     private var lastHandledSelectedTab: DashboardTab?
     private var lastSampleSeq: UInt64 = 0
     private var inFlightActions: Set<UUID> = []
@@ -712,6 +767,9 @@ public final class AppCoordinator {
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
         self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp.isActive }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
+        let resolvedMenuStyle = MenuBarDisplayStyle.resolveInitial(defaults: userDefaults)
+        self.menuBarDisplayStyle = resolvedMenuStyle
+        self.menuBarTitle = Self.formatDisconnectedMenuBarTitle(style: resolvedMenuStyle)
         self.showOnboardingSheet = !userDefaults.bool(forKey: Self.onboardingCompletedKey)
     }
 
@@ -862,16 +920,58 @@ public final class AppCoordinator {
 
     public func applyCompactStatus(_ status: CompactStatus) {
         let parsedPressure = MemoryPressureDto.fromCompactWire(status.pressure)
-        let title = Self.formatMenuBarTitle(from: status)
+        lastMenuBarUsedPercent = Self.parsePercent(fromCompactRam: status.ram)
+        lastMenuBarActiveMcpCount = status.mcpOn
+        lastMenuBarFallbackRam = status.ram
+        let title = Self.formatMenuBarTitle(from: status, style: menuBarDisplayStyle)
         let icon = Self.menuBarIconName(for: parsedPressure, isConnected: isConnected)
         updateMenuBarSummary(title: title, iconName: icon, pressure: parsedPressure)
     }
 
     public func openPortsTab() {
+        selectOrOpenTab(.ports)
+    }
+
+    public func openSettingsTab() {
+        selectOrOpenTab(.profiles)
+    }
+
+    public func openMcpTab(scrollToReviewQueue: Bool = false) {
+        selectOrOpenTab(.mcp)
+        if scrollToReviewQueue {
+            if let vm = dashboardViewModel {
+                vm.reviewQueueScrollNonce &+= 1
+            } else {
+                pendingScrollToReviewQueue = true
+            }
+        }
+    }
+
+    public func selectOrOpenTab(_ tab: DashboardTab) {
         if dashboardViewModel != nil {
-            selectDashboardTab(.ports)
+            selectDashboardTab(tab)
         } else {
-            pendingInitialDashboardTab = .ports
+            pendingInitialDashboardTab = tab
+        }
+    }
+
+    public func requestFocusSearch() {
+        dashboardViewModel?.searchFocusNonce &+= 1
+    }
+
+    public func refreshCurrentTab() {
+        guard isConnected else { return }
+        refreshSnapshot()
+        refreshAudit()
+        if dashboardViewModel?.selectedTab == .ports {
+            refreshDevPorts(refresh: true)
+        }
+    }
+
+    public func requestSaveSettingsDraft() {
+        guard isConnected, !isBusyAction, settingsEditor.isDirty else { return }
+        if dashboardViewModel?.selectedTab == .profiles {
+            dashboardViewModel?.saveSettingsNonce &+= 1
         }
     }
 
@@ -896,6 +996,10 @@ public final class AppCoordinator {
         } else if let initialTab = pendingInitialDashboardTab {
             dashboardViewModel?.selectedTab = initialTab
             pendingInitialDashboardTab = nil
+        }
+        if pendingScrollToReviewQueue {
+            pendingScrollToReviewQueue = false
+            dashboardViewModel?.reviewQueueScrollNonce &+= 1
         }
         let wasVisible = isDashboardVisible
         isDashboardVisible = true
@@ -1069,15 +1173,74 @@ public final class AppCoordinator {
         }
     }
 
-    public static func formatMenuBarTitle(usedPercent: Int, activeMcpCount: Int) -> String {
-        "\(usedPercent)% · \(activeMcpCount) MCP"
+    public static func formatDisconnectedMenuBarTitle(
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        switch style {
+        case .full: return "MCP Pulse"
+        case .compact: return "MCP"
+        case .iconOnly: return ""
+        }
     }
 
-    public static func formatMenuBarTitle(from compact: CompactStatus) -> String {
-        if let pct = parsePercent(fromCompactRam: compact.ram) {
-            return formatMenuBarTitle(usedPercent: pct, activeMcpCount: compact.mcpOn)
+    public static func formatMenuBarTitle(
+        usedPercent: Int,
+        activeMcpCount: Int,
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        switch style {
+        case .full:
+            return "\(usedPercent)% · \(activeMcpCount) MCP"
+        case .compact:
+            return "\(usedPercent)%"
+        case .iconOnly:
+            return ""
         }
-        return "\(compact.ram) · \(compact.mcpOn) MCP"
+    }
+
+    public static func formatMenuBarTitle(
+        from compact: CompactStatus,
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        if style == .iconOnly {
+            return ""
+        }
+        if let pct = parsePercent(fromCompactRam: compact.ram) {
+            return formatMenuBarTitle(usedPercent: pct, activeMcpCount: compact.mcpOn, style: style)
+        }
+        switch style {
+        case .full:
+            return "\(compact.ram) · \(compact.mcpOn) MCP"
+        case .compact:
+            return compact.ram
+        case .iconOnly:
+            return ""
+        }
+    }
+
+    private func recomputeMenuBarTitleForCurrentState() {
+        let nextTitle: String
+        if let pct = lastMenuBarUsedPercent, let count = lastMenuBarActiveMcpCount {
+            nextTitle = Self.formatMenuBarTitle(
+                usedPercent: pct,
+                activeMcpCount: count,
+                style: menuBarDisplayStyle
+            )
+        } else if let fallbackRam = lastMenuBarFallbackRam, let count = lastMenuBarActiveMcpCount {
+            switch menuBarDisplayStyle {
+            case .full:
+                nextTitle = "\(fallbackRam) · \(count) MCP"
+            case .compact:
+                nextTitle = fallbackRam
+            case .iconOnly:
+                nextTitle = ""
+            }
+        } else {
+            nextTitle = Self.formatDisconnectedMenuBarTitle(style: menuBarDisplayStyle)
+        }
+        if menuBarTitle != nextTitle {
+            menuBarTitle = nextTitle
+        }
     }
 
     public static func parsePercent(fromCompactRam raw: String) -> Int? {
@@ -1237,8 +1400,15 @@ public final class AppCoordinator {
             : 0
         let activeCount = snap.mcps.filter { $0.status != .stopped && $0.proxyState != .sleeping }.count
         let snapPressure = snap.systemMemory.pressure
+        lastMenuBarUsedPercent = usedPct
+        lastMenuBarActiveMcpCount = activeCount
+        lastMenuBarFallbackRam = nil
         updateMenuBarSummary(
-            title: Self.formatMenuBarTitle(usedPercent: usedPct, activeMcpCount: activeCount),
+            title: Self.formatMenuBarTitle(
+                usedPercent: usedPct,
+                activeMcpCount: activeCount,
+                style: menuBarDisplayStyle
+            ),
             iconName: Self.menuBarIconName(for: snapPressure, isConnected: true),
             pressure: snapPressure
         )
@@ -1565,10 +1735,17 @@ public final class AppCoordinator {
         bannerNotice = l10n.mcpCopiedProxyCommand
     }
 
-    public func copyToClipboard(_ text: String) {
+    public func copyToClipboard(_ text: String, notice: String? = nil) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        bannerNotice = l10n.copiedNotice
+        bannerNotice = notice ?? l10n.copiedNotice
+    }
+
+    public func revealConfigInFinder(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
     }
 
     public func kickstartDaemon() {
@@ -1649,8 +1826,11 @@ public final class AppCoordinator {
             case .uninstalled:
                 self.helperInstallState = .idle
                 self.snapshot = nil
+                self.lastMenuBarUsedPercent = nil
+                self.lastMenuBarActiveMcpCount = nil
+                self.lastMenuBarFallbackRam = nil
                 self.updateMenuBarSummary(
-                    title: "MCP Pulse",
+                    title: Self.formatDisconnectedMenuBarTitle(style: self.menuBarDisplayStyle),
                     iconName: "bolt.slash",
                     pressure: .unknown("unknown")
                 )
@@ -2240,6 +2420,133 @@ public final class AppCoordinator {
             _ = try await sock.proxyRefresh(serverId: serverId, idempotencyKey: key)
             return self.l10n.noticeProxyRefresh(serverId)
         }
+    }
+
+    // MARK: - v2.5 Tool Governance, Sleep All, Tool-Call Stats & Remote Probe
+
+    public func listServerTools(serverId: String) async throws -> ServerToolsResponseDto {
+        try await client.listServerTools(serverId: serverId)
+    }
+
+    public func setServerToolPolicy(
+        serverId: String,
+        serverName: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false
+    ) async throws {
+        let toolsDesc = setTools.map { "\($0.toolName)=\($0.enabled)" }.joined(separator: ",")
+        let actionId = "set_tool_policy:\(serverId):\(mode ?? "-"):\(reset):\(toolsDesc)"
+        _ = try await performTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            return try await sock.setServerToolPolicy(
+                serverId: serverId,
+                mode: mode,
+                setTools: setTools,
+                reset: reset,
+                idempotencyKey: key
+            )
+        }
+        lastErrorMessage = nil
+        bannerNotice = reset
+            ? l10n.noticeToolPolicyReset(serverName: serverName)
+            : l10n.noticeToolPolicyUpdated(serverName: serverName)
+        refreshSnapshot()
+        refreshAudit()
+    }
+
+    public func setToolPinStrictBlock(
+        serverId: String,
+        serverName: String,
+        strictBlock: Bool
+    ) async throws {
+        let actionId = "set_tool_pin_strict_block:\(serverId):\(strictBlock)"
+        _ = try await performTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            return try await sock.setToolPinStrictBlock(
+                serverId: serverId,
+                strictBlock: strictBlock,
+                idempotencyKey: key
+            )
+        }
+        lastErrorMessage = nil
+        bannerNotice = l10n.noticeStrictBlockUpdated(serverName: serverName, enabled: strictBlock)
+        refreshSnapshot()
+        refreshAudit()
+    }
+
+    public func proxySleepAll() {
+        let actionId = "proxy_sleep_all"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            let result = try await sock.proxySleepAll(idempotencyKey: key)
+            let count = result["slept_count"]?.uint64Value
+                ?? result["slept"]?.uint64Value
+                ?? result["count"]?.uint64Value
+            return self.l10n.noticeProxySleepAll(count: count)
+        }
+    }
+
+    public func getToolCallStats(
+        serverId: String? = nil,
+        limit: UInt32? = nil
+    ) async throws -> ToolCallStatsResponseDto {
+        try await client.getToolCallStats(serverId: serverId, limit: limit)
+    }
+
+    public static func remoteProbeKey(client: String, serverName: String) -> String {
+        "\(client)::\(serverName)"
+    }
+
+    public func probeRemoteMcp(client clientName: String, serverName: String) {
+        guard let vm = dashboardViewModel, isConnected else { return }
+        let key = Self.remoteProbeKey(client: clientName, serverName: serverName)
+        guard !vm.probingRemoteKeys.contains(key) else { return }
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        vm.probingRemoteKeys.insert(key)
+
+        vm.trackTask { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen) {
+                    self.dashboardViewModel?.probingRemoteKeys.remove(key)
+                }
+            }
+            do {
+                let result = try await self.client.probeRemoteMcp(
+                    client: clientName,
+                    serverName: serverName
+                )
+                guard !Task.isCancelled,
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                else { return }
+                self.dashboardViewModel?.remoteProbeResults[key] = result
+            } catch {
+                guard !Task.isCancelled,
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+                else { return }
+                self.dashboardViewModel?.remoteProbeResults[key] = RemoteProbeResultDto(
+                    client: clientName,
+                    serverName: serverName,
+                    urlDisplay: "",
+                    reachable: false,
+                    statusCode: nil,
+                    latencyMs: 0,
+                    detectedTransport: "",
+                    deprecatedSse: false,
+                    oauthRequired: false,
+                    authorizationServers: [],
+                    scopesSupported: [],
+                    error: self.friendlyErrorMessage(error)
+                )
+            }
+        }
+    }
+
+    public func dismissRemoteProbeResult(client clientName: String, serverName: String) {
+        let key = Self.remoteProbeKey(client: clientName, serverName: serverName)
+        dashboardViewModel?.remoteProbeResults.removeValue(forKey: key)
     }
 
     public func updateOpenCodeAutoSleep(

@@ -9,7 +9,7 @@ If you discover a security issue in MCP Pulse, please report it **privately** ra
 
 ### Never Paste Secrets in Issues or Pull Requests
 
-Do **not** paste raw AI client configuration files or environment blocks (`~/.cursor/mcp.json`, `~/.codeium/windsurf/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.hermes/config.yaml`, `~/.config/opencode/opencode.json*`, `~/.gemini/config/mcp_config.json`), API keys, Bearer tokens, or cookies into public issues, discussions, or PRs.
+Do **not** paste raw AI client configuration files or environment blocks (`~/.cursor/mcp.json`, `~/.codeium/windsurf/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.hermes/config.yaml`, `~/.config/opencode/opencode.json*`, `~/.gemini/config/mcp_config.json`, `~/.gemini/settings.json`, VS Code / Insiders `mcp.json`, Cline / Roo Code settings), API keys, Bearer tokens, or cookies into public issues, discussions, or PRs.
 
 ---
 
@@ -51,7 +51,7 @@ Across both `adhoc-oss` and `release-codesign` builds, `mcp-pulsed` and `mcp-pul
 
 ### 5. Stash, Backups & Plaintext Configs on Disk
 - Config stashes and rolling/pinned backups are stored locally under `~/.local/share/mcp-pulse/stash` and `~/.local/share/mcp-pulse/backups` as **`0600` files inside `0700` directories**, outside iCloud Drive, with the macOS Time Machine exclusion extended attribute (`com.apple.metadata:com_apple_backup_excludeItem`) applied to both directories.
-- **Honest disk-storage note:** The underlying AI client configuration files (`~/.cursor/mcp.json`, `~/.claude.json`, etc.) are stored in plaintext on disk by those clients. Stashes and backups keep matching local `0600` permissions + Time Machine exclusion rather than moving secrets into macOS Keychain ACLs (which prompt or silently break across ad-hoc rebuilds and headless LaunchAgents). Enable FileVault full-disk encryption on macOS for at-rest protection.
+- **Honest disk-storage & opt-in Keychain note:** The underlying AI client configuration files (`~/.cursor/mcp.json`, `~/.claude.json`, etc.) are stored in plaintext on disk by those clients. Stashes and backups keep matching local `0600` permissions + Time Machine exclusion rather than automatically migrating existing files into macOS Keychain ACLs. Starting in `v2.5.0`, users may explicitly opt into `keychain://` references via local `Security.framework` FFI (`mcp-pulse keychain set|bind`); the broker resolves those items strictly at upstream spawn time using `kSecUseAuthenticationUIFail` (failing fast instead of hanging headless LaunchAgents), scrubs resolved values from stderr, and zeroizes buffers. Enable FileVault full-disk encryption on macOS for at-rest protection.
 
 ### 6. Dev Ports Manager Security & Residual TOCTOU
 Added in `v2.4.0`, the Dev Ports Manager enforces strict identity-based guardrails across `ListDevPorts`, `PrepareKillPort`, and `KillPort` (recomputing protection fresh from uncapped per-owner listening state at kill time):

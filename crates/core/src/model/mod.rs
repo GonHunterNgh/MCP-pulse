@@ -2,6 +2,8 @@ pub mod catalog_vi;
 pub mod classifier;
 pub mod fingerprint;
 pub mod orphan;
+pub mod token_tax;
+pub mod tool_guard;
 
 pub use crate::model::classifier::{classify_safety_class, SafetyClass};
 

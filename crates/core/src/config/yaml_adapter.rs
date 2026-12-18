@@ -4,8 +4,8 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    classify_transport, ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock,
-    StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    classify_transport, sanitize_remote_url_display, ClientId, ConfigAdapter, ConfigFormat,
+    ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -117,6 +117,27 @@ impl ConfigAdapter for YamlAdapter {
             env_refs.sort();
             let has_env = !env_refs.is_empty();
 
+            let is_remote = classification.kind == TransportKind::Remote;
+            let remote_transport = if is_remote {
+                classification.remote_subtype
+            } else {
+                None
+            };
+            let remote_url_display = if is_remote {
+                url.as_deref()
+                    .map(sanitize_remote_url_display)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let remote_has_headers = is_remote
+                && ["headers", "http_headers"].iter().any(|k| {
+                    srv_map
+                        .get(Value::String((*k).to_string()))
+                        .and_then(|v| v.as_mapping())
+                        .is_some_and(|m| !m.is_empty())
+                });
+
             servers.push(ParsedServer {
                 name: name.to_string(),
                 enabled,
@@ -131,6 +152,10 @@ impl ConfigAdapter for YamlAdapter {
                 ambiguous: false,
                 project_scoped: false,
                 blocked_reason_code: None,
+                wrap_blocked_reason: None,
+                remote_transport,
+                remote_url_display,
+                remote_has_headers,
             });
         }
         Ok(servers)

@@ -624,8 +624,12 @@ impl<'a> WalEngine<'a> {
                 let _ = self
                     .db
                     .delete_tombstoned_synced_links_for_tx(&journal.tx_id);
+                let _ = self
+                    .db
+                    .delete_tombstoned_remote_synced_links_for_tx(&journal.tx_id);
                 if let Some(ref lid) = journal.sync_link_id {
                     let _ = self.db.delete_synced_link_by_id(lid);
+                    let _ = self.db.delete_remote_synced_link(lid);
                 }
             }
             let action = audit_action_for_op(journal.op);
@@ -868,6 +872,7 @@ impl<'a> WalEngine<'a> {
         if journal.op == WalOpKind::SyncLink {
             if let Some(ref lid) = journal.sync_link_id {
                 let _ = self.db.delete_synced_link_by_id(lid);
+                let _ = self.db.delete_remote_synced_link(lid);
             }
         } else if journal.op == WalOpKind::WrapServer {
             if let Some(ref sid) = journal.wrap_server_id {
@@ -875,6 +880,9 @@ impl<'a> WalEngine<'a> {
             }
         } else if journal.op == WalOpKind::UnsyncLink {
             let _ = self.db.untombstone_synced_links_for_tx(&journal.tx_id);
+            let _ = self
+                .db
+                .untombstone_remote_synced_links_for_tx(&journal.tx_id);
         }
     }
 

@@ -361,6 +361,8 @@ fn test_state_db_readonly_wal_concurrent_lru_manifest_cap_and_disk_manifest_cach
             resources_json: "[]".into(),
             row_hmac: format!("row-hmac-{idx}"),
             captured_at: 1_700_000_000 + (idx as i64) * 100,
+            supports_server_discover: None,
+            list_meta_json: None,
         })
         .unwrap();
     }
@@ -410,6 +412,10 @@ fn test_state_db_readonly_wal_concurrent_lru_manifest_cap_and_disk_manifest_cach
         tools: json!([{"name": "codegraph_explore"}]),
         prompts: json!([]),
         resources: json!([]),
+        server_info: None,
+        instructions: None,
+        supports_server_discover: None,
+        list_meta: None,
     };
     write_manifest_atomic(&cache_path, &dm).unwrap();
     let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
@@ -1107,4 +1113,386 @@ fn test_sync_rejects_dangling_symlink_in_preflight_and_clears_intent_on_pre_rena
     assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
     assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
     assert!(!h.paths.journal_path.exists());
+}
+
+#[test]
+fn test_v2_5_manual_wrap_variable_guard_keychain_allow_and_unwrap_warning() {
+    use mcp_pulse_core::config::detect_wrap_block_reason;
+    use mcp_pulse_core::config::wrap::wrap_denylist_reason;
+
+    // 1. Direct validator checks (including explicit allow for keychain://)
+    assert_eq!(
+        detect_wrap_block_reason(
+            Some("node"),
+            &["${workspaceFolder}/srv.js".into()],
+            &[],
+            false,
+            false
+        ),
+        Some("unexpanded_host_vars")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &["${env:GITHUB_TOKEN}"], false, false),
+        Some("unexpanded_host_vars")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &["{env:OPENAI_API_KEY}"], false, false),
+        Some("unexpanded_host_vars")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &["{file:~/.secrets/key}"], false, false),
+        Some("unexpanded_host_vars")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &[], true, false),
+        Some("unsupported_env_file")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &[], false, true),
+        Some("unsupported_codex_env_vars")
+    );
+    assert_eq!(
+        detect_wrap_block_reason(
+            Some("node"),
+            &["server.js".into()],
+            &[
+                "keychain://dev.mcppulse.secrets/github_token",
+                "keychain://openai_key"
+            ],
+            false,
+            false
+        ),
+        None
+    );
+
+    // 2. End-to-end JSONC & Codex TOML fail-closed guard + keychain:// allow + unwrap warning
+    let h = WrapHarness::new();
+    let engine = h.engine();
+
+    let vs_path = ClientId::VsCode.default_config_path(h._tmp.path());
+    fs::create_dir_all(vs_path.parent().unwrap()).unwrap();
+    let vs_orig = r#"{
+  "servers": {
+    "var_env": {
+      "command": "node",
+      "args": ["srv.js"],
+      "env": { "TOKEN": "${input:api-token}" }
+    },
+    "has_env_file": {
+      "command": "node",
+      "args": ["srv.js"],
+      "envFile": ".env"
+    },
+    "keychain_ok": {
+      "command": "node",
+      "args": ["srv.js"],
+      "env": { "API_KEY": "keychain://dev.mcppulse.secrets/my_api_key" }
+    }
+  }
+}
+"#;
+    fs::write(&vs_path, vs_orig).unwrap();
+
+    let vs_adapter = adapter_for(ClientId::VsCode);
+    let vs_list = vs_adapter.list_servers(vs_orig).unwrap();
+
+    let var_env = vs_list.iter().find(|s| s.name == "var_env").unwrap();
+    assert!(!var_env.wrappable);
+    assert_eq!(
+        var_env.wrap_blocked_reason.as_deref(),
+        Some("unexpanded_host_vars")
+    );
+    assert!(wrap_denylist_reason(var_env).is_some());
+    assert!(matches!(
+        vs_adapter.patch_replace_server_node(vs_orig, "var_env", "id1", "/bin/mcp-pulse", "vscode"),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    assert!(matches!(
+        engine.wrap_server(ClientId::VsCode, "var_env", &vs_path, false),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+
+    let env_file = vs_list.iter().find(|s| s.name == "has_env_file").unwrap();
+    assert!(!env_file.wrappable);
+    assert_eq!(
+        env_file.wrap_blocked_reason.as_deref(),
+        Some("unsupported_env_file")
+    );
+    assert!(wrap_denylist_reason(env_file).is_some());
+    assert!(matches!(
+        engine.wrap_server(ClientId::VsCode, "has_env_file", &vs_path, false),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+
+    // Config unchanged after rejected wraps.
+    assert_eq!(fs::read_to_string(&vs_path).unwrap(), vs_orig);
+
+    // `keychain_ok` MUST be wrappable, wrap cleanly, and emit a non-fatal warning on unwrap!
+    let kc = vs_list.iter().find(|s| s.name == "keychain_ok").unwrap();
+    assert!(kc.wrappable);
+    assert!(kc.wrap_blocked_reason.is_none());
+    assert!(wrap_denylist_reason(kc).is_none());
+
+    let wrapped = engine
+        .wrap_server(ClientId::VsCode, "keychain_ok", &vs_path, false)
+        .unwrap();
+    assert!(!wrapped.already_wrapped);
+
+    let unwrapped = engine
+        .unwrap_server(ClientId::VsCode, "keychain_ok", &vs_path, false)
+        .unwrap();
+    assert_eq!(unwrapped.status, "UNWRAPPED");
+    assert!(
+        unwrapped
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("keychain://")),
+        "unwrap of keychain:// server must emit non-fatal warning, got: {:?}",
+        unwrapped.warning
+    );
+    assert_eq!(fs::read_to_string(&vs_path).unwrap(), vs_orig);
+
+    // 3. Codex TOML `env_vars` and `${VAR}` fail closed
+    let codex_path = ClientId::Codex.default_config_path(h._tmp.path());
+    fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    let codex_orig = r#"[mcp_servers.with_env_vars]
+command = "node"
+args = ["srv.js"]
+env_vars = ["OPENAI_API_KEY"]
+
+[mcp_servers.with_braced_arg]
+command = "node"
+args = ["${HOME}/srv.js"]
+"#;
+    fs::write(&codex_path, codex_orig).unwrap();
+
+    let codex_adapter = adapter_for(ClientId::Codex);
+    let codex_list = codex_adapter.list_servers(codex_orig).unwrap();
+    let with_ev = codex_list
+        .iter()
+        .find(|s| s.name == "with_env_vars")
+        .unwrap();
+    assert!(!with_ev.wrappable);
+    assert_eq!(
+        with_ev.wrap_blocked_reason.as_deref(),
+        Some("unsupported_codex_env_vars")
+    );
+    assert!(matches!(
+        codex_adapter.patch_replace_server_node(
+            codex_orig,
+            "with_env_vars",
+            "id2",
+            "/bin/mcp-pulse",
+            "codex"
+        ),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    assert!(matches!(
+        engine.wrap_server(ClientId::Codex, "with_env_vars", &codex_path, false),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    let with_arg = codex_list
+        .iter()
+        .find(|s| s.name == "with_braced_arg")
+        .unwrap();
+    assert!(!with_arg.wrappable);
+    assert_eq!(
+        with_arg.wrap_blocked_reason.as_deref(),
+        Some("unexpanded_host_vars")
+    );
+    assert!(matches!(
+        engine.wrap_server(ClientId::Codex, "with_braced_arg", &codex_path, false),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+}
+
+#[test]
+fn test_v2_5_remote_cross_app_sync_and_unsync_wal() {
+    let h = WrapHarness::new();
+    let engine = h.engine();
+
+    let cursor_path = ClientId::Cursor.default_config_path(h._tmp.path());
+    fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_path,
+        r#"{
+  "mcpServers": {
+    "linear": {
+      "type": "streamable_http",
+      "url": "https://mcp.linear.app/mcp",
+      "headers": { "Authorization": "Bearer linear-secret-tok" }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let gem_path = ClientId::GeminiCli.default_config_path(h._tmp.path());
+    let codex_path = ClientId::Codex.default_config_path(h._tmp.path());
+    let cline_path = ClientId::Cline.default_config_path(h._tmp.path());
+    let cd_path = ClientId::ClaudeDesktop.default_config_path(h._tmp.path());
+
+    // Sync remote server from Cursor -> GeminiCli, Codex, Cline (ZERO wrapped_servers / synced_links!)
+    let sync_gem = engine
+        .sync_remote_server_to_client(
+            "tx-rsync-gem-1",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::GeminiCli,
+            &gem_path,
+            "skip",
+            false,
+            "test",
+            1_700_001_000,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!sync_gem.already_synced);
+    assert_eq!(sync_gem.link.target_client, ClientId::GeminiCli);
+    assert_eq!(sync_gem.link.target_server_name, "linear");
+    assert!(h.db.list_wrapped_servers().unwrap().is_empty());
+    assert!(h.db.list_synced_links().unwrap().is_empty());
+    assert_eq!(h.db.list_remote_synced_links().unwrap().len(), 1);
+    let gem_raw = fs::read_to_string(&gem_path).unwrap();
+    assert!(gem_raw.contains("\"httpUrl\""));
+    assert!(gem_raw.contains("https://mcp.linear.app/mcp"));
+
+    // Idempotent re-sync -> already_synced = true
+    let sync_gem_again = engine
+        .sync_remote_server_to_client(
+            "tx-rsync-gem-2",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::GeminiCli,
+            &gem_path,
+            "skip",
+            false,
+            "test",
+            1_700_001_005,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(sync_gem_again.already_synced);
+
+    // Sync to Codex TOML & Cline JSON
+    let sync_codex = engine
+        .sync_remote_server_to_client(
+            "tx-rsync-codex-1",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::Codex,
+            &codex_path,
+            "skip",
+            false,
+            "test",
+            1_700_001_010,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!sync_codex.already_synced);
+    let codex_raw = fs::read_to_string(&codex_path).unwrap();
+    assert!(codex_raw.contains("http_headers"));
+
+    // Pre-existing user server in Cline -> `skip` returns conflict, `alias` injects `linear-shared`
+    fs::create_dir_all(cline_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cline_path,
+        "{\n  \"mcpServers\": {\n    \"linear\": { \"command\": \"node\", \"args\": [\"mine.js\"] }\n  }\n}\n",
+    )
+    .unwrap();
+    let conflict = engine
+        .sync_remote_server_to_client(
+            "tx-rsync-cline-skip",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::Cline,
+            &cline_path,
+            "skip",
+            false,
+            "test",
+            1_700_001_020,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(conflict.existing_kind, "user_server");
+
+    let sync_cline = engine
+        .sync_remote_server_to_client(
+            "tx-rsync-cline-alias",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::Cline,
+            &cline_path,
+            "alias",
+            false,
+            "test",
+            1_700_001_025,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(sync_cline.link.target_server_name, "linear-shared");
+
+    // Claude Desktop rejected cleanly
+    assert!(matches!(
+        engine.sync_remote_server_to_client(
+            "tx-rsync-cd",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::ClaudeDesktop,
+            &cd_path,
+            "skip",
+            false,
+            "test",
+            1_700_001_030,
+        ),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+
+    // Unsync GeminiCli removes injected node & DB row cleanly
+    let unsync_gem = engine
+        .unsync_remote_server(
+            "tx-runsync-gem",
+            ClientId::Cursor,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &gem_path,
+            false,
+            "test",
+            1_700_001_040,
+        )
+        .unwrap();
+    assert!(unsync_gem.removed_from_config);
+    assert!(adapter_for(ClientId::GeminiCli)
+        .list_servers(&fs::read_to_string(&gem_path).unwrap())
+        .unwrap()
+        .is_empty());
+
+    // Modify Codex entry manually -> unsync MUST skip user-modified entry!
+    let modified_codex =
+        codex_raw.replace("https://mcp.linear.app/mcp", "https://custom.local/mcp");
+    fs::write(&codex_path, &modified_codex).unwrap();
+    let unsync_codex = engine
+        .unsync_remote_server(
+            "tx-runsync-codex",
+            ClientId::Cursor,
+            "linear",
+            ClientId::Codex,
+            "linear",
+            &codex_path,
+            false,
+            "test",
+            1_700_001_050,
+        )
+        .unwrap();
+    assert!(unsync_codex.skipped_user_modified);
+    assert!(!unsync_codex.removed_from_config);
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), modified_codex);
 }

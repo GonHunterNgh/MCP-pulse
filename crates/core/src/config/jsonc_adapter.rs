@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    classify_json_server_object, matches_canonical_proxy_stub, matches_canonical_proxy_stub_exact,
-    ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome,
-    TransportKind, WrappedNodePatch,
+    classify_json_server_object, detect_wrap_block_reason, matches_canonical_proxy_stub,
+    matches_canonical_proxy_stub_exact, sanitize_remote_url_display, wrap_block_reason_message,
+    ClientId, ConfigAdapter, ConfigFormat, ParsedServer, RemoteServerSpec, RemoteTransportSubtype,
+    StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -38,14 +39,21 @@ impl JsoncAdapter {
         )
     }
 
+    fn uses_disabled_flag(&self) -> bool {
+        matches!(self.client, ClientId::Cline | ClientId::RooCode)
+    }
+
     fn container_path(&self) -> &'static [&'static str] {
         match self.client {
             ClientId::Antigravity
             | ClientId::ClaudeDesktop
             | ClientId::ClaudeCode
             | ClientId::Cursor
-            | ClientId::Windsurf => &["mcpServers"],
-            ClientId::VsCode => &["servers"],
+            | ClientId::Windsurf
+            | ClientId::GeminiCli
+            | ClientId::Cline
+            | ClientId::RooCode => &["mcpServers"],
+            ClientId::VsCode | ClientId::VsCodeInsiders => &["servers"],
             ClientId::OpenCodeJson | ClientId::OpenCodeJsonc => &["mcp"],
             ClientId::Codex | ClientId::Hermes => &[],
         }
@@ -263,6 +271,17 @@ impl JsoncAdapter {
                 detail: format!("server '{server}' has no local command to wrap"),
             });
         };
+
+        let env_vals = collect_json_env_str_values(val_obj);
+        let has_env_file = json_has_env_file(val_obj);
+        if let Some(code) =
+            detect_wrap_block_reason(Some(&cmd_str), &orig_args, &env_vals, has_env_file, false)
+        {
+            return Err(CoreError::UnsupportedOperation {
+                client: self.client.slug().to_string(),
+                detail: format!("blocked ({code}): {}", wrap_block_reason_message(code)),
+            });
+        }
 
         let orig_env_val = val_obj
             .get("env")
@@ -512,6 +531,7 @@ impl ConfigAdapter for JsoncAdapter {
                     d.ambiguous = true;
                     d.wrappable = false;
                     d.blocked_reason_code = Some("ambiguous_opencode_schema".to_string());
+                    d.wrap_blocked_reason = Some("ambiguous_opencode_schema".to_string());
                     d.warning = Some(format!(
                         "ambiguous OpenCode entry: '{name}' is defined in both mcp.{name} and mcp.servers.{name}"
                     ));
@@ -543,19 +563,38 @@ impl ConfigAdapter for JsoncAdapter {
         let enabled_prop = server_obj.get("enabled");
         let disabled_prop = server_obj.get("disabled");
 
-        match (enabled_prop, disabled_prop) {
-            (Some(ep), Some(dp)) => {
-                dp.remove();
-                set_bool_prop(&ep, enabled);
+        if self.uses_disabled_flag() {
+            match (enabled_prop, disabled_prop) {
+                (Some(ep), Some(dp)) => {
+                    ep.remove();
+                    set_bool_prop(&dp, !enabled);
+                }
+                (Some(ep), None) => {
+                    ep.remove();
+                    server_obj.append("disabled", CstInputValue::Bool(!enabled));
+                }
+                (None, Some(dp)) => {
+                    set_bool_prop(&dp, !enabled);
+                }
+                (None, None) => {
+                    server_obj.append("disabled", CstInputValue::Bool(!enabled));
+                }
             }
-            (Some(ep), None) => {
-                set_bool_prop(&ep, enabled);
-            }
-            (None, Some(dp)) => {
-                set_bool_prop(&dp, !enabled);
-            }
-            (None, None) => {
-                server_obj.append("enabled", CstInputValue::Bool(enabled));
+        } else {
+            match (enabled_prop, disabled_prop) {
+                (Some(ep), Some(dp)) => {
+                    dp.remove();
+                    set_bool_prop(&ep, enabled);
+                }
+                (Some(ep), None) => {
+                    set_bool_prop(&ep, enabled);
+                }
+                (None, Some(dp)) => {
+                    set_bool_prop(&dp, !enabled);
+                }
+                (None, None) => {
+                    server_obj.append("enabled", CstInputValue::Bool(enabled));
+                }
             }
         }
 
@@ -765,6 +804,251 @@ impl ConfigAdapter for JsoncAdapter {
             Some((expected_proxy_bin, expected_client_flag)),
         )
     }
+
+    fn extract_remote_server_spec(
+        &self,
+        raw: &str,
+        server_name: &str,
+    ) -> Result<Option<RemoteServerSpec>> {
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let root = self.parse_root(raw)?;
+        let Some((_, prop)) = self.find_server_prop_and_container(&root, server_name)? else {
+            return Ok(None);
+        };
+        let Some(val) = prop.to_serde_value() else {
+            return Ok(None);
+        };
+        let Some(obj) = val.as_object() else {
+            return Ok(None);
+        };
+        let classification = classify_json_server_object(obj);
+        if classification.kind != TransportKind::Remote {
+            return Ok(None);
+        }
+        let Some(url) = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .or_else(|| obj.get("httpUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Err(CoreError::ConfigParse {
+                client: self.client.slug().to_string(),
+                detail: format!("remote server '{server_name}' is missing a url field"),
+            });
+        };
+        let enabled_val = obj.get("enabled").and_then(|v| v.as_bool());
+        let disabled_val = obj.get("disabled").and_then(|v| v.as_bool());
+        let enabled = match (enabled_val, disabled_val) {
+            (Some(e), Some(d)) => e && !d,
+            (Some(e), None) => e,
+            (None, Some(d)) => !d,
+            (None, None) => true,
+        };
+        let headers_json = obj
+            .get("headers")
+            .or_else(|| obj.get("http_headers"))
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty())
+            .map(|m| serde_json::to_string(m).map(SecretString::from))
+            .transpose()?;
+        Ok(Some(RemoteServerSpec {
+            url,
+            transport_subtype: classification
+                .remote_subtype
+                .unwrap_or(RemoteTransportSubtype::HttpGeneric),
+            headers_json,
+            enabled,
+        }))
+    }
+
+    fn patch_inject_remote_server(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        spec: &RemoteServerSpec,
+    ) -> Result<(String, String)> {
+        if self.client == ClientId::ClaudeDesktop {
+            return Err(CoreError::UnsupportedOperation {
+                client: self.client.slug().to_string(),
+                detail: "Claude Desktop local config is stdio-only; remote MCP servers are not supported in claude_desktop_config.json".to_string(),
+            });
+        }
+        if matches!(self.client, ClientId::Codex | ClientId::Hermes) {
+            return Err(CoreError::UnsupportedOperation {
+                client: self.client.slug().to_string(),
+                detail: "client does not use JSONC adapter for remote sync".to_string(),
+            });
+        }
+        let trimmed_url = spec.url.trim();
+        let lower_url = trimmed_url.to_ascii_lowercase();
+        if !(lower_url.starts_with("http://")
+            || lower_url.starts_with("https://")
+            || lower_url.starts_with("ws://")
+            || lower_url.starts_with("wss://"))
+        {
+            return Err(CoreError::InvalidState(
+                "remote server url must use http://, https://, ws://, or wss:// scheme".to_string(),
+            ));
+        }
+
+        let headers_cst: Option<CstInputValue> = match spec.headers_json.as_ref() {
+            Some(secret_json) => {
+                let parsed: serde_json::Value = serde_json::from_str(secret_json.expose_secret())
+                    .map_err(|e| CoreError::ConfigParse {
+                    client: self.client.slug().to_string(),
+                    detail: format!("invalid remote headers_json: {e}"),
+                })?;
+                let map = parsed.as_object().ok_or_else(|| CoreError::ConfigParse {
+                    client: self.client.slug().to_string(),
+                    detail: "remote headers_json must be a JSON object".to_string(),
+                })?;
+                if map.is_empty() {
+                    None
+                } else {
+                    let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    Some(CstInputValue::Object(
+                        entries
+                            .into_iter()
+                            .map(|(k, v)| (k.clone(), serde_to_cst_input(v)))
+                            .collect(),
+                    ))
+                }
+            }
+            None => None,
+        };
+
+        let effective_raw = if raw.trim().is_empty() { "{}\n" } else { raw };
+        let root = self.parse_root(effective_raw)?;
+        if self
+            .find_server_prop_and_container(&root, target_server_name)?
+            .is_some()
+        {
+            return Err(CoreError::ServerAlreadyExists {
+                client: self.client.slug().to_string(),
+                server: target_server_name.to_string(),
+            });
+        }
+        let container = self.find_or_create_insert_container(&root);
+
+        let mut fields: Vec<(String, CstInputValue)> = Vec::new();
+        match self.client {
+            ClientId::GeminiCli => {
+                let url_key = match spec.transport_subtype {
+                    RemoteTransportSubtype::SseDeprecated | RemoteTransportSubtype::WebSocket => {
+                        "url"
+                    }
+                    RemoteTransportSubtype::StreamableHttp
+                    | RemoteTransportSubtype::HttpGeneric => "httpUrl",
+                };
+                fields.push((
+                    url_key.to_string(),
+                    CstInputValue::String(trimmed_url.to_string()),
+                ));
+                if let Some(hdrs) = headers_cst {
+                    fields.push(("headers".to_string(), hdrs));
+                }
+            }
+            ClientId::OpenCodeJsonc | ClientId::OpenCodeJson => {
+                fields.push((
+                    "type".to_string(),
+                    CstInputValue::String("remote".to_string()),
+                ));
+                fields.push((
+                    "url".to_string(),
+                    CstInputValue::String(trimmed_url.to_string()),
+                ));
+                if let Some(hdrs) = headers_cst {
+                    fields.push(("headers".to_string(), hdrs));
+                }
+                fields.push(("enabled".to_string(), CstInputValue::Bool(spec.enabled)));
+            }
+            ClientId::Antigravity | ClientId::Windsurf => {
+                fields.push((
+                    "serverUrl".to_string(),
+                    CstInputValue::String(trimmed_url.to_string()),
+                ));
+                if let Some(hdrs) = headers_cst {
+                    fields.push(("headers".to_string(), hdrs));
+                }
+            }
+            ClientId::VsCode
+            | ClientId::VsCodeInsiders
+            | ClientId::Cursor
+            | ClientId::ClaudeCode
+            | ClientId::Cline
+            | ClientId::RooCode => {
+                let target_type = match spec.transport_subtype {
+                    RemoteTransportSubtype::SseDeprecated => "sse",
+                    RemoteTransportSubtype::WebSocket => "websocket",
+                    RemoteTransportSubtype::StreamableHttp
+                    | RemoteTransportSubtype::HttpGeneric => "http",
+                };
+                fields.push((
+                    "type".to_string(),
+                    CstInputValue::String(target_type.to_string()),
+                ));
+                fields.push((
+                    "url".to_string(),
+                    CstInputValue::String(trimmed_url.to_string()),
+                ));
+                if let Some(hdrs) = headers_cst {
+                    fields.push(("headers".to_string(), hdrs));
+                }
+                if self.uses_disabled_flag() {
+                    fields.push(("disabled".to_string(), CstInputValue::Bool(!spec.enabled)));
+                }
+            }
+            ClientId::ClaudeDesktop | ClientId::Codex | ClientId::Hermes => unreachable!(),
+        }
+
+        container.append(target_server_name, CstInputValue::Object(fields));
+        let patched_text = root.to_string();
+        self.validate_syntax(&patched_text)?;
+        let injected_sha256 = self
+            .extract_server_node_sha256(&patched_text, target_server_name)?
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: self.client.slug().to_string(),
+                detail: format!(
+                    "injected remote server '{target_server_name}' missing after patch"
+                ),
+            })?;
+        Ok((patched_text, injected_sha256))
+    }
+
+    fn patch_remove_node_if_sha256(
+        &self,
+        raw: &str,
+        target_server_name: &str,
+        expected_node_sha256: &str,
+    ) -> Result<StubRemovalOutcome> {
+        if raw.trim().is_empty() {
+            return Ok(StubRemovalOutcome::NotFound);
+        }
+        let root = self.parse_root(raw)?;
+        let Some((_, prop)) = self.find_server_prop_and_container(&root, target_server_name)?
+        else {
+            return Ok(StubRemovalOutcome::NotFound);
+        };
+        let current_sha = self.extract_server_node_sha256(raw, target_server_name)?;
+        if current_sha.as_deref() != Some(expected_node_sha256) {
+            return Ok(StubRemovalOutcome::UserModifiedSkipped {
+                detail: format!(
+                    "target entry '{target_server_name}' in {} was modified and does not match synced node SHA-256",
+                    self.client.slug()
+                ),
+            });
+        }
+        prop.remove();
+        let patched_text = root.to_string();
+        self.validate_syntax(&patched_text)?;
+        Ok(StubRemovalOutcome::Removed { patched_text })
+    }
 }
 
 /// Replaces the `value` inside a JSON `StashJsonPayload` while keeping its original `index`.
@@ -866,6 +1150,48 @@ fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
     env_refs.sort();
     let has_env = !env_refs.is_empty();
 
+    let mut wrappable = classification.wrappable;
+    let mut warning = classification.warning;
+    let mut blocked_reason_code: Option<String> = None;
+    let mut wrap_blocked_reason: Option<String> = None;
+
+    if classification.kind == TransportKind::Stdio {
+        let env_vals = collect_json_env_str_values(obj);
+        let has_env_file = json_has_env_file(obj);
+        if let Some(code) =
+            detect_wrap_block_reason(command.as_deref(), &args, &env_vals, has_env_file, false)
+        {
+            wrappable = false;
+            blocked_reason_code = Some(code.to_string());
+            wrap_blocked_reason = Some(code.to_string());
+            if warning.is_none() {
+                warning = Some(wrap_block_reason_message(code).to_string());
+            }
+        }
+    }
+
+    let is_remote = classification.kind == TransportKind::Remote;
+    let remote_transport = if is_remote {
+        classification.remote_subtype
+    } else {
+        None
+    };
+    let remote_url_display = if is_remote {
+        url.as_deref()
+            .map(sanitize_remote_url_display)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let remote_has_headers = is_remote
+        && ["headers", "http_headers", "env_http_headers"]
+            .iter()
+            .any(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| !m.is_empty())
+            });
+
     Some(ParsedServer {
         name,
         enabled,
@@ -875,12 +1201,39 @@ fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
         has_env,
         env_refs,
         transport: classification.kind,
-        wrappable: classification.wrappable,
-        warning: classification.warning,
+        wrappable,
+        warning,
         ambiguous: false,
         project_scoped: false,
-        blocked_reason_code: None,
+        blocked_reason_code,
+        wrap_blocked_reason,
+        remote_transport,
+        remote_url_display,
+        remote_has_headers,
     })
+}
+
+fn collect_json_env_str_values(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["env", "environment"] {
+        if let Some(map) = obj.get(key).and_then(|v| v.as_object()) {
+            for val in map.values() {
+                if let Some(s) = val.as_str() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn json_has_env_file(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match obj.get("envFile") {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+        Some(serde_json::Value::Null) | None => false,
+        Some(_) => true,
+    }
 }
 
 fn extract_json_entry_cmd_args(prop: &CstObjectProp) -> (Option<String>, Vec<String>) {
