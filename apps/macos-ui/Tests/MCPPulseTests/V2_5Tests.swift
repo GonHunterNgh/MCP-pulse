@@ -836,6 +836,169 @@ final class V2_5Tests: XCTestCase {
         )
         XCTAssertNotEqual(en.settingsInstantSectionHeader, vi.settingsInstantSectionHeader)
         XCTAssertNotEqual(en.settingsDraftSectionHeader, vi.settingsDraftSectionHeader)
+        XCTAssertFalse(en.serverToolsReloadNowButton.isEmpty)
+        XCTAssertFalse(vi.serverToolsReloadNowButton.isEmpty)
+        XCTAssertNotEqual(en.serverToolsReloadNowButton, vi.serverToolsReloadNowButton)
+        XCTAssertTrue(en.serverToolsReloadRequiredError(detail: "socket timeout").contains("socket timeout"))
+        XCTAssertTrue(vi.serverToolsReloadRequiredError(detail: "socket timeout").contains("socket timeout"))
+        XCTAssertNotEqual(
+            en.serverToolsReloadRequiredError(detail: "socket timeout"),
+            vi.serverToolsReloadRequiredError(detail: "socket timeout")
+        )
+    }
+
+    // MARK: - 8. CodeRabbit Round 1 Regressions
+
+    func testToolPolicyEntryStrictDecodeAndCommandEncode() throws {
+        let decoder = JSONDecoder()
+
+        let valid = try decoder.decode(
+            ToolPolicyEntryDto.self,
+            from: Data(#"{"tool_name":"read_file","enabled":false}"#.utf8)
+        )
+        XCTAssertEqual(valid, ToolPolicyEntryDto(toolName: "read_file", enabled: false))
+
+        XCTAssertThrowsError(
+            try decoder.decode(
+                ToolPolicyEntryDto.self,
+                from: Data(#"{"tool_name":"read_file"}"#.utf8)
+            ),
+            "Missing required `enabled` must fail strict decode instead of defaulting to true"
+        )
+        XCTAssertThrowsError(
+            try decoder.decode(
+                ToolPolicyEntryDto.self,
+                from: Data(#"{"enabled":true}"#.utf8)
+            ),
+            "Missing required `tool_name` must fail strict decode instead of defaulting to empty string"
+        )
+
+        let encoder = JSONEncoder()
+        let resetCmdData = try encoder.encode(
+            Command.setServerToolPolicy(serverId: "srv-1", mode: nil, setTools: [], reset: true)
+        )
+        let resetObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: resetCmdData) as? [String: Any]
+        )
+        XCTAssertEqual(resetObj["type"] as? String, "set_server_tool_policy")
+        XCTAssertNil(resetObj["set_tools"], "Empty set_tools should be omitted on the wire")
+        XCTAssertEqual(resetObj["reset"] as? Bool, true)
+
+        let toggleCmdData = try encoder.encode(
+            Command.setServerToolPolicy(serverId: "srv-1", mode: "denylist", setTools: [valid], reset: false)
+        )
+        let toggleObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: toggleCmdData) as? [String: Any]
+        )
+        let encodedTools = try XCTUnwrap(toggleObj["set_tools"] as? [[String: Any]])
+        XCTAssertEqual(encodedTools.count, 1)
+        XCTAssertEqual(encodedTools.first?["tool_name"] as? String, "read_file")
+        XCTAssertEqual(encodedTools.first?["enabled"] as? Bool, false)
+    }
+
+    @MainActor
+    func testReviewQueueHighlightConsumedOnceAcrossMountAndTabSwitches() throws {
+        let suite = "dev.mcppulse.tests.v25.rqhighlight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: "/tmp/mcppulse-v25-rqhighlight-\(UUID().uuidString).sock",
+            userDefaults: defaults,
+            initialLanguage: .en,
+            peerVerifier: { _ in }
+        )
+
+        // Deep-link triggered while Dashboard is closed: first McpTabView mount must observe pending highlight.
+        coord.openMcpTab(scrollToReviewQueue: true)
+        coord.openDashboard()
+        let vm = try XCTUnwrap(coord.dashboardViewModel)
+        XCTAssertEqual(vm.selectedTab, .mcp)
+        XCTAssertTrue(vm.hasPendingReviewQueueHighlight)
+        XCTAssertTrue(vm.consumePendingReviewQueueHighlight(), "First mount must consume pending deep-link highlight")
+        XCTAssertFalse(vm.hasPendingReviewQueueHighlight)
+
+        // Returning to MCP tab via ordinary tab switching must NOT re-flash the old highlight.
+        coord.openSettingsTab()
+        vm.selectedTab = .mcp
+        XCTAssertFalse(vm.consumePendingReviewQueueHighlight(), "Normal tab switch must not re-trigger consumed highlight")
+
+        // Deep-link triggered while Dashboard is open on another tab must arm a fresh highlight once.
+        coord.openSettingsTab()
+        coord.openMcpTab(scrollToReviewQueue: true)
+        XCTAssertEqual(vm.selectedTab, .mcp)
+        XCTAssertTrue(vm.hasPendingReviewQueueHighlight)
+        XCTAssertTrue(vm.consumePendingReviewQueueHighlight())
+        XCTAssertFalse(vm.consumePendingReviewQueueHighlight())
+
+        // Teardown resets both counters cleanly.
+        vm.tearDown()
+        XCTAssertEqual(vm.reviewQueueScrollNonce, 0)
+        XCTAssertEqual(vm.lastConsumedReviewQueueScrollNonce, 0)
+        XCTAssertFalse(vm.hasPendingReviewQueueHighlight)
+        coord.closeDashboard()
+    }
+
+    @MainActor
+    func testCanProbeRemoteExcludesProjectScopedAndLocalEntries() {
+        let globalRemote = makeEntry(name: "linear", client: "cursor", isRemote: true, projectScoped: false)
+        let projectRemote = makeEntry(name: "proj-linear", client: "cursor", isRemote: true, projectScoped: true)
+        let hermesGlobalRemote = makeEntry(name: "hermes-remote", client: "hermes", isRemote: true, projectScoped: false)
+        let localStdio = makeEntry(name: "filesystem", client: "cursor", isRemote: false, projectScoped: false)
+
+        XCTAssertTrue(McpCardHelper.canProbeRemote(globalRemote))
+        XCTAssertFalse(McpCardHelper.canProbeRemote(projectRemote), "Project-scoped remotes are not probeable via global daemon config")
+        XCTAssertTrue(McpCardHelper.canProbeRemote(hermesGlobalRemote))
+        XCTAssertFalse(McpCardHelper.canProbeRemote(localStdio))
+    }
+
+    func testServerToolsSheetStateLocksControlsAfterPostWriteReloadFailure() {
+        let initial = ServerToolsResponseDto(
+            serverId: "srv-1",
+            mode: "denylist",
+            strictBlock: false,
+            driftState: "clean",
+            rawTokens: 2_000,
+            enabledTokens: 2_000,
+            savedTokens: 0,
+            tokenGrade: "A",
+            tools: [ServerToolInfoDto(name: "read_file", estimatedTokens: 500, enabled: true)]
+        )
+        let updated = ServerToolsResponseDto(
+            serverId: "srv-1",
+            mode: "denylist",
+            strictBlock: true,
+            driftState: "clean",
+            rawTokens: 2_000,
+            enabledTokens: 1_500,
+            savedTokens: 500,
+            tokenGrade: "A",
+            tools: [ServerToolInfoDto(name: "read_file", estimatedTokens: 500, enabled: false)]
+        )
+
+        var state = ServerToolsSheetState(response: initial, isLoading: false)
+        XCTAssertFalse(state.controlsDisabled(isConnected: true))
+        XCTAssertTrue(state.controlsDisabled(isConnected: false))
+
+        // Direct write failure keeps existing state interactive (not stale).
+        state.applyWriteFailed(message: "daemon busy")
+        XCTAssertEqual(state.errorMessage, "daemon busy")
+        XCTAssertFalse(state.isStaleAfterWrite)
+        XCTAssertFalse(state.controlsDisabled(isConnected: true))
+
+        // Post-write reload failure marks UI stale and locks all policy controls until explicit reload.
+        state.applyReloadFailed(message: "connection reset", afterWrite: true)
+        XCTAssertTrue(state.isStaleAfterWrite)
+        XCTAssertEqual(state.errorMessage, "connection reset")
+        XCTAssertEqual(state.response, initial, "Preserve last visible tool list while showing reload banner")
+        XCTAssertTrue(state.controlsDisabled(isConnected: true))
+
+        // Successful reload clears stale lock and updates displayed snapshot.
+        state.applyReloadSucceeded(updated)
+        XCTAssertFalse(state.isStaleAfterWrite)
+        XCTAssertNil(state.errorMessage)
+        XCTAssertEqual(state.response, updated)
+        XCTAssertFalse(state.controlsDisabled(isConnected: true))
     }
 
     // MARK: - Helpers

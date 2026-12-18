@@ -273,6 +273,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
+    /// Approves or rejects a pending review queue item (`auto_wrap` or `tool_drift`).
+    ///
+    /// **IPC minor version gate:** Approving (`approve: true`) a `"tool_drift"` review item
+    /// requires a negotiated IPC minor version `>= TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR` (5),
+    /// because pre-v2.5 peers ignore `kind` and `drift_detail` and cannot present the changed
+    /// tool names or risk flags to the user. Rejecting (`approve: false`) remains available
+    /// to older peers (`negotiated_minor < 5`).
     ResolveReviewItem {
         instance_key: String,
         approve: bool,
@@ -712,8 +719,13 @@ pub struct ReviewQueueItemDto {
     pub redacted_command_preview: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Review item kind (`"auto_wrap"` or `"tool_drift"`).
+    /// Approving a `"tool_drift"` item via `Command::ResolveReviewItem` requires IPC minor >= 5
+    /// (`TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR`) so pre-v2.5 UIs cannot approve drift blindly.
     #[serde(default = "default_review_queue_kind")]
     pub kind: String,
+    /// Structured secret-free drift metadata present when `kind == "tool_drift"`.
+    /// Requires IPC minor >= 5 (`TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR`) to approve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_detail: Option<ToolDriftDetailDto>,
 }
@@ -1059,6 +1071,8 @@ pub struct McpEntryDto {
     pub keychain_env_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_transport: Option<String>,
+    /// Secret-free display URL (`scheme://host[:port]/safe-path`): userinfo, query string,
+    /// fragment, and credential-bearing path segments are always stripped/redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url_display: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1532,6 +1546,18 @@ pub enum IdempotentKillPortResult {
 // (Strictly Zero-Secret DTOs — NEVER secret values or tool call arguments)
 // =============================================================================
 
+/// Minimum negotiated IPC minor version required to approve (`approve: true`) a
+/// `"tool_drift"` review queue item via `Command::ResolveReviewItem`.
+pub const TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR: u32 = 5;
+
+/// Maximum character length for secret-free display descriptions returned in
+/// `ServerToolInfoDto::description` so large tool catalogs never exceed `MAX_FRAME_SIZE`.
+pub const MAX_TOOL_DESCRIPTION_CHARS: usize = 240;
+
+/// Maximum number of `ServerToolInfoDto` entries returned in a single
+/// `ServerToolsResponseDto::tools` payload so responses stay safely below `MAX_FRAME_SIZE`.
+pub const MAX_SERVER_TOOLS_IPC_ITEMS: usize = 512;
+
 /// Per-tool enable/disable entry sent in `Command::SetServerToolPolicy`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPolicyEntryDto {
@@ -1540,10 +1566,15 @@ pub struct ToolPolicyEntryDto {
 }
 
 /// Secret-free per-tool inspection item returned by `Command::ListServerTools`.
+///
+/// `description` MUST be scrubbed of plaintext credentials/tokens and bounded to at most
+/// `MAX_TOOL_DESCRIPTION_CHARS` characters before serialization (keep raw descriptions
+/// internal for token estimation and JCS drift pinning).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerToolInfoDto {
     pub name: String,
+    /// Secret-free, redacted display summary bounded to `MAX_TOOL_DESCRIPTION_CHARS` chars.
     pub description: String,
     pub estimated_tokens: u32,
     pub enabled: bool,
@@ -1556,7 +1587,11 @@ pub struct ServerToolInfoDto {
     pub last_called_unix_ms: Option<u64>,
 }
 
-/// Response returned by `Command::ListServerTools`.
+/// Bounded, secret-free response returned by `Command::ListServerTools`.
+///
+/// `tools` is bounded to at most `MAX_SERVER_TOOLS_IPC_ITEMS` items with each `description`
+/// redacted and bounded to `MAX_TOOL_DESCRIPTION_CHARS` chars so replies stay well below
+/// `MAX_FRAME_SIZE`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerToolsResponseDto {
@@ -1641,11 +1676,16 @@ pub struct ToolCallStatsResponseDto {
 }
 
 /// Secret-free on-demand remote MCP endpoint probe result (`Command::ProbeRemoteMcp`).
+///
+/// Both `url_display` and every entry in `authorization_servers` MUST be sanitized via
+/// `sanitize_remote_url_display` so userinfo, query strings, fragments, and credential-bearing
+/// path segments are never exposed over IPC.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteProbeResultDto {
     pub client: String,
     pub server_name: String,
+    /// Secret-free display URL (userinfo, query, fragment, and credential-bearing path segments scrubbed).
     pub url_display: String,
     pub reachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1656,6 +1696,7 @@ pub struct RemoteProbeResultDto {
     pub deprecated_sse: bool,
     #[serde(default)]
     pub oauth_required: bool,
+    /// Secret-free display URLs of discovered OAuth authorization servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorization_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

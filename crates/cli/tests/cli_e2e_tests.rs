@@ -2379,18 +2379,27 @@ async fn test_v2_5_keychain_cli_local_guards_and_bind_ipc() {
     }
 
     // 2. Unset env var, empty stdin, and invalid target URI rejected locally with exit 3 (0 IPC frames).
-    let unset_out = run_cli(
-        tmp.path(),
-        &[
-            "keychain",
-            "set",
-            "gh_tok",
-            "--env",
-            "MCP_PULSE_DEFINITELY_UNSET_VAR_V25",
-            "--json",
-        ],
-    )
-    .await;
+    let unset_out = {
+        let home_buf = tmp.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            StdCommand::new(cli_bin())
+                .args([
+                    "keychain",
+                    "set",
+                    "gh_tok",
+                    "--env",
+                    "MCP_PULSE_DEFINITELY_UNSET_VAR_V25",
+                    "--json",
+                ])
+                .env("MCP_PULSE_HOME", &home_buf)
+                .env("HOME", &home_buf)
+                .env_remove("MCP_PULSE_DEFINITELY_UNSET_VAR_V25")
+                .output()
+                .expect("execute keychain set --env with removed var")
+        })
+        .await
+        .unwrap()
+    };
     assert_eq!(unset_out.status.code(), Some(3));
     let unset_json: serde_json::Value = serde_json::from_slice(&unset_out.stdout).unwrap();
     assert_eq!(unset_json["code"], "ERR_INVALID_ARGUMENT");
@@ -2875,13 +2884,13 @@ async fn test_v2_5_status_list_compact_token_tax_and_sort() {
     assert_eq!(full_json[0]["name"], "s_large");
     assert_eq!(full_json[1]["name"], "s_small");
 
-    // Verify sort requested elevated fetch limit so sorting runs across full list before truncation.
+    // Verify sort requested unbounded fetch limit (usize::MAX) so daemon does not pre-truncate before client-side sort.
     let recorded = seen.lock().unwrap().clone();
     assert!(matches!(
         &recorded[2].0,
         Command::ListMcps {
             compact: true,
-            limit: Some(10_000),
+            limit: Some(usize::MAX),
             ..
         }
     ));

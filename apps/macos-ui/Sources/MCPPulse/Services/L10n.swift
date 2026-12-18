@@ -2687,6 +2687,13 @@ public struct L10n: Sendable {
     }
     public var serverToolsResetButton: String { t("Reset Policy", "Đặt lại mặc định") }
     public var serverToolsRefreshButton: String { t("Refresh", "Làm mới") }
+    public var serverToolsReloadNowButton: String { t("Reload Tools", "Tải lại danh sách") }
+    public func serverToolsReloadRequiredError(detail: String) -> String {
+        t(
+            "Policy change was saved, but reloading current tool state failed (\(detail)). Controls are locked until you reload.",
+            "Thay đổi bộ lọc đã được lưu, nhưng tải lại trạng thái tool thất bại (\(detail)). Các nút chỉnh tạm khóa cho tới khi tải lại."
+        )
+    }
     public var serverToolsLoading: String { t("Loading server tools...", "Đang tải danh sách tool...") }
     public var serverToolsEmpty: String {
         t("No cached tools available for this server yet. Wake or refresh the server first.", "Chưa có danh sách tool lưu đệm cho server này. Hãy đánh thức hoặc làm mới server trước.")

@@ -1176,7 +1176,7 @@ pub fn sanitize_cwd_snippet(raw: &str, home: Option<&str>) -> Option<String> {
             let parts: Vec<String> = rel
                 .split('/')
                 .filter(|seg| !seg.is_empty() && *seg != ".")
-                .map(|seg| redact_log_line(seg, ""))
+                .map(sanitize_cwd_segment)
                 .collect();
             if parts.is_empty() {
                 "~".to_string()
@@ -1212,7 +1212,7 @@ fn format_non_home_path(normalized: &str) -> String {
     let parts: Vec<String> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
-        .map(|seg| redact_log_line(seg, ""))
+        .map(sanitize_cwd_segment)
         .collect();
     match parts.as_slice() {
         [] => String::new(),
@@ -1235,6 +1235,91 @@ fn format_non_home_path(normalized: &str) -> String {
             format!("…/{}/{}", many[n - 2], many[n - 1])
         }
     }
+}
+
+fn sanitize_cwd_segment(seg: &str) -> String {
+    let redacted = redact_log_line(seg, "");
+    if redacted != seg || segment_contains_sensitive_marker(seg) {
+        "[REDACTED]".to_string()
+    } else {
+        redacted
+    }
+}
+
+fn segment_contains_sensitive_marker(seg: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "sk_live_",
+        "sk_test_",
+    ];
+    if SECRET_PREFIXES.iter().any(|p| seg.contains(p)) {
+        return true;
+    }
+    let lower = seg.to_ascii_lowercase();
+    for sep in ['=', ':'] {
+        for (idx, _) in lower.match_indices(sep) {
+            let lhs = lower[..idx].trim_end();
+            let key_start = lhs
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let key = &lhs[key_start..];
+            let rhs = lower[idx + 1..].trim();
+            if rhs.is_empty() || key.is_empty() {
+                continue;
+            }
+            if matches!(
+                key,
+                "key"
+                    | "apikey"
+                    | "api_key"
+                    | "api-key"
+                    | "token"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "credential"
+                    | "authorization"
+            ) || [
+                "_key",
+                "-key",
+                "_token",
+                "-token",
+                "_secret",
+                "-secret",
+                "_password",
+                "-password",
+                "_passwd",
+                "-passwd",
+                "_credential",
+                "-credential",
+            ]
+            .iter()
+            .any(|suf| key.ends_with(suf))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn clamp_cwd_tail(s: &str, max_chars: usize) -> String {
@@ -1482,5 +1567,39 @@ mod tests {
         let self_snip = sanitize_cwd_snippet(&self_cwd, self_home.as_deref()).unwrap();
         assert!(!self_snip.is_empty());
         assert!(self_snip.chars().count() <= MAX_CWD_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn test_sanitize_cwd_snippet_redacts_entire_sensitive_dir_with_spaces_in_both_branches() {
+        let home = Some("/home/dev");
+
+        // Home-relative branch: `password=demo value` must redact the ENTIRE directory component
+        // so `value` after the space is NEVER leaked.
+        let home_secret = sanitize_cwd_snippet("/home/dev/password=demo value/app", home).unwrap();
+        assert_eq!(home_secret, "~/[REDACTED]/app");
+        assert!(!home_secret.contains("demo"));
+        assert!(!home_secret.contains("value"));
+
+        // Non-home branch: same full-component redaction guarantee.
+        let non_home_secret =
+            sanitize_cwd_snippet("/opt/work/password=demo value/app", home).unwrap();
+        assert_eq!(non_home_secret, "…/[REDACTED]/app");
+        assert!(!non_home_secret.contains("demo"));
+        assert!(!non_home_secret.contains("value"));
+
+        let non_home_colon = sanitize_cwd_snippet("/opt/token: secret tail", None).unwrap();
+        assert_eq!(non_home_colon, "/opt/[REDACTED]");
+        assert!(!non_home_colon.contains("secret"));
+        assert!(!non_home_colon.contains("tail"));
+
+        // Ordinary directory names containing spaces MUST be preserved in both branches.
+        assert_eq!(
+            sanitize_cwd_snippet("/home/dev/My Cool Project/sub dir", home).as_deref(),
+            Some("~/My Cool Project/sub dir")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/opt/My Workspace", home).as_deref(),
+            Some("/opt/My Workspace")
+        );
     }
 }

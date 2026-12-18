@@ -1053,8 +1053,15 @@ fn test_v2_5_remote_url_sanitization_and_schema_translation_across_clients() {
         .patch_inject_remote_server("{}\n", "linear", &spec)
         .unwrap();
     let cline_v: serde_json::Value = serde_json::from_str(&cline_out).unwrap();
-    assert_eq!(cline_v["mcpServers"]["linear"]["type"], "http");
+    assert_eq!(cline_v["mcpServers"]["linear"]["type"], "streamableHttp");
     assert_eq!(cline_v["mcpServers"]["linear"]["disabled"], false);
+
+    let (roo_out, _) = adapter_for(ClientId::RooCode)
+        .patch_inject_remote_server("{}\n", "linear", &spec)
+        .unwrap();
+    let roo_v: serde_json::Value = serde_json::from_str(&roo_out).unwrap();
+    assert_eq!(roo_v["mcpServers"]["linear"]["type"], "streamable-http");
+    assert_eq!(roo_v["mcpServers"]["linear"]["disabled"], false);
 
     let (codex_out, _) = adapter_for(ClientId::Codex)
         .patch_inject_remote_server("", "linear", &spec)
@@ -1075,4 +1082,299 @@ fn test_v2_5_remote_url_sanitization_and_schema_translation_across_clients() {
             .unwrap_err();
         assert!(matches!(err, CoreError::UnsupportedOperation { .. }));
     }
+}
+
+#[test]
+fn test_r1_url_path_scrubbing_aliases_headers_containers_codex_auth_and_claude_projects() {
+    use mcp_pulse_core::config::jsonc_adapter::patch_jsonc_raw_server_node_env_key;
+    use mcp_pulse_core::config::{
+        detect_wrap_block_reason, list_claude_code_project_servers, sanitize_remote_url_display,
+        RemoteServerSpec, RemoteTransportSubtype,
+    };
+
+    // 1. Credential-bearing URL path segments are scrubbed while safe paths stay intact.
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/token/my-secret-value/mcp"),
+        "https://mcp.example.com/token/<redacted>/mcp"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/api_key=supersecret123/sse"),
+        "https://mcp.example.com/<redacted>/sse"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/key/abc987/v1"),
+        "https://mcp.example.com/key/<redacted>/v1"
+    );
+    assert_eq!(
+        sanitize_remote_url_display(
+            "https://mcp.example.com/mcp/ghp_1234567890abcdef1234567890abcdef1234"
+        ),
+        "https://mcp.example.com/mcp/<redacted>"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/mcp/sk-proj-abc123def456"),
+        "https://mcp.example.com/mcp/<redacted>"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/mcp/AIzaSyDummyKeyValue1234567890"),
+        "https://mcp.example.com/mcp/<redacted>"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/mcp/a1b2c3d4e5f6g7h8i9j0"),
+        "https://mcp.example.com/mcp/<redacted>"
+    );
+    // Safe OAuth & well-known URLs are preserved.
+    assert_eq!(
+        sanitize_remote_url_display(
+            "https://auth.example.com/.well-known/oauth-authorization-server"
+        ),
+        "https://auth.example.com/.well-known/oauth-authorization-server"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://auth.example.com/oauth/token"),
+        "https://auth.example.com/oauth/token"
+    );
+
+    // 2. Blank / wrongly typed URL aliases fall back to valid later aliases (JSONC, TOML, YAML, Claude projects).
+    let gem_blank_url = r#"{
+        "mcpServers": {
+            "remote_a": { "url": "", "httpUrl": "https://api.example.com/mcp" },
+            "remote_b": { "url": 123, "serverUrl": "https://srv.example.com/mcp" }
+        }
+    }"#;
+    let gem_list = adapter_for(ClientId::GeminiCli)
+        .list_servers(gem_blank_url)
+        .unwrap();
+    assert_eq!(
+        gem_list
+            .iter()
+            .find(|s| s.name == "remote_a")
+            .unwrap()
+            .url
+            .as_deref(),
+        Some("https://api.example.com/mcp")
+    );
+    assert_eq!(
+        gem_list
+            .iter()
+            .find(|s| s.name == "remote_b")
+            .unwrap()
+            .url
+            .as_deref(),
+        Some("https://srv.example.com/mcp")
+    );
+    let gem_spec = adapter_for(ClientId::GeminiCli)
+        .extract_remote_server_spec(gem_blank_url, "remote_a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(gem_spec.url, "https://api.example.com/mcp");
+    assert_eq!(
+        gem_spec.transport_subtype,
+        RemoteTransportSubtype::StreamableHttp
+    );
+
+    let toml_blank_url = r#"
+[mcp_servers.remote_a]
+url = "   "
+httpUrl = "https://toml.example.com/mcp"
+"#;
+    let toml_list = adapter_for(ClientId::Codex)
+        .list_servers(toml_blank_url)
+        .unwrap();
+    assert_eq!(
+        toml_list[0].url.as_deref(),
+        Some("https://toml.example.com/mcp")
+    );
+    let toml_spec = adapter_for(ClientId::Codex)
+        .extract_remote_server_spec(toml_blank_url, "remote_a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(toml_spec.url, "https://toml.example.com/mcp");
+
+    let yaml_blank_url =
+        "mcp_servers:\n  remote_a:\n    url: \"\"\n    httpUrl: https://yaml.example.com/mcp\n";
+    let yaml_list = adapter_for(ClientId::Hermes)
+        .list_servers(yaml_blank_url)
+        .unwrap();
+    assert_eq!(
+        yaml_list[0].url.as_deref(),
+        Some("https://yaml.example.com/mcp")
+    );
+
+    // 3. Empty headers map does NOT hide nonempty http_headers / headers in JSONC & TOML.
+    let jsonc_empty_headers = r#"{
+        "mcpServers": {
+            "hdr_srv": {
+                "url": "https://api.example.com/mcp",
+                "headers": {},
+                "http_headers": { "X-Api-Key": "tok123" }
+            }
+        }
+    }"#;
+    let extracted_jsonc = adapter_for(ClientId::Cursor)
+        .extract_remote_server_spec(jsonc_empty_headers, "hdr_srv")
+        .unwrap()
+        .unwrap();
+    assert!(extracted_jsonc.headers_json.is_some());
+
+    let toml_empty_http_headers = r#"
+[mcp_servers.hdr_srv]
+url = "https://api.example.com/mcp"
+http_headers = {}
+headers = { Authorization = "Bearer tok456" }
+"#;
+    let extracted_toml = adapter_for(ClientId::Codex)
+        .extract_remote_server_spec(toml_empty_http_headers, "hdr_srv")
+        .unwrap()
+        .unwrap();
+    assert!(extracted_toml.headers_json.is_some());
+
+    // 4. Reject non-object containers before remote injection or proxy stub replaces them.
+    let remote_spec = RemoteServerSpec {
+        url: "https://mcp.example.com/mcp".to_string(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: None,
+        enabled: true,
+    };
+    let arr_mcp_servers = r#"{ "mcpServers": ["keep-me"] }"#;
+    assert!(matches!(
+        adapter_for(ClientId::Cursor).patch_inject_remote_server(
+            arr_mcp_servers,
+            "linear",
+            &remote_spec
+        ),
+        Err(CoreError::ConfigParse { .. })
+    ));
+    assert!(matches!(
+        adapter_for(ClientId::Cursor).patch_inject_proxy_stub(
+            arr_mcp_servers,
+            "linear",
+            "cursor__linear",
+            "/usr/local/bin/mcp-pulse",
+            "cursor"
+        ),
+        Err(CoreError::ConfigParse { .. })
+    ));
+    let str_servers = r#"{ "servers": "not-an-object" }"#;
+    assert!(matches!(
+        adapter_for(ClientId::VsCode).patch_inject_remote_server(
+            str_servers,
+            "linear",
+            &remote_spec
+        ),
+        Err(CoreError::ConfigParse { .. })
+    ));
+    let arr_opencode = r#"{ "mcp": [1, 2, 3] }"#;
+    assert!(matches!(
+        adapter_for(ClientId::OpenCodeJsonc).patch_inject_remote_server(
+            arr_opencode,
+            "linear",
+            &remote_spec
+        ),
+        Err(CoreError::ConfigParse { .. })
+    ));
+
+    // 5. Cline (`streamableHttp`) and Roo Code (`streamable-http`) round-trip as StreamableHttp.
+    let (cline_raw, _) = adapter_for(ClientId::Cline)
+        .patch_inject_remote_server("{}\n", "linear", &remote_spec)
+        .unwrap();
+    let cline_rt = adapter_for(ClientId::Cline)
+        .extract_remote_server_spec(&cline_raw, "linear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cline_rt.transport_subtype,
+        RemoteTransportSubtype::StreamableHttp
+    );
+
+    let (roo_raw, _) = adapter_for(ClientId::RooCode)
+        .patch_inject_remote_server("{}\n", "linear", &remote_spec)
+        .unwrap();
+    let roo_rt = adapter_for(ClientId::RooCode)
+        .extract_remote_server_spec(&roo_raw, "linear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        roo_rt.transport_subtype,
+        RemoteTransportSubtype::StreamableHttp
+    );
+
+    // 6. Codex `bearer_token_env_var` and `env_http_headers` are rejected (never silently dropped).
+    let codex_bearer_env = r#"
+[mcp_servers.secure_remote]
+url = "https://mcp.example.com/mcp"
+bearer_token_env_var = "LINEAR_TOKEN"
+"#;
+    assert!(matches!(
+        adapter_for(ClientId::Codex).extract_remote_server_spec(codex_bearer_env, "secure_remote"),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    let codex_env_hdrs = r#"
+[mcp_servers.secure_hdrs]
+url = "https://mcp.example.com/mcp"
+env_http_headers = { "X-Api-Key" = "API_KEY_ENV" }
+"#;
+    assert!(matches!(
+        adapter_for(ClientId::Codex).extract_remote_server_spec(codex_env_hdrs, "secure_hdrs"),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+
+    // 7. ClaudeProjectServer preserves explicit SSE subtype, nonblank URL alias, and remote_has_headers.
+    let claude_json = r#"{
+        "projects": {
+            "/home/dev/app": {
+                "mcpServers": {
+                    "legacy_sse": {
+                        "type": "sse",
+                        "url": "",
+                        "httpUrl": "https://example.com/mcp",
+                        "headers": { "Authorization": "Bearer hidden-secret" }
+                    }
+                }
+            }
+        }
+    }"#;
+    let proj_servers = list_claude_code_project_servers(claude_json).unwrap();
+    assert_eq!(proj_servers.len(), 1);
+    let parsed = proj_servers[0].to_parsed_server();
+    assert_eq!(
+        parsed.remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+    assert_eq!(parsed.url.as_deref(), Some("https://example.com/mcp"));
+    assert!(parsed.remote_has_headers);
+    // Ensure serialized ClaudeProjectServer does NOT retain secret header values.
+    let proj_serialized = serde_json::to_string(&proj_servers[0]).unwrap();
+    assert!(!proj_serialized.contains("hidden-secret"));
+
+    // 8. Unclosed placeholder detection is linear (no quadratic blowup) and still detects valid placeholders after `${}`.
+    let many_openers = "${".repeat(10_000);
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &[many_openers.as_str()], false, false),
+        None
+    );
+    assert_eq!(
+        detect_wrap_block_reason(Some("node"), &[], &["${} ${REAL_VAR}"], false, false),
+        Some("unexpanded_host_vars")
+    );
+
+    // 9. Comment-preserving JSONC single-node env patch helper works on inline comments and rejects non-objects.
+    let commented_node =
+        "{\n  // keep comment\n  \"command\": \"npx\",\n  \"args\": [\"-y\", \"srv\"]\n}";
+    let patched_node = patch_jsonc_raw_server_node_env_key(
+        ClientId::Cursor,
+        commented_node,
+        "API_TOKEN",
+        "keychain://dev.mcppulse.secrets/api_tok",
+    )
+    .unwrap();
+    assert!(patched_node.contains("// keep comment"));
+    assert!(patched_node.contains("keychain://dev.mcppulse.secrets/api_tok"));
+    assert!(patch_jsonc_raw_server_node_env_key(
+        ClientId::Cursor,
+        "[1, 2]",
+        "API_TOKEN",
+        "keychain://dev.mcppulse.secrets/api_tok"
+    )
+    .is_err());
 }

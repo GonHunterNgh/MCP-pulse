@@ -16,9 +16,10 @@ use crate::emit_cli_error_value;
 /// Maximum secret payload accepted via `--stdin` for `mcp-pulse keychain set` (1 MiB).
 pub const MAX_KEYCHAIN_SECRET_BYTES: usize = 1024 * 1024;
 
-/// Upper bound requested from `Command::ListMcps` when client-side `--sort` is active
-/// so sorting occurs across the full server list before applying `--limit`.
-pub const LIST_SORT_FETCH_LIMIT: usize = 10_000;
+/// Unbounded fetch limit sent to `Command::ListMcps { compact: true, .. }` when client-side
+/// `--sort` is active, bypassing the daemon's `limit.unwrap_or(10)` default so every eligible
+/// row is returned before client-side sorting and `--limit` truncation.
+pub const LIST_SORT_FETCH_LIMIT: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ListSortBy {
@@ -440,6 +441,48 @@ pub fn handle_keychain_set_local(
     0
 }
 
+/// Partitioned result of validating raw macOS Keychain account names under a service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeychainListPartition {
+    pub refs: Vec<String>,
+    pub invalid_accounts: Vec<String>,
+}
+
+/// Validates each account name with `KeychainRef::new` so externally-created items
+/// containing spaces, slashes, `..`, or control characters are never emitted as usable
+/// `keychain://` references.
+pub fn partition_keychain_accounts(service: &str, accounts: &[String]) -> KeychainListPartition {
+    let mut refs = Vec::new();
+    let mut invalid_accounts = Vec::new();
+    for acct in accounts {
+        match KeychainRef::new(service, acct) {
+            Ok(kref) => refs.push(kref.format_keychain_uri()),
+            Err(_) => invalid_accounts.push(acct.clone()),
+        }
+    }
+    KeychainListPartition {
+        refs,
+        invalid_accounts,
+    }
+}
+
+pub fn format_keychain_list_human(service: &str, accounts: &[String]) -> String {
+    if accounts.is_empty() {
+        return format!("No Keychain items found for service '{service}'.");
+    }
+    let part = partition_keychain_accounts(service, accounts);
+    let mut lines = Vec::with_capacity(accounts.len());
+    for r in &part.refs {
+        lines.push(r.clone());
+    }
+    for acct in &part.invalid_accounts {
+        lines.push(format!(
+            "{acct:?} (unavailable for binding: invalid keychain:// account name)"
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Executes `mcp-pulse keychain list` 100% locally via `Security.framework` FFI (names only).
 pub fn handle_keychain_list_local(service: Option<&str>, json_output: bool) -> i32 {
     let svc = service.map(str::trim).unwrap_or(DEFAULT_KEYCHAIN_SERVICE);
@@ -450,25 +493,24 @@ pub fn handle_keychain_list_local(service: Option<&str>, json_output: bool) -> i
         Ok(list) => list,
         Err(err) => return emit_keychain_error(json_output, &err),
     };
-    let refs: Vec<String> = accounts
-        .iter()
-        .map(|acct| format!("keychain://{svc}/{acct}"))
-        .collect();
+    let part = partition_keychain_accounts(svc, &accounts);
     if json_output {
-        println!(
-            "{}",
-            serde_json::json!({
-                "service": svc,
-                "accounts": accounts,
-                "refs": refs,
-            })
-        );
-    } else if refs.is_empty() {
-        println!("No Keychain items found for service '{svc}'.");
-    } else {
-        for r in &refs {
-            println!("{r}");
+        let mut payload = serde_json::json!({
+            "service": svc,
+            "accounts": accounts,
+            "refs": part.refs,
+        });
+        if !part.invalid_accounts.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "unavailable_accounts".to_string(),
+                    serde_json::json!(part.invalid_accounts),
+                );
+            }
         }
+        println!("{payload}");
+    } else {
+        println!("{}", format_keychain_list_human(svc, &accounts));
     }
     0
 }
@@ -938,6 +980,41 @@ mod tests {
         assert!(validate_keychain_bind_ref("keychain://dev.mcppulse.secrets/gh").is_ok());
         assert!(validate_keychain_bind_ref("ghp_plaintext_secret").is_err());
         assert!(validate_keychain_bind_ref("keychain://../bad").is_err());
+    }
+
+    #[test]
+    fn test_partition_and_format_keychain_accounts_filters_invalid_refs() {
+        let accounts = vec![
+            "github_token".to_string(),
+            "work token".to_string(),
+            "bad/slash".to_string(),
+            "../escape".to_string(),
+            "valid.key-1".to_string(),
+        ];
+        let part = partition_keychain_accounts(DEFAULT_KEYCHAIN_SERVICE, &accounts);
+        assert_eq!(
+            part.refs,
+            vec![
+                "keychain://dev.mcppulse.secrets/github_token",
+                "keychain://dev.mcppulse.secrets/valid.key-1",
+            ]
+        );
+        assert_eq!(
+            part.invalid_accounts,
+            vec!["work token", "bad/slash", "../escape"]
+        );
+
+        let human = format_keychain_list_human(DEFAULT_KEYCHAIN_SERVICE, &accounts);
+        assert!(human.contains("keychain://dev.mcppulse.secrets/github_token"));
+        assert!(human.contains("keychain://dev.mcppulse.secrets/valid.key-1"));
+        assert!(!human.contains("keychain://dev.mcppulse.secrets/work token"));
+        assert!(human.contains("\"work token\" (unavailable for binding"));
+        assert!(human.contains("\"bad/slash\" (unavailable for binding"));
+
+        assert_eq!(
+            format_keychain_list_human(DEFAULT_KEYCHAIN_SERVICE, &[]),
+            "No Keychain items found for service 'dev.mcppulse.secrets'."
+        );
     }
 
     #[test]

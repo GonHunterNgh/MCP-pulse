@@ -5156,8 +5156,8 @@ public struct ToolPolicyEntryDto: Sendable, Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? ""
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        toolName = try c.decode(String.self, forKey: .toolName)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
     }
 }
 

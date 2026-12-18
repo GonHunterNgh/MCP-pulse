@@ -193,6 +193,10 @@ public enum McpCardHelper: Sendable {
         return entry.proxyState != .direct || entry.canWrap
     }
 
+    public static func canProbeRemote(_ entry: McpEntryDto) -> Bool {
+        entry.isRemote && !entry.projectScoped
+    }
+
     public static func activeWrappedServerCount(in mcps: [McpEntryDto]) -> Int {
         var seen = Set<String>()
         for entry in mcps where entry.proxyState == .active || entry.proxyState == .warming {
@@ -259,6 +263,7 @@ struct McpTabView: View {
     @State private var sharingEntry: McpEntryDto? = nil
     @State private var toolsEntry: McpEntryDto? = nil
     @State private var reviewQueueHighlighted = false
+    @State private var reviewQueueHighlightTask: Task<Void, Never>? = nil
     @FocusState private var isSearchFocused: Bool
 
     private var l10n: L10n { coordinator.l10n }
@@ -413,13 +418,20 @@ struct McpTabView: View {
         .onChange(of: vm.searchFocusNonce) { _, _ in
             isSearchFocused = true
         }
-        .onChange(of: vm.reviewQueueScrollNonce) { _, newValue in
-            guard newValue > 0 else { return }
+        .onChange(of: vm.reviewQueueScrollNonce, initial: true) { _, _ in
+            guard vm.consumePendingReviewQueueHighlight() else { return }
+            reviewQueueHighlightTask?.cancel()
             reviewQueueHighlighted = true
-            Task { @MainActor in
+            reviewQueueHighlightTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
                 reviewQueueHighlighted = false
             }
+        }
+        .onDisappear {
+            reviewQueueHighlightTask?.cancel()
+            reviewQueueHighlightTask = nil
+            reviewQueueHighlighted = false
         }
         .sheet(item: $sharingEntry) { entry in
             ShareServerSheet(coordinator: coordinator, entry: entry)
@@ -1487,22 +1499,24 @@ private struct McpCardRow: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if entry.isRemote {
-                    Button {
-                        coordinator.probeRemoteMcp(client: entry.client, serverName: entry.name)
-                    } label: {
-                        if isProbingRemote {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text(l10n.remoteProbingLabel)
+                    if McpCardHelper.canProbeRemote(entry) {
+                        Button {
+                            coordinator.probeRemoteMcp(client: entry.client, serverName: entry.name)
+                        } label: {
+                            if isProbingRemote {
+                                HStack(spacing: 4) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text(l10n.remoteProbingLabel)
+                                }
+                            } else {
+                                Label(l10n.remoteProbeButton, systemImage: "antenna.radiowaves.left.and.right")
                             }
-                        } else {
-                            Label(l10n.remoteProbeButton, systemImage: "antenna.radiowaves.left.and.right")
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!coordinator.isConnected || isProbingRemote)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!coordinator.isConnected || isProbingRemote)
 
                     if canShareToApps {
                         Button {

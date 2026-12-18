@@ -351,6 +351,8 @@ pub struct ToolCallServerSummaryRecord {
     pub blocked_calls_count: u32,
     pub last_call_unix_ms: Option<u64>,
     pub avg_duration_ms: u32,
+    #[serde(default)]
+    pub total_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2698,7 +2700,8 @@ impl StateDb {
                         SUM(CASE WHEN outcome IN ('tool_error','rpc_error','timeout','upstream_error') THEN 1 ELSE 0 END) AS error_calls,
                         SUM(CASE WHEN outcome IN ('blocked_policy','blocked_drift') THEN 1 ELSE 0 END) AS blocked_calls,
                         MAX(ts_unix_ms) AS last_ts,
-                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur
+                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur,
+                        COALESCE(SUM(duration_ms), 0) AS total_dur
                  FROM tool_call_activity
                  WHERE ts_unix_ms >= ?1 AND server_id = ?2
                  GROUP BY server_id
@@ -2717,7 +2720,8 @@ impl StateDb {
                         SUM(CASE WHEN outcome IN ('tool_error','rpc_error','timeout','upstream_error') THEN 1 ELSE 0 END) AS error_calls,
                         SUM(CASE WHEN outcome IN ('blocked_policy','blocked_drift') THEN 1 ELSE 0 END) AS blocked_calls,
                         MAX(ts_unix_ms) AS last_ts,
-                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur
+                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur,
+                        COALESCE(SUM(duration_ms), 0) AS total_dur
                  FROM tool_call_activity
                  WHERE ts_unix_ms >= ?1
                  GROUP BY server_id
@@ -2834,6 +2838,75 @@ impl StateDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically claims authoritative single ownership for `(rec.target_client, rec.target_server_name)`:
+    /// removes any superseded/stale link rows targeting the same `(target_client, target_server_name)`
+    /// and inserts `rec` in one `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// Returns any non-tombstoned rows that were displaced.
+    pub fn replace_remote_synced_link_for_target(
+        &self,
+        rec: &RemoteSyncedLinkRecord,
+    ) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<Vec<RemoteSyncedLinkRecord>> {
+            let displaced = self
+                .list_remote_synced_links_for_target(rec.target_client, &rec.target_server_name)?;
+            self.conn.execute(
+                "DELETE FROM remote_synced_links
+                 WHERE target_client = ?1 AND target_server_name = ?2",
+                params![rec.target_client.slug(), rec.target_server_name],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO remote_synced_links (
+                     link_id, source_client, source_server_name,
+                     target_client, target_server_name,
+                     injected_node_sha256, created_at, tombstoned_tx_id
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rec.link_id,
+                    rec.source_client.slug(),
+                    rec.source_server_name,
+                    rec.target_client.slug(),
+                    rec.target_server_name,
+                    rec.injected_node_sha256,
+                    rec.created_at,
+                    rec.tombstoned_tx_id,
+                ],
+            )?;
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(displaced)
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
+    }
+
+    pub fn list_remote_synced_links_for_target(
+        &self,
+        target_client: ClientId,
+        target_server_name: &str,
+    ) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT link_id, source_client, source_server_name,
+                    target_client, target_server_name,
+                    injected_node_sha256, created_at, tombstoned_tx_id
+             FROM remote_synced_links
+             WHERE target_client = ?1 AND target_server_name = ?2 AND tombstoned_tx_id IS NULL
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![target_client.slug(), target_server_name],
+            row_to_remote_synced_link,
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
     }
 
     pub fn list_remote_synced_links(&self) -> Result<Vec<RemoteSyncedLinkRecord>> {
@@ -4727,6 +4800,7 @@ fn row_to_tool_call_summary(
     let blocked: i64 = row.get(3)?;
     let last_ts: Option<i64> = row.get(4)?;
     let avg_dur: Option<i64> = row.get(5)?;
+    let total_dur: i64 = row.get(6)?;
     Ok(ToolCallServerSummaryRecord {
         server_id: row.get(0)?,
         calls_count: u32::try_from(calls.max(0)).unwrap_or(u32::MAX),
@@ -4736,6 +4810,7 @@ fn row_to_tool_call_summary(
         avg_duration_ms: avg_dur
             .map(|v| u32::try_from(v.max(0)).unwrap_or(u32::MAX))
             .unwrap_or(0),
+        total_duration_ms: u64::try_from(total_dur.max(0)).unwrap_or(u64::MAX),
     })
 }
 
@@ -5644,6 +5719,8 @@ mod tests {
         assert_eq!(stats.by_server[0].blocked_calls_count, 1);
         assert_eq!(stats.by_server[0].last_call_unix_ms, Some(3_000));
         assert_eq!(stats.by_server[0].avg_duration_ms, 33);
+        assert_eq!(stats.by_server[0].total_duration_ms, 100);
+        assert_eq!(stats.by_server[1].total_duration_ms, 120);
         assert_eq!(stats.recent.len(), 4);
         assert_eq!(stats.recent[0].ts_unix_ms, 4_000);
         // Verify tool_name was clamped to 128 chars.
@@ -5727,5 +5804,71 @@ mod tests {
         db.upsert_remote_synced_link(&rec).unwrap();
         assert!(db.delete_remote_synced_link("rlink-1").unwrap());
         assert!(db.list_remote_synced_links().unwrap().is_empty());
+
+        // Single-owner replacement on `(target_client, target_server_name)` displaces prior owner.
+        let owner_a = RemoteSyncedLinkRecord {
+            link_id: "rlink-a".into(),
+            source_client: ClientId::Cursor,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-same".into(),
+            created_at: 1_700_000_001,
+            tombstoned_tx_id: None,
+        };
+        let owner_b = RemoteSyncedLinkRecord {
+            link_id: "rlink-b".into(),
+            source_client: ClientId::Cline,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-same".into(),
+            created_at: 1_700_000_002,
+            tombstoned_tx_id: None,
+        };
+        assert!(db
+            .replace_remote_synced_link_for_target(&owner_a)
+            .unwrap()
+            .is_empty());
+        let displaced = db.replace_remote_synced_link_for_target(&owner_b).unwrap();
+        assert_eq!(displaced, vec![owner_a]);
+        assert_eq!(
+            db.list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+                .unwrap(),
+            vec![owner_b]
+        );
+    }
+
+    #[test]
+    fn test_query_tool_call_stats_preserves_exact_total_duration_ms_without_rounding_drift() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+        let batch = vec![
+            ToolCallActivityRecord {
+                ts_unix_ms: 1_000,
+                client: "cursor".into(),
+                server_id: "cursor__fast".into(),
+                tool_name: "ping".into(),
+                duration_ms: 0,
+                outcome: "ok".into(),
+            },
+            ToolCallActivityRecord {
+                ts_unix_ms: 2_000,
+                client: "cursor".into(),
+                server_id: "cursor__fast".into(),
+                tool_name: "ping".into(),
+                duration_ms: 1,
+                outcome: "ok".into(),
+            },
+        ];
+        db.insert_tool_call_batch(&batch).unwrap();
+        let stats = db
+            .query_tool_call_stats(Some("cursor__fast"), 0, 10)
+            .unwrap();
+        assert_eq!(stats.by_server.len(), 1);
+        assert_eq!(stats.by_server[0].calls_count, 2);
+        // SQLite ROUND(0.5) = 1, so avg_duration_ms is 1, while exact total_duration_ms is 1 (not 2!).
+        assert_eq!(stats.by_server[0].avg_duration_ms, 1);
+        assert_eq!(stats.by_server[0].total_duration_ms, 1);
     }
 }

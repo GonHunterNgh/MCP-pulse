@@ -138,6 +138,29 @@ impl BrokerSupervisorHandle {
         Self { cmd_tx }
     }
 
+    #[doc(hidden)]
+    pub fn mock_for_test<F>(handler: F) -> Self
+    where
+        F: Fn(BrokerControlCommand) -> Result<BrokerControlReply, Box<ApiError>> + Send + 'static,
+    {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorCmd>();
+        tokio::spawn(async move {
+            while let Some(msg) = cmd_rx.recv().await {
+                match msg {
+                    SupervisorCmd::SendControl { cmd, reply_tx } => {
+                        let _ = reply_tx.send(handler(cmd).map_err(|e| *e));
+                    }
+                    SupervisorCmd::Shutdown(done) => {
+                        let _ = done.send(());
+                        break;
+                    }
+                    SupervisorCmd::KillSwitchChanged(_) => {}
+                }
+            }
+        });
+        Self { cmd_tx }
+    }
+
     #[allow(clippy::result_large_err)]
     pub async fn send_control(
         &self,

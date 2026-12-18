@@ -1139,6 +1139,7 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         created_at_epoch_secs: 1_700_000_000,
         wrap_server_id: None,
         sync_link_id: Some("link-intent-1".into()),
+        previous_remote_links: Vec::new(),
     };
     fs::write(
         &h.paths.journal_path,
@@ -1230,6 +1231,7 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         created_at_epoch_secs: 1_700_000_005,
         wrap_server_id: None,
         sync_link_id: Some("link-tr-1".into()),
+        previous_remote_links: Vec::new(),
     };
     fs::write(
         &h.paths.journal_path,

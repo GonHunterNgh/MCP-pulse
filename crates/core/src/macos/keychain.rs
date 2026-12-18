@@ -24,7 +24,7 @@ pub const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 /// Structured error returned by macOS Keychain URI parsing and `Security.framework` FFI calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeychainError {
-    #[error("invalid keychain URI: {0}")]
+    #[error("invalid keychain input: {0}")]
     InvalidUri(String),
     #[error(
         "ERR_KEYCHAIN_LOCKED: macOS Keychain is locked or requires user interaction (OSStatus {os_status})"
@@ -58,7 +58,7 @@ impl From<KeychainError> for CoreError {
     fn from(err: KeychainError) -> Self {
         match err {
             KeychainError::InvalidUri(msg) => {
-                CoreError::InvalidState(format!("invalid keychain URI: {msg}"))
+                CoreError::InvalidState(format!("invalid keychain input: {msg}"))
             }
             KeychainError::Locked { os_status } => CoreError::Syscall {
                 op: "SecItemCopyMatching",
@@ -162,13 +162,19 @@ pub fn parse_keychain_uri(raw: &str) -> KeychainResult<Option<KeychainRef>> {
         }
     };
 
-    validate_keychain_segment(service, "service")?;
-    validate_keychain_segment(account, "account")?;
+    Ok(Some(KeychainRef::new(service, account)?))
+}
 
-    Ok(Some(KeychainRef {
-        service: service.to_string(),
-        account: account.to_string(),
-    }))
+/// Validates that a secret value can be safely passed as a Unix environment variable
+/// (rejects interior NUL bytes without ever including the credential in errors).
+pub fn validate_keychain_secret_value(value: &SecretString) -> KeychainResult<()> {
+    if value.expose_secret().as_bytes().contains(&0) {
+        return Err(KeychainError::InvalidUri(
+            "secret value must not contain interior NUL bytes (Unix environment values cannot contain NUL)"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_service_name(service: &str) -> KeychainResult<()> {
@@ -465,6 +471,13 @@ pub fn read_secret(kref: &KeychainRef) -> KeychainResult<SecretString> {
 
         match String::from_utf8(tmp_buf) {
             Ok(mut secret_str) => {
+                if secret_str.as_bytes().contains(&0) {
+                    secret_str.zeroize();
+                    return Err(KeychainError::InvalidUri(format!(
+                        "keychain item data for '{}/{}' contains interior NUL bytes (cannot be passed as a Unix environment value)",
+                        kref.service, kref.account
+                    )));
+                }
                 // `tmp_buf` had exact capacity == len, so moving into `SecretString` transfers
                 // ownership cleanly; zeroize the placeholder if anything remained.
                 let secret = SecretString::from(std::mem::take(&mut secret_str));
@@ -488,6 +501,7 @@ pub fn read_secret(kref: &KeychainRef) -> KeychainResult<SecretString> {
 pub fn set_secret(kref: &KeychainRef, value: &SecretString) -> KeychainResult<()> {
     validate_keychain_segment(&kref.service, "service")?;
     validate_keychain_segment(&kref.account, "account")?;
+    validate_keychain_secret_value(value)?;
 
     unsafe {
         let cf_service = create_cf_string(&kref.service, "SecItemAdd")?;
@@ -730,7 +744,12 @@ mod tests {
         assert!(
             matches!(
                 read_res,
-                Err(KeychainError::NotFound { .. } | KeychainError::Locked { .. })
+                Err(KeychainError::NotFound { .. }
+                    | KeychainError::Locked { .. }
+                    | KeychainError::Unavailable {
+                        os_status: ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_NOT_AVAILABLE,
+                        ..
+                    })
             ),
             "unexpected read_secret result for nonexistent item: {read_res:?}"
         );
@@ -738,8 +757,64 @@ mod tests {
         let list_res = list_accounts(&svc);
         assert!(
             matches!(list_res, Ok(ref v) if v.is_empty())
-                || matches!(list_res, Err(KeychainError::Locked { .. })),
+                || matches!(
+                    list_res,
+                    Err(KeychainError::Locked { .. }
+                        | KeychainError::Unavailable {
+                            os_status: ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_NOT_AVAILABLE,
+                            ..
+                        })
+                ),
             "unexpected list_accounts result for nonexistent service: {list_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_keychain_uri_enforces_canonical_len_after_default_service_expansion() {
+        // Shorthand URI raw len = 11 + 230 = 241 <= 256,
+        // but canonical URI `keychain://dev.mcppulse.secrets/<230>` is 262 > 256 -> MUST reject!
+        let overlong_shorthand = format!("keychain://{}", "a".repeat(230));
+        assert!(overlong_shorthand.len() <= MAX_KEYCHAIN_URI_LEN);
+        let res = parse_keychain_uri(&overlong_shorthand);
+        assert!(
+            matches!(res, Err(KeychainError::InvalidUri(_))),
+            "expected canonical URI length rejection for shorthand, got {res:?}"
+        );
+
+        // Exact max canonical length shorthand MUST succeed and round-trip cleanly.
+        let max_acct_len =
+            MAX_KEYCHAIN_URI_LEN - KEYCHAIN_URI_PREFIX.len() - DEFAULT_KEYCHAIN_SERVICE.len() - 1;
+        let max_shorthand = format!("keychain://{}", "b".repeat(max_acct_len));
+        let parsed = parse_keychain_uri(&max_shorthand)
+            .unwrap()
+            .expect("max-valid shorthand");
+        assert_eq!(parsed.format_keychain_uri().len(), MAX_KEYCHAIN_URI_LEN);
+        assert_eq!(
+            parse_keychain_uri(&parsed.format_keychain_uri()).unwrap(),
+            Some(parsed)
+        );
+    }
+
+    #[test]
+    fn test_set_secret_and_validator_reject_interior_nul_without_leaking_value() {
+        let kref = KeychainRef::with_default_service("nul_check_item").unwrap();
+        let secret_with_nul = SecretString::from("super_secret_part1\0part2_secret".to_string());
+
+        let val_err = validate_keychain_secret_value(&secret_with_nul).unwrap_err();
+        assert!(matches!(val_err, KeychainError::InvalidUri(_)));
+        let val_msg = val_err.to_string();
+        assert!(val_msg.contains("NUL"));
+        assert!(!val_msg.contains("super_secret_part1"));
+        assert!(!val_msg.contains("part2_secret"));
+
+        // `set_secret` rejects BEFORE touching macOS Security.framework FFI!
+        let set_err = set_secret(&kref, &secret_with_nul).unwrap_err();
+        assert!(matches!(set_err, KeychainError::InvalidUri(_)));
+        assert!(!set_err.to_string().contains("super_secret_part1"));
+
+        // Valid secret without NUL passes validation.
+        assert!(
+            validate_keychain_secret_value(&SecretString::from("line1\nline2".to_string())).is_ok()
         );
     }
 }

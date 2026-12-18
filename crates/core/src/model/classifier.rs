@@ -707,19 +707,268 @@ pub fn match_host_signature(proc: &RawProcess) -> Option<&'static str> {
 
     if base == "gemini"
         || comm_lower == "gemini"
-        || ((base == "node" || base == "bun" || base == "npx")
-            && proc.args.iter().any(|a| {
-                let al = a.to_ascii_lowercase();
-                al.contains("@google/gemini-cli")
-                    || al.ends_with("/gemini-cli")
-                    || al.contains("/gemini-cli/")
-                    || al.ends_with("/bin/gemini")
-            }))
+        || is_gemini_cli_runner_invocation(&base, &proc.args)
     {
         return Some("Gemini CLI");
     }
 
     None
+}
+
+fn is_gemini_cli_script_entrypoint(arg: &str) -> bool {
+    let al = arg.to_ascii_lowercase();
+    al.contains("/@google/gemini-cli/")
+        || al.ends_with("/@google/gemini-cli")
+        || al.ends_with("/gemini-cli")
+        || al.contains("/gemini-cli/")
+        || al.ends_with("/bin/gemini")
+        || al.ends_with("/.bin/gemini")
+}
+
+fn is_gemini_cli_package_spec(arg: &str) -> bool {
+    let al = arg.to_ascii_lowercase();
+    al == "@google/gemini-cli"
+        || al.starts_with("@google/gemini-cli@")
+        || al == "gemini-cli"
+        || al.starts_with("gemini-cli@")
+}
+
+fn is_gemini_cli_pkg_runner_invocation(args: &[String]) -> bool {
+    let mut saw_gemini_pkg_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            let Some(cmd) = args.get(i + 1) else {
+                return false;
+            };
+            let cmd_lower = cmd.to_ascii_lowercase();
+            return is_gemini_cli_package_spec(cmd)
+                || is_gemini_cli_script_entrypoint(cmd)
+                || (saw_gemini_pkg_flag && matches!(cmd_lower.as_str(), "gemini" | "gemini-cli"));
+        }
+        if arg == "-p" || arg == "--package" {
+            if let Some(pkg) = args.get(i + 1) {
+                if is_gemini_cli_package_spec(pkg) {
+                    saw_gemini_pkg_flag = true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(pkg) = arg
+            .strip_prefix("--package=")
+            .or_else(|| arg.strip_prefix("-p="))
+        {
+            if is_gemini_cli_package_spec(pkg) {
+                saw_gemini_pkg_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--cache" | "--userconfig" | "--node-arg" | "-n" | "--workspace" | "-w"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == "-c" || arg == "--call" {
+            if saw_gemini_pkg_flag {
+                if let Some(cmd_str) = args.get(i + 1) {
+                    if let Some(first_tok) = cmd_str.split_whitespace().next() {
+                        let first_lower = first_tok.to_ascii_lowercase();
+                        return matches!(first_lower.as_str(), "gemini" | "gemini-cli")
+                            || is_gemini_cli_script_entrypoint(first_tok);
+                    }
+                }
+            }
+            return false;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let cmd_lower = arg.to_ascii_lowercase();
+        return is_gemini_cli_package_spec(arg)
+            || is_gemini_cli_script_entrypoint(arg)
+            || (saw_gemini_pkg_flag && matches!(cmd_lower.as_str(), "gemini" | "gemini-cli"));
+    }
+    false
+}
+
+fn is_gemini_cli_runner_invocation(base: &str, args: &[String]) -> bool {
+    if !matches!(base, "node" | "bun" | "npx" | "bunx") {
+        return false;
+    }
+    let rest = if let Some(first) = args.first() {
+        let first_base = file_name_lower(first);
+        if first_base == base || (base == "node" && first_base.starts_with("node")) {
+            &args[1..]
+        } else {
+            args
+        }
+    } else {
+        return false;
+    };
+
+    match base {
+        "npx" | "bunx" => is_gemini_cli_pkg_runner_invocation(rest),
+        "node" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--" {
+                    return rest
+                        .get(i + 1)
+                        .is_some_and(|s| is_gemini_cli_script_entrypoint(s));
+                }
+                if matches!(arg, "-e" | "--eval" | "-p" | "--print")
+                    || arg.starts_with("--eval=")
+                    || arg.starts_with("--print=")
+                {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "-C"
+                        | "--conditions"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--max-old-space-size"
+                        | "--redirect-warnings"
+                        | "--title"
+                        | "--input-type"
+                        | "--dns-result-order"
+                        | "--diagnostic-dir"
+                        | "--cpu-prof-dir"
+                        | "--heap-prof-dir"
+                        | "--heapsnapshot-signal"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return is_gemini_cli_script_entrypoint(arg);
+            }
+            false
+        }
+        "bun" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--" {
+                    return rest
+                        .get(i + 1)
+                        .is_some_and(|s| is_gemini_cli_script_entrypoint(s));
+                }
+                if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "--cwd" | "--env-file" | "--preload" | "-r" | "--config" | "-c"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if arg == "x" {
+                    return is_gemini_cli_pkg_runner_invocation(&rest[i + 1..]);
+                }
+                if arg == "run" {
+                    let mut j = i + 1;
+                    while j < rest.len() && rest[j].starts_with('-') {
+                        j += 1;
+                    }
+                    return rest.get(j).is_some_and(|target| {
+                        is_gemini_cli_script_entrypoint(target)
+                            || is_gemini_cli_package_spec(target)
+                    });
+                }
+                return is_gemini_cli_script_entrypoint(arg);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_vscode_extension_client(client: ClientId) -> bool {
+    matches!(client, ClientId::Cline | ClientId::RooCode)
+}
+
+fn detect_vscode_extension_hint(proc: &RawProcess) -> Option<ClientId> {
+    let mut saw_cline = false;
+    let mut saw_roo = false;
+
+    let mut check_text = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("saoudrizwan.claude-dev")
+            || lower.contains("/.cline/")
+            || lower.contains("/cline/")
+            || lower.contains("cline-mcp")
+        {
+            saw_cline = true;
+        }
+        if lower.contains("rooveterinaryinc.roo-cline")
+            || lower.contains("/roo-cline/")
+            || lower.contains("/roo-code/")
+            || lower.contains("/.roo/")
+        {
+            saw_roo = true;
+        }
+    };
+
+    check_text(&proc.exe_path);
+    for arg in &proc.args {
+        check_text(arg);
+    }
+    if let Some(ref cwd) = proc.cwd {
+        check_text(cwd);
+    }
+    for (k, _) in &proc.env_pairs_redacted_handle {
+        let kl = k.to_ascii_lowercase();
+        if kl.starts_with("cline_") {
+            saw_cline = true;
+        }
+        if kl.starts_with("roo_code_") || kl.starts_with("roo_cline_") {
+            saw_roo = true;
+        }
+    }
+
+    match (saw_cline, saw_roo) {
+        (true, false) => Some(ClientId::Cline),
+        (false, true) => Some(ClientId::RooCode),
+        _ => None,
+    }
+}
+
+fn host_matches_client_with_hint(
+    real_host: &str,
+    client: ClientId,
+    vscode_ext_hint: Option<ClientId>,
+) -> bool {
+    if real_host == "VS Code" {
+        return match vscode_ext_hint {
+            Some(ext) => client == ext,
+            None => matches!(
+                client,
+                ClientId::VsCode | ClientId::Cline | ClientId::RooCode
+            ),
+        };
+    }
+    real_host_matches_client(real_host, client)
 }
 
 fn real_host_matches_client(real_host: &str, client: ClientId) -> bool {
@@ -890,6 +1139,11 @@ fn score_process_to_config_with_cache(
     let proc_id = PreparedProcessIdentity::from_input(input, cache);
     let proc_stems = extract_process_stems(input.proc);
     let mut proc_cwd_lazy: Option<CwdState> = None;
+    let vscode_ext_hint = if input.real_host == "VS Code" {
+        detect_vscode_extension_hint(input.proc)
+    } else {
+        None
+    };
 
     let mut scored: Vec<CandidateCorrelationScore> = Vec::new();
     for cfg in candidates {
@@ -909,8 +1163,8 @@ fn score_process_to_config_with_cache(
             CwdState::Unknown => CwdState::Unknown,
         };
         let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cfg_cwd);
-        let host_matched =
-            input.real_host != "Unknown" && real_host_matches_client(input.real_host, cfg.client);
+        let host_matched = input.real_host != "Unknown"
+            && host_matches_client_with_hint(input.real_host, cfg.client, vscode_ext_hint);
         let host_pts = if host_matched { 20 } else { 0 };
         let exe_pts = if exe_args_matched { 45 } else { 0 };
         let name_pts = if name_matched { 10 } else { 0 };
@@ -938,18 +1192,28 @@ fn score_process_to_config_with_cache(
         });
     }
 
-    finalize_correlation_decision(scored)
+    finalize_correlation_decision(scored, input.real_host, vscode_ext_hint)
 }
 
 fn finalize_correlation_decision(
     mut scored: Vec<CandidateCorrelationScore>,
+    real_host: &str,
+    vscode_ext_hint: Option<ClientId>,
 ) -> CorrelationDecision {
+    let prefer_native_vscode = real_host == "VS Code" && vscode_ext_hint.is_none();
     scored.sort_by(|a, b| {
         b.clamped_score
             .cmp(&a.clamped_score)
             .then_with(|| b.exe_args_matched.cmp(&a.exe_args_matched))
             .then_with(|| b.host_matched.cmp(&a.host_matched))
             .then_with(|| b.cwd_matched.cmp(&a.cwd_matched))
+            .then_with(|| {
+                if prefer_native_vscode {
+                    (a.client != ClientId::VsCode).cmp(&(b.client != ClientId::VsCode))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.client.slug().cmp(b.client.slug()))
             .then_with(|| a.server_name.cmp(&b.server_name))
     });
@@ -967,8 +1231,19 @@ fn finalize_correlation_decision(
     let top2 = scored.get(1).cloned();
 
     let status = if let Some(ref second) = top2 {
-        if second.clamped_score > 0 && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
-        {
+        let has_close_competitor = if prefer_native_vscode && top1.client == ClientId::VsCode {
+            // Without extension-specific evidence, an identical Cline/RooCode definition must not
+            // erase native VS Code attribution; only a non-extension competitor can make it ambiguous.
+            scored[1..].iter().any(|cand| {
+                !is_vscode_extension_client(cand.client)
+                    && cand.clamped_score > 0
+                    && top1.clamped_score.saturating_sub(cand.clamped_score) <= 10
+            })
+        } else {
+            second.clamped_score > 0
+                && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
+        };
+        if has_close_competitor {
             CorrelationStatus::Ambiguous
         } else {
             band_for_winner(&top1)
@@ -1414,17 +1689,36 @@ fn match_configured_server_prepared<'a>(
     prepared: &[PreparedConfigCandidate<'a>],
     cache: &mut PathResolutionCache,
 ) -> Option<&'a ConfiguredServer> {
+    let vscode_ext_hint = if real_host == "VS Code" {
+        detect_vscode_extension_hint(proc)
+    } else {
+        None
+    };
+    let prefer_native_vscode = real_host == "VS Code" && vscode_ext_hint.is_none();
     let filter_by_host =
         |client: ClientId| real_host == "Unknown" || real_host_matches_client(real_host, client);
 
     // 1. Exact fingerprint match wins unconditionally (scoped to real_host if known).
     if let Some(pfp) = fp {
-        if let Some(exact) = configured
+        let mut exact_matches: Vec<&'a ConfiguredServer> = configured
             .iter()
             .filter(|c| filter_by_host(c.client))
-            .find(|c| c.expected_fingerprint.as_deref() == Some(pfp))
-        {
-            return Some(exact);
+            .filter(|c| c.expected_fingerprint.as_deref() == Some(pfp))
+            .collect();
+        if !exact_matches.is_empty() {
+            if let Some(ext) = vscode_ext_hint {
+                if let Some(ext_match) = exact_matches.iter().find(|c| c.client == ext) {
+                    return Some(*ext_match);
+                }
+            }
+            if prefer_native_vscode {
+                if let Some(native_match) =
+                    exact_matches.iter().find(|c| c.client == ClientId::VsCode)
+                {
+                    return Some(*native_match);
+                }
+            }
+            return exact_matches.drain(..).next();
         }
     }
 
@@ -1458,8 +1752,8 @@ fn match_configured_server_prepared<'a>(
         let proc_cwd =
             proc_cwd_lazy.get_or_insert_with(|| derive_proc_cwd_state_cached(proc, cache));
         let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cand.cfg_cwd_canon);
-        let host_matched =
-            real_host != "Unknown" && real_host_matches_client(real_host, cand.client);
+        let host_matched = real_host != "Unknown"
+            && host_matches_client_with_hint(real_host, cand.client, vscode_ext_hint);
         let host_pts = if host_matched { 20 } else { 0 };
         let exe_pts = if exe_args_matched { 45 } else { 0 };
         let name_pts = if name_matched { 10 } else { 0 };
@@ -1500,6 +1794,13 @@ fn match_configured_server_prepared<'a>(
             .then_with(|| b.exe_args_matched.cmp(&a.exe_args_matched))
             .then_with(|| b.host_matched.cmp(&a.host_matched))
             .then_with(|| b.cwd_matched.cmp(&a.cwd_matched))
+            .then_with(|| {
+                if prefer_native_vscode {
+                    (a.client != ClientId::VsCode).cmp(&(b.client != ClientId::VsCode))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.client.slug().cmp(b.client.slug()))
             .then_with(|| a.server_name.cmp(&b.server_name))
     });
@@ -1509,8 +1810,17 @@ fn match_configured_server_prepared<'a>(
         return None;
     }
     let status = if let Some((_, second)) = scored.get(1) {
-        if second.clamped_score > 0 && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
-        {
+        let has_close_competitor = if prefer_native_vscode && top1.client == ClientId::VsCode {
+            scored[1..].iter().any(|(_, cand)| {
+                !is_vscode_extension_client(cand.client)
+                    && cand.clamped_score > 0
+                    && top1.clamped_score.saturating_sub(cand.clamped_score) <= 10
+            })
+        } else {
+            second.clamped_score > 0
+                && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
+        };
+        if has_close_competitor {
             CorrelationStatus::Ambiguous
         } else {
             band_for_winner(top1)

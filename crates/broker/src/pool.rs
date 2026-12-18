@@ -332,6 +332,24 @@ pub struct PendingUpstreamRequest {
     pub method: String,
 }
 
+#[derive(Debug)]
+pub struct InternalWaiter {
+    pub tx: oneshot::Sender<Value>,
+    /// True for client-facing probes (`server/discover`, foreground manifest captures, `initialize`)
+    /// that must keep the upstream awake; false for best-effort background post-wake refreshes.
+    pub blocks_sleep: bool,
+}
+
+#[derive(Debug)]
+pub struct TrackedDiscoverRequest {
+    pub session_id: Uuid,
+    pub stream_id: u32,
+    pub downstream_id: Value,
+    pub upstream_id: u64,
+    pub cancelled: bool,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientSessionInfo {
     pub session_id: Uuid,
@@ -373,7 +391,8 @@ pub struct PoolInstance {
     pub warming_waiters: Vec<QueuedCall>,
     pub warming_started_at: Option<Instant>,
     pub next_upstream_id: u64,
-    pub internal_waiters: HashMap<u64, oneshot::Sender<Value>>,
+    pub internal_waiters: HashMap<u64, InternalWaiter>,
+    pub active_discover_requests: Vec<TrackedDiscoverRequest>,
     pub pending_upstream_reqs: HashMap<u64, PendingUpstreamRequest>,
     pub progress_token_to_up_id: HashMap<String, u64>,
     pub attached_sessions: HashSet<Uuid>,
@@ -398,6 +417,8 @@ pub struct PoolInstance {
     pub tools_count: Option<u32>,
     pub cached_protocol_version: Option<String>,
     pub cached_capabilities: Option<Value>,
+    pub known_server_discover: Option<bool>,
+    pub known_discover_meta: Option<Value>,
     pub upstream_init: Option<UpstreamInitState>,
     pub auto_sleep_probed: bool,
     pub replay_queue: NotificationReplayQueue,
@@ -462,6 +483,7 @@ impl PoolInstance {
             warming_started_at: None,
             next_upstream_id: 1,
             internal_waiters: HashMap::new(),
+            active_discover_requests: Vec::new(),
             pending_upstream_reqs: HashMap::new(),
             progress_token_to_up_id: HashMap::new(),
             attached_sessions: HashSet::new(),
@@ -486,6 +508,8 @@ impl PoolInstance {
             tools_count: None,
             cached_protocol_version: None,
             cached_capabilities: None,
+            known_server_discover: None,
+            known_discover_meta: None,
             upstream_init: None,
             auto_sleep_probed: false,
             replay_queue: NotificationReplayQueue::new(),
@@ -505,6 +529,15 @@ impl PoolInstance {
         self.idle_since = None;
     }
 
+    /// Returns `true` when any client RPC, queued waiter, or live foreground internal probe is pending.
+    pub fn has_pending_work(&self) -> bool {
+        !self.in_flight.is_empty()
+            || !self.fifo_queue.is_empty()
+            || !self.warming_waiters.is_empty()
+            || self.internal_waiters.values().any(|w| w.blocks_sleep)
+            || !self.active_discover_requests.is_empty()
+    }
+
     /// Fast in-memory check for Signals 1 & 3 (zero child-tree syscalls).
     pub fn passes_idle_rpc_signals(&mut self, now: Instant) -> bool {
         if self.state != ProxyInstanceStateDto::Active || self.dirty_draining {
@@ -516,11 +549,8 @@ impl PoolInstance {
             return false;
         }
 
-        // Signal 1: in_flight == 0 and no queued RPCs.
-        if !self.in_flight.is_empty()
-            || !self.fifo_queue.is_empty()
-            || !self.warming_waiters.is_empty()
-        {
+        // Signal 1: no in-flight RPCs, no queued RPCs, and no pending internal probes.
+        if self.has_pending_work() {
             self.idle_since = None;
             self.rusage_prev.clear();
             return false;

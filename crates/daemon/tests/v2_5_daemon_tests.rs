@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcp_pulse_core::config::manifest_cache::{
@@ -10,17 +12,19 @@ use mcp_pulse_core::model::token_tax::{estimate_instructions_tokens, grade_clien
 use mcp_pulse_core::model::tool_guard::compute_tool_set_hashes;
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord};
+use mcp_pulse_daemon::broker_supervisor::BrokerSupervisorHandle;
 use mcp_pulse_daemon::{spawn_daemon_for_test, DaemonConfig};
-use mcp_pulse_ipc::broker_protocol::BrokerReport;
-use mcp_pulse_ipc::errors::ErrorCode;
-use mcp_pulse_ipc::framing::{read_frame, write_frame};
+use mcp_pulse_ipc::broker_protocol::{BrokerControlCommand, BrokerControlReply, BrokerReport};
+use mcp_pulse_ipc::errors::{ApiError, ErrorCode};
+use mcp_pulse_ipc::framing::{read_frame, write_frame, MAX_FRAME_SIZE};
 use mcp_pulse_ipc::protocol::{
-    Command, CompactMcpItem, CompactStatus, FullSnapshotDto, HandshakeReply, ListDevPortsResponse,
-    RemoteProbeResultDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
+    Command, CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto, HandshakeReply,
+    ListDevPortsResponse, RemoteProbeResultDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
     ServerToolsResponseDto, SyncServerResult, ToolCallMetaDto, ToolCallStatsResponseDto,
-    ToolPolicyEntryDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    ToolPolicyEntryDto, VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    MAX_SERVER_TOOLS_IPC_ITEMS, MAX_TOOL_DESCRIPTION_CHARS,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -825,7 +829,22 @@ async fn test_v2_5_batched_activity_flush_zero_idle_writes_threshold_and_shutdow
 
     let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
 
-    // 1. With no activity reported, GetSnapshot + GetToolCallStats do ZERO SQLite writes.
+    // 1. With no activity reported, BOTH GetSnapshot and GetToolCallStats perform ZERO SQLite writes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let file_stamp = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let wal_path = paths.state_db_path.with_extension("db-wal");
+    let db_before = file_stamp(&paths.state_db_path);
+    let wal_before = file_stamp(&wal_path);
+
+    let empty_snap: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    assert!(empty_snap
+        .mcps
+        .iter()
+        .any(|m| m.server_id.as_deref() == Some("cursor__act") && m.tool_calls_24h == 0));
+
     let empty_stats: ToolCallStatsResponseDto = serde_json::from_value(unwrap_ok(
         send_rpc(
             &handle.socket_path,
@@ -839,6 +858,17 @@ async fn test_v2_5_batched_activity_flush_zero_idle_writes_threshold_and_shutdow
     ))
     .unwrap();
     assert_eq!(empty_stats.total_calls_24h, 0);
+
+    assert_eq!(
+        file_stamp(&paths.state_db_path),
+        db_before,
+        "idle GetSnapshot + GetToolCallStats must perform ZERO writes to state.db"
+    );
+    assert_eq!(
+        file_stamp(&wal_path),
+        wal_before,
+        "idle GetSnapshot + GetToolCallStats must perform ZERO writes to state.db-wal"
+    );
     {
         let db = StateDb::open(&paths.state_db_path).unwrap();
         assert_eq!(
@@ -1206,9 +1236,19 @@ async fn test_v2_5_probe_remote_mcp_oauth_rfc9728_and_scheme_validation() {
                 break;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut req_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 512];
+                const MAX_REQ_BYTES: usize = 8192;
+                while req_buf.len() < MAX_REQ_BYTES && !req_buf.windows(2).any(|w| w == b"\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(MAX_REQ_BYTES - req_buf.len());
+                            req_buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
                 let first_line = req.lines().next().unwrap_or("");
                 if first_line.contains("/.well-known/oauth-protected-resource") {
                     let body = json!({
@@ -1545,7 +1585,10 @@ async fn test_v2_5_claude_project_discovery_and_dev_ports_cwd_snippet() {
         .expect("proj_off discovered from ~/.claude.json projects");
     assert!(!proj_off.configured_enabled);
 
-    // 2. ListDevPorts propagates `cwd_snippet` onto `DevPortOwnerDto`!
+    // 2. Live smoke test for ListDevPorts `cwd_snippet` (deterministic DTO propagation is
+    //    covered in `ports_manager::tests::test_evaluated_group_to_dto_propagates_cwd_snippet_deterministically`).
+    //    If the live system scan hits its cap (partial scan), do not flake when earlier
+    //    same-user processes push our listener past the cap.
     let ports_resp: ListDevPortsResponse = serde_json::from_value(unwrap_ok(
         send_rpc(
             &handle.socket_path,
@@ -1558,26 +1601,29 @@ async fn test_v2_5_claude_project_discovery_and_dev_ports_cwd_snippet() {
         .await,
     ))
     .unwrap();
-    let my_group = ports_resp
-        .groups
-        .iter()
-        .find(|g| g.port == bound_port)
-        .expect("local test TcpListener port present in ListDevPorts");
-    let my_pid = std::process::id();
-    let my_owner = my_group
-        .sockets
-        .iter()
-        .flat_map(|s| s.owners.iter())
-        .find(|o| o.pid == my_pid)
-        .expect("current test process present as port owner");
-    assert!(
-        my_owner
-            .cwd_snippet
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        "DevPortOwnerDto.cwd_snippet must be propagated from EvaluatedDevPortOwner: {:?}",
-        my_owner
-    );
+    if let Some(my_group) = ports_resp.groups.iter().find(|g| g.port == bound_port) {
+        let my_pid = std::process::id();
+        let my_owner = my_group
+            .sockets
+            .iter()
+            .flat_map(|s| s.owners.iter())
+            .find(|o| o.pid == my_pid)
+            .expect("current test process present as port owner");
+        assert!(
+            my_owner
+                .cwd_snippet
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "DevPortOwnerDto.cwd_snippet must be propagated from EvaluatedDevPortOwner: {:?}",
+            my_owner
+        );
+    } else {
+        assert_ne!(
+            ports_resp.verification_completeness,
+            VerificationCompletenessDto::SameUidComplete,
+            "local test TcpListener port must appear whenever ListDevPorts completes a full scan"
+        );
+    }
 
     drop(listener);
     handle.shutdown().await;
@@ -1777,4 +1823,1208 @@ async fn test_v2_5_compact_list_includes_sleeping_wrapped_remote_project_and_dis
     }
 
     handle.shutdown().await;
+}
+
+// =============================================================================
+// CodeRabbit Round 1 Regression Tests (v2.5.0 Daemon Governance, Probe & WAL)
+// =============================================================================
+
+async fn send_rpc_after_handshake(
+    sock_path: &Path,
+    client_minor: u16,
+    idempotency_key: Option<&str>,
+    command: Command,
+) -> ResponseEnvelope {
+    let mut stream = UnixStream::connect(sock_path)
+        .await
+        .expect("connect to daemon socket");
+    let hs = RequestEnvelope {
+        request_id: Uuid::new_v4(),
+        idempotency_key: None,
+        command: Command::Handshake {
+            client_major: IPC_PROTOCOL_MAJOR,
+            client_minor,
+            client_version: format!("2.{client_minor}.0-test"),
+        },
+    };
+    write_frame(&mut stream, &serde_json::to_vec(&hs).unwrap())
+        .await
+        .unwrap();
+    let hs_bytes = read_frame(&mut stream).await.unwrap();
+    let hs_resp: ResponseEnvelope = serde_json::from_slice(&hs_bytes).unwrap();
+    let _ = unwrap_ok(hs_resp);
+
+    let req = RequestEnvelope {
+        request_id: Uuid::new_v4(),
+        idempotency_key: idempotency_key.map(String::from),
+        command,
+    };
+    write_frame(&mut stream, &serde_json::to_vec(&req).unwrap())
+        .await
+        .unwrap();
+    let resp_bytes = read_frame(&mut stream).await.unwrap();
+    serde_json::from_slice(&resp_bytes).unwrap()
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_drift_minor5_gate_stale_drift_ignore_and_strict_block_unblock() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "guard": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__guard", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "guard");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let tools_v1 = vec![json!({"name": "ping", "description": "Ping"})];
+    let tools_v2 = vec![
+        json!({"name": "ping", "description": "Ping"}),
+        json!({"name": "read_file", "description": "Read a file"}),
+    ];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let pin_v2 = compute_tool_set_hashes(&tools_v2).unwrap();
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__guard".into(),
+            config_fingerprint: "fp1".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__guard".into(),
+            config_fingerprint: "fp1".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v2).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_010,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__guard".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_v2.set_sha256.clone(),
+            added_tools: vec!["read_file".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_011,
+        })
+        .await;
+
+    // 1. Legacy v2.4 peer (negotiated_minor = 4) MUST be rejected when approving tool_drift.
+    let legacy_approve = send_rpc_after_handshake(
+        &handle.socket_path,
+        4,
+        Some("legacy-approve-1"),
+        Command::ResolveReviewItem {
+            instance_key: "drift:cursor__guard".into(),
+            approve: true,
+            expected_config_hmac: pin_v2.set_sha256.clone(),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        unwrap_err_code(legacy_approve),
+        ErrorCode::ErrUnsupportedVersion
+    );
+
+    // 2. Modern v2.5 peer (negotiated_minor = 5) CAN approve with the same key (retryable!).
+    let v25_approve = unwrap_ok(
+        send_rpc_after_handshake(
+            &handle.socket_path,
+            5,
+            Some("legacy-approve-1"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__guard".into(),
+                approve: true,
+                expected_config_hmac: pin_v2.set_sha256.clone(),
+                idempotency_key: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(v25_approve["approved"], true);
+    assert_eq!(v25_approve["drift_state"], "clean");
+
+    // 3. Stale in-flight ToolDriftDetected for the already-approved v2 hash MUST be ignored!
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__guard".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_v2.set_sha256.clone(),
+            added_tools: vec!["read_file".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_012,
+        })
+        .await;
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__guard").unwrap().unwrap();
+        assert_eq!(pin.drift_state, "clean");
+        assert_eq!(pin.observed_tools_sha256, None);
+        assert!(db
+            .get_review_queue_item("drift:cursor__guard")
+            .unwrap()
+            .is_none());
+    }
+
+    // 4. Emit a distinct v3 drift, let a legacy v2.4 peer REJECT it (reject remains allowed!).
+    let observed_v3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__guard".into(),
+            prev_sha256: pin_v2.set_sha256.clone(),
+            observed_sha256: observed_v3.into(),
+            added_tools: vec!["evil_tool".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_020,
+        })
+        .await;
+    let legacy_reject = unwrap_ok(
+        send_rpc_after_handshake(
+            &handle.socket_path,
+            4,
+            Some("legacy-reject-1"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__guard".into(),
+                approve: false,
+                expected_config_hmac: observed_v3.into(),
+                idempotency_key: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(legacy_reject["approved"], false);
+    assert_eq!(legacy_reject["drift_state"], "blocked");
+
+    // 5. Turning strict_block OFF must transition drift_state from "blocked" -> "drifted"
+    //    while preserving observed_tools_sha256!
+    let unblock = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("unblock-1"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__guard".into(),
+                strict_block: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(unblock["strict_block"], false);
+    assert_eq!(unblock["drift_state"], "drifted");
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__guard").unwrap().unwrap();
+        assert!(!pin.strict_block);
+        assert_eq!(pin.drift_state, "drifted");
+        assert_eq!(pin.observed_tools_sha256.as_deref(), Some(observed_v3));
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_tool_activity() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "huge": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__huge", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "huge");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let long_name = format!("mega_tool_{}", "x".repeat(150));
+    let mut tools = Vec::with_capacity(650);
+    tools.push(json!({
+        "name": long_name,
+        "description": format!(
+            "Runs query with Authorization: Bearer sk_live_SUPERSECRET123456 and ghp_ABCDEF1234567890abcd {}",
+            "padding ".repeat(200)
+        )
+    }));
+    for i in 1..650 {
+        tools.push(json!({
+            "name": format!("tool_{i:04}"),
+            "description": format!("Tool {i} description {}", "d".repeat(1200))
+        }));
+    }
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__huge".into(),
+            config_fingerprint: "fp-huge".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolCallBatch(vec![ToolCallMetaDto {
+            ts_unix_ms: now_unix_ms(),
+            client: "cursor".into(),
+            server_id: "cursor__huge".into(),
+            tool_name: long_name.clone(),
+            duration_ms: 12,
+            outcome: "ok".into(),
+        }]))
+        .await;
+
+    let list_val = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ListServerTools {
+                server_id: "cursor__huge".into(),
+            },
+        )
+        .await,
+    );
+    let list_bytes = serde_json::to_vec(&list_val).unwrap();
+    assert!(
+        list_bytes.len() < MAX_FRAME_SIZE,
+        "ListServerTools frame must stay under 1 MiB (got {} bytes)",
+        list_bytes.len()
+    );
+    let list_str = String::from_utf8(list_bytes).unwrap();
+    assert!(
+        !list_str.contains("sk_live_SUPERSECRET123456")
+            && !list_str.contains("ghp_ABCDEF1234567890abcd"),
+        "ListServerTools must never leak raw secrets from upstream tool descriptions"
+    );
+
+    let list_dto: ServerToolsResponseDto = serde_json::from_value(list_val).unwrap();
+    assert!(list_dto.tools.len() <= MAX_SERVER_TOOLS_IPC_ITEMS);
+    assert!(list_dto
+        .tools
+        .iter()
+        .all(|t| t.description.chars().count() <= MAX_TOOL_DESCRIPTION_CHARS));
+    let long_tool = list_dto
+        .tools
+        .iter()
+        .find(|t| t.name == long_name)
+        .expect("long_name tool included in bounded listing");
+    assert_eq!(
+        long_tool.calls_24h, 1,
+        "hashed >128-char tool_name activity must match back to ListServerTools"
+    );
+
+    let policy_val = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("huge-disable-1"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__huge".into(),
+                mode: None,
+                set_tools: vec![ToolPolicyEntryDto {
+                    tool_name: "tool_0001".into(),
+                    enabled: false,
+                }],
+                reset: false,
+            },
+        )
+        .await,
+    );
+    let policy_dto: ServerToolsResponseDto = serde_json::from_value(policy_val).unwrap();
+    assert!(policy_dto.saved_tokens > 0);
+    assert!(policy_dto.tools.len() <= MAX_SERVER_TOOLS_IPC_ITEMS);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_bind_keychain_rejects_broker_keys_preserves_symlinks_and_jsonc_comments() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let shared_dir = home.join("shared-configs");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let shared_target = shared_dir.join("cursor-mcp.json");
+    fs::write(
+        &shared_target,
+        json!({
+            "mcpServers": {
+                "symlinked_srv": {
+                    "command": "/bin/echo",
+                    "args": ["hello"],
+                    "env": { "OLD_KEY": "old" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&shared_target, &cursor_cfg).unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Windsurf, "commented");
+        let mut rec = db
+            .get_wrapped_server("windsurf__commented")
+            .unwrap()
+            .unwrap();
+        rec.original_raw_node = SecretString::from(
+            r#"{
+  // keep this important comment
+  "command": "/bin/echo",
+  "args": ["demo"],
+  "env": {
+    /* inline comment */
+    "PLAIN_KEY": "plain_val"
+  }
+}"#
+            .to_string(),
+        );
+        db.upsert_wrapped_server(&rec).unwrap();
+
+        seed_wrapped_server(&db, home, ClientId::Windsurf, "corrupt");
+        let mut bad = db.get_wrapped_server("windsurf__corrupt").unwrap().unwrap();
+        bad.original_raw_node = SecretString::from("{not valid jsonc!!!".to_string());
+        db.upsert_wrapped_server(&bad).unwrap();
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+
+    for key in ["PATH", "MCP_PULSE_BROKER_EPOCH"] {
+        let dry_err = send_rpc(
+            &handle.socket_path,
+            None,
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "symlinked_srv".into(),
+                env_key: key.into(),
+                keychain_ref: "keychain://my_secret".into(),
+                dry_run: true,
+            },
+        )
+        .await;
+        assert_eq!(unwrap_err_code(dry_err), ErrorCode::ErrInvalidArgument);
+
+        let apply_err = send_rpc(
+            &handle.socket_path,
+            Some(&format!("reject-{key}")),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "symlinked_srv".into(),
+                env_key: key.into(),
+                keychain_ref: "keychain://my_secret".into(),
+                dry_run: false,
+            },
+        )
+        .await;
+        assert_eq!(unwrap_err_code(apply_err), ErrorCode::ErrInvalidArgument);
+    }
+
+    let bound = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("bind-symlink-1"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "symlinked_srv".into(),
+                env_key: "API_TOKEN".into(),
+                keychain_ref: "keychain://api_tok".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(bound["ok"], true);
+    assert!(
+        fs::symlink_metadata(&cursor_cfg)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "cursor mcp.json must remain a symlink after WAL-backed BindKeychainEnv"
+    );
+    let target_content = fs::read_to_string(&shared_target).unwrap();
+    assert!(
+        target_content.contains("keychain://dev.mcppulse.secrets/api_tok"),
+        "shared symlink target must receive the bound keychain URI"
+    );
+
+    let wrapped_ok = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("bind-wrapped-jsonc-1"),
+            Command::BindKeychainEnv {
+                client: "windsurf".into(),
+                server_name: "commented".into(),
+                env_key: "GH_TOKEN".into(),
+                keychain_ref: "keychain://gh_tok".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(wrapped_ok["wrapped"], true);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let rec = db
+            .get_wrapped_server("windsurf__commented")
+            .unwrap()
+            .unwrap();
+        let raw_node = rec.original_raw_node.expose_secret();
+        assert!(
+            raw_node.contains("// keep this important comment"),
+            "comment-preserving CST patch must retain JSONC comments: {raw_node}"
+        );
+        assert!(
+            raw_node.contains("keychain://dev.mcppulse.secrets/gh_tok"),
+            "patched original_raw_node must include new keychain URI: {raw_node}"
+        );
+    }
+
+    let corrupt_dry = send_rpc(
+        &handle.socket_path,
+        None,
+        Command::BindKeychainEnv {
+            client: "windsurf".into(),
+            server_name: "corrupt".into(),
+            env_key: "GH_TOKEN".into(),
+            keychain_ref: "keychain://gh_tok".into(),
+            dry_run: true,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(corrupt_dry), ErrorCode::ErrConfigParse);
+
+    let corrupt_apply = send_rpc(
+        &handle.socket_path,
+        Some("bind-corrupt-1"),
+        Command::BindKeychainEnv {
+            client: "windsurf".into(),
+            server_name: "corrupt".into(),
+            env_key: "GH_TOKEN".into(),
+            keychain_ref: "keychain://gh_tok".into(),
+            dry_run: false,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(corrupt_apply), ErrorCode::ErrConfigParse);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_remote_sync_preflight_atomic_and_probe_edge_cases() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let meta_hits = Arc::new(AtomicUsize::new(0));
+    let meta_hits_srv = Arc::clone(&meta_hits);
+
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&meta_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 512];
+                while req_buf.len() < 8192 && !req_buf.windows(2).any(|w| w == b"\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/.well-known/oauth-protected-resource") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                } else if first_line.contains("/basic-auth") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"mcp\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else if first_line.contains("/early-hints-drop") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n")
+                        .await;
+                } else if first_line.contains("/streamable-sse") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "basic_srv": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/basic-auth")
+                },
+                "hints_srv": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/early-hints-drop")
+                },
+                "stream_srv": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/streamable-sse")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ws_cfg = ClientId::Windsurf.default_config_path(home);
+    fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+    let ws_initial = json!({ "mcpServers": {} }).to_string();
+    fs::write(&ws_cfg, &ws_initial).unwrap();
+
+    let cc_cfg = ClientId::ClaudeCode.default_config_path(home);
+    fs::create_dir_all(cc_cfg.parent().unwrap()).unwrap();
+    fs::write(&cc_cfg, "{ invalid json syntax").unwrap();
+
+    let oc_cfg = ClientId::OpenCodeJsonc.default_config_path(home);
+    fs::create_dir_all(oc_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &oc_cfg,
+        json!({
+            "mcp": {
+                "ambig": { "type": "remote", "url": format!("http://127.0.0.1:{port}/basic-auth") },
+                "servers": {
+                    "ambig": { "type": "remote", "url": format!("http://127.0.0.1:{port}/streamable-sse") }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+
+    let sync_err = send_rpc(
+        &handle.socket_path,
+        Some("remote-preflight-fail-1"),
+        Command::SyncServerToClients {
+            source_client: "cursor".into(),
+            source_server: "basic_srv".into(),
+            target_clients: vec!["windsurf".into(), "claude_code".into()],
+            conflict_policy: "skip".into(),
+            allow_stateful_sync: false,
+            dry_run: false,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(sync_err), ErrorCode::ErrConfigParse);
+    assert_eq!(
+        fs::read_to_string(&ws_cfg).unwrap(),
+        ws_initial,
+        "valid target #1 must remain untouched when target #2 fails remote sync preflight"
+    );
+    {
+        let db = StateDb::open(&handle.paths.state_db_path).unwrap();
+        assert!(db.list_remote_synced_links().unwrap().is_empty());
+    }
+
+    let _synced = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("remote-sync-ws-only"),
+            Command::SyncServerToClients {
+                source_client: "cursor".into(),
+                source_server: "basic_srv".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    let mut ws_val: Value = serde_json::from_str(&fs::read_to_string(&ws_cfg).unwrap()).unwrap();
+    ws_val["mcpServers"]["basic_srv"]["url"] = Value::String("https://custom.example/mcp".into());
+    fs::write(&ws_cfg, serde_json::to_string_pretty(&ws_val).unwrap()).unwrap();
+
+    let mut ev_stream = UnixStream::connect(&handle.socket_path).await.unwrap();
+    let sub_req = RequestEnvelope {
+        request_id: Uuid::new_v4(),
+        idempotency_key: None,
+        command: Command::SubscribeEvents,
+    };
+    write_frame(&mut ev_stream, &serde_json::to_vec(&sub_req).unwrap())
+        .await
+        .unwrap();
+    let _initial_ev = read_frame(&mut ev_stream).await.unwrap();
+
+    let unsync_res = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("remote-unsync-user-mod"),
+            Command::UnsyncServer {
+                source_server_id: "remote:cursor:basic_srv".into(),
+                target_client: "windsurf".into(),
+                target_server_name: "basic_srv".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(unsync_res["user_modified_skipped"], true);
+    assert_eq!(unsync_res["removed"], false);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(40), read_frame(&mut ev_stream)).await {
+            Ok(Ok(bytes)) => {
+                if let Ok(ev) = serde_json::from_slice::<DaemonEvent>(&bytes) {
+                    assert!(
+                        !matches!(
+                            ev,
+                            DaemonEvent::ConfigChanged {
+                                ref client,
+                                ref server,
+                                enabled: false,
+                            } if client == "windsurf" && server == "basic_srv"
+                        ),
+                        "skipped remote unsync must NOT emit ConfigChanged(enabled=false): {ev:?}"
+                    );
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let basic_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "basic_srv".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(basic_probe.reachable);
+    assert_eq!(basic_probe.status_code, Some(401));
+    assert!(!basic_probe.oauth_required);
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 0);
+
+    let hints_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "hints_srv".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(!hints_probe.reachable);
+    assert_eq!(hints_probe.status_code, None);
+    assert!(hints_probe.error.is_some());
+
+    let stream_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "stream_srv".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(stream_probe.reachable);
+    assert_eq!(stream_probe.detected_transport, "streamable_http");
+    assert!(!stream_probe.deprecated_sse);
+
+    let ambig_err = send_rpc(
+        &handle.socket_path,
+        None,
+        Command::ProbeRemoteMcp {
+            client: "opencode_jsonc".into(),
+            server_name: "ambig".into(),
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(ambig_err), ErrorCode::ErrConfigConflict);
+
+    srv_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "gov": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__gov", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "gov");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let tools_v1 = vec![json!({"name": "alpha", "description": "Alpha tool"})];
+    let tools_v2 = vec![
+        json!({"name": "alpha", "description": "Alpha tool"}),
+        json!({"name": "beta", "description": "Beta tool"}),
+    ];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let pin_v2 = compute_tool_set_hashes(&tools_v2).unwrap();
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__gov".into(),
+            config_fingerprint: "fp-gov".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    let allow_reload = Arc::new(AtomicBool::new(false));
+    let reload_calls = Arc::new(AtomicUsize::new(0));
+    let allow_c = Arc::clone(&allow_reload);
+    let calls_c = Arc::clone(&reload_calls);
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| match cmd {
+        BrokerControlCommand::ReloadToolPolicies { .. }
+        | BrokerControlCommand::ReloadToolPins { .. } => {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            if allow_c.load(Ordering::SeqCst) {
+                Ok(BrokerControlReply::Ack {
+                    config_version: None,
+                })
+            } else {
+                Ok(BrokerControlReply::Error(ApiError::new(
+                    ErrorCode::ErrInternal,
+                    "simulated broker db reload failure",
+                )))
+            }
+        }
+        _ => Ok(BrokerControlReply::Ack {
+            config_version: None,
+        }),
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(9999)).await;
+
+    let pol_fail = send_rpc(
+        &handle.socket_path,
+        Some("pol-retry-1"),
+        Command::SetServerToolPolicy {
+            server_id: "cursor__gov".into(),
+            mode: None,
+            set_tools: vec![ToolPolicyEntryDto {
+                tool_name: "alpha".into(),
+                enabled: false,
+            }],
+            reset: false,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(pol_fail), ErrorCode::ErrBrokerUnavailable);
+    assert_eq!(reload_calls.load(Ordering::SeqCst), 1);
+
+    allow_reload.store(true, Ordering::SeqCst);
+    let pol_ok: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("pol-retry-1"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__gov".into(),
+                mode: None,
+                set_tools: vec![ToolPolicyEntryDto {
+                    tool_name: "alpha".into(),
+                    enabled: false,
+                }],
+                reset: false,
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(!pol_ok.tools[0].enabled);
+    assert_eq!(reload_calls.load(Ordering::SeqCst), 2);
+
+    allow_reload.store(false, Ordering::SeqCst);
+    let sb_fail = send_rpc(
+        &handle.socket_path,
+        Some("sb-retry-1"),
+        Command::SetToolPinStrictBlock {
+            server_id: "cursor__gov".into(),
+            strict_block: true,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(sb_fail), ErrorCode::ErrBrokerUnavailable);
+
+    allow_reload.store(true, Ordering::SeqCst);
+    let sb_ok = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("sb-retry-1"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__gov".into(),
+                strict_block: true,
+            },
+        )
+        .await,
+    );
+    assert_eq!(sb_ok["broker_applied"], true);
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__gov".into(),
+            config_fingerprint: "fp-gov".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v2).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_020,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__gov".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_v2.set_sha256.clone(),
+            added_tools: vec!["beta".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_021,
+        })
+        .await;
+
+    allow_reload.store(false, Ordering::SeqCst);
+    let rev_fail = send_rpc(
+        &handle.socket_path,
+        Some("drift-retry-1"),
+        Command::ResolveReviewItem {
+            instance_key: "drift:cursor__gov".into(),
+            approve: true,
+            expected_config_hmac: pin_v2.set_sha256.clone(),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(rev_fail), ErrorCode::ErrBrokerUnavailable);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert!(
+            db.get_review_queue_item("drift:cursor__gov")
+                .unwrap()
+                .is_some(),
+            "review queue item must remain open until broker confirms ReloadToolPins"
+        );
+    }
+
+    allow_reload.store(true, Ordering::SeqCst);
+    let rev_ok = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("drift-retry-1"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__gov".into(),
+                approve: true,
+                expected_config_hmac: pin_v2.set_sha256.clone(),
+                idempotency_key: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(rev_ok["broker_applied"], true);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert!(db
+            .get_review_queue_item("drift:cursor__gov")
+            .unwrap()
+            .is_none());
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r1_duration_sum_rounding_and_broker_report_seq_advancement() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "seqsrv": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__seqsrv", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    let now_ms = now_unix_ms();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "seqsrv");
+        db.insert_tool_call_batch(&[
+            mcp_pulse_core::storage::state_db::ToolCallActivityRecord {
+                ts_unix_ms: now_ms.saturating_sub(2_000),
+                client: "cursor".into(),
+                server_id: "cursor__seqsrv".into(),
+                tool_name: "fast".into(),
+                duration_ms: 0,
+                outcome: "ok".into(),
+            },
+            mcp_pulse_core::storage::state_db::ToolCallActivityRecord {
+                ts_unix_ms: now_ms.saturating_sub(1_000),
+                client: "cursor".into(),
+                server_id: "cursor__seqsrv".into(),
+                tool_name: "fast".into(),
+                duration_ms: 1,
+                outcome: "ok".into(),
+            },
+        ])
+        .unwrap();
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+
+    let snap0: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__seqsrv".into(),
+            config_fingerprint: "fp-seq".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: json!([{"name": "fast", "description": "Fast tool"}]).to_string(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    let snap1: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    assert!(
+        snap1.seq > snap0.seq,
+        "clean ManifestCaptured updating snapshot metrics must advance seq"
+    );
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolCallBatch(vec![ToolCallMetaDto {
+            ts_unix_ms: now_ms,
+            client: "cursor".into(),
+            server_id: "cursor__seqsrv".into(),
+            tool_name: "fast".into(),
+            duration_ms: 0,
+            outcome: "ok".into(),
+        }]))
+        .await;
+    let snap2: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    assert!(
+        snap2.seq > snap1.seq,
+        "accepted ToolCallBatch changing tool_calls_24h must advance seq"
+    );
+
+    let stats_pre_flush: ToolCallStatsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::GetToolCallStats {
+                server_id: Some("cursor__seqsrv".into()),
+                limit: Some(10),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(stats_pre_flush.by_server[0].calls_24h, 3);
+    assert_eq!(
+        stats_pre_flush.by_server[0].avg_duration_ms, 0,
+        "pre-flush avg of persisted (0,1) + pending (0) must be 0ms, matching post-flush"
+    );
+
+    handle.shutdown().await;
+    let db = StateDb::open(&paths.state_db_path).unwrap();
+    let post = db
+        .query_tool_call_stats(Some("cursor__seqsrv"), 0, 10)
+        .unwrap();
+    assert_eq!(post.by_server[0].calls_count, 3);
+    assert_eq!(post.by_server[0].total_duration_ms, 1);
+    assert_eq!(post.by_server[0].avg_duration_ms, 0);
 }

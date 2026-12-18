@@ -201,7 +201,7 @@ printf '%s' "$TOKEN" | mcp-pulse keychain set github_token --stdin
 mcp-pulse keychain set github_token --env GITHUB_TOKEN
 mcp-pulse keychain list                      # Account names only (zero secret values; --service, --json)
 mcp-pulse keychain delete github_token --yes
-mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run
+mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Requires `mcp-pulse proxy wrap` for spawn-time Keychain resolution
 
 # 13-Client WAL Config Control & On-Demand Remote Probe
 mcp-pulse mcp list
@@ -317,7 +317,10 @@ mcp-pulse unwrap --all
   ```bash
   mcp-pulse unwrap --all
   mcp-pulse daemon uninstall
+  # Optional (complete wipe ONLY — run BEFORE removing ~/.local/bin/mcp-pulse):
+  # mcp-pulse keychain list
+  # mcp-pulse keychain delete <name> --yes
   rm -f ~/.local/bin/mcp-pulse ~/.local/bin/mcp-pulsed ~/.local/bin/mcp-pulse-broker
   rm -rf /Applications/MCPPulse.app ~/Applications/MCPPulse.app
   ```
-  Rolling backups under `~/.local/share/mcp-pulse/backups/` and any opt-in macOS Keychain items under `dev.mcppulse.secrets` are preserved by default; delete `~/.config/mcp-pulse` and `~/.local/share/mcp-pulse` manually if you want a complete state wipe.
+  Rolling backups under `~/.local/share/mcp-pulse/backups/` and any opt-in macOS Keychain items under `dev.mcppulse.secrets` are preserved by default. For a complete state wipe, inspect and delete any retained Keychain items (`mcp-pulse keychain list`, then `mcp-pulse keychain delete <name> --yes`) **before** removing `~/.local/bin/mcp-pulse`, and then delete `~/.config/mcp-pulse` and `~/.local/share/mcp-pulse` manually.

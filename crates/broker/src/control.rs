@@ -742,13 +742,18 @@ async fn dispatch_control_command(
                     false,
                 );
             }
-            core.reload_tool_policies(&server_id);
-            (
-                BrokerControlReply::Ack {
-                    config_version: None,
-                },
-                false,
-            )
+            match core.reload_tool_policies(&server_id) {
+                Ok(()) => (
+                    BrokerControlReply::Ack {
+                        config_version: None,
+                    },
+                    false,
+                ),
+                Err(msg) => (
+                    BrokerControlReply::Error(ApiError::new(ErrorCode::ErrInternal, msg)),
+                    false,
+                ),
+            }
         }
         BrokerControlCommand::ReloadToolPins { server_id } => {
             if let Err(e) = validate_server_id(&server_id) {
@@ -760,13 +765,18 @@ async fn dispatch_control_command(
                     false,
                 );
             }
-            core.reload_tool_pins(&server_id);
-            (
-                BrokerControlReply::Ack {
-                    config_version: None,
-                },
-                false,
-            )
+            match core.reload_tool_pins(&server_id) {
+                Ok(()) => (
+                    BrokerControlReply::Ack {
+                        config_version: None,
+                    },
+                    false,
+                ),
+                Err(msg) => (
+                    BrokerControlReply::Error(ApiError::new(ErrorCode::ErrInternal, msg)),
+                    false,
+                ),
+            }
         }
         BrokerControlCommand::SleepAllActive => {
             let slept = core.sleep_all_active();

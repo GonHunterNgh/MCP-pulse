@@ -123,6 +123,13 @@ fn split_host_and_port(host_port: &str) -> Result<(&str, Option<u16>), ApiError>
                 "invalid IPv6 host authority in remote MCP URL",
             ));
         };
+        let inner = &rest[..end_bracket];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ApiError::new(
+                ErrorCode::ErrRemoteProbeFailed,
+                "invalid IPv6 literal in remote MCP URL",
+            ));
+        }
         let host = &host_port[..=end_bracket + 1];
         let after = &rest[end_bracket + 1..];
         if after.is_empty() {
@@ -143,7 +150,20 @@ fn split_host_and_port(host_port: &str) -> Result<(&str, Option<u16>), ApiError>
         return Ok((host, Some(port)));
     }
 
+    if host_port.contains('[') || host_port.contains(']') {
+        return Err(ApiError::new(
+            ErrorCode::ErrRemoteProbeFailed,
+            "malformed bracketed host authority in remote MCP URL",
+        ));
+    }
+
     if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::ErrRemoteProbeFailed,
+                "remote MCP URL is missing a host",
+            ));
+        }
         if host.contains(':') {
             return Err(ApiError::new(
                 ErrorCode::ErrRemoteProbeFailed,
@@ -170,43 +190,55 @@ struct ParsedHttpHeaders {
     www_authenticate: Vec<String>,
 }
 
-fn parse_last_http_header_block(raw: &str) -> ParsedHttpHeaders {
-    let mut blocks: Vec<Vec<&str>> = Vec::new();
+fn parse_http_status_code(status_line: &str) -> Option<u16> {
+    if !status_line.starts_with("HTTP/") {
+        return None;
+    }
+    let mut parts = status_line.split_whitespace();
+    let _proto = parts.next()?;
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn parse_last_http_header_block(raw: &str, require_terminated: bool) -> ParsedHttpHeaders {
+    let mut blocks: Vec<(Vec<&str>, bool)> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
 
     for line in raw.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             if !current.is_empty() {
-                blocks.push(std::mem::take(&mut current));
+                blocks.push((std::mem::take(&mut current), true));
             }
             continue;
         }
         if trimmed.starts_with("HTTP/") && !current.is_empty() {
-            blocks.push(std::mem::take(&mut current));
+            blocks.push((std::mem::take(&mut current), false));
         }
         current.push(trimmed);
     }
     if !current.is_empty() {
-        blocks.push(current);
+        blocks.push((current, false));
     }
 
-    let Some(last_block) = blocks
-        .into_iter()
-        .rev()
-        .find(|blk| blk.first().is_some_and(|l| l.starts_with("HTTP/")))
-    else {
+    // Ignore 1xx informational responses (e.g., 100 Continue, 103 Early Hints) as final status.
+    // When curl exited non-zero, also require the final header block to have terminated cleanly.
+    let Some((last_block, status_code)) = blocks.into_iter().rev().find_map(|(blk, terminated)| {
+        if require_terminated && !terminated {
+            return None;
+        }
+        let code = blk.first().and_then(|l| parse_http_status_code(l))?;
+        if (100..=199).contains(&code) {
+            return None;
+        }
+        Some((blk, code))
+    }) else {
         return ParsedHttpHeaders::default();
     };
 
-    let mut parsed = ParsedHttpHeaders::default();
-    if let Some(status_line) = last_block.first() {
-        let mut parts = status_line.split_whitespace();
-        let _proto = parts.next();
-        if let Some(code_str) = parts.next() {
-            parsed.status_code = code_str.parse::<u16>().ok();
-        }
-    }
+    let mut parsed = ParsedHttpHeaders {
+        status_code: Some(status_code),
+        ..ParsedHttpHeaders::default()
+    };
 
     for header_line in last_block.iter().skip(1) {
         let Some((name, value)) = header_line.split_once(':') else {
@@ -231,40 +263,261 @@ fn parse_last_http_header_block(raw: &str) -> ParsedHttpHeaders {
     parsed
 }
 
-fn extract_resource_metadata_param(www_authenticate: &str) -> Option<String> {
-    let lower = www_authenticate.to_ascii_lowercase();
-    let needle = "resource_metadata=";
-    let mut search_start = 0usize;
-    while let Some(rel) = lower[search_start..].find(needle) {
-        let idx = search_start + rel;
-        let boundary_ok = idx == 0
-            || matches!(
-                www_authenticate.as_bytes()[idx - 1],
-                b' ' | b'\t' | b',' | b';'
-            );
-        let val_start = idx + needle.len();
-        if boundary_ok && val_start < www_authenticate.len() {
-            let rest = &www_authenticate[val_start..];
-            if let Some(after_quote) = rest.strip_prefix('"') {
-                if let Some(end_quote) = after_quote.find('"') {
-                    let candidate = after_quote[..end_quote].trim();
-                    if !candidate.is_empty() {
-                        return Some(candidate.to_string());
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[derive(Debug, Default)]
+struct ParsedWwwAuthenticate {
+    schemes: Vec<String>,
+    resource_metadata_values: Vec<String>,
+}
+
+/// Quote-aware RFC 9110 `WWW-Authenticate` challenge/parameter scanner.
+/// Never matches scheme names or parameter keys inside quoted parameter values.
+fn parse_www_authenticate(header: &str) -> ParsedWwwAuthenticate {
+    let mut out = ParsedWwwAuthenticate::default();
+    let bytes = header.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut expect_scheme_or_param = true;
+    let mut in_challenge = false;
+
+    while i < len {
+        // Skip whitespace and stray commas.
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            expect_scheme_or_param = true;
+            continue;
+        }
+
+        // Read a token.
+        let tok_start = i;
+        while i < len && is_http_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == tok_start {
+            // Skip unexpected character or quoted string safely.
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
                     }
                 }
             } else {
-                let end = rest
-                    .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
-                    .unwrap_or(rest.len());
-                let candidate = rest[..end].trim();
-                if !candidate.is_empty() {
-                    return Some(candidate.to_string());
+                i += 1;
+            }
+            continue;
+        }
+        let token = &header[tok_start..i];
+
+        // Peek past optional whitespace for `=` (auth-param).
+        let mut peek = i;
+        while peek < len && matches!(bytes[peek], b' ' | b'\t') {
+            peek += 1;
+        }
+        if peek < len && bytes[peek] == b'=' {
+            // Auth-param: `token = (quoted-string | token)`
+            i = peek + 1;
+            while i < len && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            let val = if i < len && bytes[i] == b'"' {
+                i += 1;
+                let mut unescaped = String::new();
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        unescaped.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        unescaped.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                unescaped
+            } else {
+                let val_start = i;
+                while i < len && !matches!(bytes[i], b',' | b';' | b' ' | b'\t') {
+                    i += 1;
+                }
+                header[val_start..i].to_string()
+            };
+
+            if token.eq_ignore_ascii_case("resource_metadata") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.resource_metadata_values.push(trimmed.to_string());
                 }
             }
+            expect_scheme_or_param = false;
+            in_challenge = true;
+            continue;
         }
-        search_start = val_start;
+
+        if expect_scheme_or_param || !in_challenge {
+            out.schemes.push(token.to_ascii_lowercase());
+            expect_scheme_or_param = false;
+            in_challenge = true;
+        } else {
+            // Unquoted token68 / extra challenge value: advance to next comma.
+            while i < len && bytes[i] != b',' {
+                i += 1;
+            }
+        }
     }
-    None
+
+    out
+}
+
+fn extract_resource_metadata_param(www_authenticate: &str) -> Option<String> {
+    parse_www_authenticate(www_authenticate)
+        .resource_metadata_values
+        .into_iter()
+        .next()
+}
+
+fn is_valid_resource_metadata_url(base: &ValidatedRemoteUrl, candidate: &str) -> bool {
+    if candidate.starts_with('/') && !candidate.starts_with("//") {
+        let joined = format!("{}{}", base.origin, candidate);
+        parse_and_validate_probe_url(&joined)
+            .is_ok_and(|parsed| parsed.normalized_origin == base.normalized_origin)
+    } else {
+        parse_and_validate_probe_url(candidate).is_ok()
+    }
+}
+
+fn www_authenticate_indicates_oauth(www_authenticate: &str, base: &ValidatedRemoteUrl) -> bool {
+    let parsed = parse_www_authenticate(www_authenticate);
+    if parsed.schemes.iter().any(|s| s == "bearer") {
+        return true;
+    }
+    parsed
+        .resource_metadata_values
+        .iter()
+        .any(|cand| is_valid_resource_metadata_url(base, cand))
+}
+
+fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
+    vec![
+        "--disable".to_string(),
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--proto".to_string(),
+        "=http,https".to_string(),
+        "--proto-redir".to_string(),
+        "=http,https".to_string(),
+        "--max-redirs".to_string(),
+        "3".to_string(),
+        "--connect-timeout".to_string(),
+        "3".to_string(),
+        "--max-time".to_string(),
+        REMOTE_PROBE_TIMEOUT_SECS.to_string(),
+        "--max-filesize".to_string(),
+        REMOTE_PROBE_MAX_BYTES.to_string(),
+        "--header".to_string(),
+        "Accept: application/json, text/event-stream".to_string(),
+        "--dump-header".to_string(),
+        "-".to_string(),
+        "--output".to_string(),
+        "/dev/null".to_string(),
+        "--".to_string(),
+        probe_url.to_string(),
+    ]
+}
+
+fn build_meta_curl_args(meta_url: &str, connect_secs: u64, max_time_secs: u64) -> Vec<String> {
+    vec![
+        "--disable".to_string(),
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--proto".to_string(),
+        "=http,https".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--connect-timeout".to_string(),
+        connect_secs.to_string(),
+        "--max-time".to_string(),
+        max_time_secs.to_string(),
+        "--max-filesize".to_string(),
+        REMOTE_PROBE_MAX_BYTES.to_string(),
+        "--fail".to_string(),
+        "--".to_string(),
+        meta_url.to_string(),
+    ]
+}
+
+fn classify_remote_transport(
+    parsed: &ParsedHttpHeaders,
+    configured_subtype: Option<RemoteTransportSubtype>,
+    path: &str,
+) -> (&'static str, bool) {
+    let path_is_sse = path
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/sse");
+    let default_transport = configured_subtype
+        .map(RemoteTransportSubtype::as_str)
+        .unwrap_or(if path_is_sse {
+            "sse_deprecated"
+        } else {
+            "http"
+        });
+    let content_type_lower = parsed
+        .content_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if parsed.has_mcp_session_id {
+        ("streamable_http", false)
+    } else if content_type_lower.contains("text/event-stream") {
+        match configured_subtype {
+            // Streamable HTTP endpoints legitimately serve text/event-stream on GET
+            // without Mcp-Session-Id; preserve the configured subtype unless a
+            // protocol-specific deprecated SSE signal is present.
+            Some(RemoteTransportSubtype::StreamableHttp) => ("streamable_http", false),
+            Some(RemoteTransportSubtype::HttpGeneric) if !path_is_sse => ("http", false),
+            _ => ("sse_deprecated", true),
+        }
+    } else if content_type_lower.contains("application/json") && !path_is_sse {
+        ("streamable_http", false)
+    } else if default_transport == "sse_deprecated" {
+        ("sse_deprecated", true)
+    } else {
+        (default_transport, false)
+    }
 }
 
 async fn run_curl_bounded(
@@ -459,32 +712,9 @@ pub async fn probe_remote_endpoint(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS);
 
-    let probe_args = vec![
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--proto".to_string(),
-        "=http,https".to_string(),
-        "--proto-redir".to_string(),
-        "=http,https".to_string(),
-        "--max-redirs".to_string(),
-        "3".to_string(),
-        "--connect-timeout".to_string(),
-        "3".to_string(),
-        "--max-time".to_string(),
-        REMOTE_PROBE_TIMEOUT_SECS.to_string(),
-        "--max-filesize".to_string(),
-        REMOTE_PROBE_MAX_BYTES.to_string(),
-        "--header".to_string(),
-        "Accept: application/json, text/event-stream".to_string(),
-        "--dump-header".to_string(),
-        "-".to_string(),
-        "--output".to_string(),
-        "/dev/null".to_string(),
-        "--".to_string(),
-        validated.probe_url.clone(),
-    ];
+    let probe_args = build_probe_curl_args(&validated.probe_url);
 
-    let (_exit_code, stdout_bytes, stderr_str, timed_out) = run_curl_bounded(
+    let (exit_code, stdout_bytes, stderr_str, timed_out) = run_curl_bounded(
         &probe_args,
         Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS),
         REMOTE_PROBE_MAX_BYTES,
@@ -493,7 +723,7 @@ pub async fn probe_remote_endpoint(
 
     let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let headers_str = String::from_utf8_lossy(&stdout_bytes);
-    let parsed = parse_last_http_header_block(&headers_str);
+    let parsed = parse_last_http_header_block(&headers_str, exit_code != Some(0));
 
     let default_transport = configured_subtype
         .map(RemoteTransportSubtype::as_str)
@@ -532,34 +762,13 @@ pub async fn probe_remote_endpoint(
         });
     };
 
-    let content_type_lower = parsed
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let path_is_sse = validated
-        .path
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .ends_with("/sse");
+    let (detected_transport, deprecated_sse) =
+        classify_remote_transport(&parsed, configured_subtype, &validated.path);
 
-    let (detected_transport, deprecated_sse) = if parsed.has_mcp_session_id {
-        ("streamable_http", false)
-    } else if content_type_lower.contains("text/event-stream") {
-        ("sse_deprecated", true)
-    } else if content_type_lower.contains("application/json") && !path_is_sse {
-        ("streamable_http", false)
-    } else if default_transport == "sse_deprecated" {
-        ("sse_deprecated", true)
-    } else {
-        (default_transport, false)
-    };
-
-    let has_bearer_or_meta = parsed.www_authenticate.iter().any(|h| {
-        let l = h.to_ascii_lowercase();
-        l.contains("bearer") || extract_resource_metadata_param(h).is_some()
-    });
-    let oauth_required = status_code == 401 || has_bearer_or_meta;
+    let oauth_required = parsed
+        .www_authenticate
+        .iter()
+        .any(|h| www_authenticate_indicates_oauth(h, &validated));
 
     let mut authorization_servers = Vec::new();
     let mut scopes_supported = Vec::new();
@@ -569,23 +778,7 @@ pub async fn probe_remote_endpoint(
             let meta_url = resolve_oauth_metadata_url(&validated, &parsed.www_authenticate);
             let max_time_secs = remaining.as_secs().max(1);
             let connect_secs = max_time_secs.min(2);
-            let meta_args = vec![
-                "--silent".to_string(),
-                "--show-error".to_string(),
-                "--proto".to_string(),
-                "=http,https".to_string(),
-                "--max-redirs".to_string(),
-                "0".to_string(),
-                "--connect-timeout".to_string(),
-                connect_secs.to_string(),
-                "--max-time".to_string(),
-                max_time_secs.to_string(),
-                "--max-filesize".to_string(),
-                REMOTE_PROBE_MAX_BYTES.to_string(),
-                "--fail".to_string(),
-                "--".to_string(),
-                meta_url,
-            ];
+            let meta_args = build_meta_curl_args(&meta_url, connect_secs, max_time_secs);
             let (meta_code, meta_body, _, _) =
                 run_curl_bounded(&meta_args, remaining, REMOTE_PROBE_MAX_BYTES).await;
             if meta_code == Some(0) && !meta_body.is_empty() {
@@ -636,10 +829,115 @@ mod tests {
             "http://example.com/has space",
             "http://example.com/\nnewline",
             "http://",
+            "http://[]/mcp",
+            "http://[not-ipv6]/mcp",
+            "http://[not-ipv6]:8080/mcp",
+            "http://:8080/mcp",
+            "http://example.com]/mcp",
         ] {
             let err = parse_and_validate_probe_url(bad).unwrap_err();
             assert_eq!(err.code, ErrorCode::ErrRemoteProbeFailed, "case: {bad:?}");
         }
+
+        // Valid IPv6 literals (with and without ports) stay accepted.
+        let ipv6_no_port = parse_and_validate_probe_url("http://[::1]/mcp").unwrap();
+        assert_eq!(ipv6_no_port.probe_url, "http://[::1]/mcp");
+        let ipv6_port = parse_and_validate_probe_url("https://[2001:db8::1]:8443/v1").unwrap();
+        assert_eq!(ipv6_port.probe_url, "https://[2001:db8::1]:8443/v1");
+    }
+
+    #[test]
+    fn test_curl_args_pass_disable_first_to_ignore_curlrc() {
+        let probe = build_probe_curl_args("https://example.com/mcp");
+        assert_eq!(probe.first().map(String::as_str), Some("--disable"));
+        let meta = build_meta_curl_args(
+            "https://example.com/.well-known/oauth-protected-resource",
+            2,
+            4,
+        );
+        assert_eq!(meta.first().map(String::as_str), Some("--disable"));
+    }
+
+    #[test]
+    fn test_informational_1xx_responses_never_reported_as_final_status() {
+        // 103 Early Hints alone (followed by disconnect) yields no final status.
+        let hints_only = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+        let p = parse_last_http_header_block(hints_only, true);
+        assert_eq!(p.status_code, None);
+        let p_even_if_zero = parse_last_http_header_block(hints_only, false);
+        assert_eq!(p_even_if_zero.status_code, None);
+
+        // 103 Early Hints followed by 200 OK returns 200 OK.
+        let hints_then_ok = "HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+        let p2 = parse_last_http_header_block(hints_then_ok, false);
+        assert_eq!(p2.status_code, Some(200));
+        assert_eq!(p2.content_type.as_deref(), Some("application/json"));
+
+        // Truncated header block when curl exited non-zero is rejected.
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Type: application/json";
+        assert_eq!(
+            parse_last_http_header_block(truncated, true).status_code,
+            None
+        );
+    }
+
+    #[test]
+    fn test_event_stream_preserves_explicit_streamable_http_subtype() {
+        let parsed = ParsedHttpHeaders {
+            status_code: Some(200),
+            content_type: Some("text/event-stream".to_string()),
+            has_mcp_session_id: false,
+            www_authenticate: Vec::new(),
+        };
+        assert_eq!(
+            classify_remote_transport(
+                &parsed,
+                Some(RemoteTransportSubtype::StreamableHttp),
+                "/mcp"
+            ),
+            ("streamable_http", false)
+        );
+        assert_eq!(
+            classify_remote_transport(&parsed, Some(RemoteTransportSubtype::HttpGeneric), "/mcp"),
+            ("http", false)
+        );
+        assert_eq!(
+            classify_remote_transport(&parsed, Some(RemoteTransportSubtype::SseDeprecated), "/sse"),
+            ("sse_deprecated", true)
+        );
+        assert_eq!(
+            classify_remote_transport(&parsed, None, "/sse"),
+            ("sse_deprecated", true)
+        );
+    }
+
+    #[test]
+    fn test_www_authenticate_requires_oauth_evidence() {
+        let base = parse_and_validate_probe_url("https://api.example.com/mcp").unwrap();
+        assert!(!www_authenticate_indicates_oauth(
+            r#"Basic realm="mcp""#,
+            &base
+        ));
+        assert!(!www_authenticate_indicates_oauth(
+            r#"Basic realm="Bearer resource_metadata=/fake""#,
+            &base
+        ));
+        assert!(www_authenticate_indicates_oauth(
+            r#"Bearer realm="mcp""#,
+            &base
+        ));
+        assert!(www_authenticate_indicates_oauth(
+            r#"Basic realm="mcp", Bearer realm="api""#,
+            &base
+        ));
+        assert!(www_authenticate_indicates_oauth(
+            r#"DPoP resource_metadata="/.well-known/oauth-protected-resource""#,
+            &base
+        ));
+        assert!(!www_authenticate_indicates_oauth(
+            r#"Custom resource_metadata="not-a-valid-url""#,
+            &base
+        ));
     }
 
     #[test]

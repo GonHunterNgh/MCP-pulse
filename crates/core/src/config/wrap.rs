@@ -7,8 +7,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::jsonc_adapter::replace_json_stash_payload_raw_node;
+use crate::config::jsonc_adapter::{
+    jsonc_node_has_keychain_env_ref, replace_json_stash_payload_raw_node,
+};
 use crate::config::stash::{sanitize_server_filename, Plaintext0600Stash, StashCodec};
+use crate::config::toml_adapter::toml_node_has_keychain_env_ref;
 use crate::config::wal::{
     atomic_write_target_bound, is_cancelled, read_resolved_target, sha256_hex,
     verify_target_cas_and_identity, AtomicWriteError, WalEngine, WalJournal, WalOpKind, WalState,
@@ -17,9 +20,8 @@ use crate::config::wal::{
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, detect_wrap_block_reason,
     extract_pulse_proxy_server_id, matches_canonical_proxy_stub_exact,
-    matches_equivalent_proxy_stub, parse_original_env_json_pairs, proxy_args_mention_server_id,
-    wrap_block_reason_message, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
-    TransportKind,
+    matches_equivalent_proxy_stub, proxy_args_mention_server_id, wrap_block_reason_message,
+    ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome, TransportKind,
 };
 use crate::model::classifier::classify_safety_class;
 use crate::paths::{validate_server_id, AppPaths, MAX_SERVER_ID_LEN};
@@ -563,6 +565,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: Some(server_id.clone()),
             sync_link_id: None,
+            previous_remote_links: Vec::new(),
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -872,12 +875,12 @@ impl<'a> WrapEngine<'a> {
             }
         };
         let server_id = rec.server_id.clone();
-        let has_keychain_refs = has_keychain_env_ref(rec.original_env_json.expose_secret());
-        let keychain_warning = has_keychain_refs.then(|| {
-            "Restored config contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy (Keychain items were preserved).".to_string()
-        });
-        let audit_detail_for_unwrap = |base: String| -> String {
-            if has_keychain_refs {
+        // Inspect the ACTUAL raw node that unwrap restores (comment-safe for JSONC, table-safe for TOML),
+        // NOT `original_env_json`, and never claim restoration on `USER_MODIFIED_SKIPPED`.
+        let restored_node_has_keychain =
+            raw_node_has_keychain_env_ref(client, rec.original_raw_node.expose_secret());
+        let audit_detail_for_restored_unwrap = |base: String| -> String {
+            if restored_node_has_keychain {
                 format!("{base}; keychain_refs_preserved=true")
             } else {
                 base
@@ -917,6 +920,14 @@ impl<'a> WrapEngine<'a> {
             };
             block.payload = SecretString::from(updated_payload);
 
+            let stashed_warning = restored_node_has_keychain.then(|| {
+                if dry_run {
+                    "Dry-run preview: the stashed config entry to be restored contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy.".to_string()
+                } else {
+                    "Updated stashed config contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy.".to_string()
+                }
+            });
+
             if dry_run {
                 return Ok(UnwrapOutcome {
                     server_id,
@@ -927,7 +938,7 @@ impl<'a> WrapEngine<'a> {
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
                     sha256_after: sha256_before,
-                    warning: keychain_warning,
+                    warning: stashed_warning,
                 });
             }
 
@@ -953,7 +964,9 @@ impl<'a> WrapEngine<'a> {
                     pid: None,
                     freed_bytes: None,
                     outcome: "UNWRAPPED_STASHED".to_string(),
-                    detail: Some(audit_detail_for_unwrap(format!("server_id={server_id}"))),
+                    detail: Some(audit_detail_for_restored_unwrap(format!(
+                        "server_id={server_id}"
+                    ))),
                 },
             )?;
             return Ok(UnwrapOutcome {
@@ -965,7 +978,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before: sha256_before.clone(),
                 sha256_after: sha256_before,
-                warning: keychain_warning,
+                warning: stashed_warning,
             });
         }
 
@@ -1022,9 +1035,9 @@ impl<'a> WrapEngine<'a> {
                             pid: None,
                             freed_bytes: None,
                             outcome: "USER_MODIFIED_SKIPPED".to_string(),
-                            detail: Some(audit_detail_for_unwrap(format!(
+                            detail: Some(format!(
                                 "server_id={server_id}; live entry was manually modified and no longer matches wrapped proxy stub"
-                            ))),
+                            )),
                         },
                     )?;
                 }
@@ -1037,7 +1050,7 @@ impl<'a> WrapEngine<'a> {
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
                     sha256_after: sha256_before,
-                    warning: keychain_warning,
+                    warning: None,
                 });
             }
         }
@@ -1064,6 +1077,14 @@ impl<'a> WrapEngine<'a> {
             .map_err(|e| attach_config_path(e, target_path))?;
         let sha256_after = sha256_hex(restored_text.as_bytes());
 
+        let live_restore_warning = restored_node_has_keychain.then(|| {
+            if dry_run {
+                "Dry-run preview: the config entry to be restored contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy.".to_string()
+            } else {
+                "Restored config contains keychain:// env references; direct MCP clients do not resolve keychain:// URIs without mcp-pulse proxy.".to_string()
+            }
+        });
+
         if dry_run {
             return Ok(UnwrapOutcome {
                 server_id,
@@ -1074,7 +1095,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before,
                 sha256_after,
-                warning: keychain_warning,
+                warning: live_restore_warning,
             });
         }
 
@@ -1103,6 +1124,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: Some(server_id.clone()),
             sync_link_id: None,
+            previous_remote_links: Vec::new(),
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1176,7 +1198,9 @@ impl<'a> WrapEngine<'a> {
                 pid: None,
                 freed_bytes: None,
                 outcome: "UNWRAPPED".to_string(),
-                detail: Some(audit_detail_for_unwrap(format!("server_id={server_id}"))),
+                detail: Some(audit_detail_for_restored_unwrap(format!(
+                    "server_id={server_id}"
+                ))),
             },
         )?;
         wal.unlink_journal()?;
@@ -1190,7 +1214,7 @@ impl<'a> WrapEngine<'a> {
             backup_path: Some(backup_path),
             sha256_before,
             sha256_after,
-            warning: keychain_warning,
+            warning: live_restore_warning,
         })
     }
 
@@ -1544,6 +1568,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: None,
             sync_link_id: Some(link_id.clone()),
+            previous_remote_links: Vec::new(),
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1635,7 +1660,7 @@ impl<'a> WrapEngine<'a> {
                         .map_err(AtomicWriteError::into_core_error)?;
                 }
             }
-            let _ = self.db.delete_synced_link_by_id(&link_id);
+            self.db.delete_synced_link_by_id(&link_id)?;
             wal.unlink_journal()?;
             return Err(if ks {
                 CoreError::UnsupportedOperation {
@@ -1971,6 +1996,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: None,
             sync_link_id: sync_link_id.clone(),
+            previous_remote_links: Vec::new(),
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1983,16 +2009,17 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
-            let _ = wal.unlink_journal();
+            self.db.untombstone_synced_links_for_tx(tx_id)?;
+            wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unsync cancelled before target rename".into(),
             ));
         }
 
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
-            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
-            let _ = wal.unlink_journal();
+            if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
+                let _ = wal.unlink_journal();
+            }
             return Err(err);
         }
 
@@ -2003,8 +2030,9 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                let _ = self.db.untombstone_synced_links_for_tx(tx_id);
-                let _ = wal.unlink_journal();
+                if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
+                    let _ = wal.unlink_journal();
+                }
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
@@ -2029,7 +2057,7 @@ impl<'a> WrapEngine<'a> {
             }
             atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                 .map_err(AtomicWriteError::into_core_error)?;
-            let _ = self.db.untombstone_synced_links_for_tx(tx_id);
+            self.db.untombstone_synced_links_for_tx(tx_id)?;
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unsync cancelled post-rename before commit; rolled back cleanly".into(),
@@ -2201,6 +2229,15 @@ impl<'a> WrapEngine<'a> {
                     source_client.slug()
                 ),
             })?;
+        if !spec.enabled {
+            return Err(CoreError::UnsupportedOperation {
+                client: source_client.slug().to_string(),
+                detail: format!(
+                    "remote MCP server '{source_server_name}' in {} is disabled; enable it before syncing",
+                    source_client.slug()
+                ),
+            });
+        }
 
         let target_adapter = adapter_for(target_client);
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
@@ -2222,28 +2259,56 @@ impl<'a> WrapEngine<'a> {
         };
 
         let existing_remote_links = self.db.list_remote_synced_links()?;
-        let find_same_source_link = |name: &str| -> Option<RemoteSyncedLinkRecord> {
+        let is_authoritative_owner_at_target = |cand_link: &RemoteSyncedLinkRecord| -> bool {
             existing_remote_links
                 .iter()
-                .find(|l| {
+                .rfind(|l| {
+                    l.target_client == cand_link.target_client
+                        && l.target_server_name == cand_link.target_server_name
+                })
+                .is_some_and(|owner| owner.link_id == cand_link.link_id)
+        };
+        let find_other_owner_at_target = |name: &str| -> Option<RemoteSyncedLinkRecord> {
+            existing_remote_links
+                .iter()
+                .rfind(|l| l.target_client == target_client && l.target_server_name == name)
+                .filter(|l| {
+                    !(l.source_client == source_client
+                        && l.source_server_name == source_server_name)
+                })
+                .cloned()
+        };
+
+        // Check existing unchanged link (primary name OR alias) from this same source BEFORE
+        // allocating a vacant name so removing an unrelated conflict never duplicates an alias.
+        if !raw_before.trim().is_empty() {
+            let mut same_source_links: Vec<RemoteSyncedLinkRecord> = existing_remote_links
+                .iter()
+                .filter(|l| {
                     l.source_client == source_client
                         && l.source_server_name == source_server_name
                         && l.target_client == target_client
-                        && l.target_server_name == name
+                        && is_authoritative_owner_at_target(l)
                 })
                 .cloned()
-        };
-        let find_other_link_at_target = |name: &str| -> Option<RemoteSyncedLinkRecord> {
-            existing_remote_links
-                .iter()
-                .find(|l| {
-                    l.target_client == target_client
-                        && l.target_server_name == name
-                        && !(l.source_client == source_client
-                            && l.source_server_name == source_server_name)
-                })
-                .cloned()
-        };
+                .collect();
+            same_source_links.sort_by_key(|l| l.target_server_name != source_server_name);
+            for existing_link in same_source_links {
+                let live_sha = target_adapter
+                    .extract_server_node_sha256(&raw_before, &existing_link.target_server_name)
+                    .map_err(|e| attach_config_path(e, target_path))?;
+                if live_sha.as_deref() == Some(existing_link.injected_node_sha256.as_str()) {
+                    return Ok(Ok(RemoteSyncLinkOutcome {
+                        link: existing_link,
+                        dry_run,
+                        already_synced: true,
+                        backup_path: None,
+                        sha256_before: sha256_before.clone(),
+                        sha256_after: sha256_before,
+                    }));
+                }
+            }
+        }
 
         let existing_sha = if raw_before.trim().is_empty() {
             None
@@ -2255,22 +2320,9 @@ impl<'a> WrapEngine<'a> {
 
         let target_server_name = match existing_sha {
             None => source_server_name.to_string(),
-            Some(live_sha) => {
-                if let Some(existing_link) = find_same_source_link(source_server_name) {
-                    if existing_link.injected_node_sha256 == live_sha {
-                        return Ok(Ok(RemoteSyncLinkOutcome {
-                            link: existing_link,
-                            dry_run,
-                            already_synced: true,
-                            backup_path: None,
-                            sha256_before: sha256_before.clone(),
-                            sha256_after: sha256_before,
-                        }));
-                    }
-                }
-
+            Some(_) => {
                 let (existing_kind, existing_source_id) =
-                    if let Some(other) = find_other_link_at_target(source_server_name) {
+                    if let Some(other) = find_other_owner_at_target(source_server_name) {
                         (
                             "other_pulse_link".to_string(),
                             Some(format!(
@@ -2299,28 +2351,13 @@ impl<'a> WrapEngine<'a> {
                     } else {
                         format!("{source_server_name}-shared-{idx}")
                     };
-                    match target_adapter
+                    if target_adapter
                         .extract_server_node_sha256(&raw_before, &cand)
                         .map_err(|e| attach_config_path(e, target_path))?
+                        .is_none()
                     {
-                        None => {
-                            chosen = Some(cand);
-                            break;
-                        }
-                        Some(cand_sha) => {
-                            if let Some(existing_link) = find_same_source_link(&cand) {
-                                if existing_link.injected_node_sha256 == cand_sha {
-                                    return Ok(Ok(RemoteSyncLinkOutcome {
-                                        link: existing_link,
-                                        dry_run,
-                                        already_synced: true,
-                                        backup_path: None,
-                                        sha256_before: sha256_before.clone(),
-                                        sha256_after: sha256_before,
-                                    }));
-                                }
-                            }
-                        }
+                        chosen = Some(cand);
+                        break;
                     }
                 }
 
@@ -2335,6 +2372,14 @@ impl<'a> WrapEngine<'a> {
                 alias_name
             }
         };
+
+        let previous_remote_links: Vec<RemoteSyncedLinkRecord> = existing_remote_links
+            .iter()
+            .filter(|l| {
+                l.target_client == target_client && l.target_server_name == target_server_name
+            })
+            .cloned()
+            .collect();
 
         let (patched_text, injected_node_sha256) = target_adapter
             .patch_inject_remote_server(&raw_before, &target_server_name, &spec)
@@ -2406,6 +2451,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: None,
             sync_link_id: Some(link_id.clone()),
+            previous_remote_links,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -2438,8 +2484,6 @@ impl<'a> WrapEngine<'a> {
         let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetRenamed;
         wal.write_journal_atomic(&journal)?;
-
-        self.db.upsert_remote_synced_link(&link)?;
 
         hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
 
@@ -2486,12 +2530,22 @@ impl<'a> WrapEngine<'a> {
                         .map_err(AtomicWriteError::into_core_error)?;
                 }
             }
-            let _ = self.db.delete_remote_synced_link(&link_id);
+            // Propagate any SQLite cleanup error BEFORE unlinking WAL so recovery can retry.
+            self.db.delete_remote_synced_link(&link_id)?;
+            for prior in &journal.previous_remote_links {
+                self.db.upsert_remote_synced_link(prior)?;
+            }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote sync cancelled post-rename before commit; rolled back cleanly".into(),
             ));
         }
+
+        // Claim authoritative single ownership for `(target_client, target_server_name)` ONLY
+        // when committing (reconciling any superseded/stale link on this target tuple).
+        // If a crash occurs before `Committed` hits disk, `journal.previous_remote_links`
+        // lets startup recovery restore the displaced row cleanly after rolling back the file.
+        self.db.replace_remote_synced_link_for_target(&link)?;
 
         journal.state = WalState::Committed;
         wal.write_journal_atomic(&journal)?;
@@ -2612,13 +2666,15 @@ impl<'a> WrapEngine<'a> {
             });
         }
 
-        let Some(link) = self
+        let target_links = self
             .db
-            .list_remote_synced_links_for_source(source_client, source_server_name)?
-            .into_iter()
+            .list_remote_synced_links_for_target(target_client, target_server_name)?;
+        let Some(link) = target_links
+            .iter()
             .find(|l| {
-                l.target_client == target_client && l.target_server_name == target_server_name
+                l.source_client == source_client && l.source_server_name == source_server_name
             })
+            .cloned()
         else {
             return Ok(RemoteUnsyncOutcome {
                 source_client,
@@ -2635,6 +2691,35 @@ impl<'a> WrapEngine<'a> {
                 sha256_after: EMPTY_NEW_FILE_SHA.to_string(),
             });
         };
+
+        // Verify authoritative target ownership before touching the config file so a stale link
+        // from an earlier owner cannot match hashes and delete a newer owner's synced node.
+        if let Some(current_owner) = target_links.last() {
+            if current_owner.link_id != link.link_id {
+                if !dry_run {
+                    self.db.delete_remote_synced_link(&link.link_id)?;
+                }
+                return Ok(RemoteUnsyncOutcome {
+                    source_client,
+                    source_server_name: source_server_name.to_string(),
+                    target_client,
+                    target_server_name: target_server_name.to_string(),
+                    dry_run,
+                    removed_from_config: false,
+                    skipped_user_modified: false,
+                    skipped_not_found: true,
+                    detail: Some(format!(
+                        "remote synced link '{}' was superseded by current owner '{}:{}'",
+                        link.link_id,
+                        current_owner.source_client.slug(),
+                        current_owner.source_server_name
+                    )),
+                    backup_path: None,
+                    sha256_before: EMPTY_NEW_FILE_SHA.to_string(),
+                    sha256_after: EMPTY_NEW_FILE_SHA.to_string(),
+                });
+            }
+        }
 
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
         let Some(raw_before_bytes) = raw_before_opt else {
@@ -2782,6 +2867,7 @@ impl<'a> WrapEngine<'a> {
             created_at_epoch_secs: now_secs,
             wrap_server_id: None,
             sync_link_id: Some(link.link_id.clone()),
+            previous_remote_links: Vec::new(),
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -2790,16 +2876,21 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
-            let _ = wal.unlink_journal();
+            self.db.untombstone_remote_synced_links_for_tx(tx_id)?;
+            wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote unsync cancelled before target rename".into(),
             ));
         }
 
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
-            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
-            let _ = wal.unlink_journal();
+            if self
+                .db
+                .untombstone_remote_synced_links_for_tx(tx_id)
+                .is_ok()
+            {
+                let _ = wal.unlink_journal();
+            }
             return Err(err);
         }
 
@@ -2810,8 +2901,13 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
-                let _ = wal.unlink_journal();
+                if self
+                    .db
+                    .untombstone_remote_synced_links_for_tx(tx_id)
+                    .is_ok()
+                {
+                    let _ = wal.unlink_journal();
+                }
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
@@ -2836,7 +2932,8 @@ impl<'a> WrapEngine<'a> {
             }
             atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                 .map_err(AtomicWriteError::into_core_error)?;
-            let _ = self.db.untombstone_remote_synced_links_for_tx(tx_id);
+            // Propagate SQLite untombstone failure BEFORE unlinking WAL so recovery can retry.
+            self.db.untombstone_remote_synced_links_for_tx(tx_id)?;
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote unsync cancelled post-rename before commit; rolled back cleanly".into(),
@@ -2891,13 +2988,12 @@ impl<'a> WrapEngine<'a> {
     }
 }
 
-fn has_keychain_env_ref(original_env_json: &str) -> bool {
-    if let Ok(pairs) = parse_original_env_json_pairs(original_env_json) {
-        return pairs
-            .iter()
-            .any(|(_, v)| v.trim().starts_with("keychain://"));
+fn raw_node_has_keychain_env_ref(client: ClientId, raw_node: &str) -> bool {
+    match client.format() {
+        ConfigFormat::Json | ConfigFormat::Jsonc => jsonc_node_has_keychain_env_ref(raw_node),
+        ConfigFormat::Toml => toml_node_has_keychain_env_ref(raw_node),
+        ConfigFormat::Yaml => false,
     }
-    original_env_json.contains("keychain://")
 }
 
 pub fn scan_dangling_proxy_entries(home: &Path) -> Vec<(ClientId, String, String)> {

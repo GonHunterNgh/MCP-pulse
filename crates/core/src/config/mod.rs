@@ -363,8 +363,10 @@ impl RemoteTransportSubtype {
 }
 
 /// Sanitizes a remote MCP endpoint URL for secret-free display / DTOs:
-/// keeps ONLY `scheme://host[:port]/path`, stripping userinfo (`user:pass@`),
-/// query string (`?...`), and fragment (`#...`).
+/// keeps `scheme://host[:port]/safe-path`, stripping userinfo (`user:pass@`),
+/// query string (`?...`), fragment (`#...`), and scrubbing credential-bearing
+/// path segments (e.g., `/token/<secret>`, `/api_key=...`, high-entropy or
+/// known-prefix tokens) to `<redacted>`.
 pub fn sanitize_remote_url_display(url: &str) -> String {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -382,7 +384,8 @@ pub fn sanitize_remote_url_display(url: &str) -> String {
             Some(at) => &authority[at + 1..],
             None => authority,
         };
-        format!("{scheme}://{host_port}{path}")
+        let safe_path = sanitize_url_path_segments(path);
+        format!("{scheme}://{host_port}{safe_path}")
     } else {
         let (authority, path) = match before_qf.find('/') {
             Some(slash) => (&before_qf[..slash], &before_qf[slash..]),
@@ -392,20 +395,241 @@ pub fn sanitize_remote_url_display(url: &str) -> String {
             Some(at) => &authority[at + 1..],
             None => authority,
         };
-        format!("{host_port}{path}")
+        let safe_path = sanitize_url_path_segments(path);
+        format!("{host_port}{safe_path}")
     }
+}
+
+fn sanitize_url_path_segments(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut prev_is_secret_marker = false;
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if seg.is_empty() {
+            prev_is_secret_marker = false;
+            continue;
+        }
+        if prev_is_secret_marker || is_credential_bearing_path_segment(seg) {
+            out.push_str("<redacted>");
+            prev_is_secret_marker = false;
+        } else {
+            out.push_str(seg);
+            prev_is_secret_marker = is_secret_path_marker(seg);
+        }
+    }
+    out
+}
+
+fn is_secret_path_marker(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "tokens"
+            | "key"
+            | "keys"
+            | "apikey"
+            | "api-key"
+            | "api_key"
+            | "secret"
+            | "secrets"
+            | "api-secret"
+            | "api_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "access-token"
+            | "access_token"
+            | "auth-token"
+            | "auth_token"
+            | "session-token"
+            | "session_token"
+            | "pat"
+            | "jwt"
+    )
+}
+
+fn is_sensitive_url_kv_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "key"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "credential"
+            | "auth"
+            | "authorization"
+            | "bearer"
+            | "jwt"
+            | "pat"
+            | "sig"
+            | "signature"
+            | "session"
+            | "cookie"
+    ) {
+        return true;
+    }
+    for suffix in [
+        "_key",
+        "-key",
+        "_apikey",
+        "-apikey",
+        "_token",
+        "-token",
+        "_secret",
+        "-secret",
+        "_password",
+        "-password",
+        "_passwd",
+        "-passwd",
+        "_credential",
+        "-credential",
+        "_auth",
+        "-auth",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_credential_bearing_path_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+
+    // Known safe protocol / OAuth / MCP path literals are never redacted.
+    if matches!(
+        lower.as_str(),
+        ".well-known"
+            | "oauth-authorization-server"
+            | "oauth-protected-resource"
+            | "openid-configuration"
+            | "openid-connect"
+            | "streamable-http"
+    ) {
+        return false;
+    }
+
+    // 1. Key=value or key:value (including percent-encoded `=`/`%3d` or `:`/`%3a`) matching secret keywords.
+    for delim in ["=", ":", "%3d", "%3a"] {
+        if let Some(pos) = lower.find(delim) {
+            let key = &seg[..pos];
+            let val = &seg[pos + delim.len()..];
+            if !val.is_empty() && is_sensitive_url_kv_key(key) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Well-known credential / token prefixes.
+    const CASE_SENSITIVE_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "pk_live_",
+        "pk_test_",
+    ];
+    if CASE_SENSITIVE_PREFIXES
+        .iter()
+        .any(|prefix| seg.starts_with(prefix) && seg.len() > prefix.len() + 3)
+    {
+        return true;
+    }
+    if lower.starts_with("sk-") && seg.len() >= 10 {
+        return true;
+    }
+    if (lower.starts_with("bearer ")
+        || lower.starts_with("bearer%20")
+        || lower.starts_with("basic ")
+        || lower.starts_with("basic%20"))
+        && seg.len() > 8
+    {
+        return true;
+    }
+    if seg.starts_with("eyJ") && seg.len() >= 20 && seg.contains('.') {
+        return true;
+    }
+
+    // 3. Long high-entropy opaque tokens:
+    //    - 24+ hex digits (e.g. 32-char hex tokens, UUID webhook secrets, SHA tokens)
+    let hex_digits = seg.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+    if hex_digits >= 24
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
+
+    //    - >= 20 chars mixing ASCII letters and digits (opaque API keys/tokens)
+    let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = seg.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+    let has_alpha = has_upper || has_lower;
+    if seg.len() >= 20 && has_alpha && has_digit {
+        return true;
+    }
+    //    - >= 28 chars mixing uppercase & lowercase (random base64/base64url token without digits)
+    if seg.len() >= 28 && has_upper && has_lower {
+        return true;
+    }
+
+    false
+}
+
+pub(crate) fn select_first_nonblank_url(candidates: &[Option<&str>]) -> Option<String> {
+    candidates
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn has_placeholder_with_prefix(s: &str, prefix: &str) -> bool {
     let mut rest = s;
     while let Some(idx) = rest.find(prefix) {
         let after = &rest[idx + prefix.len()..];
-        if let Some(end) = after.find('}') {
-            if !after[..end].trim().is_empty() {
-                return true;
-            }
+        let Some(end) = after.find('}') else {
+            return false;
+        };
+        if !after[..end].trim().is_empty() {
+            return true;
         }
-        rest = after;
+        rest = &after[end + 1..];
     }
     false
 }
@@ -697,6 +921,10 @@ pub struct ClaudeProjectServer {
     pub project_scoped: bool,
     pub wrappable: bool,
     pub blocked_reason_code: String,
+    #[serde(default)]
+    pub remote_transport: Option<RemoteTransportSubtype>,
+    #[serde(default)]
+    pub remote_has_headers: bool,
 }
 
 impl ClaudeProjectServer {
@@ -711,7 +939,10 @@ impl ClaudeProjectServer {
             None
         };
         let remote_transport = if is_remote {
-            Some(infer_remote_subtype_from_url(self.url.as_deref()))
+            Some(
+                self.remote_transport
+                    .unwrap_or_else(|| infer_remote_subtype_from_url(self.url.as_deref())),
+            )
         } else {
             None
         };
@@ -732,7 +963,7 @@ impl ClaudeProjectServer {
             wrap_blocked_reason: Some(self.blocked_reason_code.clone()),
             remote_transport,
             remote_url_display,
-            remote_has_headers: false,
+            remote_has_headers: is_remote && self.remote_has_headers,
         }
     }
 }
@@ -1405,14 +1636,11 @@ pub fn list_claude_code_project_servers(raw: &str) -> Result<Vec<ClaudeProjectSe
                 }
                 _ => (None, Vec::new()),
             };
-            let url = obj
-                .get("url")
-                .or_else(|| obj.get("serverUrl"))
-                .or_else(|| obj.get("httpUrl"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let url = select_first_nonblank_url(&[
+                obj.get("url").and_then(|v| v.as_str()),
+                obj.get("serverUrl").and_then(|v| v.as_str()),
+                obj.get("httpUrl").and_then(|v| v.as_str()),
+            ]);
             let mut env_refs: Vec<String> = obj
                 .get("env")
                 .or_else(|| obj.get("environment"))
@@ -1421,6 +1649,20 @@ pub fn list_claude_code_project_servers(raw: &str) -> Result<Vec<ClaudeProjectSe
                 .unwrap_or_default();
             env_refs.sort();
             let has_env = !env_refs.is_empty();
+            let is_remote = classification.kind == TransportKind::Remote;
+            let remote_transport = if is_remote {
+                classification.remote_subtype
+            } else {
+                None
+            };
+            let remote_has_headers = is_remote
+                && ["headers", "http_headers", "env_http_headers"]
+                    .iter()
+                    .any(|k| {
+                        obj.get(*k)
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|m| !m.is_empty())
+                    });
 
             out.push(ClaudeProjectServer {
                 project_path: project_path.clone(),
@@ -1435,6 +1677,8 @@ pub fn list_claude_code_project_servers(raw: &str) -> Result<Vec<ClaudeProjectSe
                 project_scoped: true,
                 wrappable: false,
                 blocked_reason_code: "project_scoped_read_only".to_string(),
+                remote_transport,
+                remote_has_headers,
             });
         }
     }

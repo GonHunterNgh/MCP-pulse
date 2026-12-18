@@ -4836,4 +4836,79 @@ mod tests {
             "include_all=false and include_all=true must share the exact cached Arc<ListeningPortScanResult>"
         );
     }
+
+    #[test]
+    fn test_evaluated_group_to_dto_propagates_cwd_snippet_deterministically() {
+        use mcp_pulse_core::macos::port_probe::{BindExposure, IpFamily, RuntimeHint};
+        use mcp_pulse_core::policy::port_policy::{
+            EvaluatedDevPortGroup, EvaluatedDevPortOwner, EvaluatedDevPortSocket,
+            ProtectionCompleteness, ProtectionTier, SupervisorTier,
+        };
+
+        let group = EvaluatedDevPortGroup {
+            port: 3000,
+            sockets: vec![EvaluatedDevPortSocket {
+                bind_addr: "127.0.0.1".to_string(),
+                family: IpFamily::Ipv4,
+                exposure: BindExposure::Loopback,
+                owners: vec![
+                    EvaluatedDevPortOwner {
+                        pid: 4242,
+                        start_abstime: 99_001,
+                        ppid: 1,
+                        parent_in_same_port_group: None,
+                        exe_basename: "node".to_string(),
+                        bundle_id: None,
+                        host_app_name: Some("Terminal".to_string()),
+                        rss_mb: 64,
+                        uptime_secs: 120,
+                        runtime_hint: RuntimeHint::Node,
+                        protection: ProtectionTier::Unprotected,
+                        protection_reason_code: None,
+                        protection_completeness: ProtectionCompleteness::Complete,
+                        supervisor_tier: SupervisorTier::Normal,
+                        supervisor_hint_code: None,
+                        collateral_ports_count: 0,
+                        other_listening_ports: Vec::new(),
+                        other_listening_ports_truncated: false,
+                        cwd_snippet: Some(".../projects/demo-web".to_string()),
+                    },
+                    EvaluatedDevPortOwner {
+                        pid: 4243,
+                        start_abstime: 99_002,
+                        ppid: 4242,
+                        parent_in_same_port_group: Some(4242),
+                        exe_basename: "node".to_string(),
+                        bundle_id: None,
+                        host_app_name: None,
+                        rss_mb: 16,
+                        uptime_secs: 119,
+                        runtime_hint: RuntimeHint::Node,
+                        protection: ProtectionTier::Unprotected,
+                        protection_reason_code: None,
+                        protection_completeness: ProtectionCompleteness::Complete,
+                        supervisor_tier: SupervisorTier::Normal,
+                        supervisor_hint_code: None,
+                        collateral_ports_count: 0,
+                        other_listening_ports: Vec::new(),
+                        other_listening_ports_truncated: false,
+                        cwd_snippet: None,
+                    },
+                ],
+            }],
+            total_rss_mb: 80,
+            any_lan_exposed: false,
+            is_known_dev_port_hint: true,
+        };
+
+        let dto = evaluated_group_to_dto(&group);
+        assert_eq!(dto.port, 3000);
+        assert_eq!(dto.sockets.len(), 1);
+        assert_eq!(dto.sockets[0].owners.len(), 2);
+        assert_eq!(
+            dto.sockets[0].owners[0].cwd_snippet.as_deref(),
+            Some(".../projects/demo-web")
+        );
+        assert_eq!(dto.sockets[0].owners[1].cwd_snippet, None);
+    }
 }

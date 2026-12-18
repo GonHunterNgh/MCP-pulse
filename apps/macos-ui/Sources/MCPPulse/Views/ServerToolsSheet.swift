@@ -63,20 +63,68 @@ public enum ServerToolsFilterHelper: Sendable {
     }
 }
 
+/// Tracks live vs post-write-stale state for `ServerToolsSheet` so policy controls
+/// are locked whenever a write succeeded on the daemon but the subsequent reload failed.
+public struct ServerToolsSheetState: Equatable, Sendable {
+    public var response: ServerToolsResponseDto?
+    public var isLoading: Bool
+    public var isMutating: Bool
+    public var isStaleAfterWrite: Bool
+    public var errorMessage: String?
+
+    public init(
+        response: ServerToolsResponseDto? = nil,
+        isLoading: Bool = true,
+        isMutating: Bool = false,
+        isStaleAfterWrite: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.response = response
+        self.isLoading = isLoading
+        self.isMutating = isMutating
+        self.isStaleAfterWrite = isStaleAfterWrite
+        self.errorMessage = errorMessage
+    }
+
+    public func controlsDisabled(isConnected: Bool) -> Bool {
+        isMutating || isLoading || isStaleAfterWrite || !isConnected
+    }
+
+    public mutating func applyReloadSucceeded(_ fresh: ServerToolsResponseDto) {
+        response = fresh
+        isStaleAfterWrite = false
+        errorMessage = nil
+    }
+
+    public mutating func applyReloadFailed(message: String, afterWrite: Bool) {
+        if afterWrite {
+            isStaleAfterWrite = true
+        }
+        errorMessage = message
+    }
+
+    public mutating func applyWriteFailed(message: String) {
+        errorMessage = message
+    }
+}
+
 struct ServerToolsSheet: View {
     @Bindable var coordinator: AppCoordinator
     let entry: McpEntryDto
     let serverId: String
     @Environment(\.dismiss) private var dismiss
 
-    @State private var response: ServerToolsResponseDto? = nil
+    @State private var sheetState = ServerToolsSheetState()
     @State private var searchText: String = ""
     @State private var sortOrder: ServerToolSortOrder = .tokens
-    @State private var isLoading: Bool = true
-    @State private var isMutating: Bool = false
-    @State private var errorMessage: String? = nil
 
     private var l10n: L10n { coordinator.l10n }
+    private var response: ServerToolsResponseDto? { sheetState.response }
+    private var isLoading: Bool { sheetState.isLoading }
+    private var isMutating: Bool { sheetState.isMutating }
+    private var isStaleAfterWrite: Bool { sheetState.isStaleAfterWrite }
+    private var errorMessage: String? { sheetState.errorMessage }
+    private var controlsDisabled: Bool { sheetState.controlsDisabled(isConnected: coordinator.isConnected) }
 
     private var referenceUnixMs: UInt64 {
         coordinator.snapshot?.timestampUnixMs
@@ -102,17 +150,29 @@ struct ServerToolsSheet: View {
             controlsSection
 
             if let errorMessage {
+                let bannerColor: Color = isStaleAfterWrite ? .orange : .red
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
+                    Image(systemName: isStaleAfterWrite ? "arrow.clockwise.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(bannerColor)
                     Text(errorMessage)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(bannerColor)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
+                    if isStaleAfterWrite {
+                        Button(l10n.serverToolsReloadNowButton) {
+                            Task {
+                                await loadTools()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(isLoading || isMutating || !coordinator.isConnected)
+                    }
                 }
                 .padding(8)
-                .background(Color.red.opacity(0.1))
+                .background(bannerColor.opacity(0.1))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
@@ -239,7 +299,7 @@ struct ServerToolsSheet: View {
                         }
                         .labelsHidden()
                         .frame(maxWidth: 210)
-                        .disabled(isMutating || !coordinator.isConnected)
+                        .disabled(controlsDisabled)
                     }
 
                     Toggle(
@@ -257,7 +317,7 @@ struct ServerToolsSheet: View {
                     .toggleStyle(.checkbox)
                     .font(.caption.weight(.medium))
                     .help(l10n.serverToolsStrictBlockHint)
-                    .disabled(isMutating || !coordinator.isConnected)
+                    .disabled(controlsDisabled)
 
                     Spacer()
 
@@ -268,7 +328,7 @@ struct ServerToolsSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(isMutating || !coordinator.isConnected)
+                    .disabled(controlsDisabled)
                 }
             }
         }
@@ -323,7 +383,7 @@ struct ServerToolsSheet: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(isMutating || !coordinator.isConnected)
+            .disabled(controlsDisabled)
 
             VStack(alignment: .leading, spacing: 4) {
                 BadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
@@ -415,23 +475,43 @@ struct ServerToolsSheet: View {
     // MARK: - Actions
 
     private func loadTools() async {
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
+        sheetState.isLoading = true
+        sheetState.errorMessage = nil
+        defer { sheetState.isLoading = false }
 
         do {
-            response = try await coordinator.listServerTools(serverId: serverId)
+            let fresh = try await coordinator.listServerTools(serverId: serverId)
+            sheetState.applyReloadSucceeded(fresh)
         } catch {
-            errorMessage = l10n.friendlyError(error)
+            sheetState.applyReloadFailed(message: l10n.friendlyError(error), afterWrite: false)
+        }
+    }
+
+    private func applyWriteAndReload(_ write: () async throws -> Void) async {
+        sheetState.isMutating = true
+        sheetState.errorMessage = nil
+        defer { sheetState.isMutating = false }
+
+        do {
+            try await write()
+        } catch {
+            sheetState.applyWriteFailed(message: l10n.friendlyError(error))
+            return
+        }
+
+        do {
+            let fresh = try await coordinator.listServerTools(serverId: serverId)
+            sheetState.applyReloadSucceeded(fresh)
+        } catch {
+            sheetState.applyReloadFailed(
+                message: l10n.serverToolsReloadRequiredError(detail: l10n.friendlyError(error)),
+                afterWrite: true
+            )
         }
     }
 
     private func toggleTool(_ tool: ServerToolInfoDto, enabled: Bool) async {
-        isMutating = true
-        errorMessage = nil
-        defer { isMutating = false }
-
-        do {
+        await applyWriteAndReload {
             try await coordinator.setServerToolPolicy(
                 serverId: serverId,
                 serverName: entry.name,
@@ -439,18 +519,11 @@ struct ServerToolsSheet: View {
                 setTools: [ToolPolicyEntryDto(toolName: tool.name, enabled: enabled)],
                 reset: false
             )
-            response = try await coordinator.listServerTools(serverId: serverId)
-        } catch {
-            errorMessage = l10n.friendlyError(error)
         }
     }
 
     private func updatePolicyMode(_ mode: String) async {
-        isMutating = true
-        errorMessage = nil
-        defer { isMutating = false }
-
-        do {
+        await applyWriteAndReload {
             try await coordinator.setServerToolPolicy(
                 serverId: serverId,
                 serverName: entry.name,
@@ -458,35 +531,21 @@ struct ServerToolsSheet: View {
                 setTools: [],
                 reset: false
             )
-            response = try await coordinator.listServerTools(serverId: serverId)
-        } catch {
-            errorMessage = l10n.friendlyError(error)
         }
     }
 
     private func updateStrictBlock(_ enabled: Bool) async {
-        isMutating = true
-        errorMessage = nil
-        defer { isMutating = false }
-
-        do {
+        await applyWriteAndReload {
             try await coordinator.setToolPinStrictBlock(
                 serverId: serverId,
                 serverName: entry.name,
                 strictBlock: enabled
             )
-            response = try await coordinator.listServerTools(serverId: serverId)
-        } catch {
-            errorMessage = l10n.friendlyError(error)
         }
     }
 
     private func resetPolicy() async {
-        isMutating = true
-        errorMessage = nil
-        defer { isMutating = false }
-
-        do {
+        await applyWriteAndReload {
             try await coordinator.setServerToolPolicy(
                 serverId: serverId,
                 serverName: entry.name,
@@ -494,9 +553,6 @@ struct ServerToolsSheet: View {
                 setTools: [],
                 reset: true
             )
-            response = try await coordinator.listServerTools(serverId: serverId)
-        } catch {
-            errorMessage = l10n.friendlyError(error)
         }
     }
 }

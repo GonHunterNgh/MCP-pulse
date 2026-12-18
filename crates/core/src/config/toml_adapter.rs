@@ -6,9 +6,10 @@ use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
 
 use crate::config::{
     classify_transport, detect_wrap_block_reason, matches_canonical_proxy_stub,
-    matches_canonical_proxy_stub_exact, sanitize_remote_url_display, wrap_block_reason_message,
-    ClientId, ConfigAdapter, ConfigFormat, ParsedServer, RemoteServerSpec, RemoteTransportSubtype,
-    StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    matches_canonical_proxy_stub_exact, sanitize_remote_url_display, select_first_nonblank_url,
+    wrap_block_reason_message, ClientId, ConfigAdapter, ConfigFormat, ParsedServer,
+    RemoteServerSpec, RemoteTransportSubtype, StashedBlock, StubRemovalOutcome, TransportKind,
+    WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -60,14 +61,11 @@ impl ConfigAdapter for TomlAdapter {
                         .collect()
                 })
                 .unwrap_or_default();
-            let url = tbl
-                .get("url")
-                .or_else(|| tbl.get("serverUrl"))
-                .or_else(|| tbl.get("httpUrl"))
-                .and_then(|i| i.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let url = select_first_nonblank_url(&[
+                tbl.get("url").and_then(|i| i.as_str()),
+                tbl.get("serverUrl").and_then(|i| i.as_str()),
+                tbl.get("httpUrl").and_then(|i| i.as_str()),
+            ]);
             let entry_type = tbl.get("type").and_then(|i| i.as_str());
             let transport_field = tbl.get("transport").and_then(|i| i.as_str());
             let classification = classify_transport(
@@ -455,25 +453,41 @@ impl ConfigAdapter for TomlAdapter {
         if classification.kind != TransportKind::Remote {
             return Ok(None);
         }
-        let Some(url) = raw_url
-            .or(raw_server_url)
-            .or(raw_http_url)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-        else {
+        let Some(url) = select_first_nonblank_url(&[raw_url, raw_server_url, raw_http_url]) else {
             return Err(CoreError::ConfigParse {
                 client: ClientId::Codex.slug().to_string(),
                 detail: format!("remote server '{server_name}' is missing a url field"),
             });
         };
+        let has_bearer_token_env_var = tbl
+            .get("bearer_token_env_var")
+            .is_some_and(|i| i.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true));
+        let has_env_http_headers = tbl
+            .get("env_http_headers")
+            .is_some_and(|i| i.as_table_like().map(|t| !t.is_empty()).unwrap_or(true));
+        if has_bearer_token_env_var || has_env_http_headers {
+            let mut directives = Vec::new();
+            if has_bearer_token_env_var {
+                directives.push("bearer_token_env_var");
+            }
+            if has_env_http_headers {
+                directives.push("env_http_headers");
+            }
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::Codex.slug().to_string(),
+                detail: format!(
+                    "remote server '{server_name}' uses Codex environment-backed auth ({}); cross-client remote sync cannot faithfully carry these directives without leaking or dropping authentication — configure static headers or authenticate the target client directly",
+                    directives.join(", ")
+                ),
+            });
+        }
         let enabled = tbl.get("enabled").and_then(|i| i.as_bool()).unwrap_or(true);
         let mut hdr_map = serde_json::Map::new();
-        if let Some(hdr_tbl) = tbl
-            .get("http_headers")
-            .or_else(|| tbl.get("headers"))
-            .and_then(|i| i.as_table_like())
-        {
+        if let Some(hdr_tbl) = ["http_headers", "headers"].into_iter().find_map(|key| {
+            tbl.get(key)
+                .and_then(|i| i.as_table_like())
+                .filter(|t| !t.is_empty())
+        }) {
             for (k, item) in hdr_tbl.iter() {
                 if let Some(s) = item.as_str() {
                     hdr_map.insert(k.to_string(), serde_json::Value::String(s.to_string()));
@@ -977,6 +991,37 @@ fn clear_subtable_positions(tbl: &mut Table) {
             clear_subtable_positions(sub);
         }
     }
+}
+
+/// Returns `true` iff a stored TOML server node (`[mcp_servers.<name>]` mini-document or
+/// server table) contains at least one `"keychain://..."` value under its `env` table.
+pub(crate) fn toml_node_has_keychain_env_ref(raw_node: &str) -> bool {
+    let Ok(doc) = raw_node.parse::<DocumentMut>() else {
+        return false;
+    };
+    if let Some(mcp_servers) = doc.get("mcp_servers").and_then(|i| i.as_table()) {
+        for (_, item) in mcp_servers.iter() {
+            if let Some(tbl) = item.as_table() {
+                if collect_toml_env_str_values(tbl)
+                    .into_iter()
+                    .any(|v| v.trim().starts_with("keychain://"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(env_tbl) = doc.get("env").and_then(|i| i.as_table_like()) {
+        for (_, item) in env_tbl.iter() {
+            if item
+                .as_str()
+                .is_some_and(|s| s.trim().starts_with("keychain://"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn now_epoch_secs() -> u64 {

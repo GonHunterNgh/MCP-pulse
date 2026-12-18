@@ -1496,3 +1496,546 @@ fn test_v2_5_remote_cross_app_sync_and_unsync_wal() {
     assert!(!unsync_codex.removed_from_config);
     assert_eq!(fs::read_to_string(&codex_path).unwrap(), modified_codex);
 }
+
+#[test]
+fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure() {
+    use mcp_pulse_core::config::wal::{WalJournal, EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION};
+    use mcp_pulse_core::storage::state_db::RemoteSyncedLinkRecord;
+    use sha2::{Digest, Sha256};
+
+    let h = WrapHarness::new();
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+
+    let gem_path = ClientId::GeminiCli.default_config_path(h._tmp.path());
+    fs::create_dir_all(gem_path.parent().unwrap()).unwrap();
+    let before_str = "{\n  \"mcpServers\": {}\n}\n";
+    let after_str = "{\n  \"mcpServers\": {\n    \"linear\": { \"httpUrl\": \"https://mcp.linear.app/mcp\" }\n  }\n}\n";
+    let sha_before = hex::encode(Sha256::digest(before_str.as_bytes()));
+    let sha_after = hex::encode(Sha256::digest(after_str.as_bytes()));
+
+    let bak_path = h
+        .stash
+        .create_backup(ClientId::GeminiCli, &gem_path, before_str.as_bytes())
+        .unwrap();
+    fs::write(&gem_path, after_str).unwrap();
+
+    let prior_link = RemoteSyncedLinkRecord {
+        link_id: "rlink-prior".into(),
+        source_client: ClientId::Cursor,
+        source_server_name: "linear".into(),
+        target_client: ClientId::GeminiCli,
+        target_server_name: "linear".into(),
+        injected_node_sha256: "prior-sha".into(),
+        created_at: 1_700_000_010,
+        tombstoned_tx_id: None,
+    };
+    let new_link = RemoteSyncedLinkRecord {
+        link_id: "rlink-uncommitted".into(),
+        source_client: ClientId::Cursor,
+        source_server_name: "linear".into(),
+        target_client: ClientId::GeminiCli,
+        target_server_name: "linear".into(),
+        injected_node_sha256: "new-sha".into(),
+        created_at: 1_700_000_020,
+        tombstoned_tx_id: None,
+    };
+    h.db.upsert_remote_synced_link(&new_link).unwrap();
+
+    // 1. IntentWritten + live SHA == sha256_after: MUST roll back file, delete new link, restore prior link!
+    let j = WalJournal {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        tx_id: "tx-intent-after".into(),
+        op: WalOpKind::SyncLink,
+        state: WalState::IntentWritten,
+        client: ClientId::GeminiCli,
+        server_name: "linear".into(),
+        target_path: gem_path.clone(),
+        backup_path: Some(bak_path),
+        stash_path: None,
+        sha256_before: sha_before,
+        sha256_after: sha_after,
+        expected_server_exists_after: true,
+        expected_enabled_after: None,
+        caller_exe: "test".into(),
+        created_at_epoch_secs: 1_700_000_020,
+        wrap_server_id: None,
+        sync_link_id: Some("rlink-uncommitted".into()),
+        previous_remote_links: vec![prior_link.clone()],
+    };
+    fs::write(&h.paths.journal_path, serde_json::to_vec(&j).unwrap()).unwrap();
+
+    // Force SQLite DELETE failure via trigger -> recovery MUST return Err and RETAIN journal!
+    h.db.conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_rsl_del BEFORE DELETE ON remote_synced_links
+             BEGIN SELECT RAISE(ABORT, 'simulated db error'); END;",
+        )
+        .unwrap();
+    assert!(wal.recover_on_startup().is_err());
+    assert!(
+        h.paths.journal_path.exists(),
+        "WAL journal MUST be retained when SQLite remote-link cleanup fails"
+    );
+    // File was already restored; once SQLite recovers, retry succeeds and restores prior link!
+    h.db.conn()
+        .execute_batch("DROP TRIGGER fail_rsl_del;")
+        .unwrap();
+    let rep = wal.recover_on_startup().unwrap();
+    assert_eq!(rep.outcome, RecoveryOutcome::RolledBack);
+    assert!(!h.paths.journal_path.exists());
+    assert_eq!(fs::read_to_string(&gem_path).unwrap(), before_str);
+    assert_eq!(h.db.list_remote_synced_links().unwrap(), vec![prior_link]);
+
+    // 2. IntentWritten on brand-new file (EMPTY_NEW_FILE_SHA) + live SHA == sha256_after -> removes new file.
+    let new_cfg = ClientId::Cline.default_config_path(h._tmp.path());
+    fs::create_dir_all(new_cfg.parent().unwrap()).unwrap();
+    fs::write(&new_cfg, after_str).unwrap();
+    let j_new = WalJournal {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        tx_id: "tx-intent-new-after".into(),
+        op: WalOpKind::SyncLink,
+        state: WalState::IntentWritten,
+        client: ClientId::Cline,
+        server_name: "linear".into(),
+        target_path: new_cfg.clone(),
+        backup_path: None,
+        stash_path: None,
+        sha256_before: EMPTY_NEW_FILE_SHA.into(),
+        sha256_after: hex::encode(Sha256::digest(after_str.as_bytes())),
+        expected_server_exists_after: true,
+        expected_enabled_after: None,
+        caller_exe: "test".into(),
+        created_at_epoch_secs: 1_700_000_030,
+        wrap_server_id: None,
+        sync_link_id: None,
+        previous_remote_links: Vec::new(),
+    };
+    fs::write(&h.paths.journal_path, serde_json::to_vec(&j_new).unwrap()).unwrap();
+    let rep_new = wal.recover_on_startup().unwrap();
+    assert_eq!(rep_new.outcome, RecoveryOutcome::RolledBack);
+    assert!(!new_cfg.exists());
+    assert!(!h.paths.journal_path.exists());
+}
+
+#[test]
+fn test_r1_remote_sync_single_owner_alias_reuse_resync_cancel_disabled_recheck_and_wal_retain() {
+    use mcp_pulse_core::config::wrap::WrapMutationHookPoint;
+    use mcp_pulse_core::storage::state_db::RemoteSyncedLinkRecord;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let h = WrapHarness::new();
+    let engine = h.engine();
+
+    let cursor_path = ClientId::Cursor.default_config_path(h._tmp.path());
+    let cline_path = ClientId::Cline.default_config_path(h._tmp.path());
+    let gem_path = ClientId::GeminiCli.default_config_path(h._tmp.path());
+    fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(cline_path.parent().unwrap()).unwrap();
+
+    let same_remote_json = r#"{
+  "mcpServers": {
+    "linear": {
+      "type": "http",
+      "url": "https://mcp.linear.app/mcp"
+    },
+    "disabled_srv": {
+      "type": "http",
+      "url": "https://disabled.example.com/mcp",
+      "enabled": false
+    }
+  }
+}
+"#;
+    fs::write(&cursor_path, same_remote_json).unwrap();
+    fs::write(&cline_path, same_remote_json).unwrap();
+
+    // 1. Disabled source remote MUST be rejected in both dry-run and live sync.
+    for dry_run in [true, false] {
+        let err = engine
+            .sync_remote_server_to_client(
+                "tx-disabled-remote",
+                ClientId::Cursor,
+                "disabled_srv",
+                &cursor_path,
+                ClientId::GeminiCli,
+                &gem_path,
+                "skip",
+                dry_run,
+                "test",
+                1_700_002_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedOperation { .. }));
+    }
+
+    // 2. Single current owner per `(target_client, target_server_name)`:
+    // Source A (Cursor) syncs `linear` -> GeminiCli.
+    let sync_a = engine
+        .sync_remote_server_to_client(
+            "tx-owner-a",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::GeminiCli,
+            &gem_path,
+            "skip",
+            false,
+            "test",
+            1_700_002_010,
+        )
+        .unwrap()
+        .unwrap();
+    let orig_link_a_id = sync_a.link.link_id.clone();
+
+    // User manually deletes `linear` from GeminiCli.
+    fs::write(&gem_path, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+
+    // 3. Resyncing A -> GeminiCli cancelled post-rename MUST preserve `orig_link_a_id`!
+    let cancel_resync = AtomicBool::new(false);
+    let cancel_err = engine
+        .sync_remote_server_to_client_with_hooks(
+            "tx-resync-cancel",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::GeminiCli,
+            &gem_path,
+            "skip",
+            false,
+            "test",
+            1_700_002_015,
+            Some(&cancel_resync),
+            |pt| {
+                if pt == WrapMutationHookPoint::AfterRenameBeforeCommit {
+                    cancel_resync.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(cancel_err.to_string().contains("cancelled"));
+    let links_after_cancel = h.db.list_remote_synced_links().unwrap();
+    assert_eq!(links_after_cancel.len(), 1);
+    assert_eq!(
+        links_after_cancel[0].link_id, orig_link_a_id,
+        "previous remote-sync link MUST survive post-rename resync cancellation"
+    );
+
+    // Now Source B (Cline) syncs identical `linear` into vacant GeminiCli -> claims ownership and reconciles A's stale link!
+    let sync_b = engine
+        .sync_remote_server_to_client(
+            "tx-owner-b",
+            ClientId::Cline,
+            "linear",
+            &cline_path,
+            ClientId::GeminiCli,
+            &gem_path,
+            "skip",
+            false,
+            "test",
+            1_700_002_020,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h.db.list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Unsyncing A MUST NOT delete B's live node or B's link!
+    let unsync_a = engine
+        .unsync_remote_server(
+            "tx-unsync-a",
+            ClientId::Cursor,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &gem_path,
+            false,
+            "test",
+            1_700_002_030,
+        )
+        .unwrap();
+    assert!(!unsync_a.removed_from_config);
+    assert!(unsync_a.skipped_not_found);
+    assert!(fs::read_to_string(&gem_path).unwrap().contains("linear"));
+    assert_eq!(
+        h.db.list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+            .unwrap(),
+        vec![sync_b.link.clone()]
+    );
+
+    // Even if a pre-upgrade DB manually contains both A (older) and B (newer) links on the same target,
+    // unsyncing A MUST verify ownership and refuse to remove B's node!
+    h.db.upsert_remote_synced_link(&RemoteSyncedLinkRecord {
+        link_id: "legacy-older-a".into(),
+        source_client: ClientId::Cursor,
+        source_server_name: "linear".into(),
+        target_client: ClientId::GeminiCli,
+        target_server_name: "linear".into(),
+        injected_node_sha256: sync_b.link.injected_node_sha256.clone(),
+        created_at: 1_700_000_001,
+        tombstoned_tx_id: None,
+    })
+    .unwrap();
+    let unsync_legacy_a = engine
+        .unsync_remote_server(
+            "tx-unsync-legacy-a",
+            ClientId::Cursor,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &gem_path,
+            false,
+            "test",
+            1_700_002_035,
+        )
+        .unwrap();
+    assert!(!unsync_legacy_a.removed_from_config);
+    assert!(unsync_legacy_a.skipped_not_found);
+    assert!(fs::read_to_string(&gem_path).unwrap().contains("linear"));
+
+    // 4. Unsync post-rename cancellation when SQLite untombstone fails MUST retain WAL journal!
+    let cancel_unsync = AtomicBool::new(false);
+    h.db.conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_rsl_untomb BEFORE UPDATE ON remote_synced_links
+             WHEN NEW.tombstoned_tx_id IS NULL
+             BEGIN SELECT RAISE(ABORT, 'simulated untombstone error'); END;",
+        )
+        .unwrap();
+    let unsync_cancel_err = engine
+        .unsync_remote_server_with_hooks(
+            "tx-unsync-cancel-dbfail",
+            ClientId::Cline,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &gem_path,
+            false,
+            "test",
+            1_700_002_040,
+            Some(&cancel_unsync),
+            |pt| {
+                if pt == WrapMutationHookPoint::AfterRenameBeforeCommit {
+                    cancel_unsync.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(unsync_cancel_err
+        .to_string()
+        .contains("simulated untombstone error"));
+    assert!(
+        h.paths.journal_path.exists(),
+        "WAL journal MUST be retained when untombstone fails on rollback"
+    );
+    h.db.conn()
+        .execute_batch("DROP TRIGGER fail_rsl_untomb;")
+        .unwrap();
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+    assert_eq!(
+        wal.recover_on_startup().unwrap().outcome,
+        RecoveryOutcome::RolledBack
+    );
+    assert!(!h.paths.journal_path.exists());
+    assert_eq!(
+        h.db.list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5. Alias reuse before allocating vacant primary name!
+    let vs_path = ClientId::VsCode.default_config_path(h._tmp.path());
+    fs::create_dir_all(vs_path.parent().unwrap()).unwrap();
+    fs::write(
+        &vs_path,
+        "{\n  \"servers\": {\n    \"linear\": { \"command\": \"node\", \"args\": [\"mine.js\"] }\n  }\n}\n",
+    )
+    .unwrap();
+    let alias_sync = engine
+        .sync_remote_server_to_client(
+            "tx-alias-1",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::VsCode,
+            &vs_path,
+            "alias",
+            false,
+            "test",
+            1_700_002_050,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(alias_sync.link.target_server_name, "linear-shared");
+
+    // User removes ONLY the original `linear` conflict, leaving `linear-shared` intact.
+    let vs_raw = fs::read_to_string(&vs_path).unwrap();
+    let mut vs_val: serde_json::Value = serde_json::from_str(&vs_raw).unwrap();
+    vs_val["servers"].as_object_mut().unwrap().remove("linear");
+    fs::write(&vs_path, serde_json::to_string_pretty(&vs_val).unwrap()).unwrap();
+
+    // Repeating sync MUST reuse unchanged `linear-shared` instead of creating a duplicate `linear`!
+    let repeat_sync = engine
+        .sync_remote_server_to_client(
+            "tx-alias-repeat",
+            ClientId::Cursor,
+            "linear",
+            &cursor_path,
+            ClientId::VsCode,
+            &vs_path,
+            "alias",
+            false,
+            "test",
+            1_700_002_055,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(repeat_sync.already_synced);
+    assert_eq!(repeat_sync.link.target_server_name, "linear-shared");
+    let vs_servers = adapter_for(ClientId::VsCode)
+        .list_servers(&fs::read_to_string(&vs_path).unwrap())
+        .unwrap();
+    assert_eq!(vs_servers.len(), 1);
+    assert_eq!(vs_servers[0].name, "linear-shared");
+}
+
+#[test]
+fn test_r1_unwrap_keychain_warning_and_execute_config_patch_symlink_preservation() {
+    use secrecy::SecretString;
+    use std::os::unix::fs::symlink;
+
+    let h = WrapHarness::new();
+    let engine = h.engine();
+
+    // 1. Wrap a JSONC server with inline comment (NO keychain:// in original_raw_node),
+    // then manually drift `original_env_json` to contain `keychain://` (simulating stale raw node):
+    // unwrap MUST inspect the ACTUAL restored node (`original_raw_node`), NOT `original_env_json`!
+    let oc_path = ClientId::OpenCodeJsonc.default_config_path(h._tmp.path());
+    fs::create_dir_all(oc_path.parent().unwrap()).unwrap();
+    fs::write(
+        &oc_path,
+        "{\n  \"mcp\": {\n    \"demo\": {\n      // inline comment\n      \"type\": \"local\",\n      \"command\": [\"node\", \"srv.js\"],\n      \"environment\": { \"API_KEY\": \"plain\" }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let wrapped = engine
+        .wrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    let mut rec =
+        h.db.get_wrapped_server(&wrapped.server_id)
+            .unwrap()
+            .unwrap();
+    rec.original_env_json =
+        SecretString::from(r#"{"API_KEY":"keychain://dev.mcppulse.secrets/demo"}"#.to_string());
+    h.db.upsert_wrapped_server(&rec).unwrap();
+
+    // Case A: USER_MODIFIED_SKIPPED MUST emit warning = None and NO `keychain_refs_preserved=true`.
+    fs::write(
+        &oc_path,
+        "{\n  \"mcp\": {\n    \"demo\": { \"type\": \"local\", \"command\": [\"python3\", \"custom.py\"] }\n  }\n}\n",
+    )
+    .unwrap();
+    let skipped = engine
+        .unwrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    assert_eq!(skipped.status, "USER_MODIFIED_SKIPPED");
+    assert_eq!(skipped.warning, None);
+
+    // Case B: Restore with comment-bearing node that has NO keychain:// in original_raw_node -> warning = None.
+    fs::write(
+        &oc_path,
+        "{\n  \"mcp\": {\n    \"demo\": {\n      // inline comment\n      \"type\": \"local\",\n      \"command\": [\"node\", \"srv.js\"],\n      \"environment\": { \"API_KEY\": \"plain\" }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let wrapped2 = engine
+        .wrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    let mut rec2 =
+        h.db.get_wrapped_server(&wrapped2.server_id)
+            .unwrap()
+            .unwrap();
+    rec2.original_env_json =
+        SecretString::from(r#"{"API_KEY":"keychain://dev.mcppulse.secrets/demo"}"#.to_string());
+    h.db.upsert_wrapped_server(&rec2).unwrap();
+    let unwrapped_no_kc = engine
+        .unwrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    assert_eq!(unwrapped_no_kc.status, "UNWRAPPED");
+    assert_eq!(unwrapped_no_kc.warning, None);
+
+    // Case C: Comment-bearing node that DOES have `keychain://` in original_raw_node -> distinct preview vs live warnings!
+    fs::write(
+        &oc_path,
+        "{\n  \"mcp\": {\n    \"demo\": {\n      // inline comment\n      \"type\": \"local\",\n      \"command\": [\"node\", \"srv.js\"],\n      \"environment\": { \"API_KEY\": \"keychain://dev.mcppulse.secrets/demo\" }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    engine
+        .wrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    let preview = engine
+        .unwrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, true)
+        .unwrap();
+    assert!(preview
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.starts_with("Dry-run preview:")));
+    let live = engine
+        .unwrap_server(ClientId::OpenCodeJsonc, "demo", &oc_path, false)
+        .unwrap();
+    assert!(live
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.starts_with("Restored config contains keychain://")));
+
+    // 2. `WalEngine::execute_config_patch` preserves symlinked config targets atomically!
+    let shared_dir = h._tmp.path().join("shared-dotfiles");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let real_cfg = shared_dir.join("cursor-mcp.json");
+    fs::write(
+        &real_cfg,
+        "{\n  \"mcpServers\": {\n    \"gh\": { \"command\": \"npx\", \"args\": [\"-y\", \"srv\"] }\n  }\n}\n",
+    )
+    .unwrap();
+    let cursor_symlink = ClientId::Cursor.default_config_path(h._tmp.path());
+    fs::create_dir_all(cursor_symlink.parent().unwrap()).unwrap();
+    symlink(&real_cfg, &cursor_symlink).unwrap();
+
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+    let patch_out = wal
+        .execute_config_patch(
+            "tx-patch-symlink",
+            ClientId::Cursor,
+            "gh",
+            &cursor_symlink,
+            false,
+            "test",
+            1_700_003_050,
+            |raw| {
+                let mut v: serde_json::Value = serde_json::from_str(raw).unwrap();
+                v["mcpServers"]["gh"]["env"] =
+                    serde_json::json!({ "GH_TOKEN": "keychain://dev.mcppulse.secrets/gh" });
+                Ok(serde_json::to_string_pretty(&v).unwrap())
+            },
+        )
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(&cursor_symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink MUST be preserved by execute_config_patch"
+    );
+    assert_eq!(
+        patch_out.resolved_path,
+        fs::canonicalize(&real_cfg).unwrap()
+    );
+    assert!(fs::read_to_string(&real_cfg)
+        .unwrap()
+        .contains("keychain://dev.mcppulse.secrets/gh"));
+    assert!(!h.paths.journal_path.exists());
+}

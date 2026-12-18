@@ -201,7 +201,7 @@ printf '%s' "$TOKEN" | mcp-pulse keychain set github_token --stdin
 mcp-pulse keychain set github_token --env GITHUB_TOKEN
 mcp-pulse keychain list                      # Chỉ liệt kê tên tài khoản (0 dữ liệu secret; --service, --json)
 mcp-pulse keychain delete github_token --yes
-mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run
+mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Cần bọc bằng `mcp-pulse proxy wrap` để broker giải mã lúc spawn
 
 # Điều khiển Config 13 Client qua WAL & Thăm dò Remote Theo Yêu cầu
 mcp-pulse mcp list
@@ -317,7 +317,10 @@ mcp-pulse unwrap --all
   ```bash
   mcp-pulse unwrap --all
   mcp-pulse daemon uninstall
+  # Tùy chọn (CHỈ khi muốn xóa sạch toàn bộ — chạy TRƯỚC khi xóa ~/.local/bin/mcp-pulse):
+  # mcp-pulse keychain list
+  # mcp-pulse keychain delete <name> --yes
   rm -f ~/.local/bin/mcp-pulse ~/.local/bin/mcp-pulsed ~/.local/bin/mcp-pulse-broker
   rm -rf /Applications/MCPPulse.app ~/Applications/MCPPulse.app
   ```
-  Thư mục backup `~/.local/share/mcp-pulse/backups/` và các mục macOS Keychain tùy chọn dưới `dev.mcppulse.secrets` được giữ lại mặc định để đảm bảo an toàn; bạn có thể xóa tay `~/.config/mcp-pulse` và `~/.local/share/mcp-pulse` nếu muốn xóa sạch toàn bộ trạng thái.
+  Thư mục backup `~/.local/share/mcp-pulse/backups/` và các mục macOS Keychain tùy chọn dưới `dev.mcppulse.secrets` được giữ lại mặc định để đảm bảo an toàn. Nếu muốn xóa sạch hoàn toàn, hãy liệt kê và xóa các mục Keychain mong muốn (`mcp-pulse keychain list`, sau đó `mcp-pulse keychain delete <name> --yes`) **trước** khi xóa `~/.local/bin/mcp-pulse`, rồi xóa tay `~/.config/mcp-pulse` và `~/.local/share/mcp-pulse`.

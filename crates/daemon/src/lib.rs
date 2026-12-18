@@ -143,6 +143,16 @@ impl TestDaemonHandle {
     }
 
     #[doc(hidden)]
+    pub async fn attach_broker_supervisor_for_test(&self, sup: BrokerSupervisorHandle) {
+        let _ = self
+            .internal_tx
+            .send(InternalMsg::AttachBrokerSupervisor(sup));
+        let (tx, rx) = oneshot::channel();
+        let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
+        let _ = rx.await;
+    }
+
+    #[doc(hidden)]
     pub async fn send_broker_report_for_test(
         &self,
         report: mcp_pulse_ipc::broker_protocol::BrokerReport,

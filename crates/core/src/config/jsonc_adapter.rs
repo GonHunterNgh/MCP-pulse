@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{
     classify_json_server_object, detect_wrap_block_reason, matches_canonical_proxy_stub,
-    matches_canonical_proxy_stub_exact, sanitize_remote_url_display, wrap_block_reason_message,
-    ClientId, ConfigAdapter, ConfigFormat, ParsedServer, RemoteServerSpec, RemoteTransportSubtype,
-    StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    matches_canonical_proxy_stub_exact, sanitize_remote_url_display, select_first_nonblank_url,
+    wrap_block_reason_message, ClientId, ConfigAdapter, ConfigFormat, ParsedServer,
+    RemoteServerSpec, RemoteTransportSubtype, StashedBlock, StubRemovalOutcome, TransportKind,
+    WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -101,12 +102,27 @@ impl JsoncAdapter {
         Some(obj)
     }
 
-    fn find_or_create_container(&self, root: &CstRootNode) -> CstObject {
+    fn find_or_create_container(&self, root: &CstRootNode) -> Result<CstObject> {
+        if root.value().is_some() && root.object_value().is_none() {
+            return Err(CoreError::ConfigParse {
+                client: self.client.slug().to_string(),
+                detail: "root value must be a JSON object".to_string(),
+            });
+        }
         let mut obj = root.object_value_or_set();
         for &seg in self.container_path() {
-            obj = obj.object_value_or_set(seg);
+            if let Some(existing) = obj.get(seg) {
+                obj = existing
+                    .object_value()
+                    .ok_or_else(|| CoreError::ConfigParse {
+                        client: self.client.slug().to_string(),
+                        detail: format!("container '{seg}' must be a JSON object"),
+                    })?;
+            } else {
+                obj = obj.object_value_or_set(seg);
+            }
         }
-        obj
+        Ok(obj)
     }
 
     fn find_server_prop_and_container(
@@ -152,22 +168,37 @@ impl JsoncAdapter {
         }
     }
 
-    fn find_or_create_insert_container(&self, root: &CstRootNode) -> CstObject {
+    fn find_or_create_insert_container(&self, root: &CstRootNode) -> Result<CstObject> {
         if !self.is_opencode() {
             return self.find_or_create_container(root);
         }
+        if root.value().is_some() && root.object_value().is_none() {
+            return Err(CoreError::ConfigParse {
+                client: self.client.slug().to_string(),
+                detail: "root value must be a JSON object".to_string(),
+            });
+        }
         let root_obj = root.object_value_or_set();
-        let mcp_obj = root_obj.object_value_or_set("mcp");
+        let mcp_obj = if let Some(existing_mcp) = root_obj.get("mcp") {
+            existing_mcp
+                .object_value()
+                .ok_or_else(|| CoreError::ConfigParse {
+                    client: self.client.slug().to_string(),
+                    detail: "container 'mcp' must be a JSON object".to_string(),
+                })?
+        } else {
+            root_obj.object_value_or_set("mcp")
+        };
         if let Some(servers_prop) = mcp_obj
             .get("servers")
             .filter(is_opencode_servers_subcontainer_prop)
         {
             if let Some(servers_obj) = servers_prop.object_value() {
-                return servers_obj;
+                return Ok(servers_obj);
             }
         }
         // Official OpenCode schema places server entries directly under `mcp.<name>`.
-        mcp_obj
+        Ok(mcp_obj)
     }
 
     fn ast_server_value_range(&self, raw: &str, server: &str) -> Result<Option<(usize, usize)>> {
@@ -397,7 +428,7 @@ impl JsoncAdapter {
                     detail: "stored original_raw_node has no JSON value".to_string(),
                 })?;
             let root = self.parse_root(raw)?;
-            let container = self.find_or_create_insert_container(&root);
+            let container = self.find_or_create_insert_container(&root)?;
             container.append(server, serde_to_cst_input(&serde_val));
             root.to_string()
         };
@@ -658,7 +689,7 @@ impl ConfigAdapter for JsoncAdapter {
                 server: server.to_string(),
             });
         }
-        let container = self.find_or_create_insert_container(&root);
+        let container = self.find_or_create_insert_container(&root)?;
 
         let cst_val = serde_to_cst_input(&payload.value);
         let len = container.properties().len();
@@ -728,7 +759,7 @@ impl ConfigAdapter for JsoncAdapter {
                 server: target_server_name.to_string(),
             });
         }
-        let container = self.find_or_create_insert_container(&root);
+        let container = self.find_or_create_insert_container(&root)?;
 
         let proxy_args = [
             "proxy",
@@ -827,15 +858,11 @@ impl ConfigAdapter for JsoncAdapter {
         if classification.kind != TransportKind::Remote {
             return Ok(None);
         }
-        let Some(url) = obj
-            .get("url")
-            .or_else(|| obj.get("serverUrl"))
-            .or_else(|| obj.get("httpUrl"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-        else {
+        let Some(url) = select_first_nonblank_url(&[
+            obj.get("url").and_then(|v| v.as_str()),
+            obj.get("serverUrl").and_then(|v| v.as_str()),
+            obj.get("httpUrl").and_then(|v| v.as_str()),
+        ]) else {
             return Err(CoreError::ConfigParse {
                 client: self.client.slug().to_string(),
                 detail: format!("remote server '{server_name}' is missing a url field"),
@@ -849,11 +876,24 @@ impl ConfigAdapter for JsoncAdapter {
             (None, Some(d)) => !d,
             (None, None) => true,
         };
-        let headers_json = obj
-            .get("headers")
-            .or_else(|| obj.get("http_headers"))
-            .and_then(|v| v.as_object())
-            .filter(|m| !m.is_empty())
+        if obj
+            .get("env_http_headers")
+            .is_some_and(|v| v.as_object().map(|m| !m.is_empty()).unwrap_or(!v.is_null()))
+        {
+            return Err(CoreError::UnsupportedOperation {
+                client: self.client.slug().to_string(),
+                detail: format!(
+                    "remote server '{server_name}' uses env_http_headers which cannot be translated safely across clients without dropping authentication"
+                ),
+            });
+        }
+        let headers_json = ["headers", "http_headers"]
+            .into_iter()
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(|v| v.as_object())
+                    .filter(|m| !m.is_empty())
+            })
             .map(|m| serde_json::to_string(m).map(SecretString::from))
             .transpose()?;
         Ok(Some(RemoteServerSpec {
@@ -934,7 +974,7 @@ impl ConfigAdapter for JsoncAdapter {
                 server: target_server_name.to_string(),
             });
         }
-        let container = self.find_or_create_insert_container(&root);
+        let container = self.find_or_create_insert_container(&root)?;
 
         let mut fields: Vec<(String, CstInputValue)> = Vec::new();
         match self.client {
@@ -983,11 +1023,16 @@ impl ConfigAdapter for JsoncAdapter {
             | ClientId::ClaudeCode
             | ClientId::Cline
             | ClientId::RooCode => {
+                let streamable = match self.client {
+                    ClientId::Cline => "streamableHttp",
+                    ClientId::RooCode => "streamable-http",
+                    _ => "http",
+                };
                 let target_type = match spec.transport_subtype {
                     RemoteTransportSubtype::SseDeprecated => "sse",
                     RemoteTransportSubtype::WebSocket => "websocket",
                     RemoteTransportSubtype::StreamableHttp
-                    | RemoteTransportSubtype::HttpGeneric => "http",
+                    | RemoteTransportSubtype::HttpGeneric => streamable,
                 };
                 fields.push((
                     "type".to_string(),
@@ -1132,14 +1177,11 @@ fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
         }
     }
 
-    let url = obj
-        .get("url")
-        .or_else(|| obj.get("serverUrl"))
-        .or_else(|| obj.get("httpUrl"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let url = select_first_nonblank_url(&[
+        obj.get("url").and_then(|v| v.as_str()),
+        obj.get("serverUrl").and_then(|v| v.as_str()),
+        obj.get("httpUrl").and_then(|v| v.as_str()),
+    ]);
 
     let mut env_refs: Vec<String> = obj
         .get("env")
@@ -1298,6 +1340,77 @@ fn serde_to_cst_input(v: &serde_json::Value) -> CstInputValue {
                 .collect(),
         ),
     }
+}
+
+/// Patches a stored single-server JSON/JSONC `original_raw_node` object in place, setting
+/// `env.<env_key>` (or `environment.<env_key>` for OpenCode) to `env_value` while preserving
+/// inline comments and formatting. Rejects malformed or non-object nodes instead of silently
+/// keeping stale content.
+pub fn patch_jsonc_raw_server_node_env_key(
+    client: ClientId,
+    raw_node: &str,
+    env_key: &str,
+    env_value: &str,
+) -> Result<String> {
+    let root = CstRootNode::parse(raw_node, &ParseOptions::default()).map_err(|e| {
+        CoreError::ConfigParse {
+            client: client.slug().to_string(),
+            detail: format!("invalid stored JSONC server node: {e}"),
+        }
+    })?;
+    let server_obj = root.object_value().ok_or_else(|| CoreError::ConfigParse {
+        client: client.slug().to_string(),
+        detail: "stored server node must be a JSONC object".to_string(),
+    })?;
+
+    let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
+        && (server_obj.get("environment").is_some() || server_obj.get("env").is_none())
+    {
+        "environment"
+    } else {
+        "env"
+    };
+
+    let env_obj = if let Some(existing_env) = server_obj.get(env_field) {
+        existing_env
+            .object_value()
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: client.slug().to_string(),
+                detail: format!("stored server node '{env_field}' field must be an object"),
+            })?
+    } else {
+        server_obj.object_value_or_set(env_field)
+    };
+
+    if let Some(existing_key) = env_obj.get(env_key) {
+        existing_key.set_value(CstInputValue::String(env_value.to_string()));
+    } else {
+        env_obj.append(env_key, CstInputValue::String(env_value.to_string()));
+    }
+
+    let patched = root.to_string();
+    CstRootNode::parse(&patched, &ParseOptions::default()).map_err(|e| CoreError::ConfigParse {
+        client: client.slug().to_string(),
+        detail: format!("patched JSONC server node failed syntax verification: {e}"),
+    })?;
+    Ok(patched)
+}
+
+/// Returns `true` iff a JSON/JSONC server node object contains at least one `"keychain://..."`
+/// value inside its `"env"` or `"environment"` map (comment-safe via CST parsing).
+pub(crate) fn jsonc_node_has_keychain_env_ref(raw_node: &str) -> bool {
+    let Ok(root) = CstRootNode::parse(raw_node, &ParseOptions::default()) else {
+        return false;
+    };
+    let Some(val) = root.to_serde_value() else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    collect_json_env_str_values(obj)
+        .into_iter()
+        .any(|v| v.trim().starts_with("keychain://"))
 }
 
 fn now_epoch_secs() -> u64 {

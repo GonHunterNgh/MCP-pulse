@@ -483,8 +483,22 @@ public final class DashboardViewModel {
     public var searchFocusNonce: UInt64 = 0
     public var saveSettingsNonce: UInt64 = 0
     public var reviewQueueScrollNonce: UInt64 = 0
+    public private(set) var lastConsumedReviewQueueScrollNonce: UInt64 = 0
     public var remoteProbeResults: [String: RemoteProbeResultDto] = [:]
     public var probingRemoteKeys: Set<String> = []
+
+    public var hasPendingReviewQueueHighlight: Bool {
+        reviewQueueScrollNonce > lastConsumedReviewQueueScrollNonce
+    }
+
+    @discardableResult
+    public func consumePendingReviewQueueHighlight() -> Bool {
+        guard reviewQueueScrollNonce > lastConsumedReviewQueueScrollNonce else {
+            return false
+        }
+        lastConsumedReviewQueueScrollNonce = reviewQueueScrollNonce
+        return true
+    }
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
 
@@ -542,6 +556,8 @@ public final class DashboardViewModel {
         portKillModal = nil
         lastPortKillOutcome = nil
         activeJobs.removeAll()
+        reviewQueueScrollNonce = 0
+        lastConsumedReviewQueueScrollNonce = 0
         remoteProbeResults.removeAll()
         probingRemoteKeys.removeAll()
     }

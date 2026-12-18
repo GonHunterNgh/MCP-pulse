@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -11,9 +9,10 @@ use chrono::NaiveDate;
 use mcp_pulse_core::config::flag_verifier::{
     current_mach_abstime, FlagVerifier, LiveMcpObservation,
 };
+use mcp_pulse_core::config::jsonc_adapter::patch_jsonc_raw_server_node_env_key;
 use mcp_pulse_core::config::manifest_cache::read_manifest_validated;
 use mcp_pulse_core::config::stash::{Plaintext0600Stash, StashCodec};
-use mcp_pulse_core::config::wal::{RecoveryOutcome, TxOutcome, WalEngine};
+use mcp_pulse_core::config::wal::{ConfigPatchOutcome, RecoveryOutcome, TxOutcome, WalEngine};
 use mcp_pulse_core::config::wrap::{
     check_kill_switch_file, resolve_server_id_collision_free, scan_dangling_proxy_entries,
     wrap_denylist_reason, RemoteSyncLinkOutcome, RemoteUnsyncOutcome, SyncConflictInfo,
@@ -26,7 +25,7 @@ use mcp_pulse_core::config::{
     wrap_block_reason_message, ClaudeProjectServer, ClientId, DisableStrategy, LiveMcpHint,
     ParsedServer, ProjectLevelConfigHint, RemoteTransportSubtype, TransportKind,
 };
-use mcp_pulse_core::fs_sync::{atomic_write_0600, full_fsync_dir, full_fsync_file};
+use mcp_pulse_core::fs_sync::atomic_write_0600;
 use mcp_pulse_core::macos::bundle::{identify_bundled_ai_host, resolve_bundle_executable};
 use mcp_pulse_core::macos::code_sign::{
     clock_uptime_raw_secs, read_boot_session_uuid, read_proc_start_abstime,
@@ -63,7 +62,8 @@ use mcp_pulse_core::model::orphan::{
 };
 use mcp_pulse_core::model::token_tax::{estimate_manifest_tokens, grade_client_tokens};
 use mcp_pulse_core::model::tool_guard::{
-    compute_tool_definition_hash, compute_tool_set_hashes, scan_tools_poisoning,
+    compute_tool_definition_hash, compute_tool_set_hashes, sanitize_tool_description_display,
+    scan_tools_poisoning,
 };
 use mcp_pulse_core::model::{
     ClassifiedSnapshot, ClassifyOptions, ConfiguredServer, McpStatus, McpTransport,
@@ -108,7 +108,8 @@ use mcp_pulse_ipc::protocol::{
     ServerToolsResponseDto, SyncServerResult, SyncedLinkDto, SystemMemoryDto, ToolCallMetaDto,
     ToolCallStatsResponseDto, ToolDriftDetailDto, ToolPolicyEntryDto, UiConfirmNonceDto,
     WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult, IPC_PROTOCOL_MAJOR,
-    IPC_PROTOCOL_MINOR,
+    IPC_PROTOCOL_MINOR, MAX_SERVER_TOOLS_IPC_ITEMS, MAX_TOOL_DESCRIPTION_CHARS,
+    TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -376,6 +377,15 @@ pub enum InternalMsg {
         stats_update: Option<BrokerPoolStatsDto>,
         break_lock_audit: Option<String>,
     },
+    GovernanceReloadFinished {
+        idempotency_key: Option<String>,
+        idem_binding: Option<IdemBinding>,
+        request_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+        coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
+        kind: GovernanceReloadKind,
+        broker_result: Result<(), String>,
+    },
     PathSnapshotRefreshed {
         dto: PathSnapshotDto,
     },
@@ -525,6 +535,33 @@ pub enum WalWorkResult {
         errors: Vec<String>,
         shutdown_broker: bool,
         outcome: Result<(), ApiError>,
+    },
+    BindKeychainEnv {
+        client: ClientId,
+        server_name: String,
+        env_key: String,
+        keychain_ref: String,
+        config_path: PathBuf,
+        caller_pid: u32,
+        outcome: Result<ConfigPatchOutcome, ApiError>,
+    },
+}
+
+pub enum GovernanceReloadKind {
+    ToolPolicy {
+        server_id: String,
+    },
+    ToolPinStrictBlock {
+        server_id: String,
+        strict_block: bool,
+        drift_state: String,
+    },
+    ToolDriftReview {
+        instance_key: String,
+        server_id: String,
+        approve: bool,
+        client_slug: String,
+        server_name: String,
     },
 }
 
@@ -1134,6 +1171,16 @@ pub fn spawn_actor(
                 biased;
 
                 _ = &mut shutdown_rx => {
+                    // Drain any already-queued broker activity reports before the final flush
+                    // so biased shutdown selection never drops accepted ToolCallBatch items.
+                    while let Ok(internal) = internal_rx.try_recv() {
+                        if let InternalMsg::BrokerReportReceived(BrokerReport::ToolCallBatch(
+                            batch,
+                        )) = internal
+                        {
+                            state.ingest_tool_call_batch(batch);
+                        }
+                    }
                     state.flush_pending_activity();
                     break;
                 }
@@ -2191,10 +2238,17 @@ impl ManagerState {
                                     serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
                                 )
                             }
-                            Err(api_err) => {
+                            Err(mut api_err) => {
                                 if api_err.code == ErrorCode::ErrNeedsManualReview {
                                     self.needs_manual_review =
                                         Some(("wal".into(), api_err.message.clone()));
+                                }
+                                if !synced_dtos.is_empty() && api_err.reconcile_summary.is_none() {
+                                    api_err = api_err.with_reconcile_summary(json!({
+                                        "source_server_id": source_server_id,
+                                        "committed_links": synced_dtos,
+                                        "skipped_conflicts": skipped_conflicts,
+                                    }));
                                 }
                                 ResponsePayload::Error(api_err)
                             }
@@ -2242,12 +2296,12 @@ impl ManagerState {
                                     out.target_client.default_config_path(&self.config.home);
                                 self.recent_writes
                                     .record(&target_path, out.sha256_after.clone());
+                                let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                                    client: out.target_client.slug().to_string(),
+                                    server: out.target_server_name.clone(),
+                                    enabled: false,
+                                });
                             }
-                            let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
-                                client: out.target_client.slug().to_string(),
-                                server: out.target_server_name.clone(),
-                                enabled: false,
-                            });
                             ResponsePayload::Ok(json!({
                                 "dry_run": false,
                                 "removed": out.removed_from_config,
@@ -2465,6 +2519,54 @@ impl ManagerState {
                             ResponsePayload::Error(api_err)
                         }
                     },
+                    WalWorkResult::BindKeychainEnv {
+                        client,
+                        server_name,
+                        env_key,
+                        keychain_ref,
+                        config_path,
+                        caller_pid,
+                        outcome,
+                    } => match outcome {
+                        Ok(out) => {
+                            self.recent_writes
+                                .record(&config_path, out.sha256_after.clone());
+                            if out.resolved_path != config_path {
+                                self.recent_writes
+                                    .record(&out.resolved_path, out.sha256_after.clone());
+                            }
+                            self.invalidate_snapshot_caches();
+                            tracing::info!(
+                                client = client.slug(),
+                                server = %server_name,
+                                env_key = %env_key,
+                                keychain_ref = %keychain_ref,
+                                caller_pid = caller_pid,
+                                wrapped = false,
+                                tx_id = %out.tx_id,
+                                "bound keychain env reference in client config via WAL"
+                            );
+                            ResponsePayload::Ok(json!({
+                                "ok": true,
+                                "dry_run": false,
+                                "client": client.slug(),
+                                "server_name": server_name,
+                                "env_key": env_key,
+                                "keychain_ref": keychain_ref,
+                                "wrapped": false,
+                                "config_path": config_path.display().to_string(),
+                                "resolved_path": out.resolved_path.display().to_string(),
+                                "tx_id": out.tx_id,
+                            }))
+                        }
+                        Err(api_err) => {
+                            if api_err.code == ErrorCode::ErrNeedsManualReview {
+                                self.needs_manual_review =
+                                    Some(("wal".into(), api_err.message.clone()));
+                            }
+                            ResponsePayload::Error(api_err)
+                        }
+                    },
                 };
 
                 self.reload_configured_servers();
@@ -2533,6 +2635,125 @@ impl ManagerState {
                     self.rebuild_dto_snapshot();
                     self.sync_live_port_policy_state();
                 }
+
+                let now_secs = now_epoch_secs();
+                if let Some(ref key) = idempotency_key {
+                    self.finalize_v5_idempotency(key, idem_binding.as_ref(), &payload, now_secs);
+                    self.in_flight_idempotency.remove(key);
+                }
+
+                if let Some(tx) = coalesce_tx {
+                    let _ = tx.send(payload.clone());
+                }
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                        request_id,
+                        replayed: false,
+                        payload,
+                    }));
+                }
+            }
+            InternalMsg::GovernanceReloadFinished {
+                idempotency_key,
+                idem_binding,
+                request_id,
+                reply_tx,
+                coalesce_tx,
+                kind,
+                broker_result,
+            } => {
+                let payload = match broker_result {
+                    Ok(()) => match kind {
+                        GovernanceReloadKind::ToolPolicy { server_id } => {
+                            self.manifest_metrics_cache.clear();
+                            let updated = self.build_server_tools_response(&server_id);
+                            ResponsePayload::Ok(
+                                serde_json::to_value(updated).unwrap_or(serde_json::Value::Null),
+                            )
+                        }
+                        GovernanceReloadKind::ToolPinStrictBlock {
+                            server_id,
+                            strict_block,
+                            drift_state,
+                        } => ResponsePayload::Ok(json!({
+                            "ok": true,
+                            "server_id": server_id,
+                            "strict_block": strict_block,
+                            "drift_state": drift_state,
+                            "broker_applied": true,
+                        })),
+                        GovernanceReloadKind::ToolDriftReview {
+                            instance_key,
+                            server_id,
+                            approve,
+                            client_slug,
+                            server_name,
+                        } => {
+                            let _ = self
+                                .db
+                                .delete_review_queue_item_by_kind(&instance_key, "tool_drift");
+                            self.manifest_metrics_cache.clear();
+                            self.seq = self.seq.saturating_add(1);
+                            self.rebuild_dto_snapshot();
+                            let _ = self
+                                .event_tx
+                                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                            if approve {
+                                ResponsePayload::Ok(json!({
+                                    "resolved": true,
+                                    "approved": true,
+                                    "kind": "tool_drift",
+                                    "instance_key": instance_key,
+                                    "server_id": server_id,
+                                    "drift_state": "clean",
+                                    "broker_applied": true,
+                                    "client": client_slug,
+                                    "server": server_name,
+                                }))
+                            } else {
+                                ResponsePayload::Ok(json!({
+                                    "resolved": true,
+                                    "approved": false,
+                                    "kind": "tool_drift",
+                                    "instance_key": instance_key,
+                                    "server_id": server_id,
+                                    "drift_state": "blocked",
+                                    "strict_block": true,
+                                    "broker_applied": true,
+                                    "client": client_slug,
+                                    "server": server_name,
+                                }))
+                            }
+                        }
+                    },
+                    Err(reason) => {
+                        let (op_label, reload_label) = match &kind {
+                            GovernanceReloadKind::ToolPolicy { .. } => {
+                                ("tool policy", "ReloadToolPolicies")
+                            }
+                            GovernanceReloadKind::ToolPinStrictBlock { .. } => {
+                                ("strict-block setting", "ReloadToolPins")
+                            }
+                            GovernanceReloadKind::ToolDriftReview { approve: true, .. } => {
+                                ("tool drift approval", "ReloadToolPins")
+                            }
+                            GovernanceReloadKind::ToolDriftReview { approve: false, .. } => {
+                                ("tool drift rejection", "ReloadToolPins")
+                            }
+                        };
+                        ResponsePayload::Error(
+                            ApiError::new(
+                                ErrorCode::ErrBrokerUnavailable,
+                                format!(
+                                    "{op_label} saved in state DB, but connected broker did not confirm {reload_label}: {reason}"
+                                ),
+                            )
+                            .with_hint(
+                                "Change is saved in state.db; retry this command to confirm live broker enforcement.",
+                            ),
+                        )
+                    }
+                };
 
                 let now_secs = now_epoch_secs();
                 if let Some(ref key) = idempotency_key {
@@ -3438,6 +3659,27 @@ impl ManagerState {
                 instance_key: String,
                 expected_config_hmac: String,
             },
+            ResolveToolDriftReviewItem {
+                instance_key: String,
+                approve: bool,
+                expected_config_hmac: String,
+            },
+            SetServerToolPolicy {
+                server_id: String,
+                mode: Option<String>,
+                set_tools: Vec<ToolPolicyEntryDto>,
+                reset: bool,
+            },
+            SetToolPinStrictBlock {
+                server_id: String,
+                strict_block: bool,
+            },
+            BindKeychainEnv {
+                client: String,
+                server_name: String,
+                env_key: String,
+                keychain_ref: String,
+            },
             UndoAuditEntry {
                 tx_id: String,
                 expected_sha256: Option<String>,
@@ -3550,6 +3792,54 @@ impl ManagerState {
                     expected_config_hmac: expected_config_hmac.clone(),
                 })
             }
+            Command::ResolveReviewItem {
+                instance_key,
+                approve,
+                expected_config_hmac,
+                ..
+            } if self
+                .db
+                .get_review_queue_item(instance_key)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.kind == "tool_drift") =>
+            {
+                Some(AsyncControlCmd::ResolveToolDriftReviewItem {
+                    instance_key: instance_key.clone(),
+                    approve: *approve,
+                    expected_config_hmac: expected_config_hmac.clone(),
+                })
+            }
+            Command::SetServerToolPolicy {
+                server_id,
+                mode,
+                set_tools,
+                reset,
+            } => Some(AsyncControlCmd::SetServerToolPolicy {
+                server_id: server_id.clone(),
+                mode: mode.clone(),
+                set_tools: set_tools.clone(),
+                reset: *reset,
+            }),
+            Command::SetToolPinStrictBlock {
+                server_id,
+                strict_block,
+            } => Some(AsyncControlCmd::SetToolPinStrictBlock {
+                server_id: server_id.clone(),
+                strict_block: *strict_block,
+            }),
+            Command::BindKeychainEnv {
+                client,
+                server_name,
+                env_key,
+                keychain_ref,
+                dry_run: false,
+            } => Some(AsyncControlCmd::BindKeychainEnv {
+                client: client.clone(),
+                server_name: server_name.clone(),
+                env_key: env_key.clone(),
+                keychain_ref: keychain_ref.clone(),
+            }),
             Command::UndoAuditEntry {
                 tx_id,
                 expected_sha256,
@@ -3666,6 +3956,64 @@ impl ManagerState {
                     expected_config_hmac,
                 } => {
                     self.start_async_approve_review_item(ctrl, instance_key, expected_config_hmac);
+                }
+                AsyncControlCmd::ResolveToolDriftReviewItem {
+                    instance_key,
+                    approve,
+                    expected_config_hmac,
+                } => {
+                    self.start_async_resolve_tool_drift_review_item(
+                        ctrl,
+                        instance_key,
+                        approve,
+                        expected_config_hmac,
+                        idem_binding.clone(),
+                    );
+                    return;
+                }
+                AsyncControlCmd::SetServerToolPolicy {
+                    server_id,
+                    mode,
+                    set_tools,
+                    reset,
+                } => {
+                    self.start_async_set_server_tool_policy(
+                        ctrl,
+                        server_id,
+                        mode,
+                        set_tools,
+                        reset,
+                        idem_binding.clone(),
+                    );
+                    return;
+                }
+                AsyncControlCmd::SetToolPinStrictBlock {
+                    server_id,
+                    strict_block,
+                } => {
+                    self.start_async_set_tool_pin_strict_block(
+                        ctrl,
+                        server_id,
+                        strict_block,
+                        idem_binding.clone(),
+                    );
+                    return;
+                }
+                AsyncControlCmd::BindKeychainEnv {
+                    client,
+                    server_name,
+                    env_key,
+                    keychain_ref,
+                } => {
+                    self.start_async_bind_keychain_env(
+                        ctrl,
+                        client,
+                        server_name,
+                        env_key,
+                        keychain_ref,
+                        idem_binding.clone(),
+                    );
+                    return;
                 }
                 AsyncControlCmd::UndoAuditEntry {
                     tx_id,
@@ -5140,8 +5488,12 @@ impl ManagerState {
                     let src_path = plan.source_client.default_config_path(&home);
 
                     if plan.is_remote {
-                        // Remote cross-app sync: ZERO stdio broker wrap!
-                        for (idx, t_client) in plan.targets.into_iter().enumerate() {
+                        // Preflight ALL remote targets (dry-run) BEFORE writing the first target,
+                        // matching the local stdio sync path so invalid syntax or dangling symlinks
+                        // on target N never partially mutate targets 0..N-1.
+                        let mut preflight_syncable = 0usize;
+                        let mut preflight_conflicts = Vec::new();
+                        for (idx, &t_client) in plan.targets.iter().enumerate() {
                             if cancel_w.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -5150,41 +5502,96 @@ impl ManagerState {
                                 final_res = Err(err);
                                 break;
                             }
-                            let _in_flight_t = recent_writes.record_in_flight(&t_path);
                             match engine.sync_remote_server_to_client_cancellable(
-                                &format!("{tx_id_w}-remote-{idx}"),
+                                &format!("{tx_id_w}-remote-preflight-{idx}"),
                                 plan.source_client,
                                 &source_server,
                                 &src_path,
                                 t_client,
                                 &t_path,
                                 &conflict_policy,
-                                false,
+                                true,
                                 &caller_exe,
                                 now_secs,
                                 Some(&cancel_w),
                             ) {
-                                Ok(Ok(r_out)) => {
-                                    if !r_out.already_synced {
-                                        recent_writes.record(&t_path, r_out.sha256_after.clone());
-                                    }
-                                    remote_synced_outcomes.push(r_out);
-                                }
+                                Ok(Ok(_)) => preflight_syncable += 1,
                                 Ok(Err(cinfo)) => {
-                                    skipped_conflicts.push(sync_conflict_to_detail(&cinfo));
-                                }
-                                Err(CoreError::NeedsManualReview { tx_id, detail }) => {
-                                    final_res = Err(ApiError::new(
-                                        ErrorCode::ErrNeedsManualReview,
-                                        format!(
-                                            "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
-                                        ),
-                                    ));
-                                    break;
+                                    preflight_conflicts.push(sync_conflict_to_detail(&cinfo));
                                 }
                                 Err(e) => {
                                     final_res = Err(map_wrap_err(e));
                                     break;
+                                }
+                            }
+                        }
+
+                        if final_res.is_ok()
+                            && preflight_syncable == 0
+                            && !preflight_conflicts.is_empty()
+                            && (target_count == 1 || preflight_conflicts.len() == target_count)
+                        {
+                            let first = preflight_conflicts.remove(0);
+                            final_res = Err(ApiError::new(
+                                ErrorCode::ErrConfigConflict,
+                                format!(
+                                    "Server '{}' already exists in {} ({})",
+                                    first.target_server_name,
+                                    first.target_client,
+                                    first.existing_kind
+                                ),
+                            )
+                            .with_conflict(first));
+                        }
+
+                        // Apply remote cross-app sync: ZERO stdio broker wrap!
+                        if final_res.is_ok() {
+                            for (idx, t_client) in plan.targets.into_iter().enumerate() {
+                                if cancel_w.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let t_path = t_client.default_config_path(&home);
+                                if let Err(err) = validate_sync_target_path(&t_path) {
+                                    final_res = Err(err);
+                                    break;
+                                }
+                                let _in_flight_t = recent_writes.record_in_flight(&t_path);
+                                match engine.sync_remote_server_to_client_cancellable(
+                                    &format!("{tx_id_w}-remote-{idx}"),
+                                    plan.source_client,
+                                    &source_server,
+                                    &src_path,
+                                    t_client,
+                                    &t_path,
+                                    &conflict_policy,
+                                    false,
+                                    &caller_exe,
+                                    now_secs,
+                                    Some(&cancel_w),
+                                ) {
+                                    Ok(Ok(r_out)) => {
+                                        if !r_out.already_synced {
+                                            recent_writes
+                                                .record(&t_path, r_out.sha256_after.clone());
+                                        }
+                                        remote_synced_outcomes.push(r_out);
+                                    }
+                                    Ok(Err(cinfo)) => {
+                                        skipped_conflicts.push(sync_conflict_to_detail(&cinfo));
+                                    }
+                                    Err(CoreError::NeedsManualReview { tx_id, detail }) => {
+                                        final_res = Err(ApiError::new(
+                                            ErrorCode::ErrNeedsManualReview,
+                                            format!(
+                                                "WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        final_res = Err(map_wrap_err(e));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -6598,6 +7005,24 @@ impl ManagerState {
             return;
         };
 
+        if server.ambiguous {
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrConfigConflict,
+                        server.warning.unwrap_or_else(|| {
+                            format!(
+                                "ambiguous OpenCode entry: '{server_name}' is defined in both mcp.{server_name} and mcp.servers.{server_name}"
+                            )
+                        }),
+                    ),
+                )));
+            }
+            return;
+        }
+
         if server.transport != TransportKind::Remote {
             if let Some(tx) = reply_tx {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
@@ -7247,6 +7672,38 @@ impl ManagerState {
         }
     }
 
+    fn ingest_tool_call_batch(&mut self, batch: Vec<ToolCallMetaDto>) -> usize {
+        if batch.is_empty() {
+            return 0;
+        }
+        let mut accepted = 0usize;
+        for raw_item in batch {
+            if !is_valid_tool_call_outcome(&raw_item.outcome)
+                || raw_item.server_id.trim().is_empty()
+            {
+                continue;
+            }
+            let item = ToolCallMetaDto {
+                ts_unix_ms: raw_item.ts_unix_ms,
+                client: clamp_str_chars(&raw_item.client, 64),
+                server_id: clamp_str_chars(&raw_item.server_id, 128),
+                tool_name: activity_tool_label(&raw_item.tool_name),
+                duration_ms: raw_item.duration_ms,
+                outcome: raw_item.outcome,
+            };
+            while self.activity_ring.len() >= ACTIVITY_RING_CAP {
+                self.activity_ring.pop_front();
+            }
+            self.activity_ring.push_back(item.clone());
+            self.pending_activity_flush.push(item);
+            accepted += 1;
+        }
+        if accepted > 0 && self.pending_activity_flush.len() >= ACTIVITY_FLUSH_THRESHOLD {
+            self.flush_pending_activity();
+        }
+        accepted
+    }
+
     fn handle_broker_report(&mut self, report: BrokerReport) -> bool {
         match report {
             BrokerReport::ManifestCaptured {
@@ -7271,6 +7728,10 @@ impl ManagerState {
                 supports_server_discover,
                 list_meta_json,
             } => {
+                let prev_mcps = self.latest_full_dto.mcps.clone();
+                let prev_tax = self.latest_full_dto.client_token_tax.clone();
+                let prev_rq = self.latest_full_dto.review_queue.clone();
+                let prev_pool = self.latest_full_dto.shared_pool.clone();
                 self.manifest_metrics_cache.clear();
                 let parsed_tools_arr: Vec<serde_json::Value> =
                     serde_json::from_str::<serde_json::Value>(&tools_json)
@@ -7417,7 +7878,18 @@ impl ManagerState {
                     }
                 }
                 self.rebuild_dto_snapshot();
-                true
+                let snapshot_changed = self.latest_full_dto.mcps != prev_mcps
+                    || self.latest_full_dto.client_token_tax != prev_tax
+                    || self.latest_full_dto.review_queue != prev_rq
+                    || self.latest_full_dto.shared_pool != prev_pool;
+                if snapshot_changed {
+                    self.seq = self.seq.saturating_add(1);
+                    self.latest_full_dto.seq = self.seq;
+                    let _ = self
+                        .event_tx
+                        .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                }
+                snapshot_changed
             }
             BrokerReport::PoolMetricsSnapshot(stats) => {
                 let stats_changed = self.latest_pool_stats != stats
@@ -7735,10 +8207,24 @@ impl ManagerState {
                 risk_flags,
                 detected_at,
             } => {
-                self.manifest_metrics_cache.clear();
                 let now_secs = now_epoch_secs();
                 let wrapped = self.db.get_wrapped_server(&server_id).ok().flatten();
                 let existing_pin = self.db.get_tool_pin(&server_id).ok().flatten();
+                // Ignore stale in-flight drift reports whose observed hash matches the
+                // currently approved clean pin (broker may have emitted before reload completed).
+                if existing_pin.as_ref().is_some_and(|p| {
+                    p.drift_state == "clean"
+                        && !p.approved_tools_sha256.is_empty()
+                        && p.approved_tools_sha256 == observed_sha256
+                }) {
+                    tracing::debug!(
+                        server_id = %server_id,
+                        observed_sha256 = %observed_sha256,
+                        "ignoring stale ToolDriftDetected matching currently approved clean pin"
+                    );
+                    return false;
+                }
+                self.manifest_metrics_cache.clear();
                 let strict_block = existing_pin.as_ref().is_some_and(|p| p.strict_block);
                 let drift_state = if strict_block {
                     "blocked".to_string()
@@ -7843,39 +8329,22 @@ impl ManagerState {
                 true
             }
             BrokerReport::ToolCallBatch(batch) => {
-                if batch.is_empty() {
-                    return false;
-                }
-                let mut accepted = 0usize;
-                for raw_item in batch {
-                    if !is_valid_tool_call_outcome(&raw_item.outcome)
-                        || raw_item.server_id.trim().is_empty()
-                    {
-                        continue;
-                    }
-                    let item = ToolCallMetaDto {
-                        ts_unix_ms: raw_item.ts_unix_ms,
-                        client: clamp_str_chars(&raw_item.client, 64),
-                        server_id: clamp_str_chars(&raw_item.server_id, 128),
-                        tool_name: clamp_str_chars(&raw_item.tool_name, 128),
-                        duration_ms: raw_item.duration_ms,
-                        outcome: raw_item.outcome,
-                    };
-                    while self.activity_ring.len() >= ACTIVITY_RING_CAP {
-                        self.activity_ring.pop_front();
-                    }
-                    self.activity_ring.push_back(item.clone());
-                    self.pending_activity_flush.push(item);
-                    accepted += 1;
-                }
+                let prev_mcps = self.latest_full_dto.mcps.clone();
+                let accepted = self.ingest_tool_call_batch(batch);
                 if accepted == 0 {
                     return false;
                 }
-                if self.pending_activity_flush.len() >= ACTIVITY_FLUSH_THRESHOLD {
-                    self.flush_pending_activity();
-                }
                 self.rebuild_dto_snapshot();
-                false
+                if self.latest_full_dto.mcps != prev_mcps {
+                    self.seq = self.seq.saturating_add(1);
+                    self.latest_full_dto.seq = self.seq;
+                    let _ = self
+                        .event_tx
+                        .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -8505,163 +8974,10 @@ impl ManagerState {
                     Err(e) => return ResponsePayload::Error(map_core_err(e)),
                 };
                 if item.kind == "tool_drift" {
-                    let server_id = item
-                        .drift_detail_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<ToolDriftDetailDto>(s).ok())
-                        .map(|d| d.server_id)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            instance_key
-                                .strip_prefix("drift:")
-                                .unwrap_or(instance_key.as_str())
-                                .to_string()
-                        });
-                    let existing_pin = match self.db.get_tool_pin(&server_id) {
-                        Ok(p) => p,
-                        Err(e) => return ResponsePayload::Error(map_core_err(e)),
-                    };
-                    let pin_observed_matches = existing_pin.as_ref().is_none_or(|p| {
-                        p.observed_tools_sha256.as_deref() == Some(expected_config_hmac.as_str())
-                    });
-                    if &item.config_hmac != expected_config_hmac || !pin_observed_matches {
-                        return ResponsePayload::Error(ApiError::new(
-                            ErrorCode::ErrCasMismatch,
-                            "expected_config_hmac does not match current observed tool drift hash",
-                        ));
-                    }
-                    let now_secs = now_epoch_secs();
-                    let has_wrapped = self
-                        .db
-                        .get_wrapped_server(&server_id)
-                        .ok()
-                        .flatten()
-                        .is_some();
-
-                    if *approve {
-                        let Some(per_tool_hashes_json) = load_manifest_matching_tools_sha256(
-                            &self.paths,
-                            &self.db,
-                            &server_id,
-                            expected_config_hmac,
-                        ) else {
-                            return ResponsePayload::Error(ApiError::new(
-                                ErrorCode::ErrCasMismatch,
-                                "cached manifest tools hash does not match expected_config_hmac; refresh manifest and retry",
-                            ));
-                        };
-                        if has_wrapped {
-                            let updated_pin = ToolPinRecord {
-                                server_id: server_id.clone(),
-                                approved_tools_sha256: expected_config_hmac.clone(),
-                                per_tool_hashes_json,
-                                strict_block: existing_pin.as_ref().is_some_and(|p| p.strict_block),
-                                drift_state: "clean".to_string(),
-                                observed_tools_sha256: None,
-                                observed_risk_flags_json: None,
-                                pinned_at: existing_pin
-                                    .as_ref()
-                                    .map(|p| p.pinned_at)
-                                    .unwrap_or(now_secs),
-                                updated_at: now_secs,
-                            };
-                            if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
-                                return ResponsePayload::Error(map_core_err(e));
-                            }
-                        }
-                        let _ = self
-                            .db
-                            .delete_review_queue_item_by_kind(instance_key, "tool_drift");
-                        self.manifest_metrics_cache.clear();
-                        if let Some(ref sup) = self.broker_supervisor {
-                            let sup_c = sup.clone();
-                            let sid_c = server_id.clone();
-                            tokio::spawn(async move {
-                                let _ = sup_c
-                                    .send_control(BrokerControlCommand::ReloadToolPins {
-                                        server_id: sid_c,
-                                    })
-                                    .await;
-                            });
-                        }
-                        self.seq = self.seq.saturating_add(1);
-                        self.rebuild_dto_snapshot();
-                        let _ = self
-                            .event_tx
-                            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                        return ResponsePayload::Ok(json!({
-                            "resolved": true,
-                            "approved": true,
-                            "kind": "tool_drift",
-                            "instance_key": instance_key,
-                            "server_id": server_id,
-                            "drift_state": "clean",
-                            "client": item.client.slug(),
-                            "server": item.server_name,
-                        }));
-                    } else {
-                        if has_wrapped {
-                            let updated_pin = ToolPinRecord {
-                                server_id: server_id.clone(),
-                                approved_tools_sha256: existing_pin
-                                    .as_ref()
-                                    .map(|p| p.approved_tools_sha256.clone())
-                                    .unwrap_or_default(),
-                                per_tool_hashes_json: existing_pin
-                                    .as_ref()
-                                    .map(|p| p.per_tool_hashes_json.clone())
-                                    .unwrap_or_else(|| "{}".to_string()),
-                                strict_block: true,
-                                drift_state: "blocked".to_string(),
-                                observed_tools_sha256: existing_pin
-                                    .as_ref()
-                                    .and_then(|p| p.observed_tools_sha256.clone())
-                                    .or_else(|| Some(expected_config_hmac.clone())),
-                                observed_risk_flags_json: existing_pin
-                                    .as_ref()
-                                    .and_then(|p| p.observed_risk_flags_json.clone()),
-                                pinned_at: existing_pin
-                                    .as_ref()
-                                    .map(|p| p.pinned_at)
-                                    .unwrap_or(now_secs),
-                                updated_at: now_secs,
-                            };
-                            if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
-                                return ResponsePayload::Error(map_core_err(e));
-                            }
-                        }
-                        let _ = self
-                            .db
-                            .delete_review_queue_item_by_kind(instance_key, "tool_drift");
-                        self.manifest_metrics_cache.clear();
-                        if let Some(ref sup) = self.broker_supervisor {
-                            let sup_c = sup.clone();
-                            let sid_c = server_id.clone();
-                            tokio::spawn(async move {
-                                let _ = sup_c
-                                    .send_control(BrokerControlCommand::ReloadToolPins {
-                                        server_id: sid_c,
-                                    })
-                                    .await;
-                            });
-                        }
-                        self.seq = self.seq.saturating_add(1);
-                        self.rebuild_dto_snapshot();
-                        let _ = self
-                            .event_tx
-                            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                        return ResponsePayload::Ok(json!({
-                            "resolved": true,
-                            "approved": false,
-                            "kind": "tool_drift",
-                            "instance_key": instance_key,
-                            "server_id": server_id,
-                            "drift_state": "blocked",
-                            "strict_block": true,
-                            "client": item.client.slug(),
-                            "server": item.server_name,
-                        }));
-                    }
+                    return ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        "unexpected command routing",
+                    ));
                 }
 
                 if *approve {
@@ -9014,16 +9330,6 @@ impl ManagerState {
                 }))
             }
             Command::ListServerTools { server_id } => self.handle_list_server_tools(server_id),
-            Command::SetServerToolPolicy {
-                server_id,
-                mode,
-                set_tools,
-                reset,
-            } => self.handle_set_server_tool_policy(server_id, mode.as_deref(), set_tools, *reset),
-            Command::SetToolPinStrictBlock {
-                server_id,
-                strict_block,
-            } => self.handle_set_tool_pin_strict_block(server_id, *strict_block),
             Command::GetToolCallStats { server_id, limit } => {
                 self.handle_get_tool_call_stats(server_id.as_deref(), *limit)
             }
@@ -9032,13 +9338,12 @@ impl ManagerState {
                 server_name,
                 env_key,
                 keychain_ref,
-                dry_run,
-            } => self.handle_bind_keychain_env(
+                dry_run: true,
+            } => self.handle_bind_keychain_env_dry_run(
                 client,
                 server_name,
                 env_key,
                 keychain_ref,
-                *dry_run,
                 peer,
             ),
             Command::SubscribeEvents
@@ -9051,6 +9356,9 @@ impl ManagerState {
             | Command::WrapAllSafe { dry_run: false, .. }
             | Command::SyncServerToClients { dry_run: false, .. }
             | Command::UnsyncServer { dry_run: false, .. }
+            | Command::SetServerToolPolicy { .. }
+            | Command::SetToolPinStrictBlock { .. }
+            | Command::BindKeychainEnv { dry_run: false, .. }
             | Command::BreakServerLock { .. }
             | Command::RefreshPathSnapshot {
                 probe_shell: true,
@@ -9150,18 +9458,21 @@ impl ManagerState {
         );
         let poison_map = scan_tools_poisoning(&parts.tools);
 
-        let mut tools = Vec::with_capacity(parts.tools.len());
-        for (idx, tool) in parts.tools.iter().enumerate() {
+        const SERVER_TOOLS_MAX_SERIALIZED_BYTES: usize = 768 * 1024;
+        let emit_cap = parts.tools.len().min(MAX_SERVER_TOOLS_IPC_ITEMS);
+        let mut tools = Vec::with_capacity(emit_cap);
+        for (idx, tool) in parts.tools.iter().enumerate().take(emit_cap) {
             let name = tool
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let description = tool
+            let raw_description = tool
                 .get("description")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let description =
+                sanitize_tool_description_display(raw_description, MAX_TOOL_DESCRIPTION_CHARS);
             let estimated_tokens = breakdown
                 .per_tool_tokens
                 .get(idx)
@@ -9181,8 +9492,11 @@ impl ManagerState {
                 "clean".to_string()
             };
             let risk_flags = poison_map.get(&name).cloned().unwrap_or_default();
-            let (calls_24h, last_called_unix_ms) =
-                per_tool_calls.get(&name).copied().unwrap_or((0, None));
+            let activity_key = activity_tool_label(&name);
+            let (calls_24h, last_called_unix_ms) = per_tool_calls
+                .get(&activity_key)
+                .copied()
+                .unwrap_or((0, None));
             tools.push(ServerToolInfoDto {
                 name,
                 description,
@@ -9195,7 +9509,7 @@ impl ManagerState {
             });
         }
 
-        ServerToolsResponseDto {
+        let mut dto = ServerToolsResponseDto {
             server_id: server_id.to_string(),
             mode,
             strict_block,
@@ -9205,7 +9519,30 @@ impl ManagerState {
             saved_tokens: breakdown.saved_tokens,
             token_grade: breakdown.server_grade.to_string(),
             tools,
+        };
+
+        // Guarantee serialized reply stays comfortably under MAX_FRAME_SIZE (1 MiB)
+        // even for pathological upstream catalogs with huge tool names or risk arrays.
+        if serde_json::to_vec(&dto)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX)
+            > SERVER_TOOLS_MAX_SERIALIZED_BYTES
+        {
+            for t in &mut dto.tools {
+                t.description.clear();
+            }
+            while !dto.tools.is_empty()
+                && serde_json::to_vec(&dto)
+                    .map(|b| b.len())
+                    .unwrap_or(usize::MAX)
+                    > SERVER_TOOLS_MAX_SERIALIZED_BYTES
+            {
+                let next_len = (dto.tools.len() * 3) / 4;
+                dto.tools.truncate(next_len);
+            }
         }
+
+        dto
     }
 
     fn handle_list_server_tools(&self, raw_server_id: &str) -> ResponsePayload {
@@ -9226,109 +9563,552 @@ impl ManagerState {
         ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
     }
 
-    fn handle_set_server_tool_policy(
+    fn finish_sync_mutation_reply(
+        &self,
+        req_id: Uuid,
+        idem_key: &Option<String>,
+        idem_binding: Option<&IdemBinding>,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+        payload: ResponsePayload,
+    ) {
+        if let Some(ref key) = idem_key {
+            self.finalize_v5_idempotency(key, idem_binding, &payload, now_epoch_secs());
+        }
+        if let Some(tx) = reply_tx {
+            let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                request_id: req_id,
+                replayed: false,
+                payload,
+            }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_governance_broker_reload(
         &mut self,
-        raw_server_id: &str,
-        mode: Option<&str>,
-        set_tools: &[ToolPolicyEntryDto],
-        reset: bool,
-    ) -> ResponsePayload {
-        let resolved_id = match resolve_wrapped_server_id(&self.db, raw_server_id) {
-            Ok(id) => id,
-            Err(err) => return ResponsePayload::Error(err),
+        req_id: Uuid,
+        idem_key: Option<String>,
+        idem_binding: Option<IdemBinding>,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+        sup: BrokerSupervisorHandle,
+        cmd: BrokerControlCommand,
+        kind: GovernanceReloadKind,
+    ) {
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let broker_result = match sup.send_control(cmd).await {
+                Ok(BrokerControlReply::Ack { .. }) => Ok(()),
+                Ok(BrokerControlReply::Error(err)) => Err(err.message),
+                Ok(_) => Err("unexpected broker control reply".to_string()),
+                Err(err) => Err(err.message),
+            };
+            let _ = internal_tx.send(InternalMsg::GovernanceReloadFinished {
+                idempotency_key: idem_key,
+                idem_binding,
+                request_id: req_id,
+                reply_tx,
+                coalesce_tx,
+                kind,
+                broker_result,
+            });
+        });
+    }
+
+    fn start_async_resolve_tool_drift_review_item(
+        &mut self,
+        ctrl: ControlEnvelope,
+        instance_key: String,
+        approve: bool,
+        expected_config_hmac: String,
+        idem_binding: Option<IdemBinding>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let item = match self.db.get_review_queue_item(&instance_key) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrNotFound,
+                        format!("review queue item '{instance_key}' not found"),
+                    )),
+                );
+                return;
+            }
+            Err(e) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
+            }
         };
-        if let Some(m) = mode {
-            if !matches!(m, "denylist" | "allowlist") {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrInvalidArgument,
-                    format!("invalid tool policy mode '{m}' (expected 'denylist' or 'allowlist')"),
-                ));
+
+        // Require IPC minor >= 5 for approving tool_drift items so legacy v2.4 UIs
+        // that ignore `kind`/`drift_detail` cannot blindly approve tool changes.
+        // Rejection (`approve == false`) remains available to older clients.
+        if approve && u32::from(ctrl.peer.negotiated_minor) < TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrUnsupportedVersion,
+                        format!(
+                            "approving tool_drift review items requires IPC minor >= {} (peer negotiated {})",
+                            TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR, ctrl.peer.negotiated_minor
+                        ),
+                    )
+                    .with_hint(
+                        "Upgrade MCP Pulse UI/CLI to v2.5.0+ to review changed tool definitions before approving, or reject/block the item.",
+                    ),
+                ),
+            );
+            return;
+        }
+
+        let server_id = item
+            .drift_detail_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ToolDriftDetailDto>(s).ok())
+            .map(|d| d.server_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                instance_key
+                    .strip_prefix("drift:")
+                    .unwrap_or(instance_key.as_str())
+                    .to_string()
+            });
+        let existing_pin = match self.db.get_tool_pin(&server_id) {
+            Ok(p) => p,
+            Err(e) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
+            }
+        };
+        // Allow retry when a prior approval saved the pin as clean for the same hash
+        // but connected-broker ReloadToolPins did not yet acknowledge.
+        let pin_matches = existing_pin.as_ref().is_none_or(|p| {
+            p.observed_tools_sha256.as_deref() == Some(expected_config_hmac.as_str())
+                || (approve
+                    && p.drift_state == "clean"
+                    && p.approved_tools_sha256 == expected_config_hmac)
+        });
+        if item.config_hmac != expected_config_hmac || !pin_matches {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(ApiError::new(
+                    ErrorCode::ErrCasMismatch,
+                    "expected_config_hmac does not match current observed tool drift hash",
+                )),
+            );
+            return;
+        }
+
+        let now_secs = now_epoch_secs();
+        let has_wrapped = self
+            .db
+            .get_wrapped_server(&server_id)
+            .ok()
+            .flatten()
+            .is_some();
+
+        if approve {
+            let Some(per_tool_hashes_json) = load_manifest_matching_tools_sha256(
+                &self.paths,
+                &self.db,
+                &server_id,
+                &expected_config_hmac,
+            ) else {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrCasMismatch,
+                        "cached manifest tools hash does not match expected_config_hmac; refresh manifest and retry",
+                    )),
+                );
+                return;
+            };
+            if has_wrapped {
+                let updated_pin = ToolPinRecord {
+                    server_id: server_id.clone(),
+                    approved_tools_sha256: expected_config_hmac.clone(),
+                    per_tool_hashes_json,
+                    strict_block: existing_pin.as_ref().is_some_and(|p| p.strict_block),
+                    drift_state: "clean".to_string(),
+                    observed_tools_sha256: None,
+                    observed_risk_flags_json: None,
+                    pinned_at: existing_pin
+                        .as_ref()
+                        .map(|p| p.pinned_at)
+                        .unwrap_or(now_secs),
+                    updated_at: now_secs,
+                };
+                if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Error(map_core_err(e)),
+                    );
+                    return;
+                }
+            }
+        } else if has_wrapped {
+            let updated_pin = ToolPinRecord {
+                server_id: server_id.clone(),
+                approved_tools_sha256: existing_pin
+                    .as_ref()
+                    .map(|p| p.approved_tools_sha256.clone())
+                    .unwrap_or_default(),
+                per_tool_hashes_json: existing_pin
+                    .as_ref()
+                    .map(|p| p.per_tool_hashes_json.clone())
+                    .unwrap_or_else(|| "{}".to_string()),
+                strict_block: true,
+                drift_state: "blocked".to_string(),
+                observed_tools_sha256: existing_pin
+                    .as_ref()
+                    .and_then(|p| p.observed_tools_sha256.clone())
+                    .or_else(|| Some(expected_config_hmac.clone())),
+                observed_risk_flags_json: existing_pin
+                    .as_ref()
+                    .and_then(|p| p.observed_risk_flags_json.clone()),
+                pinned_at: existing_pin
+                    .as_ref()
+                    .map(|p| p.pinned_at)
+                    .unwrap_or(now_secs),
+                updated_at: now_secs,
+            };
+            if let Err(e) = self.db.upsert_tool_pin(&updated_pin) {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
             }
         }
-        for entry in set_tools {
+
+        self.manifest_metrics_cache.clear();
+        if self.broker_alive {
+            if let Some(sup) = self.broker_supervisor.clone() {
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                self.dispatch_governance_broker_reload(
+                    req_id,
+                    idem_key,
+                    idem_binding,
+                    reply_tx,
+                    sup,
+                    BrokerControlCommand::ReloadToolPins {
+                        server_id: server_id.clone(),
+                    },
+                    GovernanceReloadKind::ToolDriftReview {
+                        instance_key,
+                        server_id,
+                        approve,
+                        client_slug: item.client.slug().to_string(),
+                        server_name: item.server_name,
+                    },
+                );
+                return;
+            }
+        }
+
+        let _ = self
+            .db
+            .delete_review_queue_item_by_kind(&instance_key, "tool_drift");
+        self.seq = self.seq.saturating_add(1);
+        self.rebuild_dto_snapshot();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        let payload = if approve {
+            ResponsePayload::Ok(json!({
+                "resolved": true,
+                "approved": true,
+                "kind": "tool_drift",
+                "instance_key": instance_key,
+                "server_id": server_id,
+                "drift_state": "clean",
+                "broker_applied": false,
+                "client": item.client.slug(),
+                "server": item.server_name,
+            }))
+        } else {
+            ResponsePayload::Ok(json!({
+                "resolved": true,
+                "approved": false,
+                "kind": "tool_drift",
+                "instance_key": instance_key,
+                "server_id": server_id,
+                "drift_state": "blocked",
+                "strict_block": true,
+                "broker_applied": false,
+                "client": item.client.slug(),
+                "server": item.server_name,
+            }))
+        };
+        self.finish_sync_mutation_reply(
+            req_id,
+            &idem_key,
+            idem_binding.as_ref(),
+            reply_tx,
+            payload,
+        );
+    }
+
+    fn start_async_set_server_tool_policy(
+        &mut self,
+        ctrl: ControlEnvelope,
+        raw_server_id: String,
+        mode: Option<String>,
+        set_tools: Vec<ToolPolicyEntryDto>,
+        reset: bool,
+        idem_binding: Option<IdemBinding>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let resolved_id = match resolve_wrapped_server_id(&self.db, &raw_server_id) {
+            Ok(id) => id,
+            Err(err) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(err),
+                );
+                return;
+            }
+        };
+        if let Some(ref m) = mode {
+            if !matches!(m.as_str(), "denylist" | "allowlist") {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrInvalidArgument,
+                        format!(
+                            "invalid tool policy mode '{m}' (expected 'denylist' or 'allowlist')"
+                        ),
+                    )),
+                );
+                return;
+            }
+        }
+        for entry in &set_tools {
             let trimmed = entry.tool_name.trim();
             if trimmed.is_empty() || trimmed.len() > 256 {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrInvalidArgument,
-                    "tool_name must be non-empty and at most 256 bytes",
-                ));
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(ApiError::new(
+                        ErrorCode::ErrInvalidArgument,
+                        "tool_name must be non-empty and at most 256 bytes",
+                    )),
+                );
+                return;
             }
         }
 
         let now_secs = now_epoch_secs();
         if reset {
             if let Err(e) = self.db.reset_tool_policies(&resolved_id) {
-                return ResponsePayload::Error(map_core_err(e));
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
             }
         }
-        if let Some(m) = mode {
+        if let Some(ref m) = mode {
             if let Err(e) = self.db.set_tool_policy_mode(&resolved_id, m, now_secs) {
-                return ResponsePayload::Error(map_core_err(e));
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
             }
         }
-        for entry in set_tools {
+        for entry in &set_tools {
             if let Err(e) = self.db.upsert_tool_policy(
                 &resolved_id,
                 entry.tool_name.trim(),
                 entry.enabled,
                 now_secs,
             ) {
-                return ResponsePayload::Error(map_core_err(e));
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
             }
         }
 
         self.manifest_metrics_cache.clear();
-        if let Some(ref sup) = self.broker_supervisor {
-            let sup_c = sup.clone();
-            let sid_c = resolved_id.clone();
-            tokio::spawn(async move {
-                let _ = sup_c
-                    .send_control(BrokerControlCommand::ReloadToolPolicies { server_id: sid_c })
-                    .await;
-            });
-        }
-
         self.seq = self.seq.saturating_add(1);
         self.rebuild_dto_snapshot();
         let _ = self
             .event_tx
             .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
+        if self.broker_alive {
+            if let Some(sup) = self.broker_supervisor.clone() {
+                self.dispatch_governance_broker_reload(
+                    req_id,
+                    idem_key,
+                    idem_binding,
+                    reply_tx,
+                    sup,
+                    BrokerControlCommand::ReloadToolPolicies {
+                        server_id: resolved_id.clone(),
+                    },
+                    GovernanceReloadKind::ToolPolicy {
+                        server_id: resolved_id,
+                    },
+                );
+                return;
+            }
+        }
+
         let updated = self.build_server_tools_response(&resolved_id);
-        ResponsePayload::Ok(serde_json::to_value(updated).unwrap_or(serde_json::Value::Null))
+        let payload =
+            ResponsePayload::Ok(serde_json::to_value(updated).unwrap_or(serde_json::Value::Null));
+        self.finish_sync_mutation_reply(
+            req_id,
+            &idem_key,
+            idem_binding.as_ref(),
+            reply_tx,
+            payload,
+        );
     }
 
-    fn handle_set_tool_pin_strict_block(
+    fn start_async_set_tool_pin_strict_block(
         &mut self,
-        raw_server_id: &str,
+        ctrl: ControlEnvelope,
+        raw_server_id: String,
         strict_block: bool,
-    ) -> ResponsePayload {
-        let resolved_id = match resolve_wrapped_server_id(&self.db, raw_server_id) {
+        idem_binding: Option<IdemBinding>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+        let reply_tx = ctrl.reply_tx;
+
+        let resolved_id = match resolve_wrapped_server_id(&self.db, &raw_server_id) {
             Ok(id) => id,
-            Err(err) => return ResponsePayload::Error(err),
+            Err(err) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(err),
+                );
+                return;
+            }
         };
         let now_secs = now_epoch_secs();
         let drift_state = match self.db.get_tool_pin(&resolved_id) {
-            Ok(Some(existing)) => {
-                if let Err(e) =
-                    self.db
-                        .set_tool_pin_strict_block(&resolved_id, strict_block, now_secs)
-                {
-                    return ResponsePayload::Error(map_core_err(e));
+            Ok(Some(mut existing)) => {
+                // Keep drift_state aligned with strict_block when toggling:
+                // disabling strict blocking transitions "blocked" -> "drifted" (preserving observed hash)
+                // so the broker stops blocking unapproved tools; enabling transitions "drifted" -> "blocked".
+                let next_drift_state = match (strict_block, existing.drift_state.as_str()) {
+                    (false, "blocked") => "drifted".to_string(),
+                    (true, "drifted") => "blocked".to_string(),
+                    _ => existing.drift_state.clone(),
+                };
+                existing.strict_block = strict_block;
+                existing.drift_state = next_drift_state.clone();
+                existing.updated_at = now_secs;
+                if let Err(e) = self.db.upsert_tool_pin(&existing) {
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Error(map_core_err(e)),
+                    );
+                    return;
                 }
-                existing.drift_state
+                next_drift_state
             }
             Ok(None) => {
                 let Some(parts) = load_raw_manifest_parts(&self.paths, &self.db, &resolved_id)
                 else {
-                    return ResponsePayload::Error(ApiError::new(
-                        ErrorCode::ErrNotFound,
-                        format!("no tool pin or cached manifest found for server '{resolved_id}'"),
-                    ));
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Error(ApiError::new(
+                            ErrorCode::ErrNotFound,
+                            format!(
+                                "no tool pin or cached manifest found for server '{resolved_id}'"
+                            ),
+                        )),
+                    );
+                    return;
                 };
                 let pin = match compute_tool_set_hashes(&parts.tools) {
                     Ok(p) => p,
-                    Err(e) => return ResponsePayload::Error(map_core_err(e)),
+                    Err(e) => {
+                        self.finish_sync_mutation_reply(
+                            req_id,
+                            &idem_key,
+                            idem_binding.as_ref(),
+                            reply_tx,
+                            ResponsePayload::Error(map_core_err(e)),
+                        );
+                        return;
+                    }
                 };
                 let per_tool_json = serde_json::to_string(&pin.per_tool_hashes)
                     .unwrap_or_else(|_| "{}".to_string());
@@ -9344,36 +10124,71 @@ impl ManagerState {
                     updated_at: now_secs,
                 };
                 if let Err(e) = self.db.upsert_tool_pin(&rec) {
-                    return ResponsePayload::Error(map_core_err(e));
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Error(map_core_err(e)),
+                    );
+                    return;
                 }
                 rec.drift_state
             }
-            Err(e) => return ResponsePayload::Error(map_core_err(e)),
+            Err(e) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
+            }
         };
 
         self.manifest_metrics_cache.clear();
-        if let Some(ref sup) = self.broker_supervisor {
-            let sup_c = sup.clone();
-            let sid_c = resolved_id.clone();
-            tokio::spawn(async move {
-                let _ = sup_c
-                    .send_control(BrokerControlCommand::ReloadToolPins { server_id: sid_c })
-                    .await;
-            });
-        }
-
         self.seq = self.seq.saturating_add(1);
         self.rebuild_dto_snapshot();
         let _ = self
             .event_tx
             .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
-        ResponsePayload::Ok(json!({
+        if self.broker_alive {
+            if let Some(sup) = self.broker_supervisor.clone() {
+                self.dispatch_governance_broker_reload(
+                    req_id,
+                    idem_key,
+                    idem_binding,
+                    reply_tx,
+                    sup,
+                    BrokerControlCommand::ReloadToolPins {
+                        server_id: resolved_id.clone(),
+                    },
+                    GovernanceReloadKind::ToolPinStrictBlock {
+                        server_id: resolved_id,
+                        strict_block,
+                        drift_state,
+                    },
+                );
+                return;
+            }
+        }
+
+        let payload = ResponsePayload::Ok(json!({
             "ok": true,
             "server_id": resolved_id,
             "strict_block": strict_block,
             "drift_state": drift_state,
-        }))
+            "broker_applied": false,
+        }));
+        self.finish_sync_mutation_reply(
+            req_id,
+            &idem_key,
+            idem_binding.as_ref(),
+            reply_tx,
+            payload,
+        );
     }
 
     fn handle_get_tool_call_stats(
@@ -9414,8 +10229,7 @@ impl ManagerState {
                     errors: row.error_calls_count,
                     blocked: row.blocked_calls_count,
                     last_ts: row.last_call_unix_ms,
-                    dur_sum: u64::from(row.avg_duration_ms)
-                        .saturating_mul(u64::from(row.calls_count)),
+                    dur_sum: row.total_duration_ms,
                 },
             );
         }
@@ -9473,8 +10287,10 @@ impl ManagerState {
             .into_iter()
             .map(|(sid, a)| {
                 let avg = if a.calls > 0 {
-                    u32::try_from((a.dur_sum + u64::from(a.calls) / 2) / u64::from(a.calls))
-                        .unwrap_or(u32::MAX)
+                    u32::try_from(
+                        a.dur_sum.saturating_add(u64::from(a.calls) / 2) / u64::from(a.calls),
+                    )
+                    .unwrap_or(u32::MAX)
                 } else {
                     0
                 };
@@ -9514,22 +10330,17 @@ impl ManagerState {
         ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
     }
 
-    fn handle_bind_keychain_env(
-        &mut self,
+    #[allow(clippy::result_large_err)]
+    fn validate_bind_keychain_env_inputs(
+        &self,
         client_str: &str,
         server_name: &str,
         env_key: &str,
         keychain_ref: &str,
-        dry_run: bool,
-        peer: &PeerContext,
-    ) -> ResponsePayload {
-        let (cid, _warn) =
-            match resolve_target_client(&self.config.home, client_str, Some(server_name)) {
-                Ok(pair) => pair,
-                Err(err) => return ResponsePayload::Error(err),
-            };
+    ) -> Result<(ClientId, String, String), ApiError> {
+        let (cid, _warn) = resolve_target_client(&self.config.home, client_str, Some(server_name))?;
         if cid == ClientId::Hermes {
-            return ResponsePayload::Error(ApiError::new(
+            return Err(ApiError::new(
                 ErrorCode::ErrUnsupportedWrap,
                 "Hermes uses YAML (NO_WRAP_V2) and does not support Keychain env binding",
             ));
@@ -9543,9 +10354,17 @@ impl ManagerState {
                 _ => b.is_ascii_alphanumeric() || b == b'_',
             });
         if !valid_env_key {
-            return ResponsePayload::Error(ApiError::new(
+            return Err(ApiError::new(
                 ErrorCode::ErrInvalidArgument,
                 "env_key must be a valid ASCII identifier (1..=128 chars, [A-Za-z_][A-Za-z0-9_]*)",
+            ));
+        }
+        if matches!(trimmed_key, "PATH" | "MCP_PULSE_BROKER_EPOCH") {
+            return Err(ApiError::new(
+                ErrorCode::ErrInvalidArgument,
+                format!(
+                    "env_key '{trimmed_key}' is reserved and managed by mcp-pulse-broker and cannot be bound to Keychain"
+                ),
             ));
         }
 
@@ -9553,89 +10372,212 @@ impl ManagerState {
         let parsed_ref = match parse_keychain_uri(keychain_ref) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                return ResponsePayload::Error(ApiError::new(
+                return Err(ApiError::new(
                     ErrorCode::ErrInvalidArgument,
                     "keychain_ref must start with 'keychain://' (e.g. keychain://account or keychain://service/account)",
                 ));
             }
             Err(e) => {
-                return ResponsePayload::Error(ApiError::new(
+                return Err(ApiError::new(
                     ErrorCode::ErrInvalidArgument,
                     format!("invalid keychain_ref URI: {e}"),
                 ));
             }
         };
-        let canonical_uri = parsed_ref.format_keychain_uri();
+        Ok((
+            cid,
+            trimmed_key.to_string(),
+            parsed_ref.format_keychain_uri(),
+        ))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn build_wrapped_keychain_patch(
+        cid: ClientId,
+        rec: &WrappedServerRecord,
+        trimmed_key: &str,
+        canonical_uri: &str,
+    ) -> Result<(String, String), ApiError> {
+        let mut env_map: serde_json::Map<String, serde_json::Value> =
+            if rec.original_env_json.expose_secret().trim().is_empty() {
+                serde_json::Map::new()
+            } else {
+                serde_json::from_str(rec.original_env_json.expose_secret()).map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::ErrConfigParse,
+                        format!(
+                            "corrupt stored original_env_json for '{}': {e}",
+                            rec.server_id
+                        ),
+                    )
+                })?
+            };
+        env_map.insert(
+            trimmed_key.to_string(),
+            serde_json::Value::String(canonical_uri.to_string()),
+        );
+        let new_env_json = serde_json::to_string(&env_map).map_err(|e| {
+            ApiError::new(
+                ErrorCode::ErrInternal,
+                format!("failed serializing updated original_env_json: {e}"),
+            )
+        })?;
+
+        // Patch the stored original_raw_node with comment-preserving CST / TOML edits;
+        // fail closed if either representation cannot be updated cleanly.
+        let updated_raw_node = if cid == ClientId::Codex {
+            patch_toml_env_key_core(
+                rec.original_raw_node.expose_secret(),
+                &rec.server_name,
+                trimmed_key,
+                canonical_uri,
+            )
+            .map_err(map_core_err)?
+        } else {
+            patch_jsonc_raw_server_node_env_key(
+                cid,
+                rec.original_raw_node.expose_secret(),
+                trimmed_key,
+                canonical_uri,
+            )
+            .map_err(map_core_err)?
+        };
+        Ok((new_env_json, updated_raw_node))
+    }
+
+    fn handle_bind_keychain_env_dry_run(
+        &self,
+        client_str: &str,
+        server_name: &str,
+        env_key: &str,
+        keychain_ref: &str,
+        peer: &PeerContext,
+    ) -> ResponsePayload {
+        let (cid, trimmed_key, canonical_uri) = match self.validate_bind_keychain_env_inputs(
+            client_str,
+            server_name,
+            env_key,
+            keychain_ref,
+        ) {
+            Ok(v) => v,
+            Err(err) => return ResponsePayload::Error(err),
+        };
+
+        // Case 1: wrapped server -> validate both original_env_json & original_raw_node without writing.
+        if let Ok(Some(rec)) = self
+            .db
+            .get_wrapped_server_by_client_server(cid, server_name)
+        {
+            if let Err(err) =
+                Self::build_wrapped_keychain_patch(cid, &rec, &trimmed_key, &canonical_uri)
+            {
+                return ResponsePayload::Error(err);
+            }
+            return ResponsePayload::Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "client": cid.slug(),
+                "server_name": server_name,
+                "env_key": trimmed_key,
+                "keychain_ref": canonical_uri,
+                "wrapped": true,
+                "config_path": rec.config_source,
+                "valid": true,
+            }));
+        }
+
+        // Case 2: unwrapped server -> read-only WAL dry-run preview (resolves symlinks, validates syntax).
+        let cfg_path = cid.default_config_path(&self.config.home);
+        let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
+        let caller_exe = peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", peer.peer_pid));
+        let key_c = trimmed_key.clone();
+        let uri_c = canonical_uri.clone();
+        let srv_c = server_name.to_string();
+        match wal.execute_config_patch(
+            &format!("dryrun-keychain-{}", Uuid::new_v4()),
+            cid,
+            server_name,
+            &cfg_path,
+            true,
+            &caller_exe,
+            now_epoch_secs(),
+            move |raw| {
+                if cid == ClientId::Codex {
+                    patch_toml_env_key_core(raw, &srv_c, &key_c, &uri_c)
+                } else {
+                    patch_jsonc_env_key_core(cid, raw, &srv_c, &key_c, &uri_c)
+                }
+            },
+        ) {
+            Ok(out) => ResponsePayload::Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "client": cid.slug(),
+                "server_name": server_name,
+                "env_key": trimmed_key,
+                "keychain_ref": canonical_uri,
+                "wrapped": false,
+                "config_path": cfg_path.display().to_string(),
+                "resolved_path": out.resolved_path.display().to_string(),
+                "valid": true,
+            })),
+            Err(e) => ResponsePayload::Error(map_core_err(e)),
+        }
+    }
+
+    fn start_async_bind_keychain_env(
+        &mut self,
+        mut ctrl: ControlEnvelope,
+        client_str: String,
+        server_name: String,
+        env_key: String,
+        keychain_ref: String,
+        idem_binding: Option<IdemBinding>,
+    ) {
+        let req_id = ctrl.request.request_id;
+        let idem_key = ctrl.request.idempotency_key.clone();
+
+        let (cid, trimmed_key, canonical_uri) = match self.validate_bind_keychain_env_inputs(
+            &client_str,
+            &server_name,
+            &env_key,
+            &keychain_ref,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    ctrl.reply_tx,
+                    ResponsePayload::Error(err),
+                );
+                return;
+            }
+        };
 
         // Case 1: server is currently wrapped -> patch wrapped_servers DB record (original_env_json + original_raw_node).
         if let Ok(Some(mut rec)) = self
             .db
-            .get_wrapped_server_by_client_server(cid, server_name)
+            .get_wrapped_server_by_client_server(cid, &server_name)
         {
-            let mut env_map: serde_json::Map<String, serde_json::Value> =
-                if rec.original_env_json.expose_secret().trim().is_empty() {
-                    serde_json::Map::new()
-                } else {
-                    serde_json::from_str(rec.original_env_json.expose_secret()).unwrap_or_default()
-                };
-            env_map.insert(
-                trimmed_key.to_string(),
-                serde_json::Value::String(canonical_uri.clone()),
-            );
-            let new_env_json = serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string());
-
-            let updated_raw_node = if cid == ClientId::Codex {
-                patch_toml_env_key(
-                    rec.original_raw_node.expose_secret(),
-                    &rec.server_name,
-                    trimmed_key,
-                    &canonical_uri,
-                )
-                .unwrap_or_else(|_| rec.original_raw_node.expose_secret().to_string())
-            } else if let Ok(mut node_val) =
-                serde_json::from_str::<serde_json::Value>(rec.original_raw_node.expose_secret())
-            {
-                if let Some(obj) = node_val.as_object_mut() {
-                    let env_field =
-                        if matches!(cid, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
-                            && (obj.contains_key("environment") || !obj.contains_key("env"))
-                        {
-                            "environment"
-                        } else {
-                            "env"
-                        };
-                    let env_obj = obj
-                        .entry(env_field.to_string())
-                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                    if !env_obj.is_object() {
-                        *env_obj = serde_json::Value::Object(serde_json::Map::new());
-                    }
-                    if let Some(m) = env_obj.as_object_mut() {
-                        m.insert(
-                            trimmed_key.to_string(),
-                            serde_json::Value::String(canonical_uri.clone()),
+            let (new_env_json, updated_raw_node) =
+                match Self::build_wrapped_keychain_patch(cid, &rec, &trimmed_key, &canonical_uri) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.finish_sync_mutation_reply(
+                            req_id,
+                            &idem_key,
+                            idem_binding.as_ref(),
+                            ctrl.reply_tx,
+                            ResponsePayload::Error(err),
                         );
+                        return;
                     }
-                }
-                serde_json::to_string_pretty(&node_val)
-                    .unwrap_or_else(|_| rec.original_raw_node.expose_secret().to_string())
-            } else {
-                rec.original_raw_node.expose_secret().to_string()
-            };
-
-            if dry_run {
-                return ResponsePayload::Ok(json!({
-                    "ok": true,
-                    "dry_run": true,
-                    "client": cid.slug(),
-                    "server_name": server_name,
-                    "env_key": trimmed_key,
-                    "keychain_ref": canonical_uri,
-                    "wrapped": true,
-                    "config_path": rec.config_source,
-                    "valid": true,
-                }));
-            }
+                };
 
             rec.original_env_json = SecretString::from(new_env_json.clone());
             rec.original_raw_node = SecretString::from(updated_raw_node);
@@ -9664,17 +10606,24 @@ impl ManagerState {
                     .ok();
             }
             if let Err(e) = self.db.upsert_wrapped_server(&rec) {
-                return ResponsePayload::Error(map_core_err(e));
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    ctrl.reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
             }
             if let Some(ref sup) = self.broker_supervisor {
                 sup.trigger_invalidate(rec.server_id.clone(), u64::from(rec.config_version));
             }
             tracing::info!(
                 client = cid.slug(),
-                server = server_name,
-                env_key = trimmed_key,
+                server = %server_name,
+                env_key = %trimmed_key,
                 keychain_ref = %canonical_uri,
-                caller_pid = peer.peer_pid,
+                caller_pid = ctrl.peer.peer_pid,
                 wrapped = true,
                 "bound keychain env reference on wrapped server"
             );
@@ -9686,7 +10635,7 @@ impl ManagerState {
                 .event_tx
                 .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
-            return ResponsePayload::Ok(json!({
+            let payload = ResponsePayload::Ok(json!({
                 "ok": true,
                 "dry_run": false,
                 "client": cid.slug(),
@@ -9696,128 +10645,134 @@ impl ManagerState {
                 "wrapped": true,
                 "config_path": rec.config_source,
             }));
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                ctrl.reply_tx,
+                payload,
+            );
+            return;
         }
 
-        // Case 2: unwrapped server in client's config file -> validate, backup, CAS, atomic write.
+        // Case 2: unwrapped server -> execute via recoverable WAL transaction (preserving symlinks).
+        if !self.check_tx_ready(req_id, &mut ctrl.reply_tx) {
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+            }
+            return;
+        }
+
+        let tx_id = format!("tx-keychain-{}", Uuid::new_v4());
+        let coalesce_tx = self.prepare_coalesce_tx(&idem_key);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let blocking_in_flight = Arc::new(AtomicBool::new(true));
+        let (test_delay, ignore_cancel) = self.take_test_tx_delay();
+
+        let paths = self.paths.clone();
         let cfg_path = cid.default_config_path(&self.config.home);
-        let raw_bytes = match fs::read(&cfg_path) {
-            Ok(b) => b,
-            Err(e) => {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrNotFound,
-                    format!("failed to read {} config: {e}", cid.slug()),
-                ));
-            }
-        };
-        let raw = match String::from_utf8(raw_bytes.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrInvalidJson,
-                    format!("non-UTF-8 config file {}: {e}", cfg_path.display()),
-                ));
-            }
-        };
-        let sha_before = hex::encode(Sha256::digest(&raw_bytes));
+        let recent_writes = self.recent_writes.clone();
+        let caller_exe = ctrl
+            .peer
+            .peer_exe
+            .clone()
+            .unwrap_or_else(|| format!("pid:{}", ctrl.peer.peer_pid));
+        let caller_pid = ctrl.peer.peer_pid;
+        let now_secs = now_epoch_secs();
+        let internal_tx = self.internal_tx.clone();
+        let reply_tx = ctrl.reply_tx;
 
-        let adapter = adapter_for(cid);
-        let servers = match adapter.list_servers(&raw) {
-            Ok(list) => list,
-            Err(e) => return ResponsePayload::Error(map_core_err(e)),
-        };
-        if !servers.iter().any(|s| s.name == server_name) {
-            return ResponsePayload::Error(ApiError::new(
-                ErrorCode::ErrNotFound,
-                format!("server '{server_name}' not found in {}", cid.slug()),
-            ));
-        }
-
-        let patched = if cid == ClientId::Codex {
-            match patch_toml_env_key(&raw, server_name, trimmed_key, &canonical_uri) {
-                Ok(s) => s,
-                Err(err) => return ResponsePayload::Error(err),
-            }
-        } else {
-            match patch_jsonc_env_key(cid, &raw, server_name, trimmed_key, &canonical_uri) {
-                Ok(s) => s,
-                Err(err) => return ResponsePayload::Error(err),
-            }
-        };
-
-        if let Err(e) = adapter.validate_syntax(&patched) {
-            return ResponsePayload::Error(map_core_err(e));
-        }
-
-        if dry_run {
-            return ResponsePayload::Ok(json!({
-                "ok": true,
-                "dry_run": true,
-                "client": cid.slug(),
-                "server_name": server_name,
-                "env_key": trimmed_key,
-                "keychain_ref": canonical_uri,
-                "wrapped": false,
-                "config_path": cfg_path.display().to_string(),
-                "valid": true,
-            }));
-        }
-
-        if let Err(e) = self.stash.create_backup(cid, &cfg_path, &raw_bytes) {
-            return ResponsePayload::Error(map_core_err(e));
-        }
-        match compute_file_sha256(&cfg_path) {
-            Ok(live_sha) if live_sha == sha_before => {}
-            Ok(_) => {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrConfigConflict,
-                    format!(
-                        "config file {} changed concurrently before bind_keychain_env write",
-                        cfg_path.display()
-                    ),
-                ));
-            }
-            Err(err) => return ResponsePayload::Error(err),
-        }
-
-        let sha_after = hex::encode(Sha256::digest(patched.as_bytes()));
-        {
-            let _in_flight = self.recent_writes.record_in_flight(&cfg_path);
-            if let Err(e) = atomic_write_config_preserving_mode(&cfg_path, patched.as_bytes()) {
-                return ResponsePayload::Error(ApiError::new(
-                    ErrorCode::ErrInternal,
-                    format!("failed atomic write to {}: {e}", cfg_path.display()),
-                ));
-            }
-            self.recent_writes.record(&cfg_path, sha_after);
-        }
-
-        tracing::info!(
-            client = cid.slug(),
-            server = server_name,
-            env_key = trimmed_key,
-            keychain_ref = %canonical_uri,
-            caller_pid = peer.peer_pid,
-            wrapped = false,
-            "bound keychain env reference in client config"
+        let tx_id_w = tx_id.clone();
+        let cancel_w = cancel_flag.clone();
+        let blocking_done_guard = BlockingDoneGuard::new(
+            Arc::clone(&blocking_in_flight),
+            tx_id_w.clone(),
+            internal_tx.clone(),
         );
-        self.invalidate_snapshot_caches();
-        self.reload_configured_servers();
-        self.seq = self.seq.saturating_add(1);
-        self.rebuild_dto_snapshot();
-        let _ = self
-            .event_tx
-            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
-        ResponsePayload::Ok(json!({
-            "ok": true,
-            "dry_run": false,
-            "client": cid.slug(),
-            "server_name": server_name,
-            "env_key": trimmed_key,
-            "keychain_ref": canonical_uri,
-            "wrapped": false,
-            "config_path": cfg_path.display().to_string(),
-        }))
+        let handle = tokio::task::spawn_blocking(move || {
+            let _blocking_done_guard = blocking_done_guard;
+            if sleep_test_delay(test_delay, ignore_cancel, &cancel_w) {
+                return;
+            }
+            let _in_flight = recent_writes.record_in_flight(&cfg_path);
+            let resolved_pre = fs::canonicalize(&cfg_path).ok();
+            let _in_flight_resolved = resolved_pre
+                .as_ref()
+                .filter(|p| p.as_path() != cfg_path.as_path())
+                .map(|p| recent_writes.record_in_flight(p));
+
+            let outcome = match StateDb::open(&paths.state_db_path) {
+                Ok(db) => {
+                    let audit = AuditLog::new(paths.audit_dir.clone());
+                    let stash =
+                        Plaintext0600Stash::new(paths.stash_dir.clone(), paths.backups_dir.clone());
+                    let wal = WalEngine::new(&paths.journal_path, &stash, &db, &audit);
+                    let key_c = trimmed_key.clone();
+                    let uri_c = canonical_uri.clone();
+                    let srv_c = server_name.clone();
+                    match wal.execute_config_patch(
+                        &tx_id_w,
+                        cid,
+                        &server_name,
+                        &cfg_path,
+                        false,
+                        &caller_exe,
+                        now_secs,
+                        move |raw| {
+                            if cid == ClientId::Codex {
+                                patch_toml_env_key_core(raw, &srv_c, &key_c, &uri_c)
+                            } else {
+                                patch_jsonc_env_key_core(cid, raw, &srv_c, &key_c, &uri_c)
+                            }
+                        },
+                    ) {
+                        Ok(out) => {
+                            recent_writes.record(&cfg_path, out.sha256_after.clone());
+                            if out.resolved_path != cfg_path {
+                                recent_writes.record(&out.resolved_path, out.sha256_after.clone());
+                            }
+                            Ok(out)
+                        }
+                        Err(CoreError::NeedsManualReview { tx_id, detail }) => Err(ApiError::new(
+                            ErrorCode::ErrNeedsManualReview,
+                            format!("WAL halted on NEEDS_MANUAL_REVIEW ({tx_id}): {detail}"),
+                        )),
+                        Err(e) => Err(map_core_err(e)),
+                    }
+                }
+                Err(e) => Err(map_core_err(e)),
+            };
+
+            let _ = internal_tx.send(InternalMsg::WalFinished {
+                tx_id: tx_id_w,
+                result: WalWorkResult::BindKeychainEnv {
+                    client: cid,
+                    server_name,
+                    env_key: trimmed_key,
+                    keychain_ref: canonical_uri,
+                    config_path: cfg_path,
+                    caller_pid,
+                    outcome,
+                },
+            });
+        });
+
+        let now = Instant::now();
+        self.active_tx = Some(ActiveTx {
+            tx_id,
+            started_at: now,
+            deadline: now + self.config.tx_watchdog_timeout,
+            handle,
+            cancel_flag,
+            blocking_in_flight,
+            timed_out_waiting_for_worker: false,
+            idempotency_key: idem_key,
+            idem_binding,
+            request_id: req_id,
+            reply_tx,
+            coalesce_tx,
+        });
     }
 
     /// Read-only helper returning 24h per-server `(calls_24h, last_call_unix_ms)` combining
@@ -13433,8 +14388,10 @@ impl ManagerState {
         }
 
         // Add read-only project-level hints (CWD-discovered project configs + ~/.claude.json projects),
-        // deduplicated by normalized `(project_root, server_name)`.
-        let mut seen_project_entries: HashSet<(String, String)> = HashSet::new();
+        // deduplicated by canonical `(client, project_root, server_name)` so independent clients
+        // (e.g., `.mcp.json` vs `.cursor/mcp.json`) in the same project root never drop each other,
+        // while `.mcp.json` and `~/.claude.json` projects still merge cleanly for Claude Code.
+        let mut seen_project_entries: HashSet<(ClientId, String, String)> = HashSet::new();
         for hint in &self.latest_project_hints {
             let proj_root = compute_project_root_for_dedup(&hint.path, hint.kind);
             let hint_client = project_hint_client_for_kind(hint.kind);
@@ -13443,7 +14400,11 @@ impl ManagerState {
 
             if !hint.parsed_servers.is_empty() {
                 for ps in &hint.parsed_servers {
-                    if !seen_project_entries.insert((proj_root.clone(), ps.name.clone())) {
+                    if !seen_project_entries.insert((
+                        hint_client,
+                        proj_root.clone(),
+                        ps.name.clone(),
+                    )) {
                         continue;
                     }
                     let desc = describe_server(&ps.name, "", &[]);
@@ -13520,7 +14481,8 @@ impl ManagerState {
                 }
             } else {
                 for sname in &hint.server_names {
-                    if !seen_project_entries.insert((proj_root.clone(), sname.clone())) {
+                    if !seen_project_entries.insert((hint_client, proj_root.clone(), sname.clone()))
+                    {
                         continue;
                     }
                     let desc = describe_server(sname, "", &[]);
@@ -13604,7 +14566,7 @@ impl ManagerState {
             .to_string();
         for cps in &self.latest_claude_project_servers {
             let norm_proj = cps.project_path.trim_end_matches('/').to_string();
-            if !seen_project_entries.insert((norm_proj, cps.name.clone())) {
+            if !seen_project_entries.insert((ClientId::ClaudeCode, norm_proj, cps.name.clone())) {
                 continue;
             }
             let parsed = cps.to_parsed_server();
@@ -13894,7 +14856,15 @@ impl ManagerState {
             })
             .collect();
 
-        let mut token_tax_by_client: BTreeMap<String, ClientTokenTaxDto> = BTreeMap::new();
+        // Deduplicate by configured server identity `(client, name)` so multiple live process
+        // instances of one configured server contribute tools, tokens, and savings only once.
+        struct ServerTaxEntry {
+            tools_count: u32,
+            disabled_tools_count: u32,
+            estimated_tokens: u32,
+            saved_tokens: u32,
+        }
+        let mut unique_server_tax: BTreeMap<(String, String), ServerTaxEntry> = BTreeMap::new();
         for entry in &mcps {
             if !entry.configured_enabled
                 || entry.project_scoped
@@ -13903,10 +14873,32 @@ impl ManagerState {
             {
                 continue;
             }
+            let key = (entry.client.clone(), entry.name.clone());
+            let tools = entry.tools_count.unwrap_or(0);
+            let disabled = entry.disabled_tools_count;
+            let est = entry.estimated_tokens.unwrap_or(0);
+            let saved = entry.saved_tokens;
+            unique_server_tax
+                .entry(key)
+                .and_modify(|e| {
+                    e.tools_count = e.tools_count.max(tools);
+                    e.disabled_tools_count = e.disabled_tools_count.max(disabled);
+                    e.estimated_tokens = e.estimated_tokens.max(est);
+                    e.saved_tokens = e.saved_tokens.max(saved);
+                })
+                .or_insert(ServerTaxEntry {
+                    tools_count: tools,
+                    disabled_tools_count: disabled,
+                    estimated_tokens: est,
+                    saved_tokens: saved,
+                });
+        }
+        let mut token_tax_by_client: BTreeMap<String, ClientTokenTaxDto> = BTreeMap::new();
+        for ((client, _name), srv) in unique_server_tax {
             let agg = token_tax_by_client
-                .entry(entry.client.clone())
+                .entry(client.clone())
                 .or_insert_with(|| ClientTokenTaxDto {
-                    client: entry.client.clone(),
+                    client,
                     enabled_servers: 0,
                     total_tools: 0,
                     disabled_tools: 0,
@@ -13915,16 +14907,10 @@ impl ManagerState {
                     grade: "A".to_string(),
                 });
             agg.enabled_servers = agg.enabled_servers.saturating_add(1);
-            agg.total_tools = agg
-                .total_tools
-                .saturating_add(entry.tools_count.unwrap_or(0));
-            agg.disabled_tools = agg
-                .disabled_tools
-                .saturating_add(entry.disabled_tools_count);
-            agg.estimated_tokens = agg
-                .estimated_tokens
-                .saturating_add(entry.estimated_tokens.unwrap_or(0));
-            agg.saved_tokens = agg.saved_tokens.saturating_add(entry.saved_tokens);
+            agg.total_tools = agg.total_tools.saturating_add(srv.tools_count);
+            agg.disabled_tools = agg.disabled_tools.saturating_add(srv.disabled_tools_count);
+            agg.estimated_tokens = agg.estimated_tokens.saturating_add(srv.estimated_tokens);
+            agg.saved_tokens = agg.saved_tokens.saturating_add(srv.saved_tokens);
         }
         let client_token_tax: Vec<ClientTokenTaxDto> = token_tax_by_client
             .into_values()
@@ -14036,12 +15022,9 @@ impl ManagerState {
 
         let tok_total: u32 = self
             .latest_full_dto
-            .mcps
+            .client_token_tax
             .iter()
-            .filter(|e| e.configured_enabled && !e.project_scoped)
-            .fold(0u32, |acc, e| {
-                acc.saturating_add(e.estimated_tokens.unwrap_or(0))
-            });
+            .fold(0u32, |acc, c| acc.saturating_add(c.estimated_tokens));
         let tok_grade = if tok_total > 0 {
             grade_client_tokens(tok_total).to_string()
         } else {
@@ -14722,30 +15705,38 @@ fn extract_keychain_env_keys_from_raw(
     keys
 }
 
-#[allow(clippy::result_large_err)]
-fn patch_jsonc_env_key(
+/// Mirrors `mcp_pulse_broker::router::activity_tool_label`:
+/// preserves `<= 128` Unicode chars verbatim, and maps `> 128` chars to
+/// `format!("{}#{}", prefix_111_chars, &sha256_hex[..16])` (exact 128 chars,
+/// deterministic, collision-free across shared prefixes).
+fn activity_tool_label(raw: &str) -> String {
+    if raw.chars().count() <= 128 {
+        return raw.to_string();
+    }
+    let prefix: String = raw.chars().take(111).collect();
+    let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+    format!("{prefix}#{}", &digest[..16])
+}
+
+fn patch_jsonc_env_key_core(
     client: ClientId,
     raw: &str,
     server_name: &str,
     env_key: &str,
     keychain_uri: &str,
-) -> Result<String, ApiError> {
+) -> mcp_pulse_core::Result<String> {
     let adapter = adapter_for(client);
-    let (_, block) = adapter
-        .patch_remove_for_stash(raw, server_name)
-        .map_err(map_core_err)?;
+    let (_, block) = adapter.patch_remove_for_stash(raw, server_name)?;
     let mut payload: serde_json::Value = serde_json::from_str(block.payload.expose_secret())
-        .map_err(|e| {
-            ApiError::new(
-                ErrorCode::ErrInvalidJson,
-                format!("failed parsing server entry '{server_name}': {e}"),
-            )
+        .map_err(|e| CoreError::ConfigParse {
+            client: client.slug().to_string(),
+            detail: format!("failed parsing server entry '{server_name}': {e}"),
         })?;
     let Some(server_obj) = payload.get_mut("value").and_then(|v| v.as_object_mut()) else {
-        return Err(ApiError::new(
-            ErrorCode::ErrInvalidJson,
-            format!("server entry '{server_name}' is not a JSON object"),
-        ));
+        return Err(CoreError::ConfigParse {
+            client: client.slug().to_string(),
+            detail: format!("server entry '{server_name}' is not a JSON object"),
+        });
     };
 
     let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
@@ -14768,40 +15759,36 @@ fn patch_jsonc_env_key(
         );
     }
 
-    let updated_node_json = serde_json::to_string_pretty(&payload["value"]).map_err(|e| {
-        ApiError::new(
-            ErrorCode::ErrInternal,
-            format!("failed serializing updated server node: {e}"),
-        )
-    })?;
-    adapter
-        .patch_restore_raw_node(raw, server_name, &SecretString::from(updated_node_json))
-        .map_err(map_core_err)
+    let updated_node_json =
+        serde_json::to_string_pretty(&payload["value"]).map_err(|e| CoreError::ConfigParse {
+            client: client.slug().to_string(),
+            detail: format!("failed serializing updated server node: {e}"),
+        })?;
+    adapter.patch_restore_raw_node(raw, server_name, &SecretString::from(updated_node_json))
 }
 
-#[allow(clippy::result_large_err)]
-fn patch_toml_env_key(
+fn patch_toml_env_key_core(
     raw: &str,
     server_name: &str,
     env_key: &str,
     keychain_uri: &str,
-) -> Result<String, ApiError> {
-    let mut doc = raw.parse::<DocumentMut>().map_err(|e| {
-        ApiError::new(
-            ErrorCode::ErrInvalidJson,
-            format!("invalid Codex TOML config: {e}"),
-        )
-    })?;
+) -> mcp_pulse_core::Result<String> {
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CoreError::ConfigParse {
+            client: ClientId::Codex.slug().to_string(),
+            detail: format!("invalid Codex TOML config: {e}"),
+        })?;
     let Some(server_tbl) = doc
         .get_mut("mcp_servers")
         .and_then(|i| i.as_table_mut())
         .and_then(|t| t.get_mut(server_name))
         .and_then(|i| i.as_table_mut())
     else {
-        return Err(ApiError::new(
-            ErrorCode::ErrNotFound,
-            format!("server '{server_name}' not found in Codex TOML [mcp_servers]"),
-        ));
+        return Err(CoreError::ServerNotFound {
+            client: ClientId::Codex.slug().to_string(),
+            server: server_name.to_string(),
+        });
     };
 
     if !server_tbl.contains_key("env") {
@@ -14822,44 +15809,6 @@ fn patch_toml_env_key(
     }
 
     Ok(doc.to_string())
-}
-
-fn atomic_write_config_preserving_mode(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let orig_mode = fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o600);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
-    let tmp_path = parent.join(format!(".{file_name}.mcppulse-tmp-{}", Uuid::new_v4()));
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(orig_mode)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)?;
-    if let Err(e) = (|| -> std::io::Result<()> {
-        file.write_all(data)?;
-        full_fsync_file(&file)?;
-        Ok(())
-    })() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(file);
-    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(orig_mode));
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    full_fsync_dir(parent)?;
-    Ok(())
 }
 
 fn strip_cwd_flags(args: &[String]) -> Vec<String> {
@@ -15358,6 +16307,8 @@ fn should_cache_idempotency_payload(payload: &ResponsePayload) -> bool {
                 | ErrorCode::ErrCasMismatch
                 | ErrorCode::ErrForbiddenProtectedTarget
                 | ErrorCode::ErrTxTimeout
+                | ErrorCode::ErrBrokerUnavailable
+                | ErrorCode::ErrUnsupportedVersion
         ),
     }
 }
@@ -17927,5 +18878,240 @@ mod tests {
         ));
         let resolved_err = resolve_wrapped_server_id(&state.db, "cursor:a_20b").unwrap_err();
         assert_eq!(resolved_err.code, ErrorCode::ErrNotWrapped);
+    }
+
+    #[test]
+    fn test_r1_project_dedup_keeps_independent_clients_in_same_root_and_merges_claude_sources() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let proj_root = home.join("workspace/shared-proj");
+        let mut state = make_test_state(home);
+
+        state.latest_project_hints = vec![
+            ProjectLevelConfigHint {
+                kind: "claude_code_project",
+                read_only: true,
+                badge_vi: "Cấu hình theo dự án".to_string(),
+                path: proj_root.join(".mcp.json"),
+                server_names: vec!["docs".to_string()],
+                parsed_servers: vec![mcp_pulse_core::config::ProjectServerSummary {
+                    name: "docs".to_string(),
+                    enabled: true,
+                    is_remote: false,
+                    env_refs: Vec::new(),
+                }],
+            },
+            ProjectLevelConfigHint {
+                kind: "cursor_project",
+                read_only: true,
+                badge_vi: "Cấu hình theo dự án".to_string(),
+                path: proj_root.join(".cursor/mcp.json"),
+                server_names: vec!["docs".to_string()],
+                parsed_servers: vec![mcp_pulse_core::config::ProjectServerSummary {
+                    name: "docs".to_string(),
+                    enabled: true,
+                    is_remote: true,
+                    env_refs: Vec::new(),
+                }],
+            },
+        ];
+        // Same project root also registered in ~/.claude.json projects -> must deduplicate
+        // against `.mcp.json` (both ClaudeCode) without dropping `.cursor/mcp.json` (Cursor)!
+        state.latest_claude_project_servers = vec![ClaudeProjectServer {
+            project_path: proj_root.display().to_string(),
+            name: "docs".to_string(),
+            enabled: true,
+            command: Some("/bin/echo".to_string()),
+            args: Vec::new(),
+            url: None,
+            has_env: false,
+            env_refs: Vec::new(),
+            transport: TransportKind::Stdio,
+            project_scoped: true,
+            wrappable: false,
+            blocked_reason_code: "project_scoped_read_only".to_string(),
+            remote_transport: None,
+            remote_has_headers: false,
+        }];
+
+        state.rebuild_dto_snapshot();
+        let docs_entries: Vec<&McpEntryDto> = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .filter(|m| m.project_scoped && m.name == "docs")
+            .collect();
+        assert_eq!(
+            docs_entries.len(),
+            2,
+            "independent clients (.mcp.json and .cursor/mcp.json) must both appear while Claude Code duplicates merge: {docs_entries:?}"
+        );
+        assert!(docs_entries
+            .iter()
+            .any(|m| m.client == "claude_code_project"));
+        assert!(docs_entries.iter().any(|m| m.client == "cursor_project"));
+    }
+
+    #[test]
+    fn test_r1_token_tax_and_compact_status_deduplicate_multiple_live_instances_of_same_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let cfg_path = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            json!({
+                "mcpServers": {
+                    "dup_srv": {
+                        "command": "/usr/local/bin/mcp-pulse",
+                        "args": ["proxy", "--server-id", "cursor__dup_srv", "--client", "cursor"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut state = make_test_state(home);
+        state
+            .db
+            .upsert_wrapped_server(&WrappedServerRecord {
+                server_id: "cursor__dup_srv".to_string(),
+                client: ClientId::Cursor,
+                config_source: cfg_path.display().to_string(),
+                server_name: "dup_srv".to_string(),
+                original_raw_node: secrecy::SecretString::from(
+                    r#"{"command":"/bin/echo","args":["dup"]}"#.to_string(),
+                ),
+                original_command_json: "\"/bin/echo\"".to_string(),
+                original_args_json: "[\"dup\"]".to_string(),
+                original_env_json: secrecy::SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "sha-dup".to_string(),
+                config_version: 1,
+                share_mode: "LAZY_ONLY_NO_SHARE".to_string(),
+                idle_minutes: 10,
+                call_timeout_secs: 60,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: false,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+        let tools_json = json!([
+            {"name": "tool_a", "description": "Alpha search tool with schema"},
+            {"name": "tool_b", "description": "Beta write tool with schema"}
+        ])
+        .to_string();
+        state.handle_broker_report(BrokerReport::ManifestCaptured {
+            server_id: "cursor__dup_srv".into(),
+            config_fingerprint: "fp-dup".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json,
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        });
+        state.reload_configured_servers();
+
+        // Push TWO live process rows for the same configured wrapped server `cursor:dup_srv`.
+        for (pid, st, status) in [
+            (9101, 91010, McpStatus::Active),
+            (9102, 91020, McpStatus::Duplicate),
+        ] {
+            state
+                .latest_snapshot
+                .mcps
+                .push(mcp_pulse_core::model::McpGroup {
+                    server_name: "dup_srv".to_string(),
+                    client: Some(ClientId::Cursor),
+                    real_host: "Cursor".to_string(),
+                    description_vi: describe_server("dup_srv", "/bin/echo", &[]),
+                    fingerprint: format!("fp-{pid}"),
+                    logical_fingerprint: "lfp-dup".to_string(),
+                    logical_duplicate_count: 2,
+                    stale_cwd: false,
+                    status,
+                    is_shared_daemon: false,
+                    root_pid: pid,
+                    start_abstime: st,
+                    self_phys_footprint_bytes: 16 * 1024 * 1024,
+                    tree_upper_bound_bytes: 16 * 1024 * 1024,
+                    children: Vec::new(),
+                    cwd: None,
+                    transport: McpTransport::Stdio,
+                    orphan_verdict: OrphanVerdict::NotOrphan,
+                });
+        }
+        state.rebuild_dto_snapshot();
+
+        let live_rows: Vec<&McpEntryDto> = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .filter(|m| m.client == "cursor" && m.name == "dup_srv")
+            .collect();
+        assert_eq!(
+            live_rows.len(),
+            2,
+            "both live process rows must remain in snapshot"
+        );
+        let single_tokens = live_rows[0]
+            .estimated_tokens
+            .expect("manifest tokens estimated");
+        assert!(single_tokens > 0);
+
+        let cursor_tax = state
+            .latest_full_dto
+            .client_token_tax
+            .iter()
+            .find(|c| c.client == "cursor")
+            .expect("cursor token tax present");
+        assert_eq!(cursor_tax.enabled_servers, 1);
+        assert_eq!(cursor_tax.total_tools, 2);
+        assert_eq!(cursor_tax.estimated_tokens, single_tokens);
+
+        let compact = state.build_compact_status();
+        assert_eq!(compact.tok_total, single_tokens);
     }
 }

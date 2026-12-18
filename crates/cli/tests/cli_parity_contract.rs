@@ -772,8 +772,36 @@ fn test_v2_5_cli_top_level_commands_keychain_guards_sort_and_13_clients() {
         );
     }
 
-    // Invalid `--sort` value must be rejected.
+    // Invalid `--sort` value must be rejected, and valid `--sort` must never pre-truncate.
     assert!(Cli::try_parse_from(["mcp-pulse", "list", "--sort", "bogus"]).is_err());
+    let compact_sort = Cli::try_parse_from([
+        "mcp-pulse",
+        "list",
+        "--compact",
+        "--sort",
+        "tokens",
+        "--limit",
+        "1",
+    ])
+    .unwrap();
+    assert!(matches!(
+        command_preview_for_contract(&compact_sort.command.unwrap()),
+        Some(Command::ListMcps {
+            compact: true,
+            limit: Some(usize::MAX),
+            ..
+        })
+    ));
+    let full_sort =
+        Cli::try_parse_from(["mcp-pulse", "list", "--sort", "tokens", "--limit", "1"]).unwrap();
+    assert!(matches!(
+        command_preview_for_contract(&full_sort.command.unwrap()),
+        Some(Command::ListMcps {
+            compact: false,
+            limit: None,
+            ..
+        })
+    ));
 
     // All 13 AI client slugs (including kebab-case aliases) parse & normalize cleanly.
     let client_cases = [

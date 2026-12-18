@@ -4,8 +4,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    classify_transport, sanitize_remote_url_display, ClientId, ConfigAdapter, ConfigFormat,
-    ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    classify_transport, sanitize_remote_url_display, select_first_nonblank_url, ClientId,
+    ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind,
+    WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -81,12 +82,7 @@ impl ConfigAdapter for YamlAdapter {
             let raw_http_url = srv_map
                 .get(Value::String("httpUrl".to_string()))
                 .and_then(|s| s.as_str());
-            let url = raw_url
-                .or(raw_server_url)
-                .or(raw_http_url)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let url = select_first_nonblank_url(&[raw_url, raw_server_url, raw_http_url]);
             let entry_type = srv_map
                 .get(Value::String("type".to_string()))
                 .and_then(|s| s.as_str());

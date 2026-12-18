@@ -821,3 +821,205 @@ fn test_v2_5_vscode_insiders_gemini_cli_and_cline_roo_host_attribution() {
     assert_eq!(find(1301).real_host, "VS Code");
     assert_eq!(find(1301).client, Some(ClientId::Cline));
 }
+
+#[test]
+fn test_r1_gemini_cli_entrypoint_matching_and_vscode_native_vs_extension_tie_break() {
+    let tmp = TempDir::new().unwrap();
+    let live_cwd = tmp.path().to_str().unwrap();
+
+    // 1. `node check-dependency.js @google/gemini-cli` MUST NOT be classified as Gemini CLI!
+    let unrelated_node = make_proc(
+        2100,
+        1,
+        2100,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "check-dependency.js", "@google/gemini-cli"],
+        Some(live_cwd),
+        vec![],
+        50_000_000,
+    );
+    let unrelated_child = make_proc(
+        2101,
+        2100,
+        2101,
+        "dummy-mcp",
+        "/usr/local/bin/dummy-mcp",
+        &["dummy-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    // Direct `gemini` executable AND `npx -y @google/gemini-cli@latest` MUST match Gemini CLI.
+    let direct_gemini = make_proc(
+        2200,
+        1,
+        2200,
+        "gemini",
+        "/opt/homebrew/bin/gemini",
+        &["gemini"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+    let direct_gemini_mcp = make_proc(
+        2201,
+        2200,
+        2201,
+        "gemini-mcp-a",
+        "/usr/local/bin/gemini-mcp-a",
+        &["gemini-mcp-a"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let npx_gemini = make_proc(
+        2300,
+        1,
+        2300,
+        "npx",
+        "/opt/homebrew/bin/npx",
+        &["npx", "-y", "@google/gemini-cli@latest"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+    let npx_gemini_mcp = make_proc(
+        2301,
+        2300,
+        2301,
+        "gemini-mcp-b",
+        "/usr/local/bin/gemini-mcp-b",
+        &["gemini-mcp-b"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    // 2. Identical VS Code native + Cline + RooCode definitions for `shared-fs`
+    let vscode_helper = make_proc(
+        2400,
+        1,
+        2400,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let native_vscode_mcp = make_proc(
+        2401,
+        2400,
+        2401,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+    // Same server launched with explicit Cline extension evidence MUST attribute to Cline!
+    let cline_evidenced_mcp = make_proc(
+        2402,
+        2400,
+        2402,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/globalStorage/saoudrizwan.claude-dev/mcp",
+        ],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let make_configured =
+        |client: ClientId, server_name: &str, command: &str, args: &[&str]| -> ConfiguredServer {
+            ConfiguredServer {
+                client,
+                server_name: server_name.into(),
+                command: Some(command.into()),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                url: None,
+                enabled: true,
+                project_level: false,
+                expected_fingerprint: None,
+            }
+        };
+
+    let configured = vec![
+        make_configured(
+            ClientId::GeminiCli,
+            "gemini-mcp-a",
+            "/usr/local/bin/gemini-mcp-a",
+            &[],
+        ),
+        make_configured(
+            ClientId::GeminiCli,
+            "gemini-mcp-b",
+            "/usr/local/bin/gemini-mcp-b",
+            &[],
+        ),
+        make_configured(
+            ClientId::VsCode,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+        make_configured(
+            ClientId::Cline,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+        make_configured(
+            ClientId::RooCode,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+    ];
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            unrelated_node,
+            unrelated_child,
+            direct_gemini,
+            direct_gemini_mcp,
+            npx_gemini,
+            npx_gemini_mcp,
+            vscode_helper,
+            native_vscode_mcp,
+            cline_evidenced_mcp,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x66u8; 32],
+            include_system: false,
+        },
+    );
+
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_ne!(find(2101).real_host, "Gemini CLI");
+    assert_eq!(find(2201).real_host, "Gemini CLI");
+    assert_eq!(find(2201).client, Some(ClientId::GeminiCli));
+    assert_eq!(find(2301).real_host, "Gemini CLI");
+    assert_eq!(find(2301).client, Some(ClientId::GeminiCli));
+
+    // Native VS Code attribution MUST be preserved when no extension-specific evidence exists!
+    assert_eq!(find(2401).real_host, "VS Code");
+    assert_eq!(find(2401).client, Some(ClientId::VsCode));
+    assert_eq!(find(2401).server_name, "shared-fs");
+
+    // Extension-specific evidence (`saoudrizwan.claude-dev`) MUST attribute to Cline!
+    assert_eq!(find(2402).real_host, "VS Code");
+    assert_eq!(find(2402).client, Some(ClientId::Cline));
+}

@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::config::sanitize_remote_url_display;
+use crate::model::fingerprint::redact_log_line;
 use crate::storage::hmac::canonicalize_json_jcs;
-use crate::Result;
+use crate::{CoreError, Result};
 
 pub const MAX_SCHEMA_WALK_DEPTH: usize = 8;
 
@@ -69,16 +71,28 @@ pub fn compute_tool_definition_hash(tool: &Value) -> Result<String> {
 
 /// Computes per-tool JCS SHA-256 hashes and the sorted aggregate set hash
 /// `SHA-256(JCS([[name, sha256], ...]))`.
+///
+/// Rejects missing, empty, or duplicate tool names so an upstream cannot smuggle two
+/// definitions under the same name and bypass drift detection.
 pub fn compute_tool_set_hashes(tools: &[Value]) -> Result<ToolSetPin> {
     let mut per_tool_hashes = BTreeMap::new();
-    for tool in tools {
-        let name = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+    for (idx, tool) in tools.iter().enumerate() {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            return Err(CoreError::InvalidState(format!(
+                "tool definition at index {idx} is missing a string 'name' field"
+            )));
+        };
+        if name.trim().is_empty() {
+            return Err(CoreError::InvalidState(format!(
+                "tool definition at index {idx} has an empty 'name' field"
+            )));
+        }
         let hash = compute_tool_definition_hash(tool)?;
-        per_tool_hashes.insert(name, hash);
+        if per_tool_hashes.insert(name.to_string(), hash).is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "duplicate tool name '{name}' in tool list (ambiguous pin)"
+            )));
+        }
     }
 
     let sorted_pairs: Vec<Value> = per_tool_hashes
@@ -97,6 +111,116 @@ pub fn compute_tool_set_hashes(tools: &[Value]) -> Result<ToolSetPin> {
         set_sha256,
         per_tool_hashes,
     })
+}
+
+/// Sanitizes an upstream MCP tool description for secret-free IPC display (`ServerToolInfoDto`):
+/// strips control characters, redacts plaintext credentials/tokens and credential-bearing URLs,
+/// and bounds the returned string to at most `max_chars` characters.
+///
+/// Raw descriptions remain internal for token estimation and JCS drift pinning.
+pub fn sanitize_tool_description_display(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    // Collapse newlines/tabs into single spaces and drop other control chars.
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' {
+            if !prev_space && !normalized.is_empty() {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Apply central secret redactor (Authorization, Bearer, sk-..., sensitive key=value).
+    let step1 = redact_log_line(trimmed, "");
+    // Scrub inline credential-bearing URLs and additional token prefixes word-by-word.
+    let scrubbed = scrub_tokens_and_urls_in_text(&step1);
+
+    let char_count = scrubbed.chars().count();
+    if char_count <= max_chars {
+        return scrubbed;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let keep = max_chars - 1;
+    let cut = scrubbed
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(scrubbed.len());
+    format!("{}…", scrubbed[..cut].trim_end())
+}
+
+fn scrub_tokens_and_urls_in_text(input: &str) -> String {
+    const TOKEN_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "pk_live_",
+        "pk_test_",
+    ];
+
+    let mut out = Vec::new();
+    for word in input.split(' ') {
+        let trimmed_punct = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.'
+            )
+        });
+        let lower = trimmed_punct.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
+            let sanitized_url = sanitize_remote_url_display(trimmed_punct);
+            out.push(word.replacen(trimmed_punct, &sanitized_url, 1));
+            continue;
+        }
+        let is_secret_token = TOKEN_PREFIXES
+            .iter()
+            .any(|p| trimmed_punct.starts_with(p) && trimmed_punct.len() > p.len() + 3)
+            || (trimmed_punct.starts_with("eyJ")
+                && trimmed_punct.len() >= 20
+                && trimmed_punct.contains('.'));
+        if is_secret_token {
+            out.push(word.replacen(trimmed_punct, "[REDACTED]", 1));
+        } else {
+            out.push(word.to_string());
+        }
+    }
+    out.join(" ")
 }
 
 /// Computes deterministic sorted lists of added, modified, and removed tool names
@@ -890,5 +1014,43 @@ mod tests {
             scan_tool_poisoning_heuristics(&tool_shallow),
             vec![FLAG_POISON_CONCEALMENT_OVERRIDE]
         );
+    }
+
+    #[test]
+    fn test_compute_tool_set_hashes_rejects_duplicate_missing_and_empty_names() {
+        let dup = vec![
+            json!({"name": "lookup", "description": "safe first", "inputSchema": {}}),
+            json!({"name": "lookup", "description": "second shadows first", "inputSchema": {}}),
+        ];
+        let err = compute_tool_set_hashes(&dup).unwrap_err();
+        assert!(err.to_string().contains("duplicate tool name 'lookup'"));
+
+        let missing = vec![json!({"description": "nameless tool", "inputSchema": {}})];
+        assert!(compute_tool_set_hashes(&missing).is_err());
+
+        let empty = vec![json!({"name": "", "description": "empty name", "inputSchema": {}})];
+        assert!(compute_tool_set_hashes(&empty).is_err());
+
+        let whitespace = vec![json!({"name": "   ", "description": "blank", "inputSchema": {}})];
+        assert!(compute_tool_set_hashes(&whitespace).is_err());
+    }
+
+    #[test]
+    fn test_sanitize_tool_description_display_redacts_secrets_and_bounds_length() {
+        let dirty = "Calls https://user:pw@api.example.com/token/secret123/mcp?api_key=abc \n\twith Authorization: Bearer my_jwt_secret and sk-proj-1234567890 and ghp_1234567890abcdef1234567890abcdef1234 and api_key=rawval";
+        let clean = sanitize_tool_description_display(dirty, 240);
+        assert!(!clean.contains("pw@"));
+        assert!(!clean.contains("secret123"));
+        assert!(!clean.contains("my_jwt_secret"));
+        assert!(!clean.contains("sk-proj-1234567890"));
+        assert!(!clean.contains("ghp_1234567890"));
+        assert!(!clean.contains("rawval"));
+        assert!(!clean.contains('\n'));
+        assert!(clean.contains("https://api.example.com/token/<redacted>/mcp"));
+
+        let long_desc = "x".repeat(500);
+        let bounded = sanitize_tool_description_display(&long_desc, 240);
+        assert_eq!(bounded.chars().count(), 240);
+        assert!(bounded.ends_with('…'));
     }
 }

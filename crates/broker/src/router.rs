@@ -47,8 +47,9 @@ use crate::control::CtlToken;
 use crate::epoch::BrokerEpochFile;
 use crate::pool::{
     check_6_share_gates, probe_process_tree_idle_rusage, ClientSessionInfo, InFlightCall,
-    NotificationReplayQueue, PendingUpstreamRequest, PoolInstance, PoolKey, PoolState, QueuedCall,
-    ReportQueue, ServerLock, ShareMode, UpstreamInitState, MAX_IN_FLIGHT_PER_INSTANCE,
+    InternalWaiter, NotificationReplayQueue, PendingUpstreamRequest, PoolInstance, PoolKey,
+    PoolState, QueuedCall, ReportQueue, ServerLock, ShareMode, TrackedDiscoverRequest,
+    UpstreamInitState, MAX_IN_FLIGHT_PER_INSTANCE,
 };
 use crate::{constant_time_eq, sha256_hex, BrokerConfig};
 
@@ -57,7 +58,10 @@ static NEXT_BROKER_EPOCH_U64: AtomicU64 = AtomicU64::new(1);
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const ACTIVITY_BUFFER_CAP: usize = 512;
 pub const ACTIVITY_FLUSH_THRESHOLD: usize = 64;
-pub const MAX_ACTIVITY_TOOL_NAME_BYTES: usize = 128;
+pub const MAX_ACTIVITY_TOOL_NAME_CHARS: usize = 128;
+const ACTIVITY_TOOL_HASH_HEX_LEN: usize = 16;
+const ACTIVITY_TOOL_PREFIX_CHARS: usize =
+    MAX_ACTIVITY_TOOL_NAME_CHARS - 1 - ACTIVITY_TOOL_HASH_HEX_LEN;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolPolicyMode {
@@ -102,6 +106,32 @@ impl Default for ToolPinRuntimeState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolGovernanceBlock {
+    PolicyDisabled,
+    DriftBlocked,
+}
+
+struct DeferredDispatchEffect {
+    session_id: Uuid,
+    stream_id: u32,
+    payload: Value,
+    activity: Option<PendingActivityRecord>,
+}
+
+fn is_tool_drift_blocked_in_state(state: &ToolPinRuntimeState, tool_name: &str) -> bool {
+    if state.blocked_tools.contains(tool_name) {
+        return true;
+    }
+    if state.drift_state == "blocked"
+        && !state.per_tool_hashes.is_empty()
+        && !state.per_tool_hashes.contains_key(tool_name)
+    {
+        return true;
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct PendingActivityRecord {
     client: String,
@@ -120,7 +150,7 @@ impl PendingActivityRecord {
         Some(Self {
             client: slot.client.clone(),
             server_id: server_id.to_string(),
-            tool_name: clamp_tool_name(tool_name),
+            tool_name: tool_name.to_string(),
             duration_ms: elapsed_ms_u32(slot.started_at),
             outcome,
         })
@@ -134,22 +164,24 @@ impl PendingActivityRecord {
         Some(Self {
             client: call.client.clone(),
             server_id: server_id.to_string(),
-            tool_name: clamp_tool_name(tool_name),
+            tool_name: tool_name.to_string(),
             duration_ms: elapsed_ms_u32(call.queued_at),
             outcome,
         })
     }
 }
 
-fn clamp_tool_name(raw: &str) -> String {
-    if raw.len() <= MAX_ACTIVITY_TOOL_NAME_BYTES {
+/// Derives the bounded `<= 128`-char activity grouping key for `tool_call_activity`.
+/// Names with `<= 128` Unicode scalar values are preserved verbatim (matching SQLite's char-count
+/// limit); longer names encode a deterministic 111-char prefix + `#` + 16-hex-char SHA-256 of
+/// the full name so distinct long tools sharing a prefix never collide.
+pub fn activity_tool_label(raw: &str) -> String {
+    if raw.chars().count() <= MAX_ACTIVITY_TOOL_NAME_CHARS {
         return raw.to_string();
     }
-    let mut end = MAX_ACTIVITY_TOOL_NAME_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_string()
+    let prefix: String = raw.chars().take(ACTIVITY_TOOL_PREFIX_CHARS).collect();
+    let digest = sha256_hex(raw.as_bytes());
+    format!("{prefix}#{}", &digest[..ACTIVITY_TOOL_HASH_HEX_LEN])
 }
 
 fn elapsed_ms_u32(started: Instant) -> u32 {
@@ -169,6 +201,10 @@ pub struct CachedManifestEntry {
     pub share_profile: String,
     pub config_hmac: String,
     pub binary_sha256: String,
+    pub client_caps_hash: String,
+    pub cwd_hash: String,
+    pub roots_hash: String,
+    pub client_info_hash: String,
     pub server_info: Option<Value>,
     pub instructions: Option<String>,
     pub capabilities: Value,
@@ -210,8 +246,11 @@ pub struct BrokerCore {
     pub sessions: Mutex<HashMap<Uuid, StubSessionWriter>>,
     pub pool: Mutex<PoolState>,
     pub manifest_mem_cache: Mutex<HashMap<ManifestCacheKey, CachedManifestEntry>>,
+    pub stale_sqlite_manifests: Mutex<HashSet<String>>,
+    pub invalidated_sqlite_row_hmacs: Mutex<HashMap<String, HashSet<String>>>,
     pub tool_policies: Mutex<HashMap<String, ToolPolicyState>>,
     pub tool_pins: Mutex<HashMap<String, ToolPinRuntimeState>>,
+    pub wrapped_at_ms_seen: Mutex<HashMap<String, i64>>,
     pub activity_buffer: Mutex<VecDeque<ToolCallMetaDto>>,
     pub draining_servers: Mutex<HashSet<String>>,
     pub probed_auto_sleep_servers: Mutex<HashSet<String>>,
@@ -252,8 +291,11 @@ impl BrokerCore {
             sessions: Mutex::new(HashMap::new()),
             pool: Mutex::new(PoolState::new()),
             manifest_mem_cache: Mutex::new(HashMap::new()),
+            stale_sqlite_manifests: Mutex::new(HashSet::new()),
+            invalidated_sqlite_row_hmacs: Mutex::new(HashMap::new()),
             tool_policies: Mutex::new(HashMap::new()),
             tool_pins: Mutex::new(HashMap::new()),
+            wrapped_at_ms_seen: Mutex::new(HashMap::new()),
             activity_buffer: Mutex::new(VecDeque::with_capacity(ACTIVITY_FLUSH_THRESHOLD)),
             draining_servers: Mutex::new(HashSet::new()),
             probed_auto_sleep_servers: Mutex::new(HashSet::new()),
@@ -264,23 +306,23 @@ impl BrokerCore {
         }
     }
 
-    pub fn get_or_load_tool_policy(&self, server_id: &str) -> ToolPolicyState {
+    pub fn get_or_load_tool_policy(&self, server_id: &str) -> Result<ToolPolicyState, String> {
         {
             let policies = self.tool_policies.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = policies.get(server_id) {
-                return existing.clone();
+                return Ok(existing.clone());
             }
         }
-        let loaded = load_tool_policy_from_db(&self.paths.state_db_path, server_id);
+        let loaded = load_tool_policy_from_db(&self.paths.state_db_path, server_id)?;
         let mut policies = self.tool_policies.lock().unwrap_or_else(|e| e.into_inner());
-        policies
+        Ok(policies
             .entry(server_id.to_string())
             .or_insert_with(|| loaded)
-            .clone()
+            .clone())
     }
 
-    pub fn reload_tool_policies(&self, server_id: &str) {
-        let loaded = load_tool_policy_from_db(&self.paths.state_db_path, server_id);
+    pub fn reload_tool_policies(&self, server_id: &str) -> Result<(), String> {
+        let loaded = load_tool_policy_from_db(&self.paths.state_db_path, server_id)?;
         {
             let mut policies = self.tool_policies.lock().unwrap_or_else(|e| e.into_inner());
             policies.insert(server_id.to_string(), loaded);
@@ -300,24 +342,26 @@ impl BrokerCore {
         for sid in target_sessions {
             self.deliver_or_queue_session_notification(sid, &notif);
         }
+        Ok(())
     }
 
-    pub fn get_or_load_tool_pin(&self, server_id: &str) -> ToolPinRuntimeState {
+    pub fn get_or_load_tool_pin(&self, server_id: &str) -> Result<ToolPinRuntimeState, String> {
         {
             let pins = self.tool_pins.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = pins.get(server_id) {
-                return existing.clone();
+                return Ok(existing.clone());
             }
         }
-        let loaded = load_tool_pin_from_db(&self.paths, server_id);
+        let loaded = load_tool_pin_from_db(&self.paths, server_id)?;
         let mut pins = self.tool_pins.lock().unwrap_or_else(|e| e.into_inner());
-        pins.entry(server_id.to_string())
+        Ok(pins
+            .entry(server_id.to_string())
             .or_insert_with(|| loaded)
-            .clone()
+            .clone())
     }
 
-    pub fn reload_tool_pins(&self, server_id: &str) {
-        let mut loaded = load_tool_pin_from_db(&self.paths, server_id);
+    pub fn reload_tool_pins(&self, server_id: &str) -> Result<(), String> {
+        let mut loaded = load_tool_pin_from_db(&self.paths, server_id)?;
         let mut pins = self.tool_pins.lock().unwrap_or_else(|e| e.into_inner());
         if loaded.drift_state != "clean" && loaded.blocked_tools.is_empty() {
             if let Some(prev) = pins.get(server_id) {
@@ -329,20 +373,85 @@ impl BrokerCore {
             }
         }
         pins.insert(server_id.to_string(), loaded);
+        Ok(())
     }
 
-    pub fn is_tool_drift_blocked(&self, server_id: &str, tool_name: &str) -> bool {
-        let state = self.get_or_load_tool_pin(server_id);
-        if state.blocked_tools.contains(tool_name) {
-            return true;
-        }
-        if state.drift_state == "blocked"
-            && !state.per_tool_hashes.is_empty()
-            && !state.per_tool_hashes.contains_key(tool_name)
+    pub fn is_tool_drift_blocked(&self, server_id: &str, tool_name: &str) -> Result<bool, String> {
+        let state = self.get_or_load_tool_pin(server_id)?;
+        Ok(is_tool_drift_blocked_in_state(&state, tool_name))
+    }
+
+    /// Pure in-memory governance check safe to call while holding `self.pool` (zero SQLite I/O;
+    /// lock order `pool -> tool_policies -> tool_pins` is strictly acyclic).
+    fn check_tool_governance_in_memory(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Option<ToolGovernanceBlock> {
         {
-            return true;
+            let policies = self.tool_policies.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(policy) = policies.get(server_id) {
+                if !policy.is_tool_enabled(tool_name) {
+                    return Some(ToolGovernanceBlock::PolicyDisabled);
+                }
+            }
         }
-        false
+        {
+            let pins = self.tool_pins.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = pins.get(server_id) {
+                if is_tool_drift_blocked_in_state(state, tool_name) {
+                    return Some(ToolGovernanceBlock::DriftBlocked);
+                }
+            }
+        }
+        None
+    }
+
+    /// Evicts cached tool policies and tool pins for `server_id` (e.g. on unwrap, drain, or
+    /// re-wrap) so a subsequent wrap under the same ID never inherits stale governance.
+    pub fn invalidate_governance_for_server(&self, server_id: &str) {
+        self.tool_policies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server_id);
+        self.tool_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server_id);
+        self.wrapped_at_ms_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server_id);
+    }
+
+    fn observe_wrap_lifetime(&self, server_id: &str, wrapped_at_ms: i64) {
+        let changed = {
+            let mut seen = self
+                .wrapped_at_ms_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match seen.get(server_id).copied() {
+                Some(prev) if prev != wrapped_at_ms => {
+                    seen.insert(server_id.to_string(), wrapped_at_ms);
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    seen.insert(server_id.to_string(), wrapped_at_ms);
+                    false
+                }
+            }
+        };
+        if changed {
+            self.tool_policies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(server_id);
+            self.tool_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(server_id);
+        }
     }
 
     pub fn record_tool_call_activity(
@@ -362,7 +471,7 @@ impl BrokerCore {
             ts_unix_ms: now_unix_ms(),
             client: client.to_string(),
             server_id: server_id.to_string(),
-            tool_name: clamp_tool_name(tool_name),
+            tool_name: activity_tool_label(tool_name),
             duration_ms,
             outcome: valid_outcome.to_string(),
         };
@@ -396,6 +505,37 @@ impl BrokerCore {
                 rec.outcome,
             );
         }
+    }
+
+    fn apply_deferred_dispatch_effects(&self, effects: Vec<DeferredDispatchEffect>) {
+        let mut activities = Vec::new();
+        for eff in effects {
+            if let Some(rec) = eff.activity {
+                activities.push(rec);
+            }
+            self.send_jsonrpc_to_session(eff.session_id, eff.stream_id, &eff.payload);
+        }
+        if !activities.is_empty() {
+            self.record_pending_activities(activities);
+        }
+    }
+
+    fn is_sqlite_manifest_stale(&self, server_id: &str) -> bool {
+        self.stale_sqlite_manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(server_id)
+    }
+
+    fn is_sqlite_row_hmac_invalidated(&self, server_id: &str, row_hmac: &str) -> bool {
+        if row_hmac.is_empty() {
+            return false;
+        }
+        self.invalidated_sqlite_row_hmacs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_id)
+            .is_some_and(|set| set.contains(row_hmac))
     }
 
     pub fn drain_activity_buffer(&self) -> Vec<ToolCallMetaDto> {
@@ -516,6 +656,11 @@ impl BrokerCore {
                     inst.warming_waiters.clear();
                     inst.fifo_queue.clear();
                     inst.internal_waiters.clear();
+                    for mut req in inst.active_discover_requests.drain(..) {
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     inst.pending_upstream_reqs.clear();
                     inst.progress_token_to_up_id.clear();
                     if let Some(child) = inst.child.take() {
@@ -536,6 +681,18 @@ impl BrokerCore {
                 inst.attached_sessions.remove(&session_id);
                 inst.warming_waiters.retain(|w| w.session_id != session_id);
                 inst.fifo_queue.retain(|q| q.session_id != session_id);
+                let mut kept_discovers = Vec::with_capacity(inst.active_discover_requests.len());
+                for mut req in inst.active_discover_requests.drain(..) {
+                    if req.session_id == session_id {
+                        inst.internal_waiters.remove(&req.upstream_id);
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    } else {
+                        kept_discovers.push(req);
+                    }
+                }
+                inst.active_discover_requests = kept_discovers;
                 inst.pending_upstream_reqs
                     .retain(|_, req| req.session_id != session_id);
                 recompute_attached_clients(inst, &session_clients);
@@ -643,6 +800,30 @@ impl BrokerCore {
                 .unwrap_or_else(|e| e.into_inner());
             cache.retain(|k, _| k.server_id != server_id);
         }
+        // Snapshot current SQLite manifest row HMACs and mark SQLite rows stale for this server
+        // so read-only broker lookups cannot serve pre-invalidation SQLite rows (even before
+        // the daemon asynchronously overwrites them).
+        if let Ok(db) = StateDb::open_readonly(&self.paths.state_db_path) {
+            if let Ok(rows) = db.list_manifests(server_id) {
+                let mut invalidated = self
+                    .invalidated_sqlite_row_hmacs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let set = invalidated.entry(server_id.to_string()).or_default();
+                for rec in rows {
+                    if !rec.row_hmac.is_empty() {
+                        set.insert(rec.row_hmac);
+                    }
+                }
+            }
+        }
+        {
+            let mut stale = self
+                .stale_sqlite_manifests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stale.insert(server_id.to_string());
+        }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         for inst in pool.instances.values_mut() {
             if inst.server_id == server_id {
@@ -678,7 +859,7 @@ impl BrokerCore {
                     reroute_waiters.append(&mut inst.warming_waiters);
                     reroute_waiters.extend(inst.fifo_queue.drain(..));
 
-                    if inst.in_flight.is_empty() {
+                    if inst.in_flight.is_empty() && inst.active_discover_requests.is_empty() {
                         if let Some(child) = inst.child.take() {
                             to_terminate_now.push(child);
                         }
@@ -692,6 +873,7 @@ impl BrokerCore {
         }
 
         self.invalidate_manifest_cache_for_server(server_id);
+        self.invalidate_governance_for_server(server_id);
 
         for child in to_terminate_now {
             tokio::spawn(async move {
@@ -824,8 +1006,9 @@ impl BrokerCore {
         if let Some(iid) = should_spawn {
             let core = Arc::clone(self);
             let sid = server_id.to_string();
+            let proto_for_wake = preferred_proto;
             tokio::spawn(async move {
-                wake_instance_task(core, iid, sid, false, Vec::new()).await;
+                wake_instance_task(core, iid, sid, false, Vec::new(), Some(proto_for_wake)).await;
             });
         }
         Ok(())
@@ -844,6 +1027,7 @@ impl BrokerCore {
                     inst.upstream_init = None;
                     inst.rusage_prev.clear();
                     inst.idle_since = None;
+                    inst.internal_waiters.clear();
                 }
             }
             if pool.total_in_flight_for_server(server_id) == 0 {
@@ -857,9 +1041,9 @@ impl BrokerCore {
         }
     }
 
-    /// Cleanly sleeps all currently `Active`, non-draining instances with zero in-flight or queued
-    /// calls, skipping any busy instances safely. Returns the count of instances transitioned to
-    /// `Sleeping`.
+    /// Cleanly sleeps all currently `Active`, non-draining instances with zero in-flight, queued,
+    /// or live internal probe work, skipping any busy instances safely. Returns the count of
+    /// instances transitioned to `Sleeping`.
     pub fn sleep_all_active(&self) -> usize {
         let mut children = Vec::new();
         let mut slept_count = 0usize;
@@ -869,9 +1053,7 @@ impl BrokerCore {
             for inst in pool.instances.values_mut() {
                 if inst.state == ProxyInstanceStateDto::Active
                     && !inst.dirty_draining
-                    && inst.in_flight.is_empty()
-                    && inst.fifo_queue.is_empty()
-                    && inst.warming_waiters.is_empty()
+                    && !inst.has_pending_work()
                 {
                     if let Some(child) = inst.child.take() {
                         children.push(child);
@@ -880,6 +1062,7 @@ impl BrokerCore {
                     inst.upstream_init = None;
                     inst.rusage_prev.clear();
                     inst.idle_since = None;
+                    inst.internal_waiters.clear();
                     slept_count += 1;
                     slept_servers.push(inst.server_id.clone());
                 }
@@ -887,14 +1070,11 @@ impl BrokerCore {
             for sid in slept_servers {
                 let still_active_or_busy = pool.instances.values().any(|i| {
                     i.server_id == sid
-                        && (i.state != ProxyInstanceStateDto::Sleeping
-                            || !i.in_flight.is_empty()
-                            || !i.warming_waiters.is_empty()
-                            || !i.fifo_queue.is_empty())
+                        && (i.state != ProxyInstanceStateDto::Sleeping || i.has_pending_work())
                 }) || pool
                     .draining
                     .values()
-                    .any(|i| i.server_id == sid && !i.in_flight.is_empty());
+                    .any(|i| i.server_id == sid && i.has_pending_work());
                 if !still_active_or_busy {
                     pool.server_locks.remove(&sid);
                 }
@@ -939,6 +1119,14 @@ impl BrokerCore {
                     inst.warming_started_at = None;
                     for (_, w) in inst.internal_waiters.drain() {
                         drop(w);
+                    }
+                    for mut req in inst.active_discover_requests.drain(..) {
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !req.cancelled {
+                            fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                        }
                     }
                     for q in inst.fifo_queue.drain(..) {
                         if let Some(rec) = PendingActivityRecord::from_queued(
@@ -1045,6 +1233,7 @@ impl BrokerCore {
         }
         while join_set.join_next().await.is_some() {}
 
+        self.invalidate_governance_for_server(server_id);
         {
             let mut draining = self
                 .draining_servers
@@ -1081,6 +1270,14 @@ impl BrokerCore {
                     inst.progress_token_to_up_id.clear();
                     for (_, w) in inst.internal_waiters.drain() {
                         drop(w);
+                    }
+                    for mut req in inst.active_discover_requests.drain(..) {
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !req.cancelled {
+                            fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                        }
                     }
                     for (_, slot) in inst.in_flight.drain() {
                         if !slot.cancelled {
@@ -1131,6 +1328,14 @@ impl BrokerCore {
                     inst.progress_token_to_up_id.clear();
                     for (_, w) in inst.internal_waiters.drain() {
                         drop(w);
+                    }
+                    for mut req in inst.active_discover_requests.drain(..) {
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !req.cancelled {
+                            fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                        }
                     }
                     for (_, slot) in inst.in_flight.drain() {
                         if !slot.cancelled {
@@ -1233,6 +1438,14 @@ impl BrokerCore {
                 for (_, w) in inst.internal_waiters.drain() {
                     drop(w);
                 }
+                for mut req in inst.active_discover_requests.drain(..) {
+                    if let Some(tx) = req.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if !req.cancelled {
+                        fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                    }
+                }
                 for (_, slot) in inst.in_flight.drain() {
                     if !slot.cancelled {
                         if let Some(rec) = PendingActivityRecord::from_in_flight(
@@ -1269,6 +1482,14 @@ impl BrokerCore {
                 inst.progress_token_to_up_id.clear();
                 for (_, w) in inst.internal_waiters.drain() {
                     drop(w);
+                }
+                for mut req in inst.active_discover_requests.drain(..) {
+                    if let Some(tx) = req.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if !req.cancelled {
+                        fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                    }
                 }
                 for (_, slot) in inst.in_flight.drain() {
                     if !slot.cancelled {
@@ -1424,16 +1645,20 @@ pub fn pool_key_server_id(k: &PoolKey) -> &str {
 pub async fn handle_stub_connection(core: Arc<BrokerCore>, stream: UnixStream, auth: AuthSession) {
     let (mut reader, mut writer) = stream.into_split();
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<(u32, u8, Vec<u8>)>();
-    let (config_version, stub_started_after_wrap, rec_config_hmac) =
-        StateDb::open_readonly(&core.paths.state_db_path)
-            .ok()
-            .and_then(|db| db.get_wrapped_server(&auth.server_id).ok().flatten())
-            .map(|rec| {
-                let after_wrap =
-                    rec.wrapped_at_ms <= 0 || (now_unix_ms() as i64) >= rec.wrapped_at_ms;
-                (rec.config_version as u64, after_wrap, rec.config_hmac)
-            })
-            .unwrap_or((1, true, None));
+    let wrapped_rec = StateDb::open_readonly(&core.paths.state_db_path)
+        .ok()
+        .and_then(|db| db.get_wrapped_server(&auth.server_id).ok().flatten());
+    let (config_version, stub_started_after_wrap, rec_config_hmac) = match wrapped_rec {
+        Some(rec) => {
+            core.observe_wrap_lifetime(&auth.server_id, rec.wrapped_at_ms);
+            let after_wrap = rec.wrapped_at_ms <= 0 || (now_unix_ms() as i64) >= rec.wrapped_at_ms;
+            (rec.config_version as u64, after_wrap, rec.config_hmac)
+        }
+        None => {
+            core.invalidate_governance_for_server(&auth.server_id);
+            (1, true, None)
+        }
+    };
     core.register_session(&auth, config_version, writer_tx);
     core.reports.push(BrokerReport::StubConnected {
         server_id: auth.server_id.clone(),
@@ -1543,42 +1768,84 @@ async fn handle_client_jsonrpc(
             // so disabled or drift-blocked tools NEVER wake sleeping upstreams.
             if m == "tools/call" {
                 if let Some(tool_name) = msg.pointer("/params/name").and_then(|v| v.as_str()) {
-                    let policy = core.get_or_load_tool_policy(&auth.server_id);
-                    if !policy.is_tool_enabled(tool_name) {
-                        core.record_tool_call_activity(
-                            &auth.client,
-                            &auth.server_id,
-                            tool_name,
-                            0,
-                            "blocked_policy",
-                        );
-                        send_tool_disabled_err(
-                            core,
-                            auth.session_id,
-                            stream_id,
-                            req_id,
-                            &auth.server_id,
-                            tool_name,
-                        );
-                        return;
+                    match core.get_or_load_tool_policy(&auth.server_id) {
+                        Ok(policy) => {
+                            if !policy.is_tool_enabled(tool_name) {
+                                core.record_tool_call_activity(
+                                    &auth.client,
+                                    &auth.server_id,
+                                    tool_name,
+                                    0,
+                                    "blocked_policy",
+                                );
+                                send_tool_disabled_err(
+                                    core,
+                                    auth.session_id,
+                                    stream_id,
+                                    req_id,
+                                    &auth.server_id,
+                                    tool_name,
+                                );
+                                return;
+                            }
+                        }
+                        Err(err_msg) => {
+                            core.record_tool_call_activity(
+                                &auth.client,
+                                &auth.server_id,
+                                tool_name,
+                                0,
+                                "upstream_error",
+                            );
+                            send_jsonrpc_err(
+                                core,
+                                auth.session_id,
+                                stream_id,
+                                req_id,
+                                -32000,
+                                &err_msg,
+                            );
+                            return;
+                        }
                     }
-                    if core.is_tool_drift_blocked(&auth.server_id, tool_name) {
-                        core.record_tool_call_activity(
-                            &auth.client,
-                            &auth.server_id,
-                            tool_name,
-                            0,
-                            "blocked_drift",
-                        );
-                        send_tool_drift_blocked_err(
-                            core,
-                            auth.session_id,
-                            stream_id,
-                            req_id,
-                            &auth.server_id,
-                            tool_name,
-                        );
-                        return;
+                    match core.is_tool_drift_blocked(&auth.server_id, tool_name) {
+                        Ok(true) => {
+                            core.record_tool_call_activity(
+                                &auth.client,
+                                &auth.server_id,
+                                tool_name,
+                                0,
+                                "blocked_drift",
+                            );
+                            send_tool_drift_blocked_err(
+                                core,
+                                auth.session_id,
+                                stream_id,
+                                req_id,
+                                &auth.server_id,
+                                tool_name,
+                            );
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err_msg) => {
+                            core.record_tool_call_activity(
+                                &auth.client,
+                                &auth.server_id,
+                                tool_name,
+                                0,
+                                "upstream_error",
+                            );
+                            send_jsonrpc_err(
+                                core,
+                                auth.session_id,
+                                stream_id,
+                                req_id,
+                                -32000,
+                                &err_msg,
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -1712,121 +1979,98 @@ async fn handle_client_jsonrpc(
                     }
                 }
 
-                if let Ok(resolved) = resolve_pool_key_for_auth(core, auth).await {
-                    if let Some(cached) = lookup_manifest_cache_for_discover(
-                        core,
-                        auth,
-                        &resolved,
-                        req_proto.as_deref(),
-                    ) {
-                        match cached.supports_server_discover {
-                            Some(false) => {
-                                send_jsonrpc_err(
-                                    core,
-                                    auth.session_id,
-                                    stream_id,
-                                    req_id,
-                                    -32601,
-                                    "Method not found: server/discover",
-                                );
-                                return;
-                            }
-                            Some(true) => {
-                                let result_body =
-                                    build_server_discover_result(core, &auth.server_id, &cached);
-                                core.send_jsonrpc_to_session(
-                                    auth.session_id,
-                                    stream_id,
-                                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                                );
-                                return;
-                            }
-                            None => {}
-                        }
-                    }
-
-                    // Active upstream (or unprobed warm instance): probe `server/discover` once.
-                    let warm_iid = {
-                        let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
-                        pool.instances.get_mut(&resolved.pool_key).and_then(|inst| {
-                            if inst.state == ProxyInstanceStateDto::Active && !inst.dirty_draining {
-                                inst.attached_sessions.insert(auth.session_id);
-                                if !inst.attached_clients.iter().any(|c| c == &auth.client) {
-                                    inst.attached_clients.push(auth.client.clone());
-                                }
-                                Some(inst.instance_id)
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    if let Some(iid) = warm_iid {
-                        match probe_and_persist_server_discover(
+                match resolve_pool_key_for_auth(core, auth).await {
+                    Ok(resolved) => {
+                        if let Some(cached) = lookup_manifest_cache_for_discover(
                             core,
-                            iid,
-                            &auth.server_id,
-                            None,
-                            Some(resolved.cache_ctx.clone()),
-                        )
-                        .await
-                        {
-                            Ok(DiscoverProbeOutcome::Supported(entry)) => {
-                                let result_body =
-                                    build_server_discover_result(core, &auth.server_id, &entry);
-                                core.send_jsonrpc_to_session(
-                                    auth.session_id,
-                                    stream_id,
-                                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                                );
-                            }
-                            Ok(DiscoverProbeOutcome::Unsupported(_)) => {
-                                send_jsonrpc_err(
-                                    core,
-                                    auth.session_id,
-                                    stream_id,
-                                    req_id,
-                                    -32601,
-                                    "Method not found: server/discover",
-                                );
-                            }
-                            Err(err_msg) => {
-                                send_jsonrpc_err(
-                                    core,
-                                    auth.session_id,
-                                    stream_id,
-                                    req_id,
-                                    -32001,
-                                    &err_msg,
-                                );
+                            auth,
+                            &resolved,
+                            req_proto.as_deref(),
+                        ) {
+                            match cached.supports_server_discover {
+                                Some(false) => {
+                                    send_jsonrpc_err(
+                                        core,
+                                        auth.session_id,
+                                        stream_id,
+                                        req_id,
+                                        -32601,
+                                        "Method not found: server/discover",
+                                    );
+                                    return;
+                                }
+                                Some(true) => {
+                                    match try_build_server_discover_result(
+                                        core,
+                                        &auth.server_id,
+                                        &cached,
+                                    ) {
+                                        Ok(result_body) => {
+                                            core.send_jsonrpc_to_session(
+                                                auth.session_id,
+                                                stream_id,
+                                                &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
+                                            );
+                                        }
+                                        Err(err_msg) => {
+                                            send_jsonrpc_err(
+                                                core,
+                                                auth.session_id,
+                                                stream_id,
+                                                req_id,
+                                                -32000,
+                                                &err_msg,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                None => {}
                             }
                         }
-                        return;
-                    }
-                } else if let Some(dm) = load_valid_disk_manifest(&auth.manifest_path, None) {
-                    match dm.supports_server_discover {
-                        Some(false) => {
-                            send_jsonrpc_err(
+
+                        // Active upstream (or unprobed warm instance): spawn tracked non-blocking
+                        // `server/discover` probe so the session reader loop remains free to serve
+                        // `ping` and process `notifications/cancelled`.
+                        let warm_iid = {
+                            let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+                            pool.instances.get_mut(&resolved.pool_key).and_then(|inst| {
+                                if inst.state == ProxyInstanceStateDto::Active
+                                    && !inst.dirty_draining
+                                {
+                                    inst.attached_sessions.insert(auth.session_id);
+                                    if !inst.attached_clients.iter().any(|c| c == &auth.client) {
+                                        inst.attached_clients.push(auth.client.clone());
+                                    }
+                                    Some(inst.instance_id)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(iid) = warm_iid {
+                            spawn_tracked_active_discover_probe(
                                 core,
+                                iid,
+                                auth.server_id.clone(),
                                 auth.session_id,
                                 stream_id,
                                 req_id,
-                                -32601,
-                                "Method not found: server/discover",
+                                Some(resolved.cache_ctx.clone()),
                             );
                             return;
                         }
-                        Some(true) => {
-                            let entry = cached_entry_from_disk_manifest(dm);
-                            let result_body =
-                                build_server_discover_result(core, &auth.server_id, &entry);
-                            core.send_jsonrpc_to_session(
-                                auth.session_id,
-                                stream_id,
-                                &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                            );
-                            return;
-                        }
-                        None => {}
+                    }
+                    Err(err_msg) => {
+                        send_jsonrpc_err(
+                            core,
+                            auth.session_id,
+                            stream_id,
+                            req_id,
+                            -32000,
+                            &err_msg,
+                        );
+                        return;
                     }
                 }
             }
@@ -1842,7 +2086,7 @@ async fn handle_client_jsonrpc(
                     if let Some(cached) =
                         lookup_manifest_cache(core, auth, &resolved, req_proto.as_deref())
                     {
-                        let result_body = build_list_result(
+                        match try_build_list_result(
                             core,
                             &auth.server_id,
                             m.as_str(),
@@ -1850,12 +2094,25 @@ async fn handle_client_jsonrpc(
                             &cached.resources,
                             &cached.prompts,
                             cached.list_meta.as_ref(),
-                        );
-                        core.send_jsonrpc_to_session(
-                            auth.session_id,
-                            stream_id,
-                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                        );
+                        ) {
+                            Ok(result_body) => {
+                                core.send_jsonrpc_to_session(
+                                    auth.session_id,
+                                    stream_id,
+                                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
+                                );
+                            }
+                            Err(err_msg) => {
+                                send_jsonrpc_err(
+                                    core,
+                                    auth.session_id,
+                                    stream_id,
+                                    req_id,
+                                    -32000,
+                                    &err_msg,
+                                );
+                            }
+                        }
                         return;
                     }
 
@@ -1890,7 +2147,7 @@ async fn handle_client_jsonrpc(
                         .await
                         {
                             Ok(entry) => {
-                                let result_body = build_list_result(
+                                match try_build_list_result(
                                     core,
                                     &auth.server_id,
                                     m.as_str(),
@@ -1898,12 +2155,25 @@ async fn handle_client_jsonrpc(
                                     &entry.resources,
                                     &entry.prompts,
                                     entry.list_meta.as_ref(),
-                                );
-                                core.send_jsonrpc_to_session(
-                                    auth.session_id,
-                                    stream_id,
-                                    &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                                );
+                                ) {
+                                    Ok(result_body) => {
+                                        core.send_jsonrpc_to_session(
+                                            auth.session_id,
+                                            stream_id,
+                                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
+                                        );
+                                    }
+                                    Err(err_msg) => {
+                                        send_jsonrpc_err(
+                                            core,
+                                            auth.session_id,
+                                            stream_id,
+                                            req_id,
+                                            -32000,
+                                            &err_msg,
+                                        );
+                                    }
+                                }
                             }
                             Err(err_msg) => {
                                 send_jsonrpc_err(
@@ -1921,7 +2191,7 @@ async fn handle_client_jsonrpc(
                 } else if let Some(cached) =
                     load_valid_disk_manifest(&auth.manifest_path, req_proto.as_deref())
                 {
-                    let result_body = build_list_result(
+                    match try_build_list_result(
                         core,
                         &auth.server_id,
                         m.as_str(),
@@ -1929,12 +2199,25 @@ async fn handle_client_jsonrpc(
                         &cached.resources,
                         &cached.prompts,
                         cached.list_meta.as_ref(),
-                    );
-                    core.send_jsonrpc_to_session(
-                        auth.session_id,
-                        stream_id,
-                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
-                    );
+                    ) {
+                        Ok(result_body) => {
+                            core.send_jsonrpc_to_session(
+                                auth.session_id,
+                                stream_id,
+                                &json!({ "jsonrpc": "2.0", "id": req_id, "result": result_body }),
+                            );
+                        }
+                        Err(err_msg) => {
+                            send_jsonrpc_err(
+                                core,
+                                auth.session_id,
+                                stream_id,
+                                req_id,
+                                -32000,
+                                &err_msg,
+                            );
+                        }
+                    }
                     return;
                 }
             }
@@ -1943,7 +2226,7 @@ async fn handle_client_jsonrpc(
             let call_tool_name = if m == "tools/call" {
                 msg.pointer("/params/name")
                     .and_then(|v| v.as_str())
-                    .map(clamp_tool_name)
+                    .map(String::from)
             } else {
                 None
             };
@@ -2042,32 +2325,37 @@ fn shared_broker_client_info() -> Value {
     json!({ "name": "mcp-pulse-broker", "version": env!("CARGO_PKG_VERSION") })
 }
 
-fn load_tool_policy_from_db(db_path: &Path, server_id: &str) -> ToolPolicyState {
-    let Ok(db) = StateDb::open_readonly(db_path) else {
-        return ToolPolicyState::default();
-    };
-    let mode = match db.get_tool_policy_mode(server_id).ok().flatten().as_deref() {
+fn load_tool_policy_from_db(db_path: &Path, server_id: &str) -> Result<ToolPolicyState, String> {
+    let db = StateDb::open_readonly(db_path)
+        .map_err(|e| format!("failed to open state.db for tool policy: {e}"))?;
+    let mode = match db
+        .get_tool_policy_mode(server_id)
+        .map_err(|e| format!("failed to read tool policy mode for '{server_id}': {e}"))?
+        .as_deref()
+    {
         Some("allowlist") => ToolPolicyMode::Allowlist,
         _ => ToolPolicyMode::Denylist,
     };
     let entries = db
         .list_tool_policies(server_id)
-        .unwrap_or_default()
+        .map_err(|e| format!("failed to read tool policies for '{server_id}': {e}"))?
         .into_iter()
         .map(|rec| (rec.tool_name, rec.enabled))
         .collect();
-    ToolPolicyState { mode, entries }
+    Ok(ToolPolicyState { mode, entries })
 }
 
-fn load_tool_pin_from_db(paths: &AppPaths, server_id: &str) -> ToolPinRuntimeState {
-    let Ok(db) = StateDb::open_readonly(&paths.state_db_path) else {
-        return ToolPinRuntimeState::default();
+fn load_tool_pin_from_db(paths: &AppPaths, server_id: &str) -> Result<ToolPinRuntimeState, String> {
+    let db = StateDb::open_readonly(&paths.state_db_path)
+        .map_err(|e| format!("failed to open state.db for tool pin: {e}"))?;
+    let Some(rec) = db
+        .get_tool_pin(server_id)
+        .map_err(|e| format!("failed to read tool pin for '{server_id}': {e}"))?
+    else {
+        return Ok(ToolPinRuntimeState::default());
     };
-    let Ok(Some(rec)) = db.get_tool_pin(server_id) else {
-        return ToolPinRuntimeState::default();
-    };
-    let per_tool_hashes: BTreeMap<String, String> =
-        serde_json::from_str(&rec.per_tool_hashes_json).unwrap_or_default();
+    let per_tool_hashes: BTreeMap<String, String> = serde_json::from_str(&rec.per_tool_hashes_json)
+        .map_err(|e| format!("failed to parse per_tool_hashes_json for '{server_id}': {e}"))?;
     let drift_state = if rec.drift_state.is_empty() {
         "clean".to_string()
     } else {
@@ -2096,20 +2384,24 @@ fn load_tool_pin_from_db(paths: &AppPaths, server_id: &str) -> ToolPinRuntimeSta
             }
         }
     }
-    ToolPinRuntimeState {
+    Ok(ToolPinRuntimeState {
         approved_tools_sha256: Some(rec.approved_tools_sha256),
         per_tool_hashes,
         strict_block: rec.strict_block,
         drift_state,
         blocked_tools,
-    }
+    })
 }
 
-pub fn filter_tools_for_server(core: &BrokerCore, server_id: &str, tools: &Value) -> Value {
+fn try_filter_tools_for_server(
+    core: &BrokerCore,
+    server_id: &str,
+    tools: &Value,
+) -> Result<Value, String> {
     let Some(arr) = tools.as_array() else {
-        return tools.clone();
+        return Ok(tools.clone());
     };
-    let policy = core.get_or_load_tool_policy(server_id);
+    let policy = core.get_or_load_tool_policy(server_id)?;
     let filtered: Vec<Value> = arr
         .iter()
         .filter(|tool| match tool.get("name").and_then(|v| v.as_str()) {
@@ -2118,7 +2410,11 @@ pub fn filter_tools_for_server(core: &BrokerCore, server_id: &str, tools: &Value
         })
         .cloned()
         .collect();
-    Value::Array(filtered)
+    Ok(Value::Array(filtered))
+}
+
+pub fn filter_tools_for_server(core: &BrokerCore, server_id: &str, tools: &Value) -> Value {
+    try_filter_tools_for_server(core, server_id, tools).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
 fn build_list_meta(
@@ -2147,7 +2443,7 @@ fn build_list_meta(
     }
 }
 
-fn build_list_result(
+fn try_build_list_result(
     core: &BrokerCore,
     server_id: &str,
     method: &str,
@@ -2155,13 +2451,13 @@ fn build_list_result(
     resources: &Value,
     prompts: &Value,
     list_meta: Option<&Value>,
-) -> Value {
+) -> Result<Value, String> {
     let mut obj = serde_json::Map::new();
     let meta_key = match method {
         "tools/list" => {
             obj.insert(
                 "tools".to_string(),
-                filter_tools_for_server(core, server_id, tools),
+                try_filter_tools_for_server(core, server_id, tools)?,
             );
             Some("tools")
         }
@@ -2180,15 +2476,15 @@ fn build_list_result(
             obj.insert("_meta".to_string(), meta.clone());
         }
     }
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
-fn build_server_discover_result(
+fn try_build_server_discover_result(
     core: &BrokerCore,
     server_id: &str,
     entry: &CachedManifestEntry,
-) -> Value {
-    let filtered_tools = filter_tools_for_server(core, server_id, &entry.tools);
+) -> Result<Value, String> {
+    let filtered_tools = try_filter_tools_for_server(core, server_id, &entry.tools)?;
     let mut obj = serde_json::Map::new();
     obj.insert(
         "protocolVersion".to_string(),
@@ -2232,28 +2528,7 @@ fn build_server_discover_result(
     {
         obj.insert("_meta".to_string(), meta.clone());
     }
-    Value::Object(obj)
-}
-
-fn cached_entry_from_disk_manifest(dm: DiskManifest) -> CachedManifestEntry {
-    CachedManifestEntry {
-        key: ManifestCacheKey {
-            server_id: dm.server_id,
-            protocol_version: dm.protocol_version,
-            cache_key_hmac: String::new(),
-        },
-        share_profile: "lazy_only".to_string(),
-        config_hmac: dm.config_fingerprint,
-        binary_sha256: String::new(),
-        server_info: dm.server_info,
-        instructions: dm.instructions,
-        capabilities: dm.capabilities,
-        tools: dm.tools,
-        prompts: dm.prompts,
-        resources: dm.resources,
-        supports_server_discover: dm.supports_server_discover,
-        list_meta: dm.list_meta,
-    }
+    Ok(Value::Object(obj))
 }
 
 fn read_hmac_key_bytes_for_cache(path: &Path) -> [u8; 32] {
@@ -2473,6 +2748,10 @@ fn cached_entry_from_db_record(
         share_profile: rec.share_profile,
         config_hmac: rec.config_hmac,
         binary_sha256: rec.binary_sha256,
+        client_caps_hash: rec.client_caps_hash,
+        cwd_hash: rec.cwd_hash,
+        roots_hash: rec.roots_hash,
+        client_info_hash: rec.client_info_hash,
         server_info,
         instructions: rec.instructions,
         capabilities,
@@ -2482,6 +2761,95 @@ fn cached_entry_from_db_record(
         supports_server_discover: rec.supports_server_discover,
         list_meta,
     }
+}
+
+fn manifest_context_matches_entry(entry: &CachedManifestEntry, ctx: &ManifestCacheContext) -> bool {
+    entry.key.server_id == ctx.server_id
+        && entry.share_profile == ctx.share_profile
+        && entry.config_hmac == ctx.config_hmac
+        && entry.binary_sha256 == ctx.binary_sha256
+        && entry.client_caps_hash == ctx.client_caps_hash
+        && entry.cwd_hash == ctx.cwd_hash
+        && entry.roots_hash == ctx.roots_hash
+        && entry.client_info_hash == ctx.client_info_hash
+}
+
+fn manifest_context_matches_db_record(
+    rec: &mcp_pulse_core::storage::state_db::ServerManifestRecord,
+    ctx: &ManifestCacheContext,
+) -> bool {
+    rec.server_id == ctx.server_id
+        && rec.share_profile == ctx.share_profile
+        && rec.config_hmac == ctx.config_hmac
+        && rec.binary_sha256 == ctx.binary_sha256
+        && rec.client_caps_hash == ctx.client_caps_hash
+        && rec.cwd_hash == ctx.cwd_hash
+        && rec.roots_hash == ctx.roots_hash
+        && rec.client_info_hash == ctx.client_info_hash
+}
+
+fn lookup_prior_discover_metadata_for_identity(
+    core: &BrokerCore,
+    ctx: &ManifestCacheContext,
+) -> (Option<bool>, Option<Value>) {
+    {
+        let cache = core
+            .manifest_mem_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.values().find(|entry| {
+            manifest_context_matches_entry(entry, ctx) && entry.supports_server_discover.is_some()
+        }) {
+            let meta = entry
+                .list_meta
+                .as_ref()
+                .and_then(|m| m.get("discover"))
+                .cloned();
+            return (entry.supports_server_discover, meta);
+        }
+    }
+    if !core.is_sqlite_manifest_stale(&ctx.server_id) {
+        if let Ok(db) = StateDb::open_readonly(&core.paths.state_db_path) {
+            let hmac_key = read_hmac_key_bytes_for_cache(&core.paths.hmac_key_path);
+            if let Ok(rows) = db.list_manifests(&ctx.server_id) {
+                for rec in rows {
+                    if !manifest_context_matches_db_record(&rec, ctx) {
+                        continue;
+                    }
+                    if core.is_sqlite_row_hmac_invalidated(&ctx.server_id, &rec.row_hmac) {
+                        continue;
+                    }
+                    let expected = compute_manifest_row_hmac(&hmac_key, &rec);
+                    if !constant_time_eq(expected.as_bytes(), rec.row_hmac.as_bytes()) {
+                        continue;
+                    }
+                    if rec.supports_server_discover.is_some() {
+                        let meta = rec
+                            .list_meta_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .and_then(|m| m.get("discover").cloned());
+                        return (rec.supports_server_discover, meta);
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn has_conflicting_mem_cache_context(core: &BrokerCore, ctx: &ManifestCacheContext) -> bool {
+    let cache = core
+        .manifest_mem_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.values().any(|entry| {
+        entry.key.server_id == ctx.server_id
+            && (entry.cwd_hash != ctx.cwd_hash
+                || entry.client_caps_hash != ctx.client_caps_hash
+                || entry.roots_hash != ctx.roots_hash
+                || entry.client_info_hash != ctx.client_info_hash)
+    })
 }
 
 fn lookup_manifest_cache(
@@ -2497,42 +2865,43 @@ fn lookup_manifest_cache(
         cache_key_hmac: ctx.cache_key_hmac.clone(),
     };
 
-    // 1. Check read-only SQLite `server_manifests` (v5/v6 HMAC row verification).
-    if let Ok(db) = StateDb::open_readonly(&core.paths.state_db_path) {
-        let hmac_key = read_hmac_key_bytes_for_cache(&core.paths.hmac_key_path);
-        if let Ok(Some(rec)) = db.get_manifest_v5(
-            &key.server_id,
-            &key.protocol_version,
-            &key.cache_key_hmac,
-            Some(&hmac_key),
-        ) {
-            if rec.share_profile == ctx.share_profile
-                && rec.config_hmac == ctx.config_hmac
-                && rec.binary_sha256 == ctx.binary_sha256
-            {
-                return Some(cached_entry_from_db_record(rec));
-            }
-        }
-    }
-
-    // 2. Check broker's in-memory v5/v6 manifest cache.
+    // 1. Check broker's in-memory v5/v6 manifest cache first (immediately reflects recent captures
+    //    and invalidations before the daemon asynchronously updates SQLite).
     {
         let cache = core
             .manifest_mem_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&key) {
-            if entry.share_profile == ctx.share_profile
-                && entry.config_hmac == ctx.config_hmac
-                && entry.binary_sha256 == ctx.binary_sha256
-            {
+            if manifest_context_matches_entry(entry, ctx) {
                 return Some(entry.clone());
             }
         }
     }
 
-    // 3. Legacy v2.2 DiskManifest fallback (only when v5 config_hmac/binary_sha256 are NULL).
-    if ctx.allow_disk_legacy_fallback {
+    // 2. Check read-only SQLite `server_manifests` (v5/v6 HMAC row verification), skipping rows
+    //    invalidated by `notifications/*/list_changed` or config changes.
+    if !core.is_sqlite_manifest_stale(&ctx.server_id) {
+        if let Ok(db) = StateDb::open_readonly(&core.paths.state_db_path) {
+            let hmac_key = read_hmac_key_bytes_for_cache(&core.paths.hmac_key_path);
+            if let Ok(Some(rec)) = db.get_manifest_v5(
+                &key.server_id,
+                &key.protocol_version,
+                &key.cache_key_hmac,
+                Some(&hmac_key),
+            ) {
+                if !core.is_sqlite_row_hmac_invalidated(&ctx.server_id, &rec.row_hmac)
+                    && manifest_context_matches_db_record(&rec, ctx)
+                {
+                    return Some(cached_entry_from_db_record(rec));
+                }
+            }
+        }
+    }
+
+    // 3. Legacy v2.2 DiskManifest fallback (only when v5 config_hmac/binary_sha256 are NULL
+    //    and no conflicting client context exists in memory for this server).
+    if ctx.allow_disk_legacy_fallback && !has_conflicting_mem_cache_context(core, ctx) {
         if let Some(dm) = load_valid_disk_manifest(&auth.manifest_path, req_proto) {
             return Some(CachedManifestEntry {
                 key: ManifestCacheKey {
@@ -2543,6 +2912,10 @@ fn lookup_manifest_cache(
                 share_profile: ctx.share_profile.clone(),
                 config_hmac: ctx.config_hmac.clone(),
                 binary_sha256: ctx.binary_sha256.clone(),
+                client_caps_hash: ctx.client_caps_hash.clone(),
+                cwd_hash: ctx.cwd_hash.clone(),
+                roots_hash: ctx.roots_hash.clone(),
+                client_info_hash: ctx.client_info_hash.clone(),
                 server_info: dm.server_info,
                 instructions: dm.instructions,
                 capabilities: dm.capabilities,
@@ -2558,10 +2931,11 @@ fn lookup_manifest_cache(
     None
 }
 
-/// Zero-wake `server/discover` manifest lookup: checks exact protocol key first, then falls back
-/// to the latest HMAC-verified row for `(server_id, config_hmac, binary_sha256, share_profile)`
-/// so a `"2025-03-26"` manifest still answers a `"2026-07-28"` `server/discover` probe without
-/// waking a sleeping upstream.
+/// Zero-wake `server/discover` manifest lookup: checks exact protocol key first, then relaxes
+/// ONLY `protocol_version` while strictly matching the remaining client & server context
+/// (`share_profile`, `config_hmac`, `binary_sha256`, `client_caps_hash`, `cwd_hash`, `roots_hash`,
+/// `client_info_hash`) so a `"2025-03-26"` manifest still answers a `"2026-07-28"`
+/// `server/discover` probe in the same context without leaking across directories/clients.
 fn lookup_manifest_cache_for_discover(
     core: &BrokerCore,
     auth: &AuthSession,
@@ -2576,47 +2950,47 @@ fn lookup_manifest_cache_for_discover(
 
     let ctx = &resolved.cache_ctx;
 
-    // 1. Check read-only SQLite `server_manifests` across protocol versions (latest HMAC-valid).
-    if let Ok(db) = StateDb::open_readonly(&core.paths.state_db_path) {
-        let hmac_key = read_hmac_key_bytes_for_cache(&core.paths.hmac_key_path);
-        if let Ok(rows) = db.list_manifests(&ctx.server_id) {
-            for rec in rows {
-                if rec.share_profile != ctx.share_profile
-                    || rec.config_hmac != ctx.config_hmac
-                    || rec.binary_sha256 != ctx.binary_sha256
-                {
-                    continue;
-                }
-                let expected = compute_manifest_row_hmac(&hmac_key, &rec);
-                if !constant_time_eq(expected.as_bytes(), rec.row_hmac.as_bytes()) {
-                    continue;
-                }
-                if rec.supports_server_discover.is_some() {
-                    return Some(cached_entry_from_db_record(rec));
-                }
-            }
-        }
-    }
-
-    // 2. Check in-memory manifest cache across protocol versions for matching identity.
+    // 1. Check in-memory manifest cache across protocol versions for matching context.
     {
         let cache = core
             .manifest_mem_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.values().find(|entry| {
-            entry.key.server_id == ctx.server_id
-                && entry.share_profile == ctx.share_profile
-                && entry.config_hmac == ctx.config_hmac
-                && entry.binary_sha256 == ctx.binary_sha256
-                && entry.supports_server_discover.is_some()
+            manifest_context_matches_entry(entry, ctx) && entry.supports_server_discover.is_some()
         }) {
             return Some(entry.clone());
         }
     }
 
-    // 3. Legacy DiskManifest fallback (any protocol version when v5 pinning is absent).
-    if ctx.allow_disk_legacy_fallback {
+    // 2. Check read-only SQLite `server_manifests` across protocol versions (latest HMAC-valid,
+    //    non-invalidated, full context match).
+    if !core.is_sqlite_manifest_stale(&ctx.server_id) {
+        if let Ok(db) = StateDb::open_readonly(&core.paths.state_db_path) {
+            let hmac_key = read_hmac_key_bytes_for_cache(&core.paths.hmac_key_path);
+            if let Ok(rows) = db.list_manifests(&ctx.server_id) {
+                for rec in rows {
+                    if !manifest_context_matches_db_record(&rec, ctx) {
+                        continue;
+                    }
+                    if core.is_sqlite_row_hmac_invalidated(&ctx.server_id, &rec.row_hmac) {
+                        continue;
+                    }
+                    let expected = compute_manifest_row_hmac(&hmac_key, &rec);
+                    if !constant_time_eq(expected.as_bytes(), rec.row_hmac.as_bytes()) {
+                        continue;
+                    }
+                    if rec.supports_server_discover.is_some() {
+                        return Some(cached_entry_from_db_record(rec));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Legacy DiskManifest fallback (any protocol version when v5 pinning is absent and no
+    //    conflicting context has been recorded in memory for this server).
+    if ctx.allow_disk_legacy_fallback && !has_conflicting_mem_cache_context(core, ctx) {
         if let Some(dm) = load_valid_disk_manifest(&auth.manifest_path, None) {
             if dm.supports_server_discover.is_some() {
                 return Some(CachedManifestEntry {
@@ -2628,6 +3002,10 @@ fn lookup_manifest_cache_for_discover(
                     share_profile: ctx.share_profile.clone(),
                     config_hmac: ctx.config_hmac.clone(),
                     binary_sha256: ctx.binary_sha256.clone(),
+                    client_caps_hash: ctx.client_caps_hash.clone(),
+                    cwd_hash: ctx.cwd_hash.clone(),
+                    roots_hash: ctx.roots_hash.clone(),
+                    client_info_hash: ctx.client_info_hash.clone(),
                     server_info: dm.server_info,
                     instructions: dm.instructions,
                     capabilities: dm.capabilities,
@@ -2718,6 +3096,7 @@ async fn resolve_pool_key_for_auth(
     })
     .await
     .map_err(|e| e.to_string())??;
+    core.observe_wrap_lifetime(&auth.server_id, spec.record.wrapped_at_ms);
 
     let safety_class = SafetyClass::from_str_lossy(&spec.record.safety_class)
         .as_str()
@@ -2918,6 +3297,91 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
         }
     };
 
+    // Ensure tool governance is loaded & verified (handles calls re-routed after config
+    // invalidation or wrap-lifetime eviction before entering the pool lock).
+    if call.method == "tools/call" {
+        if let Some(ref full_tool_name) = call.tool_name {
+            match core.get_or_load_tool_policy(&auth.server_id) {
+                Ok(policy) if !policy.is_tool_enabled(full_tool_name) => {
+                    core.record_tool_call_activity(
+                        &call.client,
+                        &auth.server_id,
+                        full_tool_name,
+                        0,
+                        "blocked_policy",
+                    );
+                    send_tool_disabled_err(
+                        core,
+                        call.session_id,
+                        call.stream_id,
+                        call.downstream_id,
+                        &auth.server_id,
+                        full_tool_name,
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(err_msg) => {
+                    core.record_tool_call_activity(
+                        &call.client,
+                        &auth.server_id,
+                        full_tool_name,
+                        0,
+                        "upstream_error",
+                    );
+                    send_jsonrpc_err(
+                        core,
+                        call.session_id,
+                        call.stream_id,
+                        call.downstream_id,
+                        -32000,
+                        &err_msg,
+                    );
+                    return;
+                }
+            }
+            match core.is_tool_drift_blocked(&auth.server_id, full_tool_name) {
+                Ok(true) => {
+                    core.record_tool_call_activity(
+                        &call.client,
+                        &auth.server_id,
+                        full_tool_name,
+                        0,
+                        "blocked_drift",
+                    );
+                    send_tool_drift_blocked_err(
+                        core,
+                        call.session_id,
+                        call.stream_id,
+                        call.downstream_id,
+                        &auth.server_id,
+                        full_tool_name,
+                    );
+                    return;
+                }
+                Ok(false) => {}
+                Err(err_msg) => {
+                    core.record_tool_call_activity(
+                        &call.client,
+                        &auth.server_id,
+                        full_tool_name,
+                        0,
+                        "upstream_error",
+                    );
+                    send_jsonrpc_err(
+                        core,
+                        call.session_id,
+                        call.stream_id,
+                        call.downstream_id,
+                        -32000,
+                        &err_msg,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     if resolved.share_mode == ShareMode::SharedGlobal
         && matches!(
             call.method.as_str(),
@@ -2955,7 +3419,7 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
     let mut active_refresh_iid = None;
 
     enum Action {
-        Sent,
+        Sent(Option<DeferredDispatchEffect>),
         ServeInit(UpstreamInitState, Uuid),
         ProbeDiscover(Uuid),
         FailFast(i64, String),
@@ -3055,6 +3519,11 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
                             for k in old_keys {
                                 if let Some(mut old_inst) = pool.instances.remove(&k) {
                                     old_inst.internal_waiters.clear();
+                                    for mut req in old_inst.active_discover_requests.drain(..) {
+                                        if let Some(tx) = req.cancel_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
                                     old_inst.progress_token_to_up_id.clear();
                                     if let Some(child) = old_inst.child.take() {
                                         prior_children.push(child);
@@ -3179,8 +3648,9 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
                                 if inst.in_flight.len() < MAX_IN_FLIGHT_PER_INSTANCE
                                     && inst.fifo_queue.is_empty()
                                 {
-                                    dispatch_call_to_active_instance(core, inst, call, now);
-                                    Action::Sent
+                                    let eff =
+                                        dispatch_call_to_active_instance(core, inst, call, now);
+                                    Action::Sent(eff)
                                 } else {
                                     inst.fifo_queue.push_back(call);
                                     Action::Queued
@@ -3212,44 +3682,15 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
             });
         }
         Action::ProbeDiscover(iid) => {
-            match probe_and_persist_server_discover(
+            spawn_tracked_active_discover_probe(
                 core,
                 iid,
-                &auth.server_id,
-                None,
+                auth.server_id.clone(),
+                auth.session_id,
+                call_stream_id,
+                call_downstream_id,
                 Some(cache_ctx),
-            )
-            .await
-            {
-                Ok(DiscoverProbeOutcome::Supported(entry)) => {
-                    let result = build_server_discover_result(core, &auth.server_id, &entry);
-                    core.send_jsonrpc_to_session(
-                        auth.session_id,
-                        call_stream_id,
-                        &json!({ "jsonrpc": "2.0", "id": call_downstream_id, "result": result }),
-                    );
-                }
-                Ok(DiscoverProbeOutcome::Unsupported(_)) => {
-                    send_jsonrpc_err(
-                        core,
-                        auth.session_id,
-                        call_stream_id,
-                        call_downstream_id,
-                        -32601,
-                        "Method not found: server/discover",
-                    );
-                }
-                Err(err_msg) => {
-                    send_jsonrpc_err(
-                        core,
-                        auth.session_id,
-                        call_stream_id,
-                        call_downstream_id,
-                        -32001,
-                        &err_msg,
-                    );
-                }
-            }
+            );
         }
         Action::FailFast(code, msg) => {
             if let Some(rec) = call_activity_on_err {
@@ -3298,10 +3739,22 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
             let core_c = Arc::clone(core);
             let sid = auth.server_id.clone();
             tokio::spawn(async move {
-                wake_instance_task(core_c, iid, sid, true, prior_children).await;
+                wake_instance_task(core_c, iid, sid, true, prior_children, None).await;
             });
         }
-        Action::Sent | Action::Queued => {
+        Action::Sent(deferred) => {
+            if let Some(eff) = deferred {
+                core.apply_deferred_dispatch_effects(vec![eff]);
+            } else if let Some(iid) = active_refresh_iid {
+                let core_c = Arc::clone(core);
+                let sid = auth.server_id.clone();
+                tokio::spawn(async move {
+                    let _ = capture_and_persist_manifest(&core_c, iid, &sid, None, Some(cache_ctx))
+                        .await;
+                });
+            }
+        }
+        Action::Queued => {
             if let Some(iid) = active_refresh_iid {
                 let core_c = Arc::clone(core);
                 let sid = auth.server_id.clone();
@@ -3314,12 +3767,55 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
     }
 }
 
+#[must_use]
 fn dispatch_call_to_active_instance(
     core: &BrokerCore,
     inst: &mut PoolInstance,
     mut call: QueuedCall,
     now: Instant,
-) {
+) -> Option<DeferredDispatchEffect> {
+    // Recheck live governance immediately before upstream dispatch using the full untruncated
+    // tool name so calls queued during warm-up or FIFO wait cannot bypass a policy reload or
+    // warm-up drift block.
+    if call.method == "tools/call" {
+        if let Some(ref full_tool_name) = call.tool_name {
+            if let Some(block) =
+                core.check_tool_governance_in_memory(&inst.server_id, full_tool_name)
+            {
+                let (outcome, payload) = match block {
+                    ToolGovernanceBlock::PolicyDisabled => (
+                        "blocked_policy",
+                        build_tool_disabled_err_json(
+                            call.downstream_id,
+                            &inst.server_id,
+                            full_tool_name,
+                        ),
+                    ),
+                    ToolGovernanceBlock::DriftBlocked => (
+                        "blocked_drift",
+                        build_tool_drift_blocked_err_json(
+                            call.downstream_id,
+                            &inst.server_id,
+                            full_tool_name,
+                        ),
+                    ),
+                };
+                return Some(DeferredDispatchEffect {
+                    session_id: call.session_id,
+                    stream_id: call.stream_id,
+                    payload,
+                    activity: Some(PendingActivityRecord {
+                        client: call.client,
+                        server_id: inst.server_id.clone(),
+                        tool_name: full_tool_name.clone(),
+                        duration_ms: 0,
+                        outcome,
+                    }),
+                });
+            }
+        }
+    }
+
     let up_id = inst.alloc_upstream_id();
     let up_prog_token = if call.progress_token.is_some() {
         let tok = core.alloc_progress_token();
@@ -3368,43 +3864,39 @@ fn dispatch_call_to_active_instance(
         if let Some(tok) = up_prog_token {
             inst.progress_token_to_up_id.remove(&tok);
         }
-        if let Some(rec) =
-            PendingActivityRecord::from_queued(&inst.server_id, &call, "upstream_error")
-        {
-            core.record_pending_activities(vec![rec]);
-        }
-        send_jsonrpc_err(
-            core,
-            call.session_id,
-            call.stream_id,
-            call.downstream_id,
-            -32000,
-            "upstream process missing",
-        );
-        return;
+        let activity = PendingActivityRecord::from_queued(&inst.server_id, &call, "upstream_error");
+        return Some(DeferredDispatchEffect {
+            session_id: call.session_id,
+            stream_id: call.stream_id,
+            payload: json!({
+                "jsonrpc": "2.0",
+                "id": call.downstream_id,
+                "error": { "code": -32000, "message": "upstream process missing" }
+            }),
+            activity,
+        });
     };
 
     if serde_json::to_string(&call.payload_json).is_ok_and(|line| child.stdin_tx.send(line).is_ok())
     {
         inst.in_flight.insert(up_id, slot);
         core.fast_tick_wake.notify_one();
+        None
     } else {
         if let Some(tok) = up_prog_token {
             inst.progress_token_to_up_id.remove(&tok);
         }
-        if let Some(rec) =
-            PendingActivityRecord::from_queued(&inst.server_id, &call, "upstream_error")
-        {
-            core.record_pending_activities(vec![rec]);
-        }
-        send_jsonrpc_err(
-            core,
-            call.session_id,
-            call.stream_id,
-            call.downstream_id,
-            -32000,
-            "failed to write to upstream stdin",
-        );
+        let activity = PendingActivityRecord::from_queued(&inst.server_id, &call, "upstream_error");
+        Some(DeferredDispatchEffect {
+            session_id: call.session_id,
+            stream_id: call.stream_id,
+            payload: json!({
+                "jsonrpc": "2.0",
+                "id": call.downstream_id,
+                "error": { "code": -32000, "message": "failed to write to upstream stdin" }
+            }),
+            activity,
+        })
     }
 }
 
@@ -3414,6 +3906,7 @@ async fn wake_instance_task(
     server_id: String,
     capture_if_needed: bool,
     prior_children: Vec<Arc<UpstreamChildHandle>>,
+    preferred_proto_override: Option<String>,
 ) {
     for old_child in prior_children {
         old_child.terminate_gracefully().await;
@@ -3549,6 +4042,7 @@ async fn wake_instance_task(
         .as_ref()
         .and_then(|s| s.protocol_version.clone())
         .or(waiter_proto)
+        .or(preferred_proto_override)
         .unwrap_or_else(|| DEFAULT_MCP_PROTOCOL_VERSION.to_string());
     let upstream_caps = if share_mode == ShareMode::SharedGlobal {
         strip_shared_capabilities(&attached_caps)
@@ -3556,7 +4050,8 @@ async fn wake_instance_task(
         attached_caps
     };
     let init_id = alloc_internal_id(&core, instance_id);
-    let init_rx = register_internal_waiter(&core, instance_id, init_id);
+    let init_rx = register_internal_waiter(&core, instance_id, init_id, true);
+    let mut init_waiter_guard = InternalWaiterGuard::new(&core, instance_id, init_id);
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": init_id,
@@ -3571,8 +4066,12 @@ async fn wake_instance_task(
 
     let init_resp =
         match tokio::time::timeout(core.config.upstream_init_hard_timeout, init_rx).await {
-            Ok(Ok(v)) => v,
+            Ok(Ok(v)) => {
+                init_waiter_guard.disarm();
+                v
+            }
             _ => {
+                drop(init_waiter_guard);
                 kill_pgid_and_descendants(child.pid);
                 child.terminate_gracefully().await;
                 fail_warming_waiters(
@@ -3686,6 +4185,22 @@ async fn wake_instance_task(
         first_session_info.as_ref(),
         Some(&init_protocol),
     );
+    // Seed known discover status on this PoolInstance ONLY from a prior manifest matching the
+    // exact same upstream identity/context so list-only refreshes preserve it without leaking
+    // across config or binary changes.
+    let (prior_discover_flag, prior_discover_meta) =
+        lookup_prior_discover_metadata_for_identity(&core, &cache_ctx);
+    if prior_discover_flag.is_some() || prior_discover_meta.is_some() {
+        let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inst) = find_instance_mut(&mut pool, instance_id) {
+            if inst.known_server_discover.is_none() {
+                inst.known_server_discover = prior_discover_flag;
+            }
+            if inst.known_discover_meta.is_none() && inst.known_server_discover != Some(false) {
+                inst.known_discover_meta = prior_discover_meta;
+            }
+        }
+    }
     let cache_exists = core
         .paths
         .manifest_cache_path(&server_id)
@@ -3753,6 +4268,7 @@ async fn wake_instance_task(
     let mut discovery_replies = Vec::new();
     let mut pending_discovery_waiters: Vec<(Uuid, u32, Value, String)> = Vec::new();
     let mut flush_sessions = Vec::new();
+    let mut dispatch_effects = Vec::new();
 
     {
         let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3810,7 +4326,9 @@ async fn wake_instance_task(
                     if inst.in_flight.len() < MAX_IN_FLIGHT_PER_INSTANCE
                         && inst.fifo_queue.is_empty()
                     {
-                        dispatch_call_to_active_instance(&core, inst, w, now);
+                        if let Some(eff) = dispatch_call_to_active_instance(&core, inst, w, now) {
+                            dispatch_effects.push(eff);
+                        }
                     } else {
                         inst.fifo_queue.push_back(w);
                     }
@@ -3827,19 +4345,48 @@ async fn wake_instance_task(
         }
     }
 
+    if !dispatch_effects.is_empty() {
+        core.apply_deferred_dispatch_effects(dispatch_effects);
+    }
+
     for (sess_id, stream_id, val) in discovery_replies {
         core.send_jsonrpc_to_session(sess_id, stream_id, &val);
     }
+
+    // If `server/discover` waiters queued AFTER the initial `has_discover_waiter` snapshot,
+    // run ONE shared active probe now so they receive the real discover outcome rather than a
+    // spurious `-32001` probe-failure error.
+    let has_late_discover_waiter = pending_discovery_waiters
+        .iter()
+        .any(|(_, _, _, method)| method == "server/discover");
+    if has_late_discover_waiter && !has_discover_waiter && discover_outcome.is_none() {
+        discover_outcome = probe_and_persist_server_discover(
+            &core,
+            instance_id,
+            &server_id,
+            Some(&init_resp),
+            Some(cache_ctx.clone()),
+        )
+        .await
+        .ok();
+    }
+
     for (sess_id, stream_id, did, method) in pending_discovery_waiters {
         if method == "server/discover" {
             match &discover_outcome {
                 Some(DiscoverProbeOutcome::Supported(entry)) => {
-                    let body = build_server_discover_result(&core, &server_id, entry);
-                    core.send_jsonrpc_to_session(
-                        sess_id,
-                        stream_id,
-                        &json!({ "jsonrpc": "2.0", "id": did, "result": body }),
-                    );
+                    match try_build_server_discover_result(&core, &server_id, entry) {
+                        Ok(body) => {
+                            core.send_jsonrpc_to_session(
+                                sess_id,
+                                stream_id,
+                                &json!({ "jsonrpc": "2.0", "id": did, "result": body }),
+                            );
+                        }
+                        Err(err_msg) => {
+                            send_jsonrpc_err(&core, sess_id, stream_id, did, -32000, &err_msg);
+                        }
+                    }
                 }
                 Some(DiscoverProbeOutcome::Unsupported(_)) => {
                     send_jsonrpc_err(
@@ -3885,7 +4432,7 @@ async fn wake_instance_task(
         if let (Some(tools), Some(resources), Some(prompts)) =
             (tools_val, resources_val, prompts_val)
         {
-            let body = build_list_result(
+            match try_build_list_result(
                 &core,
                 &server_id,
                 method.as_str(),
@@ -3893,12 +4440,18 @@ async fn wake_instance_task(
                 resources,
                 prompts,
                 list_meta_val,
-            );
-            core.send_jsonrpc_to_session(
-                sess_id,
-                stream_id,
-                &json!({ "jsonrpc": "2.0", "id": did, "result": body }),
-            );
+            ) {
+                Ok(body) => {
+                    core.send_jsonrpc_to_session(
+                        sess_id,
+                        stream_id,
+                        &json!({ "jsonrpc": "2.0", "id": did, "result": body }),
+                    );
+                }
+                Err(err_msg) => {
+                    send_jsonrpc_err(&core, sess_id, stream_id, did, -32000, &err_msg);
+                }
+            }
         } else {
             send_jsonrpc_err(
                 &core,
@@ -3918,6 +4471,7 @@ async fn wake_instance_task(
         && !needs_capture
         && !waiter_needs_refresh
         && !has_discover_waiter
+        && !has_late_discover_waiter
         && init_caps.get("tools").is_some_and(|v| !v.is_null())
     {
         let core_c = Arc::clone(&core);
@@ -3930,9 +4484,269 @@ async fn wake_instance_task(
     }
 }
 
+struct InternalWaiterGuard<'a> {
+    core: &'a BrokerCore,
+    instance_id: Uuid,
+    req_id: u64,
+    armed: bool,
+}
+
+impl<'a> InternalWaiterGuard<'a> {
+    fn new(core: &'a BrokerCore, instance_id: Uuid, req_id: u64) -> Self {
+        Self {
+            core,
+            instance_id,
+            req_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InternalWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut pool = self.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(inst) = find_instance_mut(&mut pool, self.instance_id) {
+                inst.internal_waiters.remove(&self.req_id);
+            }
+        }
+    }
+}
+
 enum DiscoverProbeOutcome {
     Supported(CachedManifestEntry),
     Unsupported(Option<CachedManifestEntry>),
+}
+
+/// Synchronously registers an active `server/discover` probe in `inst.active_discover_requests`
+/// and `inst.internal_waiters`, then executes the wait/persist off the session reader loop so the
+/// session remains responsive to `ping`, cancellation, and concurrent requests.
+fn spawn_tracked_active_discover_probe(
+    core: &Arc<BrokerCore>,
+    instance_id: Uuid,
+    server_id: String,
+    session_id: Uuid,
+    stream_id: u32,
+    downstream_id: Value,
+    cache_ctx: Option<ManifestCacheContext>,
+) {
+    let registration = {
+        let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+        find_instance_mut(&mut pool, instance_id).and_then(|inst| {
+            let stdin_tx = inst.child.as_ref()?.stdin_tx.clone();
+            let up_id = inst.alloc_upstream_id();
+            let (resp_tx, resp_rx) = oneshot::channel::<Value>();
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            inst.internal_waiters.insert(
+                up_id,
+                InternalWaiter {
+                    tx: resp_tx,
+                    blocks_sleep: true,
+                },
+            );
+            inst.active_discover_requests.push(TrackedDiscoverRequest {
+                session_id,
+                stream_id,
+                downstream_id: downstream_id.clone(),
+                upstream_id: up_id,
+                cancelled: false,
+                cancel_tx: Some(cancel_tx),
+            });
+            Some((up_id, stdin_tx, resp_rx, cancel_rx))
+        })
+    };
+
+    let Some((up_id, stdin_tx, resp_rx, cancel_rx)) = registration else {
+        send_jsonrpc_err(
+            core,
+            session_id,
+            stream_id,
+            downstream_id,
+            -32001,
+            "upstream instance missing for server/discover",
+        );
+        return;
+    };
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": up_id,
+        "method": "server/discover",
+        "params": {}
+    });
+    let sent = serde_json::to_string(&req).is_ok_and(|line| stdin_tx.send(line).is_ok());
+    if !sent {
+        let should_reply = remove_tracked_discover_request(core, instance_id, up_id, true);
+        if should_reply {
+            send_jsonrpc_err(
+                core,
+                session_id,
+                stream_id,
+                downstream_id,
+                -32001,
+                "failed sending server/discover to upstream",
+            );
+        }
+        return;
+    }
+
+    let core_c = Arc::clone(core);
+    tokio::spawn(async move {
+        let mut waiter_guard = InternalWaiterGuard::new(&core_c, instance_id, up_id);
+        let timeout_dur = core_c.config.manifest_pagination_timeout;
+
+        enum WaitResult {
+            Response(Value),
+            Cancelled,
+            TimedOut,
+            Dropped,
+        }
+
+        let wait_res = tokio::select! {
+            _ = cancel_rx => WaitResult::Cancelled,
+            res = tokio::time::timeout(timeout_dur, resp_rx) => match res {
+                Ok(Ok(val)) => {
+                    waiter_guard.disarm();
+                    WaitResult::Response(val)
+                }
+                Ok(Err(_)) => WaitResult::Dropped,
+                Err(_) => WaitResult::TimedOut,
+            }
+        };
+        drop(waiter_guard);
+
+        match wait_res {
+            WaitResult::Cancelled => {
+                let _ = remove_tracked_discover_request(&core_c, instance_id, up_id, true);
+            }
+            WaitResult::TimedOut => {
+                let should_reply =
+                    remove_tracked_discover_request(&core_c, instance_id, up_id, true);
+                let _ = stdin_tx.send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": up_id, "reason": "timeout" }
+                    })
+                    .to_string(),
+                );
+                if should_reply {
+                    send_jsonrpc_err(
+                        &core_c,
+                        session_id,
+                        stream_id,
+                        downstream_id,
+                        -32001,
+                        "server/discover timed out",
+                    );
+                }
+            }
+            WaitResult::Dropped => {
+                let should_reply =
+                    remove_tracked_discover_request(&core_c, instance_id, up_id, true);
+                if should_reply {
+                    send_jsonrpc_err(
+                        &core_c,
+                        session_id,
+                        stream_id,
+                        downstream_id,
+                        -32001,
+                        "server/discover waiter dropped",
+                    );
+                }
+            }
+            WaitResult::Response(resp) => {
+                let outcome = finalize_server_discover_probe_response(
+                    &core_c,
+                    instance_id,
+                    &server_id,
+                    None,
+                    cache_ctx,
+                    resp,
+                )
+                .await;
+                let should_reply =
+                    remove_tracked_discover_request(&core_c, instance_id, up_id, false);
+                if !should_reply {
+                    return;
+                }
+                match outcome {
+                    Ok(DiscoverProbeOutcome::Supported(entry)) => {
+                        match try_build_server_discover_result(&core_c, &server_id, &entry) {
+                            Ok(result_body) => {
+                                core_c.send_jsonrpc_to_session(
+                                    session_id,
+                                    stream_id,
+                                    &json!({ "jsonrpc": "2.0", "id": downstream_id, "result": result_body }),
+                                );
+                            }
+                            Err(err_msg) => {
+                                send_jsonrpc_err(
+                                    &core_c,
+                                    session_id,
+                                    stream_id,
+                                    downstream_id,
+                                    -32000,
+                                    &err_msg,
+                                );
+                            }
+                        }
+                    }
+                    Ok(DiscoverProbeOutcome::Unsupported(_)) => {
+                        send_jsonrpc_err(
+                            &core_c,
+                            session_id,
+                            stream_id,
+                            downstream_id,
+                            -32601,
+                            "Method not found: server/discover",
+                        );
+                    }
+                    Err(err_msg) => {
+                        send_jsonrpc_err(
+                            &core_c,
+                            session_id,
+                            stream_id,
+                            downstream_id,
+                            -32001,
+                            &err_msg,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Removes the matching `TrackedDiscoverRequest` (and optionally its `internal_waiters` entry),
+/// returning `true` iff the request was still present and NOT cancelled.
+fn remove_tracked_discover_request(
+    core: &BrokerCore,
+    instance_id: Uuid,
+    upstream_id: u64,
+    remove_internal_waiter: bool,
+) -> bool {
+    let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(inst) = find_instance_mut(&mut pool, instance_id) else {
+        return false;
+    };
+    if remove_internal_waiter {
+        inst.internal_waiters.remove(&upstream_id);
+    }
+    if let Some(pos) = inst
+        .active_discover_requests
+        .iter()
+        .position(|r| r.upstream_id == upstream_id)
+    {
+        let req = inst.active_discover_requests.remove(pos);
+        !req.cancelled
+    } else {
+        false
+    }
 }
 
 async fn probe_and_persist_server_discover(
@@ -3945,7 +4759,8 @@ async fn probe_and_persist_server_discover(
     let rem = core.config.manifest_pagination_timeout;
     let req_id = try_alloc_internal_id(core, instance_id)
         .ok_or_else(|| "upstream instance missing for server/discover".to_string())?;
-    let rx = register_internal_waiter(core, instance_id, req_id);
+    let rx = register_internal_waiter(core, instance_id, req_id, true);
+    let mut waiter_guard = InternalWaiterGuard::new(core, instance_id, req_id);
     let req = json!({
         "jsonrpc": "2.0",
         "id": req_id,
@@ -3959,7 +4774,26 @@ async fn probe_and_persist_server_discover(
         .await
         .map_err(|_| "server/discover timed out".to_string())?
         .map_err(|_| "server/discover waiter dropped".to_string())?;
+    waiter_guard.disarm();
+    finalize_server_discover_probe_response(
+        core,
+        instance_id,
+        server_id,
+        init_resp,
+        cache_ctx,
+        resp,
+    )
+    .await
+}
 
+async fn finalize_server_discover_probe_response(
+    core: &Arc<BrokerCore>,
+    instance_id: Uuid,
+    server_id: &str,
+    init_resp: Option<&Value>,
+    cache_ctx: Option<ManifestCacheContext>,
+    resp: Value,
+) -> Result<DiscoverProbeOutcome, String> {
     if let Some(err) = resp.get("error") {
         let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         if code == -32601 {
@@ -4153,7 +4987,8 @@ async fn refresh_manifest_on_wake(
 ) -> Result<(), String> {
     let deadline = Instant::now() + core.config.manifest_pagination_timeout;
     let Some((tools, tools_meta)) =
-        paginate_upstream_list_checked(core, instance_id, "tools/list", "tools", deadline).await
+        paginate_upstream_list_checked(core, instance_id, "tools/list", "tools", deadline, false)
+            .await
     else {
         return Ok(());
     };
@@ -4186,6 +5021,7 @@ async fn refresh_manifest_on_wake(
             "resources/list",
             "resources",
             deadline,
+            false,
         )
         .await
         {
@@ -4208,8 +5044,15 @@ async fn refresh_manifest_on_wake(
     };
 
     let (prompts, prompts_meta) = if capabilities.get("prompts").is_some_and(|v| !v.is_null()) {
-        match paginate_upstream_list_checked(core, instance_id, "prompts/list", "prompts", deadline)
-            .await
+        match paginate_upstream_list_checked(
+            core,
+            instance_id,
+            "prompts/list",
+            "prompts",
+            deadline,
+            false,
+        )
+        .await
         {
             Some(pair) => pair,
             None => (
@@ -4226,13 +5069,17 @@ async fn refresh_manifest_on_wake(
         (Vec::new(), None)
     };
 
-    let prev_discover_flag = existing.as_ref().and_then(|e| e.supports_server_discover);
-    let prev_discover_meta = existing.as_ref().and_then(|e| {
-        e.list_meta
-            .as_ref()
-            .and_then(|m| m.get("discover"))
-            .cloned()
-    });
+    let (inst_known_discover, inst_known_discover_meta) = {
+        let pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+        find_instance_ref(&pool, instance_id)
+            .map(|i| (i.known_server_discover, i.known_discover_meta.clone()))
+            .unwrap_or((None, None))
+    };
+    let (prev_discover_flag, prev_discover_meta) = if inst_known_discover.is_some() {
+        (inst_known_discover, inst_known_discover_meta)
+    } else {
+        lookup_prior_discover_metadata_for_identity(core, &cache_ctx)
+    };
     let list_meta = build_list_meta(tools_meta, resources_meta, prompts_meta, prev_discover_meta);
 
     persist_captured_manifest(
@@ -4279,7 +5126,14 @@ async fn capture_and_persist_manifest_with_discover(
     cache_ctx: Option<ManifestCacheContext>,
     supports_server_discover: Option<bool>,
 ) -> Result<CachedManifestEntry, String> {
-    let (cached_init, share_mode, cached_proto, cached_caps) = {
+    let (
+        cached_init,
+        share_mode,
+        cached_proto,
+        cached_caps,
+        inst_known_discover,
+        inst_known_discover_meta,
+    ) = {
         let pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.instances
             .values()
@@ -4290,9 +5144,11 @@ async fn capture_and_persist_manifest_with_discover(
                     i.share_mode,
                     i.cached_protocol_version.clone(),
                     i.cached_capabilities.clone(),
+                    i.known_server_discover,
+                    i.known_discover_meta.clone(),
                 )
             })
-            .unwrap_or((None, ShareMode::IsolatePerCwd, None, None))
+            .unwrap_or((None, ShareMode::IsolatePerCwd, None, None, None, None))
     };
 
     let protocol_version = init_resp
@@ -4323,7 +5179,7 @@ async fn capture_and_persist_manifest_with_discover(
 
     // `X3` / `F-09`: NEVER overwrite an existing valid manifest cache with `tools: []` on timeout/error!
     let (tools, tools_meta) = if capabilities.get("tools").is_some_and(|v| !v.is_null()) {
-        paginate_upstream_list_checked(core, instance_id, "tools/list", "tools", deadline)
+        paginate_upstream_list_checked(core, instance_id, "tools/list", "tools", deadline, true)
             .await
             .ok_or_else(|| "tools/list pagination failed or timed out".to_string())?
     } else {
@@ -4332,32 +5188,51 @@ async fn capture_and_persist_manifest_with_discover(
 
     let (resources, resources_meta) = if capabilities.get("resources").is_some_and(|v| !v.is_null())
     {
-        paginate_upstream_list_checked(core, instance_id, "resources/list", "resources", deadline)
-            .await
-            .ok_or_else(|| "resources/list pagination failed or timed out".to_string())?
+        paginate_upstream_list_checked(
+            core,
+            instance_id,
+            "resources/list",
+            "resources",
+            deadline,
+            true,
+        )
+        .await
+        .ok_or_else(|| "resources/list pagination failed or timed out".to_string())?
     } else {
         (Vec::new(), None)
     };
 
     let (prompts, prompts_meta) = if capabilities.get("prompts").is_some_and(|v| !v.is_null()) {
-        paginate_upstream_list_checked(core, instance_id, "prompts/list", "prompts", deadline)
+        paginate_upstream_list_checked(core, instance_id, "prompts/list", "prompts", deadline, true)
             .await
             .ok_or_else(|| "prompts/list pagination failed or timed out".to_string())?
     } else {
         (Vec::new(), None)
     };
 
-    let list_meta = build_list_meta(tools_meta, resources_meta, prompts_meta, None);
-
-    let effective_ctx = cache_ctx.or_else(|| {
-        Some(build_manifest_ctx_for_instance(
-            core,
-            instance_id,
-            server_id,
-            share_mode,
-            &protocol_version,
-        ))
+    let effective_ctx = cache_ctx.unwrap_or_else(|| {
+        build_manifest_ctx_for_instance(core, instance_id, server_id, share_mode, &protocol_version)
     });
+
+    // Preserve known `server/discover` support & discover-specific metadata on list-only
+    // refreshes (`supports_server_discover == None`) for the same upstream identity without
+    // carrying stale metadata across config or binary identity changes.
+    let (effective_discover_flag, effective_discover_meta) =
+        if let Some(flag) = supports_server_discover {
+            let meta = if flag { inst_known_discover_meta } else { None };
+            (Some(flag), meta)
+        } else if inst_known_discover.is_some() {
+            (inst_known_discover, inst_known_discover_meta)
+        } else {
+            lookup_prior_discover_metadata_for_identity(core, &effective_ctx)
+        };
+
+    let list_meta = build_list_meta(
+        tools_meta,
+        resources_meta,
+        prompts_meta,
+        effective_discover_meta,
+    );
 
     Ok(persist_captured_manifest(
         core,
@@ -4370,8 +5245,8 @@ async fn capture_and_persist_manifest_with_discover(
         tools,
         prompts,
         resources,
-        effective_ctx,
-        supports_server_discover,
+        Some(effective_ctx),
+        effective_discover_flag,
         list_meta,
     ))
 }
@@ -4458,10 +5333,10 @@ fn persist_captured_manifest(
         hmac_epoch: ctx.hmac_epoch,
         share_profile: ctx.share_profile.clone(),
         binary_sha256: ctx.binary_sha256.clone(),
-        client_caps_hash: ctx.client_caps_hash,
-        cwd_hash: ctx.cwd_hash,
-        roots_hash: ctx.roots_hash,
-        client_info_hash: ctx.client_info_hash,
+        client_caps_hash: ctx.client_caps_hash.clone(),
+        cwd_hash: ctx.cwd_hash.clone(),
+        roots_hash: ctx.roots_hash.clone(),
+        client_info_hash: ctx.client_info_hash.clone(),
         server_info_json,
         instructions: instructions.clone(),
         supports_server_discover,
@@ -4477,6 +5352,10 @@ fn persist_captured_manifest(
         share_profile: ctx.share_profile,
         config_hmac: ctx.config_hmac,
         binary_sha256: ctx.binary_sha256,
+        client_caps_hash: ctx.client_caps_hash,
+        cwd_hash: ctx.cwd_hash,
+        roots_hash: ctx.roots_hash,
+        client_info_hash: ctx.client_info_hash,
         server_info,
         instructions,
         capabilities,
@@ -4494,12 +5373,35 @@ fn persist_captured_manifest(
             .unwrap_or_else(|e| e.into_inner());
         mem_cache.insert(mem_entry.key.clone(), mem_entry.clone());
     }
+    // Clear the server-level SQLite stale flag now that a fresh capture has occurred; any old
+    // snapshotted `row_hmac` entries remain blocked in `invalidated_sqlite_row_hmacs`.
+    {
+        let mut stale = core
+            .stale_sqlite_manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stale.remove(server_id);
+    }
 
     {
         let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(inst) = find_instance_mut(&mut pool, instance_id) {
             inst.manifest_cached = true;
             inst.tools_count = tools_count;
+            if let Some(flag) = supports_server_discover {
+                inst.known_server_discover = Some(flag);
+                if !flag {
+                    inst.known_discover_meta = None;
+                }
+            }
+            if let Some(discover_meta) = mem_entry
+                .list_meta
+                .as_ref()
+                .and_then(|m| m.get("discover"))
+                .filter(|v| !v.is_null())
+            {
+                inst.known_discover_meta = Some(discover_meta.clone());
+            }
         }
     }
 
@@ -4532,7 +5434,17 @@ fn evaluate_and_report_tool_pin_drift(
     }
     let risk_flags: Vec<String> = risk_flag_set.into_iter().collect();
 
-    let current = core.get_or_load_tool_pin(server_id);
+    let current = match core.get_or_load_tool_pin(server_id) {
+        Ok(pin) => pin,
+        Err(err) => {
+            tracing::warn!(
+                server_id = %server_id,
+                error = %err,
+                "skipping tool pin drift evaluation because state.db pin read failed"
+            );
+            return;
+        }
+    };
     match current.approved_tools_sha256.as_deref() {
         None | Some("") => {
             if risk_flags.is_empty() && current.drift_state == "clean" {
@@ -4635,6 +5547,7 @@ async fn paginate_upstream_list_checked(
     method: &str,
     array_key: &str,
     deadline: Instant,
+    blocks_sleep: bool,
 ) -> Option<(Vec<Value>, Option<Value>)> {
     let mut items = Vec::new();
     let mut merged_meta: Option<serde_json::Map<String, Value>> = None;
@@ -4647,7 +5560,8 @@ async fn paginate_upstream_list_checked(
             return None;
         }
         let req_id = try_alloc_internal_id(core, instance_id)?;
-        let rx = register_internal_waiter(core, instance_id, req_id);
+        let rx = register_internal_waiter(core, instance_id, req_id, blocks_sleep);
+        let mut waiter_guard = InternalWaiterGuard::new(core, instance_id, req_id);
         let params = match cursor {
             Some(ref c) => json!({ "cursor": c }),
             None => json!({}),
@@ -4665,6 +5579,7 @@ async fn paginate_upstream_list_checked(
         let Ok(Ok(resp)) = tokio::time::timeout(rem, rx).await else {
             return None;
         };
+        waiter_guard.disarm();
         if resp.get("error").is_some() {
             return None;
         }
@@ -4711,11 +5626,13 @@ fn register_internal_waiter(
     core: &BrokerCore,
     instance_id: Uuid,
     req_id: u64,
+    blocks_sleep: bool,
 ) -> oneshot::Receiver<Value> {
     let (tx, rx) = oneshot::channel();
     let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(inst) = find_instance_mut(&mut pool, instance_id) {
-        inst.internal_waiters.insert(req_id, tx);
+        inst.internal_waiters
+            .insert(req_id, InternalWaiter { tx, blocks_sleep });
     }
     rx
 }
@@ -4732,6 +5649,13 @@ fn send_to_instance_stdin(core: &BrokerCore, instance_id: Uuid, val: &Value) -> 
         }
     }
     false
+}
+
+fn find_instance_ref(pool: &PoolState, instance_id: Uuid) -> Option<&PoolInstance> {
+    pool.instances
+        .values()
+        .find(|i| i.instance_id == instance_id)
+        .or_else(|| pool.draining.get(&instance_id))
 }
 
 fn find_instance_mut(pool: &mut PoolState, instance_id: Uuid) -> Option<&mut PoolInstance> {
@@ -4786,8 +5710,8 @@ async fn handle_upstream_json(core: &Arc<BrokerCore>, instance_id: Uuid, mut msg
                 find_instance_mut(&mut pool, instance_id)
                     .and_then(|i| i.internal_waiters.remove(&id_u64))
             };
-            if let Some(tx) = waiter {
-                let _ = tx.send(msg);
+            if let Some(waiter) = waiter {
+                let _ = waiter.tx.send(msg);
                 return;
             }
         }
@@ -4805,6 +5729,7 @@ async fn handle_upstream_json(core: &Arc<BrokerCore>, instance_id: Uuid, mut msg
             };
             let mut reply: Option<(Uuid, u32, String, String, Value)> = None;
             let mut activity_record: Option<PendingActivityRecord> = None;
+            let mut dispatch_effects: Vec<DeferredDispatchEffect> = Vec::new();
             let mut terminate_drained_child = None;
             let mut refresh_on_tool_not_found: Option<(String, Uuid)> = None;
 
@@ -4871,9 +5796,16 @@ async fn handle_upstream_json(core: &Arc<BrokerCore>, instance_id: Uuid, mut msg
                             if is_operational_method(&next_call.method) {
                                 op_sessions.insert(next_call.session_id);
                             }
-                            dispatch_call_to_active_instance(core, inst, next_call, now);
+                            if let Some(eff) =
+                                dispatch_call_to_active_instance(core, inst, next_call, now)
+                            {
+                                dispatch_effects.push(eff);
+                            }
                         }
-                    } else if inst.dirty_draining && inst.in_flight.is_empty() {
+                    } else if inst.dirty_draining
+                        && inst.in_flight.is_empty()
+                        && inst.active_discover_requests.is_empty()
+                    {
                         terminate_drained_child = inst.child.take();
                     }
 
@@ -4894,6 +5826,9 @@ async fn handle_upstream_json(core: &Arc<BrokerCore>, instance_id: Uuid, mut msg
                 }
             }
 
+            if !dispatch_effects.is_empty() {
+                core.apply_deferred_dispatch_effects(dispatch_effects);
+            }
             if let Some(rec) = activity_record {
                 core.record_pending_activities(vec![rec]);
             }
@@ -4907,10 +5842,24 @@ async fn handle_upstream_json(core: &Arc<BrokerCore>, instance_id: Uuid, mut msg
             if let Some((sid, stid, server_id, method, mut val)) = reply {
                 if method == "tools/list" {
                     if let Some(tools_val) = val.pointer("/result/tools").cloned() {
-                        let filtered = filter_tools_for_server(core, &server_id, &tools_val);
-                        if let Some(res_obj) = val.get_mut("result").and_then(|v| v.as_object_mut())
-                        {
-                            res_obj.insert("tools".to_string(), filtered);
+                        match try_filter_tools_for_server(core, &server_id, &tools_val) {
+                            Ok(filtered) => {
+                                if let Some(res_obj) =
+                                    val.get_mut("result").and_then(|v| v.as_object_mut())
+                                {
+                                    res_obj.insert("tools".to_string(), filtered);
+                                }
+                            }
+                            Err(err_msg) => {
+                                let resp_id = val.get("id").cloned().unwrap_or(Value::Null);
+                                send_jsonrpc_err(core, sid, stid, resp_id, -32000, &err_msg);
+                                if let Some(child) = terminate_drained_child {
+                                    tokio::spawn(async move {
+                                        child.terminate_gracefully().await;
+                                    });
+                                }
+                                return;
+                            }
                         }
                     }
                 }
@@ -5168,6 +6117,14 @@ async fn route_upstream_request_to_client(
                 inst.progress_token_to_up_id.clear();
                 for (_, w) in inst.internal_waiters.drain() {
                     drop(w);
+                }
+                for mut req in inst.active_discover_requests.drain(..) {
+                    if let Some(tx) = req.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if !req.cancelled {
+                        fails.push((req.session_id, req.stream_id, req.downstream_id));
+                    }
                 }
                 for (_, slot) in inst.in_flight.drain() {
                     if !slot.cancelled {
@@ -5429,6 +6386,28 @@ async fn handle_client_cancel(core: &Arc<BrokerCore>, session_id: Uuid, msg: &Va
                     break;
                 }
             }
+
+            // 4. Check tracked active `server/discover` probes -> stop probe, discard late reply,
+            //    and forward `notifications/cancelled` upstream!
+            for req in inst.active_discover_requests.iter_mut() {
+                if req.session_id == session_id && req.downstream_id == target_id && !req.cancelled
+                {
+                    req.cancelled = true;
+                    inst.internal_waiters.remove(&req.upstream_id);
+                    if let Some(tx) = req.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    cancelled_replies.push((
+                        req.session_id,
+                        req.stream_id,
+                        req.downstream_id.clone(),
+                    ));
+                    if let Some(ref child) = inst.child {
+                        forward_cancels.push((child.stdin_tx.clone(), req.upstream_id));
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -5509,6 +6488,14 @@ async fn handle_upstream_unexpected_exit(
 
             for (_, w) in inst.internal_waiters.drain() {
                 drop(w);
+            }
+            for mut req in inst.active_discover_requests.drain(..) {
+                if let Some(tx) = req.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                if !req.cancelled {
+                    fail_calls.push((req.session_id, req.stream_id, req.downstream_id));
+                }
             }
             for (_, slot) in inst.in_flight.drain() {
                 if !slot.cancelled {
@@ -5614,7 +6601,10 @@ async fn drain_dirty_instance(core: Arc<BrokerCore>, instance_id: Uuid) {
             let Some(inst) = pool.draining.get_mut(&instance_id) else {
                 return;
             };
-            if inst.in_flight.is_empty() && inst.warming_waiters.is_empty() {
+            if inst.in_flight.is_empty()
+                && inst.warming_waiters.is_empty()
+                && inst.active_discover_requests.is_empty()
+            {
                 let child = inst.child.take();
                 pool.draining.remove(&instance_id);
                 Some(child)
@@ -5627,6 +6617,11 @@ async fn drain_dirty_instance(core: Arc<BrokerCore>, instance_id: Uuid) {
                     core.config.dirty_drain_normal_timeout
                 };
                 if marked_at.elapsed() >= limit {
+                    for mut req in inst.active_discover_requests.drain(..) {
+                        if let Some(tx) = req.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     let child = inst.child.take();
                     pool.draining.remove(&instance_id);
                     Some(child)
@@ -5736,6 +6731,7 @@ pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
                             inst.upstream_init = None;
                             inst.rusage_prev.clear();
                             inst.idle_since = None;
+                            inst.internal_waiters.clear();
                             if let Some(child) = inst.child.take() {
                                 to_sleep.push(child);
                             }
@@ -5746,13 +6742,11 @@ pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
                         let still_active_or_busy = pool.instances.values().any(|i| {
                             i.server_id == sid
                                 && (i.state != ProxyInstanceStateDto::Sleeping
-                                    || !i.in_flight.is_empty()
-                                    || !i.warming_waiters.is_empty()
-                                    || !i.fifo_queue.is_empty())
+                                    || i.has_pending_work())
                         }) || pool
                             .draining
                             .values()
-                            .any(|i| i.server_id == sid && !i.in_flight.is_empty());
+                            .any(|i| i.server_id == sid && i.has_pending_work());
                         if !still_active_or_busy {
                             pool.server_locks.remove(&sid);
                         }
@@ -6068,6 +7062,22 @@ fn intersect_client_capabilities(core: &BrokerCore, session_ids: &[Uuid]) -> Val
     Value::Object(caps)
 }
 
+fn build_tool_disabled_err_json(id: Value, server_id: &str, tool_name: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32602,
+            "message": format!("Tool '{tool_name}' is disabled by MCP Pulse policy"),
+            "data": {
+                "code": "ERR_TOOL_DISABLED",
+                "server_id": server_id,
+                "tool": tool_name
+            }
+        }
+    })
+}
+
 fn send_tool_disabled_err(
     core: &BrokerCore,
     session_id: Uuid,
@@ -6076,23 +7086,24 @@ fn send_tool_disabled_err(
     server_id: &str,
     tool_name: &str,
 ) {
-    core.send_jsonrpc_to_session(
-        session_id,
-        stream_id,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32602,
-                "message": format!("Tool '{tool_name}' is disabled by MCP Pulse policy"),
-                "data": {
-                    "code": "ERR_TOOL_DISABLED",
-                    "server_id": server_id,
-                    "tool": tool_name
-                }
+    let payload = build_tool_disabled_err_json(id, server_id, tool_name);
+    core.send_jsonrpc_to_session(session_id, stream_id, &payload);
+}
+
+fn build_tool_drift_blocked_err_json(id: Value, server_id: &str, tool_name: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32602,
+            "message": format!("Tool '{tool_name}' is blocked pending MCP Pulse tool-drift review"),
+            "data": {
+                "code": "ERR_TOOL_DRIFT_BLOCKED",
+                "server_id": server_id,
+                "tool": tool_name
             }
-        }),
-    );
+        }
+    })
 }
 
 fn send_tool_drift_blocked_err(
@@ -6103,23 +7114,8 @@ fn send_tool_drift_blocked_err(
     server_id: &str,
     tool_name: &str,
 ) {
-    core.send_jsonrpc_to_session(
-        session_id,
-        stream_id,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32602,
-                "message": format!("Tool '{tool_name}' is blocked pending MCP Pulse tool-drift review"),
-                "data": {
-                    "code": "ERR_TOOL_DRIFT_BLOCKED",
-                    "server_id": server_id,
-                    "tool": tool_name
-                }
-            }
-        }),
-    );
+    let payload = build_tool_drift_blocked_err_json(id, server_id, tool_name);
+    core.send_jsonrpc_to_session(session_id, stream_id, &payload);
 }
 
 fn send_jsonrpc_err(
