@@ -148,13 +148,33 @@ pub fn full_fsync_dir(dir: &Path) -> io::Result<()> {
     full_fsync_file(&f)
 }
 
-pub fn atomic_write_0600(path: &Path, data: &[u8]) -> io::Result<()> {
+#[derive(Debug)]
+pub(crate) enum AtomicWrite0600Error {
+    /// `rename(2)` did not occur — target path was not replaced.
+    PreRename(io::Error),
+    /// `rename(2)` succeeded (new contents are visible at target path), but
+    /// parent directory `F_FULLFSYNC` failed.
+    PostRenameDirSync(io::Error),
+}
+
+impl AtomicWrite0600Error {
+    pub(crate) fn into_io_error(self) -> io::Error {
+        match self {
+            AtomicWrite0600Error::PreRename(e) | AtomicWrite0600Error::PostRenameDirSync(e) => e,
+        }
+    }
+}
+
+pub(crate) fn atomic_write_0600_staged(
+    path: &Path,
+    data: &[u8],
+) -> std::result::Result<(), AtomicWrite0600Error> {
     let parent = parent_dir(path);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
 
-    let result = (|| -> io::Result<()> {
+    let pre_rename = (|| -> io::Result<()> {
         let mut tmp_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -171,14 +191,22 @@ pub fn atomic_write_0600(path: &Path, data: &[u8]) -> io::Result<()> {
         drop(tmp_file);
 
         fs::rename(&tmp_path, path)?;
-        full_fsync_dir(parent)?;
         Ok(())
     })();
 
-    if result.is_err() {
+    if let Err(err) = pre_rename {
         let _ = fs::remove_file(&tmp_path);
+        return Err(AtomicWrite0600Error::PreRename(err));
     }
-    result
+
+    if let Err(err) = full_fsync_dir(parent) {
+        return Err(AtomicWrite0600Error::PostRenameDirSync(err));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_0600(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_0600_staged(path, data).map_err(AtomicWrite0600Error::into_io_error)
 }
 
 pub fn zero_and_unlink(path: &Path) -> io::Result<()> {

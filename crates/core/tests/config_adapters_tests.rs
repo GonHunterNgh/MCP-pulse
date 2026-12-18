@@ -1702,4 +1702,46 @@ fn test_r3_url_path_sse_inference_codex_sse_readback_guard_and_opencode_dual_env
         .original_env_json
         .expose_secret()
         .contains("keychain://dev.mcppulse.secrets/k"));
+
+    // 4. Listing marks ambiguous dual `env`+`environment` AND non-object env fields as
+    //    `wrappable = false` with explicit block codes, while single valid map stays wrappable.
+    let oc_list_cases = r#"{
+  "mcp": {
+    "dual_env": {
+      "type": "local",
+      "command": ["node", "srv.js"],
+      "env": {},
+      "environment": { "API_KEY": "plain" }
+    },
+    "non_obj_env": {
+      "type": "local",
+      "command": ["node", "srv.js"],
+      "environment": ["BAD"]
+    },
+    "valid_env": {
+      "type": "local",
+      "command": ["node", "srv.js"],
+      "environment": { "API_KEY": "plain" }
+    }
+  }
+}
+"#;
+    let oc_listed = adapter_for(ClientId::OpenCodeJsonc)
+        .list_servers(oc_list_cases)
+        .unwrap();
+    let dual = oc_listed.iter().find(|s| s.name == "dual_env").unwrap();
+    assert!(!dual.wrappable);
+    assert_eq!(
+        dual.blocked_reason_code.as_deref(),
+        Some("ambiguous_env_fields")
+    );
+    let bad_env = oc_listed.iter().find(|s| s.name == "non_obj_env").unwrap();
+    assert!(!bad_env.wrappable);
+    assert_eq!(
+        bad_env.blocked_reason_code.as_deref(),
+        Some("invalid_env_field")
+    );
+    let good_env = oc_listed.iter().find(|s| s.name == "valid_env").unwrap();
+    assert!(good_env.wrappable);
+    assert_eq!(good_env.blocked_reason_code, None);
 }

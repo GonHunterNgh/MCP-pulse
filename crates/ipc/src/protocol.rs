@@ -1712,6 +1712,11 @@ pub struct ServerToolsResponseDto {
     pub token_grade: String,
     #[serde(default)]
     pub tools: Vec<ServerToolInfoDto>,
+    /// Whether the live broker confirmed reloading updated policy state (`Some(true)` on
+    /// confirmed ACK, `Some(false)` when persisted to `state.db` while broker was offline or
+    /// unconfirmed, `None` on read-only `ListServerTools` replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_applied: Option<bool>,
 }
 
 /// Aggregate context token tax summary per AI client host (`FullSnapshotDto.client_token_tax`).

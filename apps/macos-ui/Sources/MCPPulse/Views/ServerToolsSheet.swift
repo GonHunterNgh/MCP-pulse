@@ -87,20 +87,21 @@ public enum ServerToolsWriteIntent: Equatable, Sendable {
 }
 
 public struct PendingBrokerSync: Equatable, Sendable, Identifiable {
-    public let intent: ServerToolsWriteIntent
+    public let channel: ServerToolsBrokerSyncChannel
     public let warningMessage: String
 
-    public var id: ServerToolsBrokerSyncChannel { intent.brokerSyncChannel }
+    public var id: ServerToolsBrokerSyncChannel { channel }
 
-    public init(intent: ServerToolsWriteIntent, warningMessage: String) {
-        self.intent = intent
+    public init(channel: ServerToolsBrokerSyncChannel, warningMessage: String) {
+        self.channel = channel
         self.warningMessage = warningMessage
     }
 }
 
 /// Tracks live vs post-write-stale state and unconfirmed broker-enforcement syncs
-/// separately for `ServerToolsSheet` so DB refreshes never clear unconfirmed broker warnings
-/// and users can retry the exact original write intent without flipping controls backwards.
+/// separately for `ServerToolsSheet` so DB refreshes never clear unconfirmed broker warnings,
+/// warnings clear only when `broker_applied == true`, and retries reload current DB policy
+/// non-destructively without replaying stale mutations.
 public struct ServerToolsSheetState: Equatable, Sendable {
     public var response: ServerToolsResponseDto?
     public var isLoading: Bool
@@ -137,6 +138,12 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         isMutating || isLoading || isStaleAfterWrite || !isConnected
     }
 
+    /// Returns true when the daemon explicitly confirmed the change was saved in `state.db`
+    /// but the connected broker failed to acknowledge the reload (`ERR_BROKER_UNAVAILABLE`).
+    public static func isConfirmedSaveBrokerError(_ error: Error) -> Bool {
+        (error as? ApiError)?.code == .errBrokerUnavailable
+    }
+
     /// Returns true when a failed policy/strict-block write may have already persisted
     /// to `state.db` (e.g., `ERR_BROKER_UNAVAILABLE` after DB commit, timeouts, disconnects,
     /// or other non-terminal/uncertain errors).
@@ -147,8 +154,16 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         return !IntentIdempotencyTracker.isTerminalError(error)
     }
 
-    public mutating func applyWriteConfirmed(for intent: ServerToolsWriteIntent) {
-        pendingBrokerSyncByChannel.removeValue(forKey: intent.brokerSyncChannel)
+    /// Clears an unconfirmed broker-sync warning ONLY when the daemon explicitly confirms
+    /// `broker_applied == true`. If the broker is offline (`brokerApplied == false`), any
+    /// existing warning on that channel is retained until broker enforcement is acknowledged.
+    public mutating func applyWriteSucceeded(
+        channel: ServerToolsBrokerSyncChannel,
+        brokerApplied: Bool
+    ) {
+        if brokerApplied {
+            pendingBrokerSyncByChannel.removeValue(forKey: channel)
+        }
     }
 
     /// Updates displayed DB policy without clearing any unconfirmed broker-sync warnings
@@ -177,14 +192,14 @@ public struct ServerToolsSheetState: Equatable, Sendable {
 
     public mutating func applyWriteFailed(
         message: String,
-        intent: ServerToolsWriteIntent? = nil,
+        brokerSyncChannel: ServerToolsBrokerSyncChannel? = nil,
         mayFollowPersistence: Bool = false
     ) {
         if mayFollowPersistence {
             isStaleAfterWrite = true
-            if let intent {
-                pendingBrokerSyncByChannel[intent.brokerSyncChannel] = PendingBrokerSync(
-                    intent: intent,
+            if let brokerSyncChannel {
+                pendingBrokerSyncByChannel[brokerSyncChannel] = PendingBrokerSync(
+                    channel: brokerSyncChannel,
                     warningMessage: message
                 )
             }
@@ -198,9 +213,10 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         getState: () -> ServerToolsSheetState,
         setState: (ServerToolsSheetState) -> Void,
         l10n: L10n,
-        write: () async throws -> Void,
+        write: () async throws -> Bool,
         reload: () async throws -> ServerToolsResponseDto
     ) async {
+        let channel = intent.brokerSyncChannel
         var state = getState()
         state.isMutating = true
         state.errorMessage = nil
@@ -212,17 +228,18 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         }
 
         do {
-            try await write()
+            let brokerApplied = try await write()
             var confirmed = getState()
-            confirmed.applyWriteConfirmed(for: intent)
+            confirmed.applyWriteSucceeded(channel: channel, brokerApplied: brokerApplied)
             setState(confirmed)
         } catch {
             let writeMessage = l10n.friendlyError(error)
             if writeErrorMayFollowPersistence(error) {
+                let confirmedSaveBrokerFailure = isConfirmedSaveBrokerError(error)
                 var stale = getState()
                 stale.applyWriteFailed(
                     message: writeMessage,
-                    intent: intent,
+                    brokerSyncChannel: confirmedSaveBrokerFailure ? channel : nil,
                     mayFollowPersistence: true
                 )
                 setState(stale)
@@ -230,13 +247,22 @@ public struct ServerToolsSheetState: Equatable, Sendable {
                 do {
                     let fresh = try await reload()
                     var refreshed = getState()
-                    refreshed.applyReloadAfterWriteErrorSucceeded(fresh, preservingWarning: nil)
+                    // For ERR_BROKER_UNAVAILABLE the dedicated broker-sync banner carries `writeMessage`;
+                    // for uncertain transport errors keep `writeMessage` visible on the error banner
+                    // while displaying the reconciled DB state.
+                    refreshed.applyReloadAfterWriteErrorSucceeded(
+                        fresh,
+                        preservingWarning: confirmedSaveBrokerFailure ? nil : writeMessage
+                    )
                     setState(refreshed)
                 } catch {
                     let reloadDetail = l10n.friendlyError(error)
                     var failed = getState()
                     failed.applyReloadFailed(
-                        message: l10n.serverToolsReloadRequiredError(detail: reloadDetail),
+                        message: l10n.serverToolsWriteErrorReloadFailed(
+                            writeWarning: writeMessage,
+                            reloadDetail: reloadDetail
+                        ),
                         afterWrite: true
                     )
                     setState(failed)
@@ -245,7 +271,7 @@ public struct ServerToolsSheetState: Equatable, Sendable {
                 var failed = getState()
                 failed.applyWriteFailed(
                     message: writeMessage,
-                    intent: nil,
+                    brokerSyncChannel: nil,
                     mayFollowPersistence: false
                 )
                 setState(failed)
@@ -264,6 +290,60 @@ public struct ServerToolsSheetState: Equatable, Sendable {
                 message: l10n.serverToolsReloadRequiredError(detail: l10n.friendlyError(error)),
                 afterWrite: true
             )
+            setState(failed)
+        }
+    }
+
+    /// Retries broker synchronization non-destructively for the current authoritative DB state
+    /// on `channel` without replaying any historical destructive mutation (such as `reset: true`).
+    @MainActor
+    public static func performBrokerSyncRetry(
+        channel: ServerToolsBrokerSyncChannel,
+        getState: () -> ServerToolsSheetState,
+        setState: (ServerToolsSheetState) -> Void,
+        l10n: L10n,
+        syncBroker: () async throws -> Bool,
+        reload: () async throws -> ServerToolsResponseDto
+    ) async {
+        var state = getState()
+        state.isMutating = true
+        state.errorMessage = nil
+        setState(state)
+        defer {
+            var finished = getState()
+            finished.isMutating = false
+            setState(finished)
+        }
+
+        do {
+            let brokerApplied = try await syncBroker()
+            var updated = getState()
+            updated.applyWriteSucceeded(channel: channel, brokerApplied: brokerApplied)
+            setState(updated)
+        } catch {
+            let errMsg = l10n.friendlyError(error)
+            var failed = getState()
+            if isConfirmedSaveBrokerError(error) {
+                failed.pendingBrokerSyncByChannel[channel] = PendingBrokerSync(
+                    channel: channel,
+                    warningMessage: errMsg
+                )
+                failed.errorMessage = nil
+            } else {
+                failed.errorMessage = errMsg
+            }
+            setState(failed)
+            return
+        }
+
+        do {
+            let fresh = try await reload()
+            var refreshed = getState()
+            refreshed.applyReloadSucceeded(fresh)
+            setState(refreshed)
+        } catch {
+            var failed = getState()
+            failed.applyReloadFailed(message: l10n.friendlyError(error), afterWrite: false)
             setState(failed)
         }
     }
@@ -323,13 +403,13 @@ struct ServerToolsSheet: View {
                     Spacer()
                     Button(l10n.serverToolsRetryBrokerSyncButton) {
                         Task {
-                            await executeIntent(pending.intent)
+                            await retryBrokerSync(channel: pending.channel)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
-                    .disabled(isLoading || isMutating || !coordinator.isConnected || !coordinator.supportsV25)
+                    .disabled(isLoading || isMutating || isStaleAfterWrite || !coordinator.isConnected || !coordinator.supportsV25)
                 }
                 .padding(8)
                 .background(Color.orange.opacity(0.1))
@@ -683,7 +763,7 @@ struct ServerToolsSheet: View {
             write: {
                 switch intent {
                 case .toggleTool(let toolName, let enabled):
-                    try await coordinator.setServerToolPolicy(
+                    return try await coordinator.setServerToolPolicy(
                         serverId: serverId,
                         serverName: entry.name,
                         mode: nil,
@@ -691,7 +771,7 @@ struct ServerToolsSheet: View {
                         reset: false
                     )
                 case .updatePolicyMode(let mode):
-                    try await coordinator.setServerToolPolicy(
+                    return try await coordinator.setServerToolPolicy(
                         serverId: serverId,
                         serverName: entry.name,
                         mode: mode,
@@ -699,18 +779,50 @@ struct ServerToolsSheet: View {
                         reset: false
                     )
                 case .updateStrictBlock(let enabled):
-                    try await coordinator.setToolPinStrictBlock(
+                    return try await coordinator.setToolPinStrictBlock(
                         serverId: serverId,
                         serverName: entry.name,
                         strictBlock: enabled
                     )
                 case .resetPolicy:
-                    try await coordinator.setServerToolPolicy(
+                    return try await coordinator.setServerToolPolicy(
                         serverId: serverId,
                         serverName: entry.name,
                         mode: nil,
                         setTools: [],
                         reset: true
+                    )
+                }
+            },
+            reload: { try await coordinator.listServerTools(serverId: serverId) }
+        )
+    }
+
+    private func retryBrokerSync(channel: ServerToolsBrokerSyncChannel) async {
+        await ServerToolsSheetState.performBrokerSyncRetry(
+            channel: channel,
+            getState: { self.sheetState },
+            setState: { self.sheetState = $0 },
+            l10n: l10n,
+            syncBroker: {
+                switch channel {
+                case .toolPolicy:
+                    // Non-destructive reload of current DB tool policy (never replays stale mutations).
+                    return try await coordinator.setServerToolPolicy(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        mode: nil,
+                        setTools: [],
+                        reset: false
+                    )
+                case .toolPin:
+                    // Reconcile latest authoritative DB strict_block before triggering broker pin reload.
+                    let fresh = try await coordinator.listServerTools(serverId: serverId)
+                    sheetState.response = fresh
+                    return try await coordinator.setToolPinStrictBlock(
+                        serverId: serverId,
+                        serverName: entry.name,
+                        strictBlock: fresh.strictBlock
                     )
                 }
             },

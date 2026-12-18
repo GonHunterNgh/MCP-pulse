@@ -743,7 +743,9 @@ pub fn spawn_upstream_child_with_resolver(
     };
 
     let spawn_res = spawn_clean(&clean_spec, &[]);
-    // Immediately zeroize spawned environment buffers (including resolved Keychain secrets).
+    // Immediately zeroize the broker-owned `clean_spec.env` buffer (including resolved Keychain
+    // secrets); note that the OS process builder inside `spawn_clean` holds its own temporary env
+    // copy until dropped, and resolved values are never logged or sent over IPC.
     zeroize_env_vec(&mut clean_spec.env);
 
     let mut std_child = spawn_res.map_err(|e| {
@@ -1229,7 +1231,14 @@ impl RollingStderrScrubber {
         }
         let raw = Zeroizing::new(std::mem::take(&mut self.pending));
         let text = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
-        let scrubbed = scrub_expanded_text(&text, &self.home_dir, &self.expanded_secrets);
+        let (confirmed, _) = consume_confirmed_literals(
+            &text,
+            &self.expanded_secrets,
+            &self.first_bytes,
+            self.max_pattern_len,
+            false,
+        );
+        let scrubbed = scrub_regex_only(&confirmed, &self.home_dir);
         let mut out = Vec::new();
         for line in scrubbed.split('\n') {
             push_bounded_emitted_lines(line, &mut out);
@@ -1239,14 +1248,24 @@ impl RollingStderrScrubber {
 }
 
 /// Scans `text` left-to-right, greedily replacing confirmed literal secret matches (longest first)
-/// with `[REDACTED_ENV]` and stopping ONLY when the remaining tail (`len - i < max_pattern_len`)
-/// is a strict prefix of at least one pattern. Guarantees unresolved retained tail is ALWAYS
-/// strictly `< max_pattern_len` bytes, even for overlapping repeated matches like `"xxx"` on `"xxxx..."`.
+/// with `[REDACTED_ENV]`, collapsing adjacent confirmed matches into a single marker so short
+/// Keychain values cannot expand diagnostics past the 16 KiB line cap, and stopping ONLY when the
+/// remaining tail (`len - i < max_pattern_len`) is a strict prefix of at least one pattern.
 fn consume_confirmed_literals_preserving_tail(
     text: &str,
     patterns: &[SecretString],
     first_bytes: &[bool; 256],
     max_pattern_len: usize,
+) -> (Zeroizing<String>, usize) {
+    consume_confirmed_literals(text, patterns, first_bytes, max_pattern_len, true)
+}
+
+fn consume_confirmed_literals(
+    text: &str,
+    patterns: &[SecretString],
+    first_bytes: &[bool; 256],
+    max_pattern_len: usize,
+    preserve_tail: bool,
 ) -> (Zeroizing<String>, usize) {
     if patterns.is_empty() || max_pattern_len == 0 {
         return (Zeroizing::new(text.to_string()), text.len());
@@ -1255,10 +1274,12 @@ fn consume_confirmed_literals_preserving_tail(
     let len = bytes.len();
     let mut confirmed = Zeroizing::new(String::with_capacity(len));
     let mut i = 0usize;
+    let mut prev_was_match = false;
 
     while i < len {
         let b = bytes[i];
         if !first_bytes[b as usize] {
+            prev_was_match = false;
             let start = i;
             i += 1;
             while i < len && !first_bytes[bytes[i] as usize] {
@@ -1271,7 +1292,7 @@ fn consume_confirmed_literals_preserving_tail(
         }
 
         let rem = &bytes[i..];
-        if rem.len() < max_pattern_len {
+        if preserve_tail && rem.len() < max_pattern_len {
             let is_strict_prefix = patterns.iter().any(|s| {
                 let p = s.expose_secret().as_bytes();
                 p.len() > rem.len() && p.starts_with(rem)
@@ -1290,9 +1311,13 @@ fn consume_confirmed_literals_preserving_tail(
             }
         }
         if let Some(mlen) = matched_len {
-            confirmed.push_str("[REDACTED_ENV]");
+            if !prev_was_match && !confirmed.ends_with("[REDACTED_ENV]") {
+                confirmed.push_str("[REDACTED_ENV]");
+            }
+            prev_was_match = true;
             i += mlen;
         } else {
+            prev_was_match = false;
             let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
             confirmed.push_str(&text[i..i + ch_len]);
             i += ch_len;
@@ -1838,13 +1863,11 @@ mod tests {
         let mut scrubber =
             RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
 
-        // Stream 32 KiB of repeated `'x'` characters without newlines: scrubber MUST emit
-        // incrementally and keep `pending` strictly bounded instead of growing unboundedly!
+        // Stream 32 KiB of pure repeated `'x'` without newlines: adjacent matches collapse to one
+        // `[REDACTED_ENV]` marker so `pending` stays strictly bounded at O(1) bytes!
         let chunk = vec![b'x'; 4096];
-        let mut emitted_count = 0usize;
         for _ in 0..8 {
             let out = scrubber.push_chunk(&chunk);
-            emitted_count += out.len();
             assert!(
                 scrubber.pending.len() <= scrubber.overlap_bytes.saturating_mul(2) + 256,
                 "pending buffer grew unboundedly on overlapping matches: {}",
@@ -1857,12 +1880,44 @@ mod tests {
                 );
             }
         }
+        let tail = scrubber.finish();
+        assert!(
+            tail.iter().any(|l| l.contains("[REDACTED_ENV]")),
+            "collapsed repeated secret stream must emit [REDACTED_ENV] at EOF"
+        );
+        for line in &tail {
+            assert!(
+                !line.contains("xxx"),
+                "overlapping short secret leaked at EOF: {line}"
+            );
+        }
+
+        // Stream 32 KiB of separated `"xxx "` without newlines: scrubber MUST make streaming
+        // progress before EOF while keeping `pending` strictly bounded.
+        let mut scrubber2 =
+            RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
+        let sep_chunk = "xxx ".repeat(1024);
+        let mut emitted_count = 0usize;
+        for _ in 0..8 {
+            let out = scrubber2.push_chunk(sep_chunk.as_bytes());
+            emitted_count += out.len();
+            assert!(
+                scrubber2.pending.len() <= scrubber2.overlap_bytes.saturating_mul(2) + 256,
+                "pending buffer grew unboundedly on separated matches: {}",
+                scrubber2.pending.len()
+            );
+            for line in &out {
+                assert!(
+                    !line.contains("xxx"),
+                    "overlapping short secret leaked during rolling emission: {line}"
+                );
+            }
+        }
         assert!(
             emitted_count > 0,
-            "overlapping short secret stream MUST make streaming progress before EOF"
+            "separated short secret stream MUST make streaming progress before EOF"
         );
-        let tail = scrubber.finish();
-        for line in &tail {
+        for line in scrubber2.finish() {
             assert!(
                 !line.contains("xxx"),
                 "overlapping short secret leaked at EOF: {line}"
@@ -2036,6 +2091,34 @@ mod tests {
         assert!(
             joined.contains("lit=[REDACTED]"),
             "literal [REDACTED] marker must remain intact without self-redaction: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_adjacent_one_byte_secret_matches_collapse_without_16kib_truncation() {
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[SecretString::from("x".to_string())],
+        );
+        // 1,200 adjacent matches would expand to 16,800 bytes without collapsing and truncate the
+        // diagnostic suffix at the 16 KiB line cap!
+        let mut line = "x".repeat(1200);
+        line.push_str(" ERROR: trailing diagnostic preserved (x sep x)\n");
+        let mut out = scrubber.push_chunk(line.as_bytes());
+        out.extend(scrubber.finish());
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].contains(
+                "ERROR: trailing diagnostic preserved ([REDACTED_ENV] sep [REDACTED_ENV])"
+            ),
+            "adjacent matches must collapse to one marker while keeping unmatched text intact: {}",
+            out[0]
+        );
+        assert!(
+            !out[0].contains("truncated > 16KB"),
+            "collapsed short diagnostic must not be truncated: {}",
+            out[0]
         );
     }
 }

@@ -99,9 +99,36 @@ impl AuditLog {
         if db.is_tx_processed(&entry.tx_id)? {
             return Ok(false);
         }
-        self.append_redacted(entry)?;
+        // Check whether a prior attempt already appended this `tx_id` to the JSONL file before
+        // `mark_tx_processed` failed, so replay/recovery finishes the SQLite marker WITHOUT
+        // appending a duplicate audit entry.
+        let already_in_file = self.has_entry_with_tx_id(&entry.tx_id, entry.epoch_secs)?;
+        if !already_in_file {
+            self.append_redacted(entry)?;
+        }
         db.mark_tx_processed(&entry.tx_id, entry.epoch_secs)?;
-        Ok(true)
+        Ok(!already_in_file)
+    }
+
+    fn has_entry_with_tx_id(&self, tx_id: &str, epoch_secs: i64) -> Result<bool> {
+        let date_str = date_str_from_epoch(epoch_secs);
+        let file_path = self.audit_dir.join(format!("audit-{date_str}.jsonl"));
+        if !file_path.exists() {
+            return Ok(false);
+        }
+        let raw = fs::read_to_string(&file_path)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<AuditEntry>(trimmed) {
+                if parsed.tx_id == tx_id {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn prune_older_than_days(&self, retention_days: i64, now_epoch_secs: i64) -> Result<usize> {

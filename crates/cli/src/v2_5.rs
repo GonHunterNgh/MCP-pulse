@@ -1167,6 +1167,7 @@ mod tests {
             enabled_tokens: 2500,
             saved_tokens: 1500,
             token_grade: "B".into(),
+            broker_applied: None,
             tools: vec![
                 ServerToolInfoDto {
                     name: "read_file".into(),

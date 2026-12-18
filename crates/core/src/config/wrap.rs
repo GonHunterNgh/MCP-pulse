@@ -14,8 +14,9 @@ use crate::config::stash::{sanitize_server_filename, Plaintext0600Stash, StashCo
 use crate::config::toml_adapter::toml_node_has_keychain_env_ref;
 use crate::config::wal::{
     atomic_write_target_bound, atomic_write_target_bound_staged, is_cancelled,
-    read_resolved_target, sha256_hex, verify_target_cas_and_identity, AtomicWriteError, WalEngine,
-    WalJournal, WalOpKind, WalState, EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
+    read_resolved_target, sha256_hex, verify_target_cas_and_identity, AtomicWriteError,
+    JournalWriteError, RecoveryOutcome, RecoveryReport, WalEngine, WalJournal, WalOpKind, WalState,
+    EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
 };
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, detect_wrap_block_reason,
@@ -74,6 +75,12 @@ pub struct RemoteSyncLinkOutcome {
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
     pub sha256_after: String,
+    /// When `Some`, `WalState::Committed` was durably written (the target config and DB link
+    /// committed), but post-commit audit/cleanup failed and immediate recovery did not clear the
+    /// `Committed` journal. Callers should treat this target as committed and reconcile cleanup
+    /// before admitting another writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_commit_cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +115,12 @@ pub struct SyncLinkOutcome {
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
     pub sha256_after: String,
+    /// When `Some`, `WalState::Committed` was durably written (the target config and DB link
+    /// committed), but post-commit audit/cleanup failed and immediate recovery did not clear the
+    /// `Committed` journal. Callers should treat this target as committed and reconcile cleanup
+    /// before admitting another writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_commit_cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1532,6 +1545,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before,
                 sha256_after,
+                post_commit_cleanup_error: None,
             }));
         }
 
@@ -1679,12 +1693,24 @@ impl<'a> WrapEngine<'a> {
 
         // `NEW-02`: Persist `WalState::Committed` STRICTLY BEFORE writing `"SYNCED"` audit!
         journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
+        let mut dir_sync_pending_err: Option<String> = None;
+        match wal.write_journal_atomic_detailed(&journal) {
+            Ok(()) => {}
+            Err(JournalWriteError::PreRename(err)) => return Err(err),
+            Err(JournalWriteError::PostRenameDirSync(dir_sync_err)) => {
+                if let Err(retry_err) = wal.sync_journal_dir() {
+                    dir_sync_pending_err = Some(format!(
+                        "committed sync tx '{tx_id}' (Committed journal installed) but journal directory fsync failed ({dir_sync_err}; retry: {retry_err}); Committed journal retained for recovery"
+                    ));
+                }
+            }
+        }
         hook(WrapMutationHookPoint::AfterCommitted)?;
 
-        self.audit.append_idempotent(
-            self.db,
-            &AuditEntry {
+        let post_commit_cleanup_error = if let Some(msg) = dir_sync_pending_err {
+            Some(msg)
+        } else {
+            let entry = AuditEntry {
                 tx_id: tx_id.to_string(),
                 timestamp_utc: AuditEntry::format_utc(now_secs),
                 epoch_secs: now_secs,
@@ -1698,9 +1724,9 @@ impl<'a> WrapEngine<'a> {
                 detail: Some(format!(
                     "source_server_id={source_server_id};link_id={link_id}"
                 )),
-            },
-        )?;
-        wal.unlink_journal()?;
+            };
+            finish_committed_sync_cleanup(&wal, self.db, self.audit, tx_id, &entry)
+        };
 
         Ok(Ok(SyncLinkOutcome {
             link,
@@ -1709,6 +1735,7 @@ impl<'a> WrapEngine<'a> {
             backup_path,
             sha256_before,
             sha256_after,
+            post_commit_cleanup_error,
         }))
     }
 
@@ -1757,6 +1784,7 @@ impl<'a> WrapEngine<'a> {
             backup_path: None,
             sha256_before: sha256_before.to_string(),
             sha256_after: sha256_before.to_string(),
+            post_commit_cleanup_error: None,
         }))
     }
 
@@ -2048,7 +2076,7 @@ impl<'a> WrapEngine<'a> {
             return Err(err);
         }
 
-        let mut intent_persisted = false;
+        let mut intent_may_be_visible = false;
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             &sha256_before,
@@ -2058,16 +2086,26 @@ impl<'a> WrapEngine<'a> {
                 journal.state = WalState::IntentWritten;
                 journal.staged_dev = Some(dev);
                 journal.staged_ino = Some(ino);
-                wal.write_journal_atomic(&journal)?;
-                intent_persisted = true;
-                Ok(())
+                match wal.write_journal_atomic_detailed(&journal) {
+                    Ok(()) => {
+                        intent_may_be_visible = true;
+                        Ok(())
+                    }
+                    Err(JournalWriteError::PreRename(e)) => Err(e),
+                    Err(JournalWriteError::PostRenameDirSync(e)) => {
+                        // Journal rename succeeded (`IntentWritten` IS visible on disk) even
+                        // though dir fsync failed: restore `DbCleanupOnly` on pre-rename failure.
+                        intent_may_be_visible = true;
+                        Err(e)
+                    }
+                }
             },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
                 if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
                     let _ = wal.unlink_journal();
-                } else if intent_persisted {
+                } else if intent_may_be_visible {
                     journal.state = WalState::DbCleanupOnly;
                     wal.write_journal_atomic(&journal)?;
                 }
@@ -2344,6 +2382,7 @@ impl<'a> WrapEngine<'a> {
                         backup_path: None,
                         sha256_before: sha256_before.clone(),
                         sha256_after: sha256_before,
+                        post_commit_cleanup_error: None,
                     }));
                 }
             }
@@ -2448,6 +2487,7 @@ impl<'a> WrapEngine<'a> {
                 backup_path: None,
                 sha256_before,
                 sha256_after,
+                post_commit_cleanup_error: None,
             }));
         }
 
@@ -2590,12 +2630,24 @@ impl<'a> WrapEngine<'a> {
         self.db.replace_remote_synced_link_for_target(&link)?;
 
         journal.state = WalState::Committed;
-        wal.write_journal_atomic(&journal)?;
+        let mut dir_sync_pending_err: Option<String> = None;
+        match wal.write_journal_atomic_detailed(&journal) {
+            Ok(()) => {}
+            Err(JournalWriteError::PreRename(err)) => return Err(err),
+            Err(JournalWriteError::PostRenameDirSync(dir_sync_err)) => {
+                if let Err(retry_err) = wal.sync_journal_dir() {
+                    dir_sync_pending_err = Some(format!(
+                        "committed remote sync tx '{tx_id}' (Committed journal installed) but journal directory fsync failed ({dir_sync_err}; retry: {retry_err}); Committed journal retained for recovery"
+                    ));
+                }
+            }
+        }
         hook(WrapMutationHookPoint::AfterCommitted)?;
 
-        self.audit.append_idempotent(
-            self.db,
-            &AuditEntry {
+        let post_commit_cleanup_error = if let Some(msg) = dir_sync_pending_err {
+            Some(msg)
+        } else {
+            let entry = AuditEntry {
                 tx_id: tx_id.to_string(),
                 timestamp_utc: AuditEntry::format_utc(now_secs),
                 epoch_secs: now_secs,
@@ -2611,9 +2663,9 @@ impl<'a> WrapEngine<'a> {
                     source_client.slug(),
                     source_server_name
                 )),
-            },
-        )?;
-        wal.unlink_journal()?;
+            };
+            finish_committed_sync_cleanup(&wal, self.db, self.audit, tx_id, &entry)
+        };
 
         Ok(Ok(RemoteSyncLinkOutcome {
             link,
@@ -2622,6 +2674,7 @@ impl<'a> WrapEngine<'a> {
             backup_path,
             sha256_before,
             sha256_after,
+            post_commit_cleanup_error,
         }))
     }
 
@@ -2966,7 +3019,7 @@ impl<'a> WrapEngine<'a> {
             return Err(err);
         }
 
-        let mut intent_persisted = false;
+        let mut intent_may_be_visible = false;
         let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             &sha256_before,
@@ -2976,9 +3029,19 @@ impl<'a> WrapEngine<'a> {
                 journal.state = WalState::IntentWritten;
                 journal.staged_dev = Some(dev);
                 journal.staged_ino = Some(ino);
-                wal.write_journal_atomic(&journal)?;
-                intent_persisted = true;
-                Ok(())
+                match wal.write_journal_atomic_detailed(&journal) {
+                    Ok(()) => {
+                        intent_may_be_visible = true;
+                        Ok(())
+                    }
+                    Err(JournalWriteError::PreRename(e)) => Err(e),
+                    Err(JournalWriteError::PostRenameDirSync(e)) => {
+                        // Journal rename succeeded (`IntentWritten` IS visible on disk) even
+                        // though dir fsync failed: restore `DbCleanupOnly` on pre-rename failure.
+                        intent_may_be_visible = true;
+                        Err(e)
+                    }
+                }
             },
         ) {
             Ok(id) => id,
@@ -2989,7 +3052,7 @@ impl<'a> WrapEngine<'a> {
                     .is_ok()
                 {
                     let _ = wal.unlink_journal();
-                } else if intent_persisted {
+                } else if intent_may_be_visible {
                     journal.state = WalState::DbCleanupOnly;
                     wal.write_journal_atomic(&journal)?;
                 }
@@ -3163,6 +3226,46 @@ fn default_call_timeout_secs(server_name: &str) -> u32 {
         300
     } else {
         120
+    }
+}
+
+fn finish_committed_sync_cleanup(
+    wal: &WalEngine<'_>,
+    db: &StateDb,
+    audit: &AuditLog,
+    tx_id: &str,
+    entry: &AuditEntry,
+) -> Option<String> {
+    if let Err(audit_err) = audit.append_idempotent(db, entry) {
+        match wal.recover_on_startup() {
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                ..
+            }) => None,
+            Ok(other) => Some(format!(
+                "committed sync tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation returned {:?}",
+                other.outcome
+            )),
+            Err(rec_err) => Some(format!(
+                "committed sync tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+            )),
+        }
+    } else if let Err(unlink_err) = wal.unlink_journal() {
+        match wal.recover_on_startup() {
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                ..
+            }) => None,
+            Ok(other) => Some(format!(
+                "committed sync tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation returned {:?}",
+                other.outcome
+            )),
+            Err(rec_err) => Some(format!(
+                "committed sync tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+            )),
+        }
+    } else {
+        None
     }
 }
 

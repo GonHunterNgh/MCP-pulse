@@ -5232,6 +5232,7 @@ public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
     public let savedTokens: UInt32
     public let tokenGrade: String
     public let tools: [ServerToolInfoDto]
+    public let brokerApplied: Bool?
 
     public enum CodingKeys: String, CodingKey {
         case serverId = "server_id"
@@ -5243,6 +5244,7 @@ public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
         case savedTokens = "saved_tokens"
         case tokenGrade = "token_grade"
         case tools
+        case brokerApplied = "broker_applied"
     }
 
     public init(
@@ -5254,7 +5256,8 @@ public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
         enabledTokens: UInt32 = 0,
         savedTokens: UInt32 = 0,
         tokenGrade: String = "A",
-        tools: [ServerToolInfoDto] = []
+        tools: [ServerToolInfoDto] = [],
+        brokerApplied: Bool? = nil
     ) {
         self.serverId = serverId
         self.mode = mode
@@ -5265,6 +5268,7 @@ public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
         self.savedTokens = savedTokens
         self.tokenGrade = tokenGrade
         self.tools = tools
+        self.brokerApplied = brokerApplied
     }
 
     public init(from decoder: Decoder) throws {
@@ -5278,6 +5282,7 @@ public struct ServerToolsResponseDto: Sendable, Codable, Equatable {
         savedTokens = try c.decodeIfPresent(UInt32.self, forKey: .savedTokens) ?? 0
         tokenGrade = try c.decodeIfPresent(String.self, forKey: .tokenGrade) ?? ""
         tools = try c.decodeIfPresent([ServerToolInfoDto].self, forKey: .tools) ?? []
+        brokerApplied = try c.decodeIfPresent(Bool.self, forKey: .brokerApplied)
     }
 }
 

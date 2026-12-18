@@ -1155,9 +1155,9 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
             "shared-fs",
             "--stdio",
             "--package=saoudrizwan.claude-dev",
-            "--repo=/home/dev/repos/saoudrizwan.claude-dev",
+            "--repo=/home/dev/project/extensions/saoudrizwan.claude-dev",
         ],
-        Some("/home/dev/work/app"),
+        Some("/home/dev/project/extensions/saoudrizwan.claude-dev"),
         vec![],
         20_000_000,
     );
@@ -1176,9 +1176,25 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
         vec![],
         20_000_000,
     );
+    let real_cline_app_support = make_proc(
+        3503,
+        3500,
+        3503,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/home/dev/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings"),
+        vec![],
+        20_000_000,
+    );
     let mut lineage2 = LineageTracker::new();
     let snap2 = classify_snapshot_with_options(
-        &[vscode_helper_r3, native_pkg_arg, real_cline_ext_dir],
+        &[
+            vscode_helper_r3,
+            native_pkg_arg,
+            real_cline_ext_dir,
+            real_cline_app_support,
+        ],
         &configured,
         &mut lineage2,
         default_caps(),
@@ -1190,4 +1206,5 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
     let find2 = |pid: u32| snap2.mcps.iter().find(|m| m.root_pid == pid).unwrap();
     assert_eq!(find2(3501).client, Some(ClientId::VsCode));
     assert_eq!(find2(3502).client, Some(ClientId::Cline));
+    assert_eq!(find2(3503).client, Some(ClientId::Cline));
 }

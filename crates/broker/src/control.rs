@@ -619,6 +619,7 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
     }
 
     writer_task.abort();
+    let _ = writer_task.await;
     requested_shutdown
 }
 

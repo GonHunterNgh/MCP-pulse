@@ -996,6 +996,9 @@ public final class AppCoordinator {
 
     public var canFocusSearch: Bool {
         guard isConnected, let vm = dashboardViewModel else { return false }
+        if vm.selectedTab == .ports {
+            return supportsDevPorts
+        }
         return vm.selectedTab.supportsSearchFocus
     }
 
@@ -2519,16 +2522,17 @@ public final class AppCoordinator {
         try await client.listServerTools(serverId: serverId)
     }
 
+    @discardableResult
     public func setServerToolPolicy(
         serverId: String,
         serverName: String,
         mode: String? = nil,
         setTools: [ToolPolicyEntryDto] = [],
         reset: Bool = false
-    ) async throws {
+    ) async throws -> Bool {
         let toolsDesc = setTools.map { "\($0.toolName)=\($0.enabled)" }.joined(separator: ",")
         let actionId = "set_tool_policy:\(serverId):\(mode ?? "-"):\(reset):\(toolsDesc)"
-        _ = try await performTrackedAction(actionId: actionId) { sock, key in
+        let reply = try await performTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
             return try await sock.setServerToolPolicy(
                 serverId: serverId,
@@ -2538,21 +2542,27 @@ public final class AppCoordinator {
                 idempotencyKey: key
             )
         }
+        let brokerApplied = reply["broker_applied"]?.boolValue == true
+        let isPureBrokerReload = (mode == nil && setTools.isEmpty && !reset)
         lastErrorMessage = nil
-        bannerNotice = reset
-            ? l10n.noticeToolPolicyReset(serverName: serverName)
-            : l10n.noticeToolPolicyUpdated(serverName: serverName)
+        if brokerApplied || !isPureBrokerReload {
+            bannerNotice = reset
+                ? l10n.noticeToolPolicyReset(serverName: serverName)
+                : l10n.noticeToolPolicyUpdated(serverName: serverName)
+        }
         refreshSnapshot()
         refreshAudit()
+        return brokerApplied
     }
 
+    @discardableResult
     public func setToolPinStrictBlock(
         serverId: String,
         serverName: String,
         strictBlock: Bool
-    ) async throws {
+    ) async throws -> Bool {
         let actionId = "set_tool_pin_strict_block:\(serverId):\(strictBlock)"
-        _ = try await performTrackedAction(actionId: actionId) { sock, key in
+        let reply = try await performTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
             return try await sock.setToolPinStrictBlock(
                 serverId: serverId,
@@ -2560,10 +2570,14 @@ public final class AppCoordinator {
                 idempotencyKey: key
             )
         }
+        let brokerApplied = reply["broker_applied"]?.boolValue == true
         lastErrorMessage = nil
-        bannerNotice = l10n.noticeStrictBlockUpdated(serverName: serverName, enabled: strictBlock)
+        if brokerApplied {
+            bannerNotice = l10n.noticeStrictBlockUpdated(serverName: serverName, enabled: strictBlock)
+        }
         refreshSnapshot()
         refreshAudit()
+        return brokerApplied
     }
 
     public func proxySleepAll() {
@@ -2586,6 +2600,31 @@ public final class AppCoordinator {
         try await client.getToolCallStats(serverId: serverId, limit: limit)
     }
 
+    /// Canonicalizes a remote display URL for endpoint-identity comparison by lowercasing
+    /// only scheme and host (RFC 3986) while preserving path case, port, and `<redacted>` tokens.
+    public static func canonicalRemoteUrlForComparison(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard let schemeRange = trimmed.range(of: "://") else {
+            return trimmed
+        }
+        let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
+        let afterScheme = trimmed[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
+            ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        let remainder = afterScheme[authorityEnd...]
+        let canonicalAuthority: String
+        if let atIdx = authority.lastIndex(of: "@") {
+            let userInfo = authority[...atIdx]
+            let hostPort = authority[authority.index(after: atIdx)...].lowercased()
+            canonicalAuthority = "\(userInfo)\(hostPort)"
+        } else {
+            canonicalAuthority = authority.lowercased()
+        }
+        return "\(scheme)://\(canonicalAuthority)\(remainder)"
+    }
+
     public static func remoteProbeKey(
         client: String,
         serverName: String,
@@ -2593,7 +2632,7 @@ public final class AppCoordinator {
         remoteTransport: String? = nil,
         remoteHasHeaders: Bool = false
     ) -> String {
-        let url = (urlDisplay ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = canonicalRemoteUrlForComparison(urlDisplay)
         let transport = (remoteTransport ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return "\(client)::\(serverName)::\(url)::\(transport)::\(remoteHasHeaders ? "hdr" : "nohdr")"
     }
@@ -2662,7 +2701,7 @@ public final class AppCoordinator {
         guard vm.activeProbeTokens[key] == nil else { return }
         let expectedDashboardId = ObjectIdentifier(vm)
         let expectedDashboardGen = dashboardGeneration
-        let expectedUrl = (urlDisplay ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedUrl = Self.canonicalRemoteUrlForComparison(urlDisplay)
         let probeToken = UUID()
         vm.activeProbeTokens[key] = probeToken
 
@@ -2688,7 +2727,7 @@ public final class AppCoordinator {
                 if self.snapshot != nil && self.currentGlobalRemoteEntry(matchingKey: key) == nil {
                     return
                 }
-                let probedUrl = result.urlDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                let probedUrl = Self.canonicalRemoteUrlForComparison(result.urlDisplay)
                 if !expectedUrl.isEmpty && !probedUrl.isEmpty && probedUrl != expectedUrl {
                     // Disk config changed before the snapshot caught up; drop mismatched result and resync.
                     self.refreshSnapshot()

@@ -226,6 +226,7 @@ fn v2_5_new_dtos_round_trip_defaults_and_zero_secret_keys() {
         enabled_tokens: 2_800,
         saved_tokens: 1_400,
         token_grade: "B".into(),
+        broker_applied: None,
         tools: vec![ServerToolInfoDto {
             name: "resolve-library-id".into(),
             description: "Resolve a library name to a Context7 ID".into(),
@@ -239,9 +240,18 @@ fn v2_5_new_dtos_round_trip_defaults_and_zero_secret_keys() {
     };
     let val = serde_json::to_value(&tools_resp).unwrap();
     assert_zero_secret_keys(&val);
+    assert!(val.get("broker_applied").is_none());
     assert_eq!(
         serde_json::from_value::<ServerToolsResponseDto>(val).unwrap(),
         tools_resp
+    );
+    let mut with_broker_applied = tools_resp.clone();
+    with_broker_applied.broker_applied = Some(false);
+    let val_ba = serde_json::to_value(&with_broker_applied).unwrap();
+    assert_eq!(val_ba["broker_applied"], serde_json::json!(false));
+    assert_eq!(
+        serde_json::from_value::<ServerToolsResponseDto>(val_ba).unwrap(),
+        with_broker_applied
     );
     assert_eq!(
         serde_json::from_str::<ServerToolsResponseDto>("{}").unwrap(),

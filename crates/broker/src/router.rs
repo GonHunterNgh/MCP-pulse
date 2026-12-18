@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -260,6 +260,8 @@ pub struct BrokerCore {
     pub pool: Mutex<PoolState>,
     pub manifest_mem_cache: Mutex<HashMap<ManifestCacheKey, CachedManifestEntry>>,
     pub manifest_invalidation_gen: Mutex<HashMap<String, u64>>,
+    pub manifest_sqlite_cutoffs: Mutex<HashMap<String, Option<i64>>>,
+    pub last_manifest_captured_at: Mutex<HashMap<String, i64>>,
     pub stale_sqlite_manifests: Mutex<HashSet<String>>,
     pub stale_manifest_discards: AtomicU64,
     pub negative_discover_contexts: Mutex<HashSet<ManifestContextIdentity>>,
@@ -307,6 +309,8 @@ impl BrokerCore {
             pool: Mutex::new(PoolState::new()),
             manifest_mem_cache: Mutex::new(HashMap::new()),
             manifest_invalidation_gen: Mutex::new(HashMap::new()),
+            manifest_sqlite_cutoffs: Mutex::new(HashMap::new()),
+            last_manifest_captured_at: Mutex::new(HashMap::new()),
             stale_sqlite_manifests: Mutex::new(HashSet::new()),
             stale_manifest_discards: AtomicU64::new(0),
             negative_discover_contexts: Mutex::new(HashSet::new()),
@@ -621,6 +625,35 @@ impl BrokerCore {
             .contains(server_id)
     }
 
+    fn manifest_invalidation_cutoff(&self, server_id: &str) -> Option<i64> {
+        {
+            let guard = self
+                .manifest_sqlite_cutoffs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.get(server_id) {
+                return cached;
+            }
+        }
+        let disk_cutoff = self
+            .paths
+            .manifest_cache_path(server_id)
+            .ok()
+            .and_then(|p| read_manifest_invalidation_cutoff(&p.with_extension("invalidated")));
+        let mut guard = self
+            .manifest_sqlite_cutoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(server_id.to_string()).or_insert(disk_cutoff)
+    }
+
+    fn is_sqlite_manifest_fresh_for_cutoff(&self, server_id: &str, captured_at: i64) -> bool {
+        match self.manifest_invalidation_cutoff(server_id) {
+            Some(cutoff) => captured_at > cutoff,
+            None => true,
+        }
+    }
+
     pub fn drain_activity_buffer(&self) -> Vec<ToolCallMetaDto> {
         let mut buf = self
             .activity_buffer
@@ -903,11 +936,18 @@ impl BrokerCore {
     }
 
     pub fn invalidate_manifest_cache_for_server(&self, server_id: &str) {
-        // Atomically bump invalidation generation, evict in-memory manifests, mark SQLite
-        // stale (permanently for this broker lifetime so delayed daemon persistence of an earlier
-        // context's queued report can NEVER be revalidated by another context's capture), remove
-        // the disk manifest, and purge queued pre-invalidation `ManifestCaptured` reports under
-        // `manifest_invalidation_gen -> manifest_mem_cache -> stale_sqlite_manifests -> reports`.
+        // Sample the highest existing `captured_at` in read-only SQLite outside the lock so the
+        // persisted invalidation cutoff excludes every pre-existing row even across clock skew or
+        // broker restarts (and without opening `state.db` read-write).
+        let max_db_captured_at = StateDb::open_readonly(&self.paths.state_db_path)
+            .ok()
+            .and_then(|db| db.list_manifests(server_id).ok())
+            .and_then(|rows| rows.into_iter().map(|r| r.captured_at).max());
+
+        // Atomically bump invalidation generation, advance & persist the restart-safe cutoff
+        // marker (`<manifest_cache_dir>/<server_id>.invalidated`), evict in-memory manifests,
+        // mark SQLite stale for this broker lifetime, remove the disk manifest, and purge queued
+        // (and invalidate in-flight) `ManifestCaptured` reports under `manifest_invalidation_gen`.
         {
             let mut gens = self
                 .manifest_invalidation_gen
@@ -915,6 +955,42 @@ impl BrokerCore {
                 .unwrap_or_else(|e| e.into_inner());
             let entry = gens.entry(server_id.to_string()).or_insert(0);
             *entry = entry.wrapping_add(1);
+
+            let prev_cutoff = {
+                let mut cutoffs = self
+                    .manifest_sqlite_cutoffs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cached = match cutoffs.get(server_id).copied() {
+                    Some(v) => v,
+                    None => self
+                        .paths
+                        .manifest_cache_path(server_id)
+                        .ok()
+                        .and_then(|p| {
+                            read_manifest_invalidation_cutoff(&p.with_extension("invalidated"))
+                        }),
+                };
+                let last_captured = self
+                    .last_manifest_captured_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(server_id)
+                    .copied();
+                let next_cutoff = now_epoch_secs()
+                    .max(cached.unwrap_or(i64::MIN))
+                    .max(last_captured.unwrap_or(i64::MIN))
+                    .max(max_db_captured_at.unwrap_or(i64::MIN));
+                cutoffs.insert(server_id.to_string(), Some(next_cutoff));
+                next_cutoff
+            };
+            if let Ok(path) = self.paths.manifest_cache_path(server_id) {
+                let _ = write_manifest_invalidation_cutoff_atomic(
+                    &path.with_extension("invalidated"),
+                    prev_cutoff,
+                );
+                let _ = fs::remove_file(path);
+            }
             {
                 let mut cache = self
                     .manifest_mem_cache
@@ -928,9 +1004,6 @@ impl BrokerCore {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 stale.insert(server_id.to_string());
-            }
-            if let Ok(path) = self.paths.manifest_cache_path(server_id) {
-                let _ = fs::remove_file(path);
             }
             self.reports.discard_manifest_captured_for_server(server_id);
         }
@@ -2283,12 +2356,13 @@ async fn handle_client_jsonrpc(
                             Err("manifest capture superseded by tools update; retry request"
                                 .to_string());
                         for attempt in 0..2 {
-                            match capture_and_persist_manifest(
+                            match capture_and_persist_manifest_with_deadline(
                                 core,
                                 iid,
                                 &auth.server_id,
                                 None,
                                 Some(resolved.cache_ctx.clone()),
+                                retry_deadline,
                             )
                             .await
                             {
@@ -3005,6 +3079,9 @@ fn lookup_prior_discover_metadata_for_identity(
                     if !manifest_context_matches_db_record(&rec, ctx) {
                         continue;
                     }
+                    if !core.is_sqlite_manifest_fresh_for_cutoff(&ctx.server_id, rec.captured_at) {
+                        continue;
+                    }
                     let expected = compute_manifest_row_hmac(&hmac_key, &rec);
                     if !constant_time_eq(expected.as_bytes(), rec.row_hmac.as_bytes()) {
                         continue;
@@ -3102,7 +3179,9 @@ fn lookup_manifest_cache_inner(
                 &key.cache_key_hmac,
                 Some(&hmac_key),
             ) {
-                if manifest_context_matches_db_record(&rec, ctx) {
+                if manifest_context_matches_db_record(&rec, ctx)
+                    && core.is_sqlite_manifest_fresh_for_cutoff(&ctx.server_id, rec.captured_at)
+                {
                     return Some(cached_entry_from_db_record(rec));
                 }
             }
@@ -3191,6 +3270,9 @@ fn lookup_manifest_cache_for_discover(
                     if !manifest_context_matches_db_record(&rec, ctx) {
                         continue;
                     }
+                    if !core.is_sqlite_manifest_fresh_for_cutoff(&ctx.server_id, rec.captured_at) {
+                        continue;
+                    }
                     let expected = compute_manifest_row_hmac(&hmac_key, &rec);
                     if !constant_time_eq(expected.as_bytes(), rec.row_hmac.as_bytes()) {
                         continue;
@@ -3274,6 +3356,50 @@ fn load_valid_disk_manifest(
     read_manifest_validated(path, None, req_proto)
         .ok()
         .flatten()
+}
+
+fn read_manifest_invalidation_cutoff(path: &Path) -> Option<i64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 64 {
+        return None;
+    }
+    let f = OpenOptions::new().read(true).open(path).ok()?;
+    let mut buf = String::new();
+    f.take(64).read_to_string(&mut buf).ok()?;
+    buf.trim().parse::<i64>().ok()
+}
+
+fn write_manifest_invalidation_cutoff_atomic(path: &Path, cutoff: i64) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cutoff"),
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(format!("{cutoff}\n").as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 struct ResolvedPoolInfo {
@@ -5310,16 +5436,22 @@ fn spawn_registered_discover_probe_task(
                     return;
                 }
                 WaitResult::Response(resp) => {
-                    let outcome = finalize_server_discover_probe_response(
-                        &core_c,
-                        instance_id,
-                        &server_id,
-                        init_resp.as_ref(),
-                        cache_ctx.clone(),
-                        resp,
-                        capture_gen,
-                    )
-                    .await;
+                    let outcome = tokio::select! {
+                        _ = &mut cancel_rx => {
+                            let _ = remove_tracked_discover_requests(&core_c, instance_id, up_id, true);
+                            return;
+                        }
+                        res = finalize_server_discover_probe_response(
+                            &core_c,
+                            instance_id,
+                            &server_id,
+                            init_resp.as_ref(),
+                            cache_ctx.clone(),
+                            resp,
+                            capture_gen,
+                            deadline,
+                        ) => res,
+                    };
                     if matches!(outcome, Ok(DiscoverProbeOutcome::Superseded))
                         && attempt == 0
                         && Instant::now() < deadline
@@ -5514,7 +5646,7 @@ async fn probe_and_persist_server_discover(
     cache_ctx: Option<ManifestCacheContext>,
 ) -> Result<DiscoverProbeOutcome, String> {
     let capture_gen = core.manifest_generation(server_id);
-    let rem = core.config.manifest_pagination_timeout;
+    let deadline = Instant::now() + core.config.manifest_pagination_timeout;
     let req_id = try_alloc_internal_id(core, instance_id)
         .ok_or_else(|| "upstream instance missing for server/discover".to_string())?;
     let rx = register_internal_waiter(core, instance_id, req_id, true);
@@ -5528,6 +5660,7 @@ async fn probe_and_persist_server_discover(
     if !send_to_instance_stdin(core, instance_id, &req) {
         return Err("failed sending server/discover to upstream".to_string());
     }
+    let rem = deadline.saturating_duration_since(Instant::now());
     let resp = tokio::time::timeout(rem, rx)
         .await
         .map_err(|_| "server/discover timed out".to_string())?
@@ -5541,10 +5674,12 @@ async fn probe_and_persist_server_discover(
         cache_ctx,
         resp,
         capture_gen,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_server_discover_probe_response(
     core: &Arc<BrokerCore>,
     instance_id: Uuid,
@@ -5553,6 +5688,7 @@ async fn finalize_server_discover_probe_response(
     cache_ctx: Option<ManifestCacheContext>,
     resp: Value,
     capture_gen: u64,
+    deadline: Instant,
 ) -> Result<DiscoverProbeOutcome, String> {
     if let Some(err) = resp.get("error") {
         let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -5607,17 +5743,28 @@ async fn finalize_server_discover_probe_response(
                     }
                 }
             }
-            let entry = capture_and_persist_manifest_with_discover(
+            match capture_and_persist_manifest_with_discover_and_deadline(
                 core,
                 instance_id,
                 server_id,
                 init_resp,
                 Some(effective_ctx),
                 Some(false),
+                Some(capture_gen),
+                deadline,
             )
             .await
-            .ok();
-            return Ok(DiscoverProbeOutcome::Unsupported(entry));
+            {
+                Ok(entry) => return Ok(DiscoverProbeOutcome::Unsupported(Some(entry))),
+                Err(CaptureManifestError::Superseded) => {
+                    return Ok(DiscoverProbeOutcome::Superseded);
+                }
+                Err(CaptureManifestError::Failed(_)) => {
+                    // Preserve current-generation `-32601` even if fallback `tools/list` failed or
+                    // hit the remaining discover deadline.
+                    return Ok(DiscoverProbeOutcome::Unsupported(None));
+                }
+            }
         }
         let msg = err
             .get("message")
@@ -5922,26 +6069,56 @@ async fn capture_and_persist_manifest(
     init_resp: Option<&Value>,
     cache_ctx: Option<ManifestCacheContext>,
 ) -> Result<CachedManifestEntry, CaptureManifestError> {
-    capture_and_persist_manifest_with_discover(
+    let deadline = Instant::now() + core.config.manifest_pagination_timeout;
+    capture_and_persist_manifest_with_discover_and_deadline(
         core,
         instance_id,
         server_id,
         init_resp,
         cache_ctx,
         None,
+        None,
+        deadline,
     )
     .await
 }
 
-async fn capture_and_persist_manifest_with_discover(
+async fn capture_and_persist_manifest_with_deadline(
+    core: &Arc<BrokerCore>,
+    instance_id: Uuid,
+    server_id: &str,
+    init_resp: Option<&Value>,
+    cache_ctx: Option<ManifestCacheContext>,
+    deadline: Instant,
+) -> Result<CachedManifestEntry, CaptureManifestError> {
+    capture_and_persist_manifest_with_discover_and_deadline(
+        core,
+        instance_id,
+        server_id,
+        init_resp,
+        cache_ctx,
+        None,
+        None,
+        deadline,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_and_persist_manifest_with_discover_and_deadline(
     core: &Arc<BrokerCore>,
     instance_id: Uuid,
     server_id: &str,
     init_resp: Option<&Value>,
     cache_ctx: Option<ManifestCacheContext>,
     supports_server_discover: Option<bool>,
+    expected_gen: Option<u64>,
+    deadline: Instant,
 ) -> Result<CachedManifestEntry, CaptureManifestError> {
-    let capture_gen = core.manifest_generation(server_id);
+    let capture_gen = expected_gen.unwrap_or_else(|| core.manifest_generation(server_id));
+    if core.manifest_generation(server_id) != capture_gen {
+        return Err(CaptureManifestError::Superseded);
+    }
     let (
         cached_init,
         share_mode,
@@ -5990,8 +6167,6 @@ async fn capture_and_persist_manifest_with_discover(
         .and_then(|v| v.as_str())
         .map(String::from)
         .or_else(|| cached_init.as_ref().and_then(|u| u.instructions.clone()));
-
-    let deadline = Instant::now() + core.config.manifest_pagination_timeout;
 
     // `X3` / `F-09`: NEVER overwrite an existing valid manifest cache with `tools: []` on timeout/error!
     let (tools, tools_meta) = if capabilities.get("tools").is_some_and(|v| !v.is_null()) {
@@ -6094,7 +6269,6 @@ fn persist_captured_manifest(
     list_meta: Option<Value>,
     capture_gen: u64,
 ) -> PersistManifestOutcome {
-    let captured_at = now_epoch_secs();
     let config_fp = {
         let db = StateDb::open_readonly(&core.paths.state_db_path).ok();
         db.and_then(|d| d.get_wrapped_server(server_id).ok().flatten())
@@ -6102,22 +6276,6 @@ fn persist_captured_manifest(
             .unwrap_or_else(|| "fp".to_string())
     };
     let tools_count = u32::try_from(tools.len()).ok();
-
-    let disk = DiskManifest {
-        schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
-        server_id: server_id.to_string(),
-        config_fingerprint: config_fp.clone(),
-        protocol_version: protocol_version.clone(),
-        captured_at,
-        capabilities: capabilities.clone(),
-        tools: Value::Array(tools.clone()),
-        prompts: Value::Array(prompts.clone()),
-        resources: Value::Array(resources.clone()),
-        server_info: server_info.clone(),
-        instructions: instructions.clone(),
-        supports_server_discover,
-        list_meta: list_meta.clone(),
-    };
 
     let server_info_json = server_info
         .as_ref()
@@ -6142,69 +6300,94 @@ fn persist_captured_manifest(
     let effective_config_fp = if !ctx.config_hmac.is_empty() {
         ctx.config_hmac.clone()
     } else {
-        config_fp
-    };
-    let report = BrokerReport::ManifestCaptured {
-        server_id: server_id.to_string(),
-        config_fingerprint: effective_config_fp,
-        protocol_version: protocol_version.clone(),
-        capabilities_json: serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".into()),
-        tools_json: serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into()),
-        prompts_json: serde_json::to_string(&prompts).unwrap_or_else(|_| "[]".into()),
-        resources_json: serde_json::to_string(&resources).unwrap_or_else(|_| "[]".into()),
-        captured_at: captured_at.max(0) as u64,
-        cache_key_hmac: ctx.cache_key_hmac.clone(),
-        hmac_epoch: ctx.hmac_epoch,
-        share_profile: ctx.share_profile.clone(),
-        binary_sha256: ctx.binary_sha256.clone(),
-        client_caps_hash: ctx.client_caps_hash.clone(),
-        cwd_hash: ctx.cwd_hash.clone(),
-        roots_hash: ctx.roots_hash.clone(),
-        client_info_hash: ctx.client_info_hash.clone(),
-        server_info_json,
-        instructions: instructions.clone(),
-        supports_server_discover,
-        list_meta_json,
+        config_fp.clone()
     };
 
     let mem_entry = CachedManifestEntry {
         key: ManifestCacheKey {
             server_id: server_id.to_string(),
-            protocol_version,
-            cache_key_hmac: ctx.cache_key_hmac,
+            protocol_version: protocol_version.clone(),
+            cache_key_hmac: ctx.cache_key_hmac.clone(),
         },
-        share_profile: ctx.share_profile,
-        config_hmac: ctx.config_hmac,
-        binary_sha256: ctx.binary_sha256,
-        client_caps_hash: ctx.client_caps_hash,
-        cwd_hash: ctx.cwd_hash,
-        roots_hash: ctx.roots_hash,
-        client_info_hash: ctx.client_info_hash,
-        server_info,
-        instructions,
-        capabilities,
-        tools: Value::Array(tools),
-        prompts: Value::Array(prompts),
-        resources: Value::Array(resources),
+        share_profile: ctx.share_profile.clone(),
+        config_hmac: ctx.config_hmac.clone(),
+        binary_sha256: ctx.binary_sha256.clone(),
+        client_caps_hash: ctx.client_caps_hash.clone(),
+        cwd_hash: ctx.cwd_hash.clone(),
+        roots_hash: ctx.roots_hash.clone(),
+        client_info_hash: ctx.client_info_hash.clone(),
+        server_info: server_info.clone(),
+        instructions: instructions.clone(),
+        capabilities: capabilities.clone(),
+        tools: Value::Array(tools.clone()),
+        prompts: Value::Array(prompts.clone()),
+        resources: Value::Array(resources.clone()),
         supports_server_discover,
-        list_meta,
+        list_meta: list_meta.clone(),
     };
 
-    // Atomically guard disk write and mem-cache insert with `manifest_invalidation_gen` so a
-    // pre-invalidation capture (e.g. `refresh_manifest_on_wake` racing
-    // `notifications/tools/list_changed`) can NEVER republish stale tools. Note: we intentionally
-    // do NOT clear `stale_sqlite_manifests` server-wide on a single context capture so another
-    // context's delayed pre-invalidation report persisted by the daemon can never be revalidated;
-    // freshly captured contexts are served directly from `manifest_mem_cache`.
-    let published = {
+    // Atomically guard monotonic `captured_at` assignment, disk write, and mem-cache insert with
+    // `manifest_invalidation_gen` so a pre-invalidation capture can NEVER republish stale tools,
+    // and every post-invalidation capture strictly exceeds any persisted `<server_id>.invalidated`
+    // cutoff across broker restarts.
+    let published_captured_at = {
         let gens = core
             .manifest_invalidation_gen
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let current_gen = gens.get(server_id).copied().unwrap_or(0);
         if current_gen != capture_gen {
-            false
+            None
         } else {
+            let cutoff = {
+                let mut cutoffs = core
+                    .manifest_sqlite_cutoffs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match cutoffs.get(server_id).copied() {
+                    Some(v) => v,
+                    None => {
+                        let disk_cutoff =
+                            core.paths
+                                .manifest_cache_path(server_id)
+                                .ok()
+                                .and_then(|p| {
+                                    read_manifest_invalidation_cutoff(
+                                        &p.with_extension("invalidated"),
+                                    )
+                                });
+                        cutoffs.insert(server_id.to_string(), disk_cutoff);
+                        disk_cutoff
+                    }
+                }
+            };
+            let captured_at = match cutoff {
+                Some(c) => now_epoch_secs().max(c.saturating_add(1)),
+                None => now_epoch_secs(),
+            };
+            {
+                let mut last_caps = core
+                    .last_manifest_captured_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prev = last_caps.get(server_id).copied().unwrap_or(i64::MIN);
+                last_caps.insert(server_id.to_string(), prev.max(captured_at));
+            }
+            let disk = DiskManifest {
+                schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+                server_id: server_id.to_string(),
+                config_fingerprint: config_fp,
+                protocol_version: protocol_version.clone(),
+                captured_at,
+                capabilities: capabilities.clone(),
+                tools: Value::Array(tools.clone()),
+                prompts: Value::Array(prompts.clone()),
+                resources: Value::Array(resources.clone()),
+                server_info,
+                instructions: instructions.clone(),
+                supports_server_discover,
+                list_meta,
+            };
             if let Ok(path) = core.paths.manifest_cache_path(server_id) {
                 let _ = write_manifest_atomic(&path, &disk);
             }
@@ -6215,10 +6398,10 @@ fn persist_captured_manifest(
                     .unwrap_or_else(|e| e.into_inner());
                 mem_cache.insert(mem_entry.key.clone(), mem_entry.clone());
             }
-            true
+            Some(captured_at)
         }
     };
-    if !published {
+    let Some(captured_at) = published_captured_at else {
         core.stale_manifest_discards.fetch_add(1, Ordering::Release);
         tracing::debug!(
             server_id = %server_id,
@@ -6226,7 +6409,30 @@ fn persist_captured_manifest(
             "discarding stale manifest capture superseded by newer invalidation"
         );
         return PersistManifestOutcome::Superseded;
-    }
+    };
+
+    let report = BrokerReport::ManifestCaptured {
+        server_id: server_id.to_string(),
+        config_fingerprint: effective_config_fp,
+        protocol_version,
+        capabilities_json: serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".into()),
+        tools_json: serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into()),
+        prompts_json: serde_json::to_string(&prompts).unwrap_or_else(|_| "[]".into()),
+        resources_json: serde_json::to_string(&resources).unwrap_or_else(|_| "[]".into()),
+        captured_at: captured_at.max(0) as u64,
+        cache_key_hmac: ctx.cache_key_hmac,
+        hmac_epoch: ctx.hmac_epoch,
+        share_profile: ctx.share_profile,
+        binary_sha256: ctx.binary_sha256,
+        client_caps_hash: ctx.client_caps_hash,
+        cwd_hash: ctx.cwd_hash,
+        roots_hash: ctx.roots_hash,
+        client_info_hash: ctx.client_info_hash,
+        server_info_json,
+        instructions,
+        supports_server_discover,
+        list_meta_json,
+    };
 
     {
         let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());

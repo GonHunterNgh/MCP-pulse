@@ -359,6 +359,13 @@ fn scrub_tokens_and_urls_in_text(input: &str) -> String {
         "pk_test_",
     ];
 
+    let is_recognized_secret_token = |cand: &str| -> bool {
+        TOKEN_PREFIXES
+            .iter()
+            .any(|p| cand.starts_with(p) && cand.len() > p.len() + 3)
+            || (cand.starts_with("eyJ") && cand.len() >= 20 && cand.contains('.'))
+    };
+
     let mut out = Vec::new();
     for word in input.split(' ') {
         let trimmed_punct = word.trim_matches(|c: char| {
@@ -375,16 +382,24 @@ fn scrub_tokens_and_urls_in_text(input: &str) -> String {
         if let Some(off) = url_scheme_offset {
             let raw_url = &trimmed_punct[off..];
             let sanitized_url = sanitize_remote_url_display(raw_url);
-            out.push(word.replacen(raw_url, &sanitized_url, 1));
+            let mut rebuilt = word.replacen(raw_url, &sanitized_url, 1);
+            // Also check any prefix segment(s) before an inline URL (e.g. `ghp_example;https://...`)
+            // so recognized token prefixes are never preserved alongside a sanitized URL.
+            if off > 0 {
+                let prefix_part = &trimmed_punct[..off];
+                for seg in prefix_part.split([';', ',', ':', '=']) {
+                    let seg_trimmed = seg.trim_matches(|c: char| {
+                        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '.')
+                    });
+                    if is_recognized_secret_token(seg_trimmed) {
+                        rebuilt = rebuilt.replacen(seg_trimmed, "[REDACTED]", 1);
+                    }
+                }
+            }
+            out.push(rebuilt);
             continue;
         }
-        let is_secret_token = TOKEN_PREFIXES
-            .iter()
-            .any(|p| trimmed_punct.starts_with(p) && trimmed_punct.len() > p.len() + 3)
-            || (trimmed_punct.starts_with("eyJ")
-                && trimmed_punct.len() >= 20
-                && trimmed_punct.contains('.'));
-        if is_secret_token {
+        if is_recognized_secret_token(trimmed_punct) {
             out.push(word.replacen(trimmed_punct, "[REDACTED]", 1));
         } else {
             out.push(word.to_string());
@@ -1237,6 +1252,15 @@ mod tests {
         assert!(!url_after_token.contains("k=secret"));
         assert!(!url_after_token.contains('?'));
         assert!(url_after_token.contains("[REDACTED]"));
+
+        // Recognized token prefix immediately before an inline URL (`ghp_example;https://...`)
+        // MUST redact BOTH the token prefix AND any URL query data!
+        let tok_before_url =
+            sanitize_tool_description_display("ghp_example;https://example.test/v1?secret=1", 240);
+        assert!(!tok_before_url.contains("ghp_example"));
+        assert!(!tok_before_url.contains("secret=1"));
+        assert!(tok_before_url.contains("[REDACTED]"));
+        assert!(tok_before_url.contains("https://example.test/v1"));
 
         let long_desc = "x".repeat(500);
         let bounded = sanitize_tool_description_display(&long_desc, 240);

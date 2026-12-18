@@ -908,10 +908,26 @@ fn is_vscode_extension_client(client: ClientId) -> bool {
     matches!(client, ClientId::Cline | ClientId::RooCode)
 }
 
+fn is_vscode_root_dir(seg: &str) -> bool {
+    matches!(
+        seg,
+        ".vscode"
+            | ".vscode-insiders"
+            | ".vscode-oss"
+            | ".vscode-server"
+            | ".vscode-server-insiders"
+    )
+}
+
+fn is_vscode_app_support_dir(seg: &str) -> bool {
+    matches!(seg, "code" | "code - insiders" | "code - oss" | "vscodium")
+}
+
 fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
-    // Only recognize VS Code extension IDs inside actual VS Code installation or storage
-    // directory components (`globalStorage/<id>`, `workspaceStorage/<id>`, `extensions/<id>...`).
-    // Arbitrary non-path arguments such as `--package=saoudrizwan.claude-dev` MUST NOT match.
+    // Only recognize VS Code extension IDs under an actual VS Code installation or storage root
+    // (e.g. `.vscode/extensions/<id>`, `.vscode/globalStorage/<id>`, `Code/User/globalStorage/<id>`).
+    // Arbitrary workspace paths (`/home/dev/project/extensions/<id>`) and non-path arguments
+    // (`--package=<id>`) MUST NOT match.
     let candidate = if let Some(rest) = raw.strip_prefix('-') {
         match rest.split_once('=') {
             Some((_, val)) => val,
@@ -925,15 +941,27 @@ fn path_has_vscode_extension_marker(raw: &str, ext_id: &str) -> bool {
     }
     let normalized = candidate.replace('\\', "/").to_ascii_lowercase();
     let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    for window in segments.windows(2) {
-        let parent = window[0];
-        let child = window[1];
+    for i in 2..segments.len() {
+        let child = segments[i];
+        let parent = segments[i - 1];
+        let grand = segments[i - 2];
         let is_ext_dir = child == ext_id
             || child
                 .strip_prefix(ext_id)
                 .is_some_and(|rest| rest.starts_with('-'));
-        if is_ext_dir && matches!(parent, "globalstorage" | "extensions" | "workspacestorage") {
+        if !is_ext_dir {
+            continue;
+        }
+        if parent == "extensions" && is_vscode_root_dir(grand) {
             return true;
+        }
+        if matches!(parent, "globalstorage" | "workspacestorage") {
+            if is_vscode_root_dir(grand) {
+                return true;
+            }
+            if i >= 3 && grand == "user" && is_vscode_app_support_dir(segments[i - 3]) {
+                return true;
+            }
         }
     }
     false

@@ -219,6 +219,7 @@ pub fn check_6_share_gates(
 struct ReportQueueInner {
     queue: VecDeque<BrokerReport>,
     in_flight_critical: usize,
+    manifest_invalidation_gens: HashMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -230,11 +231,13 @@ pub struct ReportQueue {
 /// RAII handle for a report popped for control-stream delivery.
 /// Reserves queue capacity for in-flight critical reports (`ManifestCaptured` / `ToolDriftDetected`)
 /// until `mark_delivered()` or `mark_discarded()` is called, so dropping on I/O disconnect or task
-/// abort is guaranteed to restore the report at the front without hitting the hard cap.
+/// abort is guaranteed to restore current reports at the front without hitting the hard cap, while
+/// skipping invalidated `ManifestCaptured` reports whose server generation advanced in-flight.
 pub struct InFlightReport<'a> {
     queue: &'a ReportQueue,
     report: Option<BrokerReport>,
     reserved_critical: bool,
+    manifest_invalidation_gen: Option<(String, u64)>,
 }
 
 impl InFlightReport<'_> {
@@ -276,6 +279,18 @@ impl Drop for InFlightReport<'_> {
             if self.reserved_critical {
                 guard.in_flight_critical = guard.in_flight_critical.saturating_sub(1);
                 self.reserved_critical = false;
+            }
+            if let Some((ref server_id, popped_gen)) = self.manifest_invalidation_gen {
+                let current_gen = guard
+                    .manifest_invalidation_gens
+                    .get(server_id)
+                    .copied()
+                    .unwrap_or(0);
+                if current_gen != popped_gen {
+                    // Server's manifest was invalidated while this report was in flight; do not
+                    // restore or replay the stale capture after disconnect.
+                    return;
+                }
             }
             if !matches!(rep, BrokerReport::PoolMetricsSnapshot(_)) {
                 let inserted = push_front_locked(&mut guard, rep);
@@ -345,6 +360,7 @@ impl ReportQueue {
             inner: std::sync::Mutex::new(ReportQueueInner {
                 queue: VecDeque::with_capacity(REPORT_QUEUE_CAP),
                 in_flight_critical: 0,
+                manifest_invalidation_gens: HashMap::new(),
             }),
             notify: Notify::new(),
         }
@@ -433,7 +449,8 @@ impl ReportQueue {
         }
     }
 
-    /// Pops the next report for delivery while reserving capacity for in-flight critical reports.
+    /// Pops the next report for delivery while reserving capacity for in-flight critical reports
+    /// and capturing the server's current manifest invalidation generation for `ManifestCaptured`.
     pub fn pop_front_for_delivery(&self) -> Option<InFlightReport<'_>> {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -444,20 +461,39 @@ impl ReportQueue {
         if reserved_critical {
             guard.in_flight_critical = guard.in_flight_critical.saturating_add(1);
         }
+        let manifest_invalidation_gen = match &rep {
+            BrokerReport::ManifestCaptured { server_id, .. } => {
+                let gen = guard
+                    .manifest_invalidation_gens
+                    .get(server_id)
+                    .copied()
+                    .unwrap_or(0);
+                Some((server_id.clone(), gen))
+            }
+            _ => None,
+        };
         Some(InFlightReport {
             queue: self,
             report: Some(rep),
             reserved_critical,
+            manifest_invalidation_gen,
         })
     }
 
-    /// Removes any still-queued pre-invalidation `ManifestCaptured` reports for `server_id`
-    /// without disturbing `ToolDriftDetected` or other servers' reports.
+    /// Bumps the per-server manifest invalidation generation (preventing in-flight
+    /// `ManifestCaptured` reports from being restored on disconnect) and removes any still-queued
+    /// pre-invalidation `ManifestCaptured` reports for `server_id` without disturbing
+    /// `ToolDriftDetected` or other servers' reports.
     pub fn discard_manifest_captured_for_server(&self, server_id: &str) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
+        let entry = guard
+            .manifest_invalidation_gens
+            .entry(server_id.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
         guard.queue.retain(|r| {
             !matches!(
                 r,

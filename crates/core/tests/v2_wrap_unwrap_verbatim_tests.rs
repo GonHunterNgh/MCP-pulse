@@ -2506,4 +2506,75 @@ fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_clea
     assert!(fs::read_to_string(&cur_path)
         .unwrap()
         .contains("\"srv-committed\""));
+
+    // Verify zero duplicate audit entries were appended across initial attempt + immediate recovery + final recovery!
+    let audit_date = chrono::DateTime::from_timestamp(1_700_004_051, 0)
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string();
+    let audit_entries = h.audit.read_entries_for_date(&audit_date).unwrap();
+    let patch_audit_count = audit_entries
+        .iter()
+        .filter(|e| e.tx_id == "tx-patch-audit-fail")
+        .count();
+    assert_eq!(
+        patch_audit_count, 1,
+        "audit entry for tx-patch-audit-fail MUST be appended exactly once across retries"
+    );
+
+    // 8. Remote sync post-`Committed` audit failure preserves the committed link AND surfaces
+    //    `post_commit_cleanup_error` with retained `Committed` journal (and zero duplicate audit on recovery)!
+    let r4_dst = ClientId::RooCode.default_config_path(h._tmp.path());
+    fs::create_dir_all(r4_dst.parent().unwrap()).unwrap();
+    fs::write(&r4_dst, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+    let sync_audit_out = engine
+        .sync_remote_server_to_client_with_hooks(
+            "tx-sync-audit-fail",
+            ClientId::Cline,
+            "linear",
+            &src_path,
+            ClientId::RooCode,
+            &r4_dst,
+            "skip",
+            false,
+            "test",
+            1_700_004_052,
+            None,
+            |pt| {
+                if pt == WrapMutationHookPoint::AfterCommitted {
+                    h.db.conn()
+                        .execute_batch(
+                            "CREATE TRIGGER fail_sync_audit_tx BEFORE INSERT ON processed_tx_ids
+                             BEGIN SELECT RAISE(ABORT, 'simulated sync audit db error'); END;",
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        sync_audit_out.post_commit_cleanup_error.is_some(),
+        "post-Committed sync audit failure MUST return committed link + cleanup error"
+    );
+    assert!(h.paths.journal_path.exists());
+    assert!(fs::read_to_string(&r4_dst).unwrap().contains("linear"));
+    h.db.conn()
+        .execute_batch("DROP TRIGGER fail_sync_audit_tx;")
+        .unwrap();
+    let rec_sync = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_sync.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!h.paths.journal_path.exists());
+    let sync_audit_count = h
+        .audit
+        .read_entries_for_date(&audit_date)
+        .unwrap()
+        .iter()
+        .filter(|e| e.tx_id == "tx-sync-audit-fail")
+        .count();
+    assert_eq!(
+        sync_audit_count, 1,
+        "audit entry for tx-sync-audit-fail MUST be appended exactly once"
+    );
 }

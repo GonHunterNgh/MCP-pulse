@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mcp_pulse_core::config::{sanitize_remote_url_display, RemoteTransportSubtype};
@@ -541,10 +543,19 @@ fn classify_remote_transport(
     }
 }
 
+fn has_complete_final_header_block(bytes: &[u8]) -> bool {
+    let headers_str = String::from_utf8_lossy(bytes);
+    let parsed = parse_last_http_header_block(&headers_str, true);
+    parsed
+        .status_code
+        .is_some_and(|code| !(300..400).contains(&code))
+}
+
 async fn run_curl_bounded<F>(
     deadline: Instant,
     connect_cap_secs: f64,
     max_stdout_bytes: usize,
+    stop_on_final_headers: bool,
     build_args: F,
 ) -> (Option<i32>, Vec<u8>, String, bool)
 where
@@ -558,6 +569,11 @@ where
             true,
         );
     }
+
+    let shared_stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let shared_stdout_worker = Arc::clone(&shared_stdout);
+    let headers_complete = Arc::new(AtomicBool::new(false));
+    let headers_complete_worker = Arc::clone(&headers_complete);
 
     let blocking = tokio::task::spawn_blocking(move || {
         // Re-check absolute probe deadline inside the blocking worker BEFORE spawning curl so
@@ -605,12 +621,34 @@ where
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
+        let shared_stdout_reader = Arc::clone(&shared_stdout_worker);
+        let headers_complete_reader = Arc::clone(&headers_complete_worker);
         let stdout_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(out) = stdout_pipe {
-                let _ = out.take(max_stdout_bytes as u64).read_to_end(&mut buf);
+            if let Some(mut out) = stdout_pipe {
+                let mut total = 0usize;
+                let mut chunk = [0u8; 4096];
+                while total < max_stdout_bytes {
+                    let want = (max_stdout_bytes - total).min(chunk.len());
+                    match out.read(&mut chunk[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            let mut guard = shared_stdout_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.extend_from_slice(&chunk[..n]);
+                            if stop_on_final_headers
+                                && !headers_complete_reader.load(Ordering::Acquire)
+                                && has_complete_final_header_block(&guard)
+                            {
+                                headers_complete_reader.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
             }
-            buf
         });
 
         let stderr_reader = std::thread::spawn(move || {
@@ -628,6 +666,14 @@ where
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {
+                    if stop_on_final_headers && headers_complete_worker.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         timed_out = true;
@@ -648,7 +694,11 @@ where
             }
         };
 
-        let stdout_bytes = stdout_reader.join().unwrap_or_default();
+        let _ = stdout_reader.join();
+        let stdout_bytes = shared_stdout_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let stderr_str = if timed_out {
             "probe timed out after 5s".to_string()
         } else {
@@ -661,12 +711,15 @@ where
     let outer_wait = deadline.saturating_duration_since(Instant::now());
     match tokio::time::timeout(outer_wait, blocking).await {
         Ok(Ok(res)) => res,
-        _ => (
-            None,
-            Vec::new(),
-            "probe timed out after 5s".to_string(),
-            true,
-        ),
+        _ => {
+            // Preserve any complete final response headers that flushed before the deadline even
+            // when the outer timeout wins during child termination/cleanup.
+            let captured = shared_stdout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            (None, captured, "probe timed out after 5s".to_string(), true)
+        }
     }
 }
 
@@ -770,6 +823,12 @@ pub async fn probe_remote_endpoint(
     raw_url: &str,
     configured_subtype: Option<RemoteTransportSubtype>,
 ) -> Result<RemoteProbeResultDto, ApiError> {
+    if candidate_has_query(raw_url.trim()) {
+        return Err(ApiError::new(
+            ErrorCode::ErrRemoteProbeFailed,
+            "refusing to probe remote URL containing a query string; query parameters are never sent and stripping them would probe a different resource",
+        ));
+    }
     let validated = parse_and_validate_probe_url(raw_url)?;
     if validated.path_requires_redaction() {
         return Err(ApiError::new(
@@ -781,11 +840,14 @@ pub async fn probe_remote_endpoint(
     let deadline = started + Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS);
 
     let probe_url_for_curl = validated.probe_url.clone();
-    let (exit_code, stdout_bytes, stderr_str, timed_out) =
-        run_curl_bounded(deadline, 3.0, REMOTE_PROBE_MAX_BYTES, move |conn, max_t| {
-            build_probe_curl_args(&probe_url_for_curl, conn, max_t)
-        })
-        .await;
+    let (exit_code, stdout_bytes, stderr_str, timed_out) = run_curl_bounded(
+        deadline,
+        3.0,
+        REMOTE_PROBE_MAX_BYTES,
+        true,
+        move |conn, max_t| build_probe_curl_args(&probe_url_for_curl, conn, max_t),
+    )
+    .await;
 
     let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let headers_str = String::from_utf8_lossy(&stdout_bytes);
@@ -842,11 +904,14 @@ pub async fn probe_remote_endpoint(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining >= Duration::from_millis(100) {
             let meta_url = resolve_oauth_metadata_url(&validated, &parsed.www_authenticate);
-            let (meta_code, meta_body, _, _) =
-                run_curl_bounded(deadline, 2.0, REMOTE_PROBE_MAX_BYTES, move |conn, max_t| {
-                    build_meta_curl_args(&meta_url, conn, max_t)
-                })
-                .await;
+            let (meta_code, meta_body, _, _) = run_curl_bounded(
+                deadline,
+                2.0,
+                REMOTE_PROBE_MAX_BYTES,
+                false,
+                move |conn, max_t| build_meta_curl_args(&meta_url, conn, max_t),
+            )
+            .await;
             if meta_code == Some(0) && !meta_body.is_empty() {
                 let (servers, scopes) = parse_oauth_protected_resource_json(&meta_body);
                 authorization_servers = servers;
@@ -1118,7 +1183,7 @@ mod tests {
         let called_cb = std::sync::Arc::clone(&called);
         let expired = Instant::now() - Duration::from_millis(5);
         let (code, stdout, _stderr, timed_out) =
-            run_curl_bounded(expired, 2.0, REMOTE_PROBE_MAX_BYTES, move |_, _| {
+            run_curl_bounded(expired, 2.0, REMOTE_PROBE_MAX_BYTES, false, move |_, _| {
                 called_cb.store(true, std::sync::atomic::Ordering::SeqCst);
                 Vec::new()
             })
@@ -1130,5 +1195,38 @@ mod tests {
             !called.load(std::sync::atomic::Ordering::SeqCst),
             "expired deadline must bail before building args or spawning curl"
         );
+    }
+
+    #[test]
+    fn test_has_complete_final_header_block_distinguishes_streaming_200_from_1xx_3xx_and_partial() {
+        assert!(!has_complete_final_header_block(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\n"
+        ));
+        assert!(!has_complete_final_header_block(
+            b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n"
+        ));
+        assert!(!has_complete_final_header_block(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        ));
+        assert!(has_complete_final_header_block(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+        ));
+        assert!(has_complete_final_header_block(
+            b"HTTP/1.1 302 Found\r\nLocation: /sse\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_probe_remote_endpoint_rejects_query_bearing_primary_url() {
+        let err = probe_remote_endpoint(
+            "cursor",
+            "q_srv",
+            "https://api.example.com/mcp?version=2",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrRemoteProbeFailed);
+        assert!(err.message.contains("query"));
     }
 }

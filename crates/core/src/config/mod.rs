@@ -731,6 +731,12 @@ pub fn wrap_block_reason_message(code: &str) -> &'static str {
         "unsupported_codex_env_vars" => {
             "entry uses Codex env_vars passthrough directive which cannot be wrapped safely"
         }
+        "ambiguous_env_fields" => {
+            "entry defines both 'env' and 'environment'; remove one before wrapping"
+        }
+        "invalid_env_field" => {
+            "entry environment field is not a JSON object and cannot be wrapped safely"
+        }
         _ => "entry cannot be wrapped safely",
     }
 }

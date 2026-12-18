@@ -5316,3 +5316,495 @@ for line in sys.stdin:
 
     broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_v2_5_r4_invalidated_inflight_manifest_not_restored_and_sqlite_invalidation_survives_restart(
+) {
+    // 1. In-flight `ManifestCaptured` invalidated while held by the writer MUST NOT be restored
+    //    on disconnect, while unaffected `ManifestCaptured` and `ToolDriftDetected` ARE preserved.
+    let make_manifest = |sid: &str, fp: &str| BrokerReport::ManifestCaptured {
+        server_id: sid.into(),
+        config_fingerprint: fp.into(),
+        protocol_version: "2026-07-28".into(),
+        capabilities_json: "{}".into(),
+        tools_json: "[]".into(),
+        prompts_json: "[]".into(),
+        resources_json: "[]".into(),
+        captured_at: 1,
+        cache_key_hmac: "ck".into(),
+        hmac_epoch: 1,
+        share_profile: "shared_global".into(),
+        binary_sha256: "b".into(),
+        client_caps_hash: String::new(),
+        cwd_hash: String::new(),
+        roots_hash: String::new(),
+        client_info_hash: String::new(),
+        server_info_json: None,
+        instructions: None,
+        supports_server_discover: Some(true),
+        list_meta_json: None,
+    };
+
+    let q = ReportQueue::new();
+    q.push(make_manifest("srv-a", "old-a"));
+    q.push(BrokerReport::ToolDriftDetected {
+        server_id: "srv-a".into(),
+        prev_sha256: String::new(),
+        observed_sha256: "drift-sha".into(),
+        added_tools: vec!["x".into()],
+        modified_tools: vec![],
+        removed_tools: vec![],
+        risk_flags: vec![],
+        detected_at: 1,
+    });
+    q.push(make_manifest("srv-b", "valid-b"));
+
+    let in_flight_a = q.pop_front_for_delivery().unwrap();
+    // Invalidate `srv-a` while `in_flight_a` is being written:
+    q.discard_manifest_captured_for_server("srv-a");
+    // Dropping on disconnect MUST discard `in_flight_a` instead of re-queuing it!
+    drop(in_flight_a);
+
+    let mut remaining = Vec::new();
+    while let Some(rep) = q.pop_front() {
+        remaining.push(rep);
+    }
+    assert_eq!(remaining.len(), 2);
+    assert!(matches!(
+        &remaining[0],
+        BrokerReport::ToolDriftDetected { server_id, .. } if server_id == "srv-a"
+    ));
+    assert!(matches!(
+        &remaining[1],
+        BrokerReport::ManifestCaptured { server_id, config_fingerprint, .. }
+            if server_id == "srv-b" && config_fingerprint == "valid-b"
+    ));
+
+    // Current (non-invalidated) `ManifestCaptured` MUST still restore on disconnect.
+    q.push(make_manifest("srv-b", "valid-b2"));
+    let in_flight_b = q.pop_front_for_delivery().unwrap();
+    drop(in_flight_b);
+    assert!(matches!(
+        q.pop_front(),
+        Some(BrokerReport::ManifestCaptured { server_id, config_fingerprint, .. })
+            if server_id == "srv-b" && config_fingerprint == "valid-b2"
+    ));
+
+    // 2. SQLite manifest invalidation via `notifications/tools/list_changed` MUST survive broker
+    //    restart while keeping unaffected servers eligible for zero-wake discovery!
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    let boot_log_a = tmp.path().join("r4_restart_boot_a.log");
+    let script_a = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r4_restart_a.py",
+        &format!(
+            r#"import sys, json
+with open({boot_log:?}, "a") as f:
+    f.write("b\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"ra","version":"1.0"}}}}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"lc"}}]}}}}), flush=True)
+    elif m == "server/discover":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"ra","version":"1.0"}},"tools":[{{"name":"fresh_after_restart","inputSchema":{{}}}}]}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"fresh_after_restart","inputSchema":{{}}}}]}}}}), flush=True)
+"#,
+            boot_log = boot_log_a.to_string_lossy(),
+        ),
+    );
+
+    let boot_log_b = tmp.path().join("r4_restart_boot_b.log");
+    let script_b = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r4_restart_b.py",
+        &format!(
+            r#"import sys, json
+with open({boot_log:?}, "a") as f:
+    f.write("b\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"rb","version":"1.0"}}}}}}), flush=True)
+"#,
+            boot_log = boot_log_b.to_string_lossy(),
+        ),
+    );
+
+    let sid_a = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r4_restart_a",
+            script: &script_a,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: true,
+        },
+    );
+    let sid_b = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r4_restart_b",
+            script: &script_b,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: true,
+        },
+    );
+
+    // Seed HMAC-valid SQLite `server_manifests` rows for BOTH `sid_a` and unaffected `sid_b`.
+    let _ = HmacKey::load_or_create(&paths.hmac_key_path).unwrap();
+    let hmac_key_bytes = fs::read(&paths.hmac_key_path).unwrap();
+    let mut hmac_arr = [0u8; 32];
+    hmac_arr.copy_from_slice(&hmac_key_bytes);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let broker_ci = json!({"name": "mcp-pulse-broker", "version": env!("CARGO_PKG_VERSION")});
+        let caps_json = json!({});
+        let caps_hash =
+            mcp_pulse_broker::sha256_hex(canonicalize_json_jcs(&caps_json).unwrap().as_bytes());
+        let ci_hash =
+            mcp_pulse_broker::sha256_hex(canonicalize_json_jcs(&broker_ci).unwrap().as_bytes());
+        for (sid, tool_name) in [(&sid_a, "stale_before_restart"), (&sid_b, "unaffected_b")] {
+            let rec = db.get_wrapped_server(sid).unwrap().unwrap();
+            let cfg_hmac = rec.config_hmac.unwrap();
+            let bin_sha = rec.binary_sha256.unwrap();
+            let ck = hmac_manifest(
+                &hmac_arr,
+                sid,
+                &cfg_hmac,
+                &bin_sha,
+                "2026-07-28",
+                &caps_json,
+                "",
+                "",
+                &broker_ci,
+            )
+            .unwrap();
+            let mut row = ServerManifestRecord {
+                server_id: sid.clone(),
+                protocol_version: "2026-07-28".into(),
+                cache_key_hmac: ck,
+                hmac_epoch: 1,
+                share_profile: "shared_global".into(),
+                config_hmac: cfg_hmac,
+                binary_sha256: bin_sha,
+                client_caps_hash: caps_hash.clone(),
+                cwd_hash: String::new(),
+                roots_hash: String::new(),
+                client_info_hash: ci_hash.clone(),
+                server_info_json: Some(json!({"name": "s", "version": "1.0"}).to_string()),
+                instructions: None,
+                capabilities_json: json!({"tools": {}}).to_string(),
+                tools_json: json!([{"name": tool_name, "inputSchema": {}}]).to_string(),
+                prompts_json: "[]".into(),
+                resources_json: "[]".into(),
+                row_hmac: String::new(),
+                captured_at: 1_700_000_000,
+                supports_server_discover: Some(true),
+                list_meta_json: None,
+            };
+            row.row_hmac = compute_manifest_row_hmac(&hmac_arr, &row);
+            db.upsert_manifest(&row).unwrap();
+        }
+    }
+
+    // Broker #1: `sid_a` emits `notifications/tools/list_changed`, then broker restarts BEFORE any
+    // fresh capture happens! (SQLite still holds `stale_before_restart` with a valid HMAC.)
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let broker1 = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let _ctl1 = TestCtlConn::accept(&ctl_listener, &budget).await;
+    let (mut sa1, _) =
+        connect_and_handshake(&broker1.broker_socket_path, &budget, &sid_a, "cursor").await;
+    send_jsonrpc_only(
+        &mut sa1,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trigger","arguments":{}}}),
+    )
+    .await;
+    let mut got_r = false;
+    let mut got_lc = false;
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while (!got_r || !got_lc) && Instant::now() < d1 {
+        let msg = read_next_jsonrpc(&mut sa1, &budget).await;
+        if msg.get("id") == Some(&json!(1)) {
+            got_r = true;
+        } else if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+            got_lc = true;
+        }
+    }
+    assert!(got_r && got_lc);
+    let boots_before_restart = read_boot_count(&boot_log_a);
+    assert_eq!(boots_before_restart, 1);
+    drop(sa1);
+    broker1.shutdown().await;
+    drop(_ctl1);
+
+    // Broker #2 (fresh process with empty in-memory state):
+    let broker2 = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let _ctl2 = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // Unaffected `sid_b` MUST still serve zero-wake `server/discover` from SQLite (0 boots)!
+    let (mut sb2, _) =
+        connect_and_handshake(&broker2.broker_socket_path, &budget, &sid_b, "cursor").await;
+    let disc_b = send_jsonrpc_and_read_next(
+        &mut sb2,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28"}}),
+    )
+    .await;
+    assert_eq!(disc_b["result"]["tools"][0]["name"], "unaffected_b");
+    assert_eq!(
+        read_boot_count(&boot_log_b),
+        0,
+        "unaffected server must remain eligible for zero-wake discovery across restart"
+    );
+
+    // Invalidated `sid_a` MUST NOT serve `stale_before_restart` from SQLite across broker restart!
+    let (mut sa2, _) =
+        connect_and_handshake(&broker2.broker_socket_path, &budget, &sid_a, "cursor").await;
+    let disc_a = send_jsonrpc_and_read_next(
+        &mut sa2,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28"}}),
+    )
+    .await;
+    assert_eq!(
+        disc_a["result"]["tools"][0]["name"], "fresh_after_restart",
+        "invalidated SQLite manifest must NOT be served after broker restart: {disc_a}"
+    );
+    assert_eq!(read_boot_count(&boot_log_a), boots_before_restart + 1);
+
+    broker2.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r4_discover_fallback_cancellation_and_deadline_enforced() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    // Server A: returns `-32601` immediately on `server/discover`, then hangs on fallback
+    // `tools/list` so we can verify `notifications/cancelled` aborts fallback immediately.
+    let fb_started_a = tmp.path().join("r4_fb_cancel_started.flag");
+    let script_a = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r4_fb_cancel.py",
+        &format!(
+            r#"import sys, json
+FB_STARTED = {fb_started:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fbc","version":"1.0"}}}}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}), flush=True)
+    elif m == "server/discover":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"Method not found"}}}}), flush=True)
+    elif m == "tools/list":
+        with open(FB_STARTED, "w") as f:
+            f.write("1\n")
+        # Intentionally hang to verify client cancellation stops waiting immediately.
+"#,
+            fb_started = fb_started_a.to_string_lossy(),
+        ),
+    );
+
+    // Server B: delays `-32601` by 180ms, then hangs on fallback `tools/list`; with a 350ms
+    // `manifest_pagination_timeout`, fallback MUST share the remaining ~170ms budget (NOT start
+    // a fresh 350ms budget!).
+    let script_b = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r4_fb_deadline.py",
+        r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fbd","version":"1.0"}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":"ok"}]}}), flush=True)
+    elif m == "server/discover":
+        time.sleep(0.18)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"Method not found"}}), flush=True)
+    elif m == "tools/list":
+        # Hang indefinitely to prove single shared discover deadline bounds fallback.
+        pass
+"#,
+    );
+
+    let sid_a = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r4_fb_cancel_srv",
+            script: &script_a,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+    let sid_b = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r4_fb_deadline_srv",
+            script: &script_b,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+
+    // Pre-write DiskManifest for both so `WakeServer` stays clean and active `server/discover`
+    // probes hit our handlers directly without initial warm-up `tools/list` blocking!
+    for sid in [&sid_a, &sid_b] {
+        let dm = DiskManifest {
+            schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+            server_id: sid.clone(),
+            config_fingerprint: "fp".into(),
+            protocol_version: "2025-03-26".into(),
+            captured_at: 1_700_000_000,
+            capabilities: json!({"tools": {}}),
+            tools: json!([{"name": "noop", "inputSchema": {}}]),
+            prompts: json!([]),
+            resources: json!([]),
+            server_info: Some(json!({"name": "fb", "version": "1.0"})),
+            instructions: None,
+            supports_server_discover: None,
+            list_meta: None,
+        };
+        write_manifest_atomic(&paths.manifest_cache_path(sid).unwrap(), &dm).unwrap();
+    }
+
+    let mut cfg = test_broker_config(tmp.path());
+    cfg.manifest_pagination_timeout = Duration::from_millis(350);
+    let broker = spawn_broker_for_test(cfg).await.unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // Wake both servers via `WakeServer` (`capture_if_needed == false`).
+    for (idx, sid) in [&sid_a, &sid_b].iter().enumerate() {
+        let (ack, _) = send_ctl_and_wait_reply(
+            &mut ctl,
+            &budget,
+            (idx + 1) as u32,
+            &BrokerControlCommand::WakeServer {
+                server_id: (*sid).clone(),
+                cwd: None,
+            },
+        )
+        .await;
+        assert!(matches!(ack, BrokerControlReply::Ack { .. }));
+    }
+    let wk_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let both_active = {
+            let pool = broker.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            [&sid_a, &sid_b].iter().all(|sid| {
+                pool.instances
+                    .values()
+                    .any(|i| i.server_id == **sid && i.state == ProxyInstanceStateDto::Active)
+            })
+        };
+        if both_active {
+            break;
+        }
+        assert!(
+            Instant::now() < wk_deadline,
+            "timed out waiting for WakeServer"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Cancellation during `-32601` fallback pagination MUST cancel promptly (-32800).
+    let (mut sa, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+    send_jsonrpc_only(
+        &mut sa,
+        1,
+        &json!({"jsonrpc":"2.0","id":10,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !fb_started_a.is_file() {
+        assert!(
+            Instant::now() < d1,
+            "timed out waiting for fallback tools/list on server A"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    send_jsonrpc_only(
+        &mut sa,
+        1,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"cancel_during_fallback"}}),
+    )
+    .await;
+    let cancel_reply = read_next_jsonrpc(&mut sa, &budget).await;
+    assert_eq!(
+        cancel_reply["error"]["code"], -32800,
+        "cancellation during -32601 fallback must return -32800: {cancel_reply}"
+    );
+
+    // 2. Single shared deadline across `-32601` + fallback `tools/list`: total elapsed must be
+    //    bounded by the SINGLE 350ms discover deadline (NOT 180ms + 350ms = 530ms+!).
+    let (mut sb, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "cursor").await;
+    let started = Instant::now();
+    let disc_b = send_jsonrpc_and_read_next(
+        &mut sb,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(disc_b["error"]["code"], -32601);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "fallback pagination must share the single 350ms discover deadline (elapsed: {elapsed:?})"
+    );
+
+    broker.shutdown().await;
+}

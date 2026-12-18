@@ -1199,13 +1199,21 @@ final class V2_5Tests: XCTestCase {
         )
 
         // Case 1: ERR_BROKER_UNAVAILABLE (saved in state.db) + reload succeeds ->
-        // refreshes controls to persisted state, tracks broker sync separately with exact original intent,
-        // Refresh does NOT clear the warning, and explicit retry of original intent clears it on confirmation!
+        // refreshes controls to persisted state, tracks broker sync separately by channel,
+        // Refresh does NOT clear the warning, broker_applied=false does NOT clear the warning,
+        // and non-destructive broker sync retry clears ONLY on broker_applied=true!
+        let dec = JSONDecoder()
+        let respTrue = try dec.decode(ServerToolsResponseDto.self, from: Data(#"{"server_id":"srv-1","broker_applied":true}"#.utf8))
+        let respFalse = try dec.decode(ServerToolsResponseDto.self, from: Data(#"{"server_id":"srv-1","broker_applied":false}"#.utf8))
+        let respOmitted = try dec.decode(ServerToolsResponseDto.self, from: Data(#"{"server_id":"srv-1"}"#.utf8))
+        XCTAssertEqual(respTrue.brokerApplied, true)
+        XCTAssertEqual(respFalse.brokerApplied, false)
+        XCTAssertNil(respOmitted.brokerApplied)
+
         var state1 = ServerToolsSheetState(response: initial, isLoading: false)
         var reloadCount1 = 0
-        let toggleOffIntent = ServerToolsWriteIntent.toggleTool(toolName: "read_file", enabled: false)
         await ServerToolsSheetState.performWriteAndReload(
-            intent: toggleOffIntent,
+            intent: .resetPolicy,
             getState: { state1 },
             setState: { state1 = $0 },
             l10n: l10n,
@@ -1219,15 +1227,11 @@ final class V2_5Tests: XCTestCase {
         XCTAssertFalse(state1.isMutating)
         XCTAssertFalse(state1.isStaleAfterWrite)
         XCTAssertFalse(state1.controlsDisabled(isConnected: true))
-        XCTAssertEqual(state1.response, persistedAfterBrokerErr, "Toggle must reflect saved state.db policy")
+        XCTAssertEqual(state1.response, persistedAfterBrokerErr, "Sheet must reflect saved state.db policy")
         XCTAssertTrue(state1.hasUnconfirmedBrokerSync)
-        XCTAssertEqual(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent, toggleOffIntent)
+        XCTAssertEqual(state1.pendingBrokerSyncByChannel[.toolPolicy]?.channel, .toolPolicy)
         XCTAssertTrue(
             state1.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage.contains("saved in state DB") == true
-        )
-        XCTAssertTrue(
-            state1.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage
-                .contains("retry this command to confirm live broker enforcement") == true
         )
 
         // Plain Refresh (list read) MUST NOT clear unconfirmed broker sync warning.
@@ -1236,9 +1240,22 @@ final class V2_5Tests: XCTestCase {
             state1.hasUnconfirmedBrokerSync,
             "Refreshing list from state.db must NOT clear unconfirmed broker enforcement warning"
         )
-        XCTAssertEqual(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent, toggleOffIntent)
 
-        // Confirming strict-block (`.toolPin` channel) must NOT clear `.toolPolicy` warning!
+        // Retry Broker Sync when broker is offline (`broker_applied == false`) MUST NOT clear warning!
+        await ServerToolsSheetState.performBrokerSyncRetry(
+            channel: .toolPolicy,
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            syncBroker: { false },
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertNotNil(
+            state1.pendingBrokerSyncByChannel[.toolPolicy],
+            "Offline broker (broker_applied == false) must NOT clear unconfirmed broker-sync warning"
+        )
+
+        // Add `.toolPin` warning on separate channel.
         let strictErr = ApiError(
             code: .errBrokerUnavailable,
             message: "strict-block setting saved in state DB, but connected broker did not confirm ReloadToolPins: timeout"
@@ -1253,15 +1270,14 @@ final class V2_5Tests: XCTestCase {
         )
         XCTAssertEqual(state1.pendingBrokerSyncs.count, 2)
 
-        // Retrying exact original `.toggleTool("read_file", enabled: false)` clears ONLY `.toolPolicy` on success.
-        let retryIntent = try XCTUnwrap(state1.pendingBrokerSyncByChannel[.toolPolicy]?.intent)
-        XCTAssertEqual(retryIntent, toggleOffIntent)
-        await ServerToolsSheetState.performWriteAndReload(
-            intent: retryIntent,
+        // Non-destructive Retry Broker Sync for `.toolPolicy` returning `broker_applied == true`
+        // clears ONLY `.toolPolicy` while preserving `.toolPin`.
+        await ServerToolsSheetState.performBrokerSyncRetry(
+            channel: .toolPolicy,
             getState: { state1 },
             setState: { state1 = $0 },
             l10n: l10n,
-            write: {},
+            syncBroker: { true },
             reload: { persistedAfterBrokerErr }
         )
         XCTAssertNil(state1.pendingBrokerSyncByChannel[.toolPolicy])
@@ -1270,21 +1286,30 @@ final class V2_5Tests: XCTestCase {
             "Confirming tool policy must not clear an unconfirmed strict-block pin sync"
         )
 
-        // Retrying `.updateStrictBlock(enabled: true)` clears `.toolPin` warning cleanly.
-        let pinRetryIntent = try XCTUnwrap(state1.pendingBrokerSyncByChannel[.toolPin]?.intent)
-        XCTAssertEqual(pinRetryIntent, .updateStrictBlock(enabled: true))
+        // Normal strict-block write returning `broker_applied == false` keeps `.toolPin` warning;
+        // returning `broker_applied == true` clears it!
         await ServerToolsSheetState.performWriteAndReload(
-            intent: pinRetryIntent,
+            intent: .updateStrictBlock(enabled: false),
             getState: { state1 },
             setState: { state1 = $0 },
             l10n: l10n,
-            write: {},
+            write: { false },
+            reload: { persistedAfterBrokerErr }
+        )
+        XCTAssertNotNil(state1.pendingBrokerSyncByChannel[.toolPin])
+
+        await ServerToolsSheetState.performBrokerSyncRetry(
+            channel: .toolPin,
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            syncBroker: { true },
             reload: { persistedAfterBrokerErr }
         )
         XCTAssertFalse(state1.hasUnconfirmedBrokerSync)
 
         // Case 2: ERR_BROKER_UNAVAILABLE + follow-up reload ALSO fails ->
-        // locks controls (isStaleAfterWrite = true), records pending broker sync intent, AND sets reload error!
+        // locks controls (isStaleAfterWrite = true), records `.toolPolicy` warning, and uses write-error-reload-failed wording!
         var state2 = ServerToolsSheetState(response: initial, isLoading: false)
         await ServerToolsSheetState.performWriteAndReload(
             intent: .updatePolicyMode(mode: "allowlist"),
@@ -1298,17 +1323,18 @@ final class V2_5Tests: XCTestCase {
         XCTAssertTrue(state2.isStaleAfterWrite)
         XCTAssertTrue(state2.controlsDisabled(isConnected: true), "Old response must NOT remain editable")
         XCTAssertEqual(state2.response, initial)
-        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .updatePolicyMode(mode: "allowlist"))
-        XCTAssertTrue(state2.pendingBrokerSyncByChannel[.toolPolicy]?.warningMessage.contains("saved in state DB") == true)
-        XCTAssertTrue(state2.errorMessage?.contains("Controls are locked until you reload") == true)
+        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.channel, .toolPolicy)
+        XCTAssertTrue(state2.errorMessage?.contains("Reloading current tool state also failed") == true)
 
-        // Clicking Reload Tools clears stale lock while keeping pending broker sync retry intact.
+        // Clicking Reload Tools clears stale lock while keeping pending broker sync banner intact.
         state2.applyReloadSucceeded(persistedAfterBrokerErr)
         XCTAssertFalse(state2.isStaleAfterWrite)
         XCTAssertNil(state2.errorMessage)
-        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .updatePolicyMode(mode: "allowlist"))
+        XCTAssertEqual(state2.pendingBrokerSyncByChannel[.toolPolicy]?.channel, .toolPolicy)
 
-        // Case 3: Uncertain transport EOF during resetPolicy + reload fails -> locks controls & preserves reset intent.
+        // Case 3: Uncertain transport EOF during resetPolicy + reload fails ->
+        // locks controls, preserves write uncertainty (NEVER says "Policy change was saved"),
+        // and does NOT arm a premature confirmed-save broker-sync banner before reconciliation!
         var state3 = ServerToolsSheetState(response: initial, isLoading: false)
         await ServerToolsSheetState.performWriteAndReload(
             intent: .resetPolicy,
@@ -1320,7 +1346,26 @@ final class V2_5Tests: XCTestCase {
         )
         XCTAssertTrue(state3.isStaleAfterWrite)
         XCTAssertTrue(state3.controlsDisabled(isConnected: true))
-        XCTAssertEqual(state3.pendingBrokerSyncByChannel[.toolPolicy]?.intent, .resetPolicy)
+        XCTAssertFalse(state3.hasUnconfirmedBrokerSync, "Uncertain transport error must require reload reconciliation first")
+        XCTAssertFalse(
+            state3.errorMessage?.contains("Policy change was saved") == true,
+            "Uncertain transport write error must NOT claim 'Policy change was saved', got: \(String(describing: state3.errorMessage))"
+        )
+        XCTAssertTrue(state3.errorMessage?.contains("Reloading current tool state also failed") == true)
+
+        // Case 3b: Write genuinely SUCCEEDS, then post-write reload fails ->
+        // uses "Policy change was saved" wording and locks controls until reload!
+        var state3b = ServerToolsSheetState(response: initial, isLoading: false)
+        await ServerToolsSheetState.performWriteAndReload(
+            intent: .toggleTool(toolName: "read_file", enabled: false),
+            getState: { state3b },
+            setState: { state3b = $0 },
+            l10n: l10n,
+            write: { true },
+            reload: { throw FrameError.unexpectedEOF }
+        )
+        XCTAssertTrue(state3b.isStaleAfterWrite)
+        XCTAssertTrue(state3b.errorMessage?.contains("Policy change was saved") == true)
 
         // Case 4: Definite pre-persistence terminal error (ERR_INVALID_ARGUMENT) ->
         // skips reload, does not record unconfirmed broker sync, and keeps unchanged controls unlocked.
@@ -1345,13 +1390,13 @@ final class V2_5Tests: XCTestCase {
         XCTAssertTrue(state4.errorMessage?.contains("unknown mode") == true)
     }
 
-    // MARK: - 9. CodeRabbit Round 3 Regressions (Focus Search, Endpoint-Bound Probes, Superseded Drift)
+    // MARK: - 9. CodeRabbit Round 3 & 4 Regressions (Focus Search, Endpoint-Bound Probes, Superseded Drift)
 
     @MainActor
     func testFocusSearchAvailabilityEnabledOnlyOnConnectedSearchTabs() async throws {
+        // 1. IPC 2.5 daemon -> MCP, Apps, Ports enabled; Settings, Audit disabled.
         let sockPath = "/tmp/mcppulse-v25-focus-\(getpid())-\(Int.random(in: 1...9999)).sock"
         Darwin.unlink(sockPath)
-        defer { Darwin.unlink(sockPath) }
         let mock = try V25HandshakeMockServer(socketPath: sockPath, daemonMinor: 5, daemonVersion: "2.5.0")
 
         let suite = "dev.mcppulse.tests.v25.focus.\(UUID().uuidString)"
@@ -1396,10 +1441,67 @@ final class V2_5Tests: XCTestCase {
         XCTAssertFalse(coord.canFocusSearch)
         coord.stop()
         await mock.stopAndWait()
+        Darwin.unlink(sockPath)
+
+        // 2. IPC 2.3 daemon (`supportsDevPorts == false`) -> MCP & Apps enabled, Ports disabled!
+        let sock23 = "/tmp/mcppulse-v23-focus-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sock23)
+        defer { Darwin.unlink(sock23) }
+        let mock23 = try V25HandshakeMockServer(socketPath: sock23, daemonMinor: 3, daemonVersion: "2.3.0")
+
+        let suite23 = "dev.mcppulse.tests.v23.focus.\(UUID().uuidString)"
+        let defaults23 = try XCTUnwrap(UserDefaults(suiteName: suite23))
+        defer { defaults23.removePersistentDomain(forName: suite23) }
+
+        let coord23 = AppCoordinator(
+            socketPath: sock23,
+            userDefaults: defaults23,
+            initialLanguage: .en,
+            isAppActiveForPortsPolling: { false },
+            peerVerifier: { _ in }
+        )
+        coord23.openDashboard()
+        coord23.start()
+        for _ in 0..<80 {
+            if coord23.isConnected && coord23.handshakeReply != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord23.isConnected)
+        XCTAssertFalse(coord23.supportsDevPorts)
+        let vm23 = try XCTUnwrap(coord23.dashboardViewModel)
+
+        for tab in [DashboardTab.mcp, .apps] {
+            coord23.selectDashboardTab(tab)
+            XCTAssertTrue(coord23.canFocusSearch, "IPC 2.3 must keep Focus Search enabled on \(tab.rawValue)")
+        }
+        coord23.selectDashboardTab(.ports)
+        XCTAssertFalse(coord23.canFocusSearch, "IPC 2.3 must disable Focus Search on Ports tab while Ports search is disabled")
+        let beforePorts23 = vm23.searchFocusNonce
+        coord23.requestFocusSearch()
+        XCTAssertEqual(vm23.searchFocusNonce, beforePorts23)
+
+        coord23.closeDashboard()
+        coord23.stop()
+        await mock23.stopAndWait()
     }
 
     @MainActor
     func testRemoteProbeResultsBoundToEndpointAndDropStaleInFlightCompletions() async throws {
+        // Pure URL canonicalization checks (scheme/host lowercased, path case & `<redacted>` preserved)
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("HTTPS://EXAMPLE.ORG/mcp"),
+            "https://example.org/mcp"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://EXAMPLE.org:8443/token/<redacted>/Mcp"),
+            "https://example.org:8443/token/<redacted>/Mcp"
+        )
+        XCTAssertNotEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://example.org/MCP"),
+            AppCoordinator.canonicalRemoteUrlForComparison("https://example.org/mcp"),
+            "Path case must be preserved"
+        )
+
         let sockPath = "/tmp/mcppulse-v25-probe-\(getpid())-\(Int.random(in: 1...9999)).sock"
         Darwin.unlink(sockPath)
         defer { Darwin.unlink(sockPath) }
@@ -1430,7 +1532,7 @@ final class V2_5Tests: XCTestCase {
             client: "cursor",
             isRemote: true,
             projectScoped: false,
-            remoteUrlDisplay: "https://a.example/mcp",
+            remoteUrlDisplay: "https://EXAMPLE.org/mcp",
             remoteTransport: "streamable_http"
         )
         let entryUrlB = makeEntry(
@@ -1446,20 +1548,20 @@ final class V2_5Tests: XCTestCase {
             client: "cursor",
             isRemote: true,
             projectScoped: true,
-            remoteUrlDisplay: "https://a.example/mcp",
+            remoteUrlDisplay: "https://EXAMPLE.org/mcp",
             remoteTransport: "streamable_http"
         )
 
-        // 1. Probe URL A succeeds -> attached to entryUrlA, NOT projectSameUrlA or entryUrlB.
+        // 1. Probe URL A (uppercase host in snapshot, lowercase host in daemon reply) -> ACCEPTED!
         coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
-        await mock.setProbeReply(urlDisplay: "https://a.example/mcp", delayMs: 0)
+        await mock.setProbeReply(urlDisplay: "https://example.org/mcp")
         coord.probeRemoteMcp(for: entryUrlA)
-        for _ in 0..<60 {
-            if vm.probeResult(for: entryUrlA) != nil { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+        for _ in 0..<80 {
+            if vm.trackedTaskCount == 0 && vm.probeResult(for: entryUrlA) != nil { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertEqual(vm.probeResult(for: entryUrlA)?.reachable, true)
-        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.urlDisplay, "https://a.example/mcp")
+        XCTAssertEqual(vm.probeResult(for: entryUrlA)?.urlDisplay, "https://example.org/mcp")
         XCTAssertNil(vm.probeResult(for: entryUrlB), "New URL must never display previous endpoint's probe result")
         XCTAssertNil(vm.probeResult(for: projectSameUrlA), "Project-scoped row must never display global probe result")
 
@@ -1469,26 +1571,41 @@ final class V2_5Tests: XCTestCase {
         XCTAssertNil(vm.probeResult(for: entryUrlA))
         XCTAssertNil(vm.probeResult(for: entryUrlB))
 
-        // 3. Late in-flight probe for URL B is discarded if URL changes back to URL A before completion.
-        await mock.setProbeReply(urlDisplay: "https://b.example/mcp", delayMs: 120)
+        // 3. Deterministic late in-flight probe race: mock pauses reply until URL flips B -> A -> B,
+        //    then releases reply and we wait for tracked probe task to settle before asserting discard!
+        await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
+        await mock.armProbePause()
         coord.probeRemoteMcp(for: entryUrlB)
         XCTAssertTrue(vm.isProbingRemote(for: entryUrlB))
-        // Endpoint changes while probe for URL B is in-flight!
+        try await mock.waitForProbeRequest()
+        // Endpoint changes while probe for URL B is genuinely in-flight on the mock server!
         coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
         XCTAssertFalse(vm.isProbingRemote(for: entryUrlB))
-        // Even if endpoint flips back to URL B before the stale probe returns, token was invalidated!
+        // Flip back to URL B before releasing reply: token was invalidated so late completion MUST drop!
         coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlB]))
-        try await Task.sleep(nanoseconds: 220_000_000)
+        await mock.releaseProbeReply()
+        for _ in 0..<80 {
+            if vm.trackedTaskCount == 0 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(vm.trackedTaskCount, 0)
         XCTAssertNil(
             vm.probeResult(for: entryUrlB),
             "Late completion from an invalidated probe must not restore stale result"
         )
 
-        // 4. Disk-vs-snapshot URL mismatch: daemon probed URL B while card showed URL A -> drop result!
+        // 4. Deterministic disk-vs-snapshot URL mismatch: daemon probed URL B while card showed URL A -> drop result!
         coord.applySnapshot(makeSnapshot(reviewQueue: [], mcps: [entryUrlA]))
-        await mock.setProbeReply(urlDisplay: "https://b.example/mcp", delayMs: 0)
+        await mock.setProbeReply(urlDisplay: "https://b.example/mcp")
+        await mock.armProbePause()
         coord.probeRemoteMcp(for: entryUrlA)
-        try await Task.sleep(nanoseconds: 120_000_000)
+        try await mock.waitForProbeRequest()
+        await mock.releaseProbeReply()
+        for _ in 0..<80 {
+            if vm.trackedTaskCount == 0 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(vm.trackedTaskCount, 0)
         XCTAssertNil(
             vm.probeResult(for: entryUrlA),
             "Mismatched probed URL must not be attached to stale card endpoint"
@@ -1641,19 +1758,59 @@ final class V2_5Tests: XCTestCase {
 private actor V25MockRecorder {
     var v25Commands: [String] = []
     var probeUrlDisplay: String?
-    var probeDelayMs: UInt64 = 0
+    private var pauseNextProbe = false
+    private var probeArrived = false
+    private var arrivalWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
 
     func record(_ name: String) {
         v25Commands.append(name)
     }
 
-    func setProbeReply(urlDisplay: String?, delayMs: UInt64) {
+    func setProbeReply(urlDisplay: String?) {
         probeUrlDisplay = urlDisplay
-        probeDelayMs = delayMs
     }
 
-    func probeReplyConfig() -> (String?, UInt64) {
-        (probeUrlDisplay, probeDelayMs)
+    func armProbePause() {
+        pauseNextProbe = true
+        probeArrived = false
+    }
+
+    func waitForProbeRequest() async throws {
+        if probeArrived {
+            probeArrived = false
+            return
+        }
+        await withCheckedContinuation { cont in
+            arrivalWaiter = cont
+        }
+        probeArrived = false
+    }
+
+    func releaseProbeReply() {
+        pauseNextProbe = false
+        if let waiter = releaseWaiter {
+            releaseWaiter = nil
+            waiter.resume()
+        }
+    }
+
+    func handleProbeArrival() async -> String? {
+        if pauseNextProbe {
+            probeArrived = true
+            if let waiter = arrivalWaiter {
+                arrivalWaiter = nil
+                waiter.resume()
+            }
+            await withCheckedContinuation { cont in
+                if !pauseNextProbe {
+                    cont.resume()
+                } else {
+                    releaseWaiter = cont
+                }
+            }
+        }
+        return probeUrlDisplay
     }
 }
 
@@ -1689,10 +1846,16 @@ private final class V25MockLifecycle: @unchecked Sendable {
         lock.unlock()
     }
 
-    func beginStop() -> ([Int32], [Task<Void, Never>]) {
+    func markStoppedAndSnapshotFds() -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
         stopped = true
+        return Array(connFds)
+    }
+
+    func drainFinalFdsAndTasks() -> ([Int32], [Task<Void, Never>]) {
+        lock.lock()
+        defer { lock.unlock() }
         let fds = Array(connFds)
         let tasks = connTasks
         connTasks.removeAll()
@@ -1738,8 +1901,20 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
         await recorder.v25Commands
     }
 
-    func setProbeReply(urlDisplay: String?, delayMs: UInt64) async {
-        await recorder.setProbeReply(urlDisplay: urlDisplay, delayMs: delayMs)
+    func setProbeReply(urlDisplay: String?) async {
+        await recorder.setProbeReply(urlDisplay: urlDisplay)
+    }
+
+    func armProbePause() async {
+        await recorder.armProbePause()
+    }
+
+    func waitForProbeRequest() async throws {
+        try await recorder.waitForProbeRequest()
+    }
+
+    func releaseProbeReply() async {
+        await recorder.releaseProbeReply()
     }
 
     init(socketPath: String, daemonMinor: Int, daemonVersion: String) throws {
@@ -1816,10 +1991,7 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
                             respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":[]}}"#
                         case .probeRemoteMcp(let client, let serverName):
                             await rec.record("probe_remote_mcp")
-                            let (probeUrl, delayMs) = await rec.probeReplyConfig()
-                            if delayMs > 0 {
-                                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-                            }
+                            let probeUrl = await rec.handleProbeArrival()
                             if let probeUrl {
                                 respJson = """
                                 {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"client":"\(client)","server_name":"\(serverName)","url_display":"\(probeUrl)","reachable":true,"status_code":200,"latency_ms":12,"detected_transport":"streamable_http","deprecated_sse":false,"oauth_required":false,"authorization_servers":[],"scopes_supported":[]}}}
@@ -1853,8 +2025,9 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
     }
 
     func stopAndWait() async {
-        let (fds, tasks) = lifecycle.beginStop()
-        for cfd in fds {
+        await recorder.releaseProbeReply()
+        let initialFds = lifecycle.markStoppedAndSnapshotFds()
+        for cfd in initialFds {
             _ = Darwin.shutdown(cfd, SHUT_RDWR)
         }
         if listenFd >= 0 {
@@ -1865,6 +2038,10 @@ private final class V25HandshakeMockServer: @unchecked Sendable {
         if let acceptTask {
             await acceptTask.value
             self.acceptTask = nil
+        }
+        let (remainingFds, tasks) = lifecycle.drainFinalFdsAndTasks()
+        for cfd in remainingFds {
+            _ = Darwin.shutdown(cfd, SHUT_RDWR)
         }
         for task in tasks {
             await task.value

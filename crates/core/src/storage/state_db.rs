@@ -2389,8 +2389,24 @@ impl StateDb {
         } else {
             rec.kind.as_str()
         };
-        self.conn.execute_batch("SAVEPOINT sp_upsert_rq;")?;
+        // Acquire SQLite RESERVED write lock BEFORE reading `review_queue_revision` / `rowid`
+        // when not already inside a caller transaction so concurrent WAL connections cannot hit
+        // a deferred read-to-write `SQLITE_BUSY` upgrade failure.
+        let started_tx = self.conn.is_autocommit();
+        if started_tx {
+            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT sp_upsert_rq;")?;
+        }
         let tx_res = (|| -> Result<()> {
+            if !started_tx {
+                // Force write-lock acquisition before the first read inside a nested savepoint.
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO daemon_meta (key, value_json, updated_at)
+                     VALUES ('review_queue_revision', '0', 0)",
+                    [],
+                )?;
+            }
             let existing_created_at: Option<i64> = self
                 .conn
                 .query_row(
@@ -2450,14 +2466,22 @@ impl StateDb {
                     rec.drift_detail_json,
                 ],
             )?;
-            self.conn.execute_batch("RELEASE SAVEPOINT sp_upsert_rq;")?;
+            if started_tx {
+                self.conn.execute_batch("COMMIT;")?;
+            } else {
+                self.conn.execute_batch("RELEASE SAVEPOINT sp_upsert_rq;")?;
+            }
             Ok(())
         })();
 
         if tx_res.is_err() {
-            let _ = self.conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT sp_upsert_rq; RELEASE SAVEPOINT sp_upsert_rq;",
-            );
+            if started_tx {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            } else {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT sp_upsert_rq; RELEASE SAVEPOINT sp_upsert_rq;",
+                );
+            }
         }
         tx_res
     }
@@ -6254,5 +6278,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rev_a3 > rev_a2);
+
+        // Second WAL connection interleaving writes with `upsert_review_queue_item` succeeds
+        // cleanly without deferred read-to-write `SQLITE_BUSY` upgrade errors.
+        let db2 = StateDb::open(&tmp.path().join("state.db")).unwrap();
+        let mut drift_other = drift_a1.clone();
+        drift_other.instance_key = "drift:cursor__other".into();
+        db2.upsert_review_queue_item(&drift_other).unwrap();
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a4) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a4 > rev_a3);
     }
 }

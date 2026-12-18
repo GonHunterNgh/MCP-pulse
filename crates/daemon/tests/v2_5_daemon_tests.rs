@@ -1287,10 +1287,14 @@ async fn test_v2_5_probe_remote_mcp_oauth_rfc9728_and_scheme_validation() {
             "mcpServers": {
                 "linear": {
                     "type": "streamable-http",
-                    "url": format!("http://alice:supersecret@127.0.0.1:{port}/mcp?api_key=leaked_query"),
+                    "url": format!("http://alice:supersecret@127.0.0.1:{port}/mcp#frag"),
                     "headers": {
                         "Authorization": "Bearer never_send_this"
                     }
+                },
+                "query_endpoint": {
+                    "type": "streamable-http",
+                    "url": format!("http://127.0.0.1:{port}/mcp?api_key=leaked_query")
                 },
                 "bad_ws": {
                     "type": "websocket",
@@ -1324,7 +1328,7 @@ async fn test_v2_5_probe_remote_mcp_oauth_rfc9728_and_scheme_validation() {
     assert_eq!(probe.server_name, "linear");
     assert_eq!(probe.url_display, format!("http://127.0.0.1:{port}/mcp"));
     assert!(!probe.url_display.contains("supersecret"));
-    assert!(!probe.url_display.contains("leaked_query"));
+    assert!(!probe.url_display.contains("frag"));
     assert!(probe.reachable);
     assert_eq!(probe.status_code, Some(401));
     assert_eq!(probe.detected_transport, "streamable_http");
@@ -1339,7 +1343,21 @@ async fn test_v2_5_probe_remote_mcp_oauth_rfc9728_and_scheme_validation() {
         vec!["read".to_string(), "write".to_string()]
     );
 
-    // Non-http(s) scheme and non-remote server fail cleanly with ErrRemoteProbeFailed.
+    // Query-bearing primary URL, non-http(s) scheme, and non-remote server fail cleanly with ErrRemoteProbeFailed.
+    assert_eq!(
+        unwrap_err_code(
+            send_rpc(
+                &handle.socket_path,
+                None,
+                Command::ProbeRemoteMcp {
+                    client: "cursor".into(),
+                    server_name: "query_endpoint".into(),
+                },
+            )
+            .await
+        ),
+        ErrorCode::ErrRemoteProbeFailed
+    );
     assert_eq!(
         unwrap_err_code(
             send_rpc(
@@ -4317,6 +4335,567 @@ async fn test_v2_5_r3_probe_rejects_query_metadata_candidate_without_stripping()
         vec!["https://auth.example.com/oauth".to_string()]
     );
     assert_eq!(probe.scopes_supported, vec!["mcp:read".to_string()]);
+
+    srv_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r4_wrapped_keychain_bind_awaits_invalidate_policy_broker_applied_and_strict_block_ack(
+) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "r4wrap");
+    }
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // Seed initial clean manifest + pin.
+    let tools_v1 = vec![
+        json!({"name": "alpha", "description": "Alpha tool"}),
+        json!({"name": "beta", "description": "Beta tool"}),
+    ];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__r4wrap".into(),
+            config_fingerprint: "fp-r4".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    // 1. Offline broker: ListServerTools has broker_applied=None; SetServerToolPolicy has broker_applied=Some(false);
+    //    wrapped BindKeychainEnv has broker_applied=false.
+    let list_dto: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ListServerTools {
+                server_id: "cursor__r4wrap".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(list_dto.broker_applied, None);
+
+    let off_pol: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r4-pol-offline"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__r4wrap".into(),
+                mode: None,
+                set_tools: vec![ToolPolicyEntryDto {
+                    tool_name: "alpha".into(),
+                    enabled: false,
+                }],
+                reset: false,
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(off_pol.broker_applied, Some(false));
+
+    let off_bind = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r4-wrap-bind-offline"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r4wrap".into(),
+                env_key: "OFF_KEY".into(),
+                keychain_ref: "keychain://off_key".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(off_bind["wrapped"], true);
+    assert_eq!(off_bind["broker_applied"], false);
+
+    // 2. Connected broker: wrapped BindKeychainEnv awaits InvalidateConfig!
+    //    Failure returns retryable ErrBrokerUnavailable (keeping DB write), retry returns broker_applied=true.
+    let allow_broker = Arc::new(AtomicBool::new(false));
+    let recorded_cmds: Arc<Mutex<Vec<BrokerControlCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let allow_c = Arc::clone(&allow_broker);
+    let cmds_c = Arc::clone(&recorded_cmds);
+    let db_path_mock = paths.state_db_path.clone();
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        cmds_c.lock().unwrap().push(cmd.clone());
+        if !allow_c.load(Ordering::SeqCst) {
+            return Ok(BrokerControlReply::Error(ApiError::new(
+                ErrorCode::ErrDaemonDown,
+                "simulated control disconnect",
+            )));
+        }
+        match cmd {
+            BrokerControlCommand::InvalidateConfig { config_version, .. } => {
+                Ok(BrokerControlReply::Ack {
+                    config_version: Some(config_version),
+                })
+            }
+            BrokerControlCommand::ReloadToolPolicies { .. } => Ok(BrokerControlReply::Ack {
+                config_version: None,
+            }),
+            BrokerControlCommand::ReloadToolPins { ref server_id } => {
+                let rev = StateDb::open(&db_path_mock)
+                    .ok()
+                    .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                    .map(|p| p.updated_at.max(0) as u64);
+                Ok(BrokerControlReply::Ack {
+                    config_version: rev,
+                })
+            }
+            _ => Ok(BrokerControlReply::Ack {
+                config_version: None,
+            }),
+        }
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(9999)).await;
+
+    let bind_fail = send_rpc(
+        &handle.socket_path,
+        Some("r4-wrap-bind-retry"),
+        Command::BindKeychainEnv {
+            client: "cursor".into(),
+            server_name: "r4wrap".into(),
+            env_key: "LIVE_KEY".into(),
+            keychain_ref: "keychain://live_key".into(),
+            dry_run: false,
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(bind_fail), ErrorCode::ErrBrokerUnavailable);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let rec = db.get_wrapped_server("cursor__r4wrap").unwrap().unwrap();
+        assert!(rec
+            .original_env_json
+            .expose_secret()
+            .contains("keychain://dev.mcppulse.secrets/live_key"));
+    }
+
+    allow_broker.store(true, Ordering::SeqCst);
+    let bind_ok = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r4-wrap-bind-retry"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r4wrap".into(),
+                env_key: "LIVE_KEY".into(),
+                keychain_ref: "keychain://live_key".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(bind_ok["committed"], true);
+    assert_eq!(bind_ok["wrapped"], true);
+    assert_eq!(bind_ok["broker_applied"], true);
+    assert!(recorded_cmds
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| matches!(c, BrokerControlCommand::InvalidateConfig { server_id, .. } if server_id == "cursor__r4wrap")));
+
+    // 3. Idempotent non-destructive SetServerToolPolicy reload (mode=None, set_tools=[], reset=false)
+    //    preserves existing disabled tool (`alpha`) AND confirms broker_applied=Some(true).
+    let reload_dto: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r4-pol-noop-reload"),
+            Command::SetServerToolPolicy {
+                server_id: "cursor__r4wrap".into(),
+                mode: None,
+                set_tools: Vec::new(),
+                reset: false,
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(reload_dto.broker_applied, Some(true));
+    assert!(
+        !reload_dto
+            .tools
+            .iter()
+            .find(|t| t.name == "alpha")
+            .unwrap()
+            .enabled,
+        "idempotent reload must preserve existing DB policy without mutating it"
+    );
+
+    // 4. SetToolPinStrictBlock newer-ACK reconciliation: if drift arrives mid-reload and broker
+    //    ACKs the newer `blocked` revision, daemon must return `drift_state: "blocked"` (not stale `"clean"`).
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let db_path_sb = paths.state_db_path.clone();
+    let sb_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        if let BrokerControlCommand::ReloadToolPins { ref server_id } = cmd {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+                    Box::new(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        format!("release failed: {e}"),
+                    ))
+                })?;
+            }
+            // Read DB AFTER drift arrived so ACK carries the newer `blocked` pin revision.
+            let rev = StateDb::open(&db_path_sb)
+                .ok()
+                .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                .map(|p| p.updated_at.max(0) as u64);
+            return Ok(BrokerControlReply::Ack {
+                config_version: rev,
+            });
+        }
+        Ok(BrokerControlReply::Ack {
+            config_version: None,
+        })
+    });
+    handle.attach_broker_supervisor_for_test(sb_sup).await;
+
+    let sock_sb = handle.socket_path.clone();
+    let sb_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_sb,
+            Some("r4-sb-drift-race"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__r4wrap".into(),
+                strict_block: true,
+            },
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SetToolPinStrictBlock ReloadToolPins should enter mock");
+    })
+    .await
+    .unwrap();
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__r4wrap".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                .into(),
+            added_tools: vec!["evil".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_050,
+        })
+        .await;
+    release_tx
+        .send(())
+        .expect("release must reach paused ReloadToolPins mock");
+    let sb_resp = unwrap_ok(sb_task.await.unwrap());
+    assert_eq!(sb_resp["broker_applied"], true);
+    assert_eq!(sb_resp["strict_block"], true);
+    assert_eq!(
+        sb_resp["drift_state"], "blocked",
+        "newer broker ACK must return current authoritative drift_state, not stale pre-drift clean"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r4_sync_post_commit_cleanup_noop_exclusion_and_kill_switch_lease_release() {
+    // Part 1: 1-target remote sync with post-commit audit cleanup failure preserves committed link,
+    // sets cleanup_reconciled=false, AND kill-switch activation while reconcile is blocked releases
+    // its idempotency lease so retrying with the SAME key succeeds once audit_dir is restored!
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_cfg = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            json!({
+                "mcpServers": {
+                    "remote_one": {
+                        "type": "streamable-http",
+                        "url": "https://api.example.com/mcp"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ws_cfg = ClientId::Windsurf.default_config_path(home);
+        fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        fs::write(&ws_cfg, json!({ "mcpServers": {} }).to_string()).unwrap();
+
+        let mut cfg = test_daemon_cfg(home);
+        cfg.test_disable_telemetry = true;
+        let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+        // Block audit_dir so post-commit audit write fails after WalState::Committed is durable.
+        fs::remove_dir_all(&handle.paths.audit_dir).unwrap();
+        fs::write(&handle.paths.audit_dir, b"audit-blocker").unwrap();
+
+        let sync_val = unwrap_ok(
+            send_rpc(
+                &handle.socket_path,
+                Some("r4-sync-cleanup-1"),
+                Command::SyncServerToClients {
+                    source_client: "cursor".into(),
+                    source_server: "remote_one".into(),
+                    target_clients: vec!["windsurf".into()],
+                    conflict_policy: "skip".into(),
+                    allow_stateful_sync: false,
+                    dry_run: false,
+                },
+            )
+            .await,
+        );
+        assert_eq!(sync_val["cleanup_reconciled"], false);
+        assert!(sync_val["cleanup_warning"].as_str().is_some());
+        let sync_dto: SyncServerResult = serde_json::from_value(sync_val).unwrap();
+        assert_eq!(
+            sync_dto.synced.len(),
+            1,
+            "one-target sync must preserve committed target even when post-commit audit cleanup fails"
+        );
+        assert_eq!(sync_dto.synced[0].target_client, "windsurf");
+        assert!(handle.paths.journal_path.exists());
+
+        // Kill-switch activation while pending Committed journal cannot reconcile must fail cleanly
+        // (saying switch was saved but unwrap did not start) AND release its idempotency lease!
+        let ks_err = match send_rpc(
+            &handle.socket_path,
+            Some("r4-ks-lease-key"),
+            Command::UpdateLazyProxyConfig {
+                idle_minutes: 15,
+                kill_switch: true,
+            },
+        )
+        .await
+        .payload
+        {
+            ResponsePayload::Error(e) => e,
+            other => panic!("expected ErrTxReconcileRequired, got {other:?}"),
+        };
+        assert_eq!(ks_err.code, ErrorCode::ErrTxReconcileRequired);
+        assert!(ks_err
+            .message
+            .contains("kill-switch (disable-v2) was saved"));
+        assert!(handle.paths.disable_v2_path().exists());
+
+        // Restore audit_dir -> retrying kill-switch with the EXACT SAME idempotency key succeeds
+        // (proving the prior failed attempt did NOT leak an in-progress lease)!
+        fs::remove_file(&handle.paths.audit_dir).unwrap();
+        fs::create_dir_all(&handle.paths.audit_dir).unwrap();
+        let ks_retry = unwrap_ok(
+            send_rpc(
+                &handle.socket_path,
+                Some("r4-ks-lease-key"),
+                Command::UpdateLazyProxyConfig {
+                    idle_minutes: 15,
+                    kill_switch: true,
+                },
+            )
+            .await,
+        );
+        assert_eq!(ks_retry["kill_switch"], true);
+        assert!(!handle.paths.journal_path.exists());
+
+        handle.shutdown().await;
+    }
+
+    // Part 2: Unchanged already-synced target A must NOT be counted in timeout `committed_links`
+    // when a 2-target sync [A, B] times out before B writes.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_cfg = ClientId::Cursor.default_config_path(home);
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            json!({
+                "mcpServers": {
+                    "remote_noop": {
+                        "type": "streamable-http",
+                        "url": "https://api.example.com/mcp"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ws_cfg = ClientId::Windsurf.default_config_path(home);
+        fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+        fs::write(&ws_cfg, json!({ "mcpServers": {} }).to_string()).unwrap();
+        let cc_cfg = ClientId::ClaudeCode.default_config_path(home);
+        fs::create_dir_all(cc_cfg.parent().unwrap()).unwrap();
+        fs::write(&cc_cfg, json!({ "mcpServers": {} }).to_string()).unwrap();
+
+        let mut cfg = test_daemon_cfg(home);
+        cfg.tx_watchdog_timeout = Duration::from_millis(220);
+        cfg.test_sync_per_target_delay = Some(Duration::from_millis(650));
+        cfg.test_disable_telemetry = true;
+        let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+        // Sync windsurf FIRST so it is already synced.
+        let first_sync: SyncServerResult = serde_json::from_value(unwrap_ok(
+            send_rpc(
+                &handle.socket_path,
+                Some("r4-pre-sync-ws"),
+                Command::SyncServerToClients {
+                    source_client: "cursor".into(),
+                    source_server: "remote_noop".into(),
+                    target_clients: vec!["windsurf".into()],
+                    conflict_policy: "skip".into(),
+                    allow_stateful_sync: false,
+                    dry_run: false,
+                },
+            )
+            .await,
+        ))
+        .unwrap();
+        assert_eq!(first_sync.synced.len(), 1);
+
+        // Now sync [windsurf (unchanged no-op), claude_code (stalls past watchdog)].
+        let err = match send_rpc(
+            &handle.socket_path,
+            Some("r4-noop-timeout"),
+            Command::SyncServerToClients {
+                source_client: "cursor".into(),
+                source_server: "remote_noop".into(),
+                target_clients: vec!["windsurf".into(), "claude_code".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .payload
+        {
+            ResponsePayload::Error(e) => e,
+            other => panic!("expected ErrTxTimeout, got {other:?}"),
+        };
+        assert_eq!(err.code, ErrorCode::ErrTxTimeout);
+        let summary = err.reconcile_summary.unwrap();
+        let committed_len = summary
+            .get("committed_links")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert_eq!(
+            committed_len, 0,
+            "already-synced unchanged target must NOT be reported as newly committed on timeout: {summary}"
+        );
+
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn test_v2_5_r4_streaming_sse_200_headers_returned_without_waiting_for_stream_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = Vec::with_capacity(512);
+            let mut tmp = [0u8; 512];
+            while req_buf.len() < 8192 && !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            // Flush complete 200 OK SSE headers and hold the stream open past the 5s probe deadline.
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n: keepalive\n\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "live_sse": {
+                    "type": "sse",
+                    "url": format!("http://127.0.0.1:{port}/sse")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let started = std::time::Instant::now();
+    let probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "live_sse".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        probe.reachable,
+        "streaming SSE endpoint flushing 200 headers must report reachable=true: {probe:?}"
+    );
+    assert_eq!(probe.status_code, Some(200));
+    assert_eq!(probe.detected_transport, "sse_deprecated");
+    assert!(probe.deprecated_sse);
+    assert!(probe.error.is_none());
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "probe should complete as soon as final SSE headers flush instead of waiting 5s (elapsed={elapsed:?})"
+    );
 
     srv_task.abort();
     handle.shutdown().await;

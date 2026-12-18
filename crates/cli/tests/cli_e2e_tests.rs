@@ -2176,6 +2176,7 @@ async fn test_v2_5_tools_cli_list_policy_reset_and_strict_block() {
         enabled_tokens: 2500,
         saved_tokens: 1500,
         token_grade: "B".into(),
+        broker_applied: None,
         tools: vec![
             ServerToolInfoDto {
                 name: "read_file".into(),

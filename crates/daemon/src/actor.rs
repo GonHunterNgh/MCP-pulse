@@ -576,6 +576,13 @@ pub enum GovernanceReloadKind {
         client_slug: String,
         server_name: String,
     },
+    WrappedKeychainBind {
+        client_slug: String,
+        server_name: String,
+        env_key: String,
+        keychain_ref: String,
+        config_path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1234,7 +1241,7 @@ pub fn spawn_actor(
                     state.process_due_auto_wrap_batches();
                 }
                 _ = activity_flush_tick.tick(), if !state.pending_activity_flush.is_empty() => {
-                    state.flush_pending_activity();
+                    state.flush_pending_activity_from_timer();
                 }
                 _ = &mut telemetry_sleep, if !config.test_disable_telemetry => {
                     state.trigger_telemetry_poll();
@@ -1877,14 +1884,21 @@ impl ManagerState {
             }
             WalWorkResult::SyncServerToClients {
                 source_server_id,
+                auto_wrapped_source,
                 synced_outcomes,
                 remote_synced_outcomes,
                 outcome,
                 ..
             } => {
                 active.late_outcome_recorded = true;
+                if let Some(ref out) = auto_wrapped_source {
+                    self.record_wrap_outcome_side_effects(out);
+                }
                 let mut committed_labels = Vec::new();
                 for s_out in &synced_outcomes {
+                    if s_out.post_commit_cleanup_error.is_some() {
+                        self.pending_committed_journal_reconcile = true;
+                    }
                     if !s_out.already_synced {
                         let t_path = s_out
                             .link
@@ -1892,19 +1906,22 @@ impl ManagerState {
                             .default_config_path(&self.config.home);
                         self.recent_writes
                             .record(&t_path, s_out.sha256_after.clone());
+                        let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                            client: s_out.link.target_client.slug().to_string(),
+                            server: s_out.link.target_server_name.clone(),
+                            enabled: true,
+                        });
+                        committed_labels.push(format!(
+                            "{}:{}",
+                            s_out.link.target_client.slug(),
+                            s_out.link.target_server_name
+                        ));
                     }
-                    let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
-                        client: s_out.link.target_client.slug().to_string(),
-                        server: s_out.link.target_server_name.clone(),
-                        enabled: true,
-                    });
-                    committed_labels.push(format!(
-                        "{}:{}",
-                        s_out.link.target_client.slug(),
-                        s_out.link.target_server_name
-                    ));
                 }
                 for r_out in &remote_synced_outcomes {
+                    if r_out.post_commit_cleanup_error.is_some() {
+                        self.pending_committed_journal_reconcile = true;
+                    }
                     if !r_out.already_synced {
                         let t_path = r_out
                             .link
@@ -1912,17 +1929,17 @@ impl ManagerState {
                             .default_config_path(&self.config.home);
                         self.recent_writes
                             .record(&t_path, r_out.sha256_after.clone());
+                        let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
+                            client: r_out.link.target_client.slug().to_string(),
+                            server: r_out.link.target_server_name.clone(),
+                            enabled: true,
+                        });
+                        committed_labels.push(format!(
+                            "{}:{}",
+                            r_out.link.target_client.slug(),
+                            r_out.link.target_server_name
+                        ));
                     }
-                    let _ = self.event_tx.send(DaemonEvent::ConfigChanged {
-                        client: r_out.link.target_client.slug().to_string(),
-                        server: r_out.link.target_server_name.clone(),
-                        enabled: true,
-                    });
-                    committed_labels.push(format!(
-                        "{}:{}",
-                        r_out.link.target_client.slug(),
-                        r_out.link.target_server_name
-                    ));
                 }
                 if let Err(ref api_err) = outcome {
                     if api_err.code == ErrorCode::ErrNeedsManualReview {
@@ -2586,7 +2603,7 @@ impl ManagerState {
                         synced_outcomes,
                         remote_synced_outcomes,
                         skipped_conflicts,
-                        warnings,
+                        mut warnings,
                         outcome,
                     } => {
                         if let Some(ref out) = auto_wrapped_source {
@@ -2595,6 +2612,8 @@ impl ManagerState {
                         let mut synced_dtos = Vec::with_capacity(
                             synced_outcomes.len() + remote_synced_outcomes.len(),
                         );
+                        let mut committed_dtos = Vec::new();
+                        let mut cleanup_warnings = Vec::new();
                         for s_out in &synced_outcomes {
                             let target_path = s_out
                                 .link
@@ -2609,7 +2628,14 @@ impl ManagerState {
                                 server: s_out.link.target_server_name.clone(),
                                 enabled: true,
                             });
-                            synced_dtos.push(synced_link_to_dto(&s_out.link));
+                            let link_dto = synced_link_to_dto(&s_out.link);
+                            if !s_out.already_synced {
+                                committed_dtos.push(link_dto.clone());
+                            }
+                            if let Some(ref warn) = s_out.post_commit_cleanup_error {
+                                cleanup_warnings.push(warn.clone());
+                            }
+                            synced_dtos.push(link_dto);
                         }
                         for r_out in &remote_synced_outcomes {
                             let target_path = r_out
@@ -2625,10 +2651,52 @@ impl ManagerState {
                                 server: r_out.link.target_server_name.clone(),
                                 enabled: true,
                             });
-                            synced_dtos.push(remote_synced_link_to_dto(&r_out.link));
+                            let link_dto = remote_synced_link_to_dto(&r_out.link);
+                            if !r_out.already_synced {
+                                committed_dtos.push(link_dto.clone());
+                            }
+                            if let Some(ref warn) = r_out.post_commit_cleanup_error {
+                                cleanup_warnings.push(warn.clone());
+                            }
+                            synced_dtos.push(link_dto);
                         }
+                        let cleanup_reconciled = if !cleanup_warnings.is_empty() {
+                            let wal = WalEngine::new(
+                                &self.paths.journal_path,
+                                &self.stash,
+                                &self.db,
+                                &self.audit,
+                            );
+                            match wal.recover_on_startup() {
+                                Ok(RecoveryReport {
+                                    outcome:
+                                        RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                                    ..
+                                }) => {
+                                    self.pending_committed_journal_reconcile = false;
+                                    Some(true)
+                                }
+                                Ok(RecoveryReport {
+                                    outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+                                    ..
+                                }) => {
+                                    self.needs_manual_review = Some((tx_id, detail));
+                                    self.pending_committed_journal_reconcile = false;
+                                    Some(false)
+                                }
+                                Ok(_) | Err(_) => {
+                                    self.pending_committed_journal_reconcile = true;
+                                    Some(false)
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         match outcome {
                             Ok(()) => {
+                                for w in &cleanup_warnings {
+                                    warnings.push(w.clone());
+                                }
                                 let dto = SyncServerResult {
                                     dry_run: false,
                                     source_server_id,
@@ -2637,21 +2705,48 @@ impl ManagerState {
                                     skipped_conflicts,
                                     warnings,
                                 };
-                                ResponsePayload::Ok(
-                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null),
-                                )
+                                let mut val =
+                                    serde_json::to_value(dto).unwrap_or(serde_json::Value::Null);
+                                if !cleanup_warnings.is_empty() {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "cleanup_reconciled".to_string(),
+                                            json!(cleanup_reconciled.unwrap_or(false)),
+                                        );
+                                        obj.insert(
+                                            "cleanup_warning".to_string(),
+                                            json!(cleanup_warnings.join("; ")),
+                                        );
+                                    }
+                                }
+                                ResponsePayload::Ok(val)
                             }
                             Err(mut api_err) => {
                                 if api_err.code == ErrorCode::ErrNeedsManualReview {
                                     self.needs_manual_review =
                                         Some(("wal".into(), api_err.message.clone()));
                                 }
-                                if !synced_dtos.is_empty() && api_err.reconcile_summary.is_none() {
-                                    api_err = api_err.with_reconcile_summary(json!({
+                                if (!committed_dtos.is_empty() || !cleanup_warnings.is_empty())
+                                    && api_err.reconcile_summary.is_none()
+                                {
+                                    let mut summary = json!({
                                         "source_server_id": source_server_id,
-                                        "committed_links": synced_dtos,
+                                        "committed_links": committed_dtos,
                                         "skipped_conflicts": skipped_conflicts,
-                                    }));
+                                    });
+                                    if !cleanup_warnings.is_empty() {
+                                        if let Some(obj) = summary.as_object_mut() {
+                                            obj.insert(
+                                                "cleanup_reconciled".to_string(),
+                                                json!(cleanup_reconciled.unwrap_or(false)),
+                                            );
+                                            obj.insert(
+                                                "cleanup_warning".to_string(),
+                                                json!(cleanup_warnings.join("; ")),
+                                            );
+                                        }
+                                    }
+                                    api_err = api_err.with_reconcile_summary(summary);
                                 }
                                 ResponsePayload::Error(api_err)
                             }
@@ -3129,13 +3224,14 @@ impl ManagerState {
                     | GovernanceReloadKind::ToolDriftReview { server_id, .. } => {
                         self.in_flight_tool_pin_reloads.remove(server_id);
                     }
-                    GovernanceReloadKind::ToolPolicy { .. } => {}
+                    GovernanceReloadKind::ToolPolicy { .. }
+                    | GovernanceReloadKind::WrappedKeychainBind { .. } => {}
                 }
                 let payload = match broker_result {
                     Ok(ack_version) => match kind {
                         GovernanceReloadKind::ToolPolicy { server_id } => {
                             self.manifest_metrics_cache.clear();
-                            self.build_server_tools_policy_reply(&server_id)
+                            self.build_server_tools_policy_reply(&server_id, true)
                         }
                         GovernanceReloadKind::ToolPinStrictBlock {
                             server_id,
@@ -3143,7 +3239,7 @@ impl ManagerState {
                             drift_state,
                             expected_pin_updated_at,
                         } => {
-                            if ack_version.is_some_and(|v| v >= expected_pin_updated_at) {
+                            if ack_version == Some(expected_pin_updated_at) {
                                 ResponsePayload::Ok(json!({
                                     "ok": true,
                                     "server_id": server_id,
@@ -3151,6 +3247,34 @@ impl ManagerState {
                                     "drift_state": drift_state,
                                     "broker_applied": true,
                                 }))
+                            } else if let Some(ack_rev) =
+                                ack_version.filter(|&v| v > expected_pin_updated_at)
+                            {
+                                // Broker loaded a newer pin revision (e.g. concurrent drift);
+                                // return the authoritative fields for that exact revision only if
+                                // state_db currently matches `ack_rev`, never pairing stale fields.
+                                match self.db.get_tool_pin(&server_id) {
+                                    Ok(Some(cur)) if cur.updated_at.max(0) as u64 == ack_rev => {
+                                        ResponsePayload::Ok(json!({
+                                            "ok": true,
+                                            "server_id": server_id,
+                                            "strict_block": cur.strict_block,
+                                            "drift_state": cur.drift_state,
+                                            "broker_applied": true,
+                                        }))
+                                    }
+                                    _ => ResponsePayload::Error(
+                                        ApiError::new(
+                                            ErrorCode::ErrBrokerUnavailable,
+                                            format!(
+                                                "strict-block setting saved in state DB (rev {expected_pin_updated_at}), but broker ACKed newer pin revision {ack_rev} that no longer matches current DB row"
+                                            ),
+                                        )
+                                        .with_hint(
+                                            "Refresh tool pin state and retry to confirm live broker enforcement.",
+                                        ),
+                                    ),
+                                }
                             } else {
                                 ResponsePayload::Error(
                                     ApiError::new(
@@ -3260,6 +3384,24 @@ impl ManagerState {
                                 }
                             }
                         },
+                        GovernanceReloadKind::WrappedKeychainBind {
+                            client_slug,
+                            server_name,
+                            env_key,
+                            keychain_ref,
+                            config_path,
+                        } => ResponsePayload::Ok(json!({
+                            "ok": true,
+                            "committed": true,
+                            "dry_run": false,
+                            "client": client_slug,
+                            "server_name": server_name,
+                            "env_key": env_key,
+                            "keychain_ref": keychain_ref,
+                            "wrapped": true,
+                            "broker_applied": true,
+                            "config_path": config_path,
+                        })),
                     },
                     Err(reason) => {
                         let (op_label, reload_label) = match &kind {
@@ -3274,6 +3416,9 @@ impl ManagerState {
                             }
                             GovernanceReloadKind::ToolDriftReview { approve: false, .. } => {
                                 ("tool drift rejection", "ReloadToolPins")
+                            }
+                            GovernanceReloadKind::WrappedKeychainBind { .. } => {
+                                ("wrapped keychain bind", "InvalidateConfig")
                             }
                         };
                         ResponsePayload::Error(
@@ -4586,64 +4731,59 @@ impl ManagerState {
         }
     }
 
+    #[allow(clippy::result_large_err)]
+    fn try_reconcile_pending_committed_journal(&mut self) -> Result<(), ApiError> {
+        if !self.pending_committed_journal_reconcile
+            || self.active_tx.is_some()
+            || self.needs_manual_review.is_some()
+        {
+            return Ok(());
+        }
+        let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
+        match wal.recover_on_startup() {
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                ..
+            }) => {
+                self.pending_committed_journal_reconcile = false;
+                Ok(())
+            }
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
+                ..
+            }) => {
+                self.pending_committed_journal_reconcile = false;
+                self.needs_manual_review = Some((tx_id.clone(), detail.clone()));
+                Err(ApiError::new(
+                    ErrorCode::ErrNeedsManualReview,
+                    format!("WAL requires manual review for {tx_id}: {detail}"),
+                ))
+            }
+            Ok(other) => Err(ApiError::new(
+                ErrorCode::ErrTxReconcileRequired,
+                format!(
+                    "previously committed WAL journal requires cleanup reconciliation (outcome={:?})",
+                    other.outcome
+                ),
+            )),
+            Err(e) => Err(ApiError::new(
+                ErrorCode::ErrTxReconcileRequired,
+                format!("previously committed WAL journal cleanup reconciliation failed: {e}"),
+            )),
+        }
+    }
+
     fn check_tx_ready(
         &mut self,
         req_id: Uuid,
         reply_tx: &mut Option<oneshot::Sender<ActorReply>>,
     ) -> bool {
-        if self.pending_committed_journal_reconcile
-            && self.active_tx.is_none()
-            && self.needs_manual_review.is_none()
-        {
-            let wal = WalEngine::new(&self.paths.journal_path, &self.stash, &self.db, &self.audit);
-            match wal.recover_on_startup() {
-                Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
-                    ..
-                }) => {
-                    self.pending_committed_journal_reconcile = false;
-                }
-                Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
-                    ..
-                }) => {
-                    self.pending_committed_journal_reconcile = false;
-                    self.needs_manual_review = Some((tx_id, detail));
-                }
-                Ok(other) => {
-                    let resp = ResponseEnvelope::err(
-                        req_id,
-                        false,
-                        ApiError::new(
-                            ErrorCode::ErrTxReconcileRequired,
-                            format!(
-                                "previously committed WAL journal requires cleanup reconciliation (outcome={:?})",
-                                other.outcome
-                            ),
-                        ),
-                    );
-                    if let Some(tx) = reply_tx.take() {
-                        let _ = tx.send(ActorReply::Immediate(resp));
-                    }
-                    return false;
-                }
-                Err(e) => {
-                    let resp = ResponseEnvelope::err(
-                        req_id,
-                        false,
-                        ApiError::new(
-                            ErrorCode::ErrTxReconcileRequired,
-                            format!(
-                                "previously committed WAL journal cleanup reconciliation failed: {e}"
-                            ),
-                        ),
-                    );
-                    if let Some(tx) = reply_tx.take() {
-                        let _ = tx.send(ActorReply::Immediate(resp));
-                    }
-                    return false;
-                }
+        if let Err(err) = self.try_reconcile_pending_committed_journal() {
+            let resp = ResponseEnvelope::err(req_id, false, err);
+            if let Some(tx) = reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(resp));
             }
+            return false;
         }
         if let Some((ref tx_id, ref detail)) = self.needs_manual_review {
             let resp = ResponseEnvelope::err(
@@ -6212,8 +6352,6 @@ impl ManagerState {
                                         if !r_out.already_synced {
                                             recent_writes
                                                 .record(&t_path, r_out.sha256_after.clone());
-                                        }
-                                        {
                                             let mut guard = progress_w
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
@@ -6221,7 +6359,20 @@ impl ManagerState {
                                                 .committed_links
                                                 .push(remote_synced_link_to_dto(&r_out.link));
                                         }
+                                        let cleanup_err = r_out.post_commit_cleanup_error.clone();
                                         remote_synced_outcomes.push(r_out);
+                                        if let Some(warn) = cleanup_err {
+                                            if idx + 1 < target_count {
+                                                final_res = Err(ApiError::new(
+                                                    ErrorCode::ErrTxReconcileRequired,
+                                                    format!(
+                                                        "remote sync committed target '{}' but post-commit cleanup failed ({warn}); remaining target(s) paused until WAL journal reconciles",
+                                                        t_client.slug()
+                                                    ),
+                                                ));
+                                                break;
+                                            }
+                                        }
                                     }
                                     Ok(Err(cinfo)) => {
                                         let detail = sync_conflict_to_detail(&cinfo);
@@ -6407,8 +6558,6 @@ impl ManagerState {
                                         if !s_out.already_synced {
                                             recent_writes
                                                 .record(&t_path, s_out.sha256_after.clone());
-                                        }
-                                        {
                                             let mut guard = progress_w
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
@@ -6416,7 +6565,20 @@ impl ManagerState {
                                                 .committed_links
                                                 .push(synced_link_to_dto(&s_out.link));
                                         }
+                                        let cleanup_err = s_out.post_commit_cleanup_error.clone();
                                         synced_outcomes.push(s_out);
+                                        if let Some(warn) = cleanup_err {
+                                            if idx + 1 < target_count {
+                                                final_res = Err(ApiError::new(
+                                                    ErrorCode::ErrTxReconcileRequired,
+                                                    format!(
+                                                        "sync committed target '{}' but post-commit cleanup failed ({warn}); remaining target(s) paused until WAL journal reconciles",
+                                                        t_client.slug()
+                                                    ),
+                                                ));
+                                                break;
+                                            }
+                                        }
                                     }
                                     Ok(Err(cinfo)) => {
                                         let detail = sync_conflict_to_detail(&cinfo);
@@ -7343,11 +7505,41 @@ impl ManagerState {
             }
             return;
         }
+        if let Err(err) = self.try_reconcile_pending_committed_journal() {
+            self.pending_kill_switch_unwrap = true;
+            if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+                self.in_flight_idempotency.remove(key);
+            }
+            if let Some(tx) = ctrl.reply_tx.take() {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        err.code,
+                        format!(
+                            "kill-switch (disable-v2) was saved, but automatic unwrap did not start: {}",
+                            err.message
+                        ),
+                    )
+                    .with_hint(
+                        "Resolve the pending WAL cleanup issue and retry to complete unwrap.",
+                    ),
+                )));
+            }
+            return;
+        }
         self.start_async_unwrap_all(ctrl, true, true);
         if let Some(ref mut active) = self.active_tx {
             if active.request_id == req_id {
                 active.idem_binding = idem_binding;
+            } else if let Some(ref key) = idem_key {
+                self.clear_in_progress_idempotency(key);
+                self.in_flight_idempotency.remove(key);
             }
+        } else if let Some(ref key) = idem_key {
+            self.clear_in_progress_idempotency(key);
+            self.in_flight_idempotency.remove(key);
         }
     }
 
@@ -8387,6 +8579,27 @@ impl ManagerState {
                 }
                 0
             }
+        }
+    }
+
+    fn flush_pending_activity_from_timer(&mut self) {
+        if self.flush_pending_activity() == 0 {
+            return;
+        }
+        let fresh = self.get_24h_activity_by_server_readonly();
+        let totals_changed = self.latest_full_dto.mcps.iter().any(|m| {
+            let Some(ref sid) = m.server_id else {
+                return false;
+            };
+            let (new_calls, new_last) = fresh.get(sid).copied().unwrap_or((0, None));
+            new_calls != m.tool_calls_24h || new_last != m.last_tool_call_unix_ms
+        });
+        if totals_changed {
+            self.seq = self.seq.saturating_add(1);
+            self.rebuild_dto_snapshot();
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
         }
     }
 
@@ -10104,7 +10317,11 @@ impl ManagerState {
         }
     }
 
-    fn build_server_tools_response_payload(&self, server_id: &str) -> ResponsePayload {
+    fn build_server_tools_response_payload(
+        &self,
+        server_id: &str,
+        broker_applied: Option<bool>,
+    ) -> ResponsePayload {
         let parts = load_raw_manifest_parts(&self.paths, &self.db, server_id);
         let mode = self
             .db
@@ -10165,6 +10382,7 @@ impl ManagerState {
                 saved_tokens: 0,
                 token_grade: "A".to_string(),
                 tools: Vec::new(),
+                broker_applied,
             };
             return ResponsePayload::Ok(
                 serde_json::to_value(empty_dto).unwrap_or(serde_json::Value::Null),
@@ -10244,6 +10462,7 @@ impl ManagerState {
             saved_tokens: breakdown.saved_tokens,
             token_grade: breakdown.server_grade.to_string(),
             tools,
+            broker_applied,
         };
 
         let envelope_len_for_dto = |candidate: &ServerToolsResponseDto| {
@@ -10278,7 +10497,7 @@ impl ManagerState {
         // binary-search the largest prefix whose full serialized ResponseEnvelope fits in 1 MiB.
         let total_tools = parts.tools.len();
         let make_truncated_val = |count: usize| {
-            json!({
+            let mut val = json!({
                 "server_id": dto.server_id,
                 "mode": dto.mode,
                 "strict_block": dto.strict_block,
@@ -10291,7 +10510,13 @@ impl ManagerState {
                 "returned_tools": count,
                 "tools_truncated": true,
                 "tools": &dto.tools[..count],
-            })
+            });
+            if let Some(applied) = dto.broker_applied {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("broker_applied".to_string(), json!(applied));
+                }
+            }
+            val
         };
         let mut lo = 0usize;
         let mut hi = dto.tools.len();
@@ -10306,8 +10531,12 @@ impl ManagerState {
         ResponsePayload::Ok(make_truncated_val(lo))
     }
 
-    fn build_server_tools_policy_reply(&self, server_id: &str) -> ResponsePayload {
-        self.build_server_tools_response_payload(server_id)
+    fn build_server_tools_policy_reply(
+        &self,
+        server_id: &str,
+        broker_applied: bool,
+    ) -> ResponsePayload {
+        self.build_server_tools_response_payload(server_id, Some(broker_applied))
     }
 
     fn handle_list_server_tools(&self, raw_server_id: &str) -> ResponsePayload {
@@ -10324,7 +10553,7 @@ impl ManagerState {
                 }
             }
         };
-        self.build_server_tools_response_payload(&resolved_id)
+        self.build_server_tools_response_payload(&resolved_id, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10823,29 +11052,34 @@ impl ManagerState {
             .iter()
             .map(|e| (e.tool_name.trim().to_string(), e.enabled))
             .collect();
-        if let Err(e) = self.db.apply_tool_policy_update_atomic(
-            &resolved_id,
-            reset,
-            mode.as_deref(),
-            &trimmed_entries,
-            now_secs,
-        ) {
-            self.finish_sync_mutation_reply(
-                req_id,
-                &idem_key,
-                idem_binding.as_ref(),
-                reply_tx,
-                ResponsePayload::Error(map_core_err(e)),
-            );
-            return;
+        let has_db_mutation = reset || mode.is_some() || !trimmed_entries.is_empty();
+        if has_db_mutation {
+            if let Err(e) = self.db.apply_tool_policy_update_atomic(
+                &resolved_id,
+                reset,
+                mode.as_deref(),
+                &trimmed_entries,
+                now_secs,
+            ) {
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Error(map_core_err(e)),
+                );
+                return;
+            }
         }
 
         self.manifest_metrics_cache.clear();
-        self.seq = self.seq.saturating_add(1);
-        self.rebuild_dto_snapshot();
-        let _ = self
-            .event_tx
-            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        if has_db_mutation {
+            self.seq = self.seq.saturating_add(1);
+            self.rebuild_dto_snapshot();
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+        }
 
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
@@ -10866,7 +11100,7 @@ impl ManagerState {
             }
         }
 
-        let payload = self.build_server_tools_policy_reply(&resolved_id);
+        let payload = self.build_server_tools_policy_reply(&resolved_id, false);
         self.finish_sync_mutation_reply(
             req_id,
             &idem_key,
@@ -11485,9 +11719,6 @@ impl ManagerState {
                 );
                 return;
             }
-            if let Some(ref sup) = self.broker_supervisor {
-                sup.trigger_invalidate(rec.server_id.clone(), u64::from(rec.config_version));
-            }
             tracing::info!(
                 client = cid.slug(),
                 server = %server_name,
@@ -11505,14 +11736,40 @@ impl ManagerState {
                 .event_tx
                 .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
+            if self.broker_alive {
+                if let Some(sup) = self.broker_supervisor.clone() {
+                    self.dispatch_governance_broker_reload(
+                        req_id,
+                        idem_key,
+                        idem_binding,
+                        ctrl.reply_tx,
+                        sup,
+                        BrokerControlCommand::InvalidateConfig {
+                            server_id: rec.server_id.clone(),
+                            config_version: u64::from(rec.config_version),
+                        },
+                        GovernanceReloadKind::WrappedKeychainBind {
+                            client_slug: cid.slug().to_string(),
+                            server_name,
+                            env_key: trimmed_key,
+                            keychain_ref: canonical_uri,
+                            config_path: rec.config_source,
+                        },
+                    );
+                    return;
+                }
+            }
+
             let payload = ResponsePayload::Ok(json!({
                 "ok": true,
+                "committed": true,
                 "dry_run": false,
                 "client": cid.slug(),
                 "server_name": server_name,
                 "env_key": trimmed_key,
                 "keychain_ref": canonical_uri,
                 "wrapped": true,
+                "broker_applied": false,
                 "config_path": rec.config_source,
             }));
             self.finish_sync_mutation_reply(
@@ -19995,5 +20252,202 @@ mod tests {
 
         let compact = state.build_compact_status();
         assert_eq!(compact.tok_total, single_tokens);
+    }
+
+    #[tokio::test]
+    async fn test_r4_timed_activity_flush_advances_seq_only_when_pruning_changes_totals() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+        let cursor_cfg = ClientId::Cursor.default_config_path(tmp.path());
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cursor_cfg,
+            serde_json::json!({
+                "mcpServers": {
+                    "prune_srv": { "command": "/bin/echo", "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .db
+            .upsert_wrapped_server(&WrappedServerRecord {
+                server_id: "cursor__prune_srv".to_string(),
+                client: ClientId::Cursor,
+                config_source: cursor_cfg.display().to_string(),
+                server_name: "prune_srv".to_string(),
+                original_raw_node: SecretString::from(
+                    r#"{"command":"/bin/echo","args":[]}"#.to_string(),
+                ),
+                original_command_json: "\"/bin/echo\"".to_string(),
+                original_args_json: "[]".to_string(),
+                original_env_json: SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "w".to_string(),
+                config_version: 1,
+                share_mode: "LAZY_ONLY_NO_SHARE".to_string(),
+                idle_minutes: 15,
+                call_timeout_secs: 60,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: false,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+        state.reload_configured_servers();
+        let now_ms = now_unix_ms();
+
+        // 1. Normal timed flush (memory -> SQLite, no pruning) must keep `seq` silent.
+        state.ingest_tool_call_batch(vec![ToolCallMetaDto {
+            ts_unix_ms: now_ms,
+            client: "cursor".into(),
+            server_id: "cursor__prune_srv".into(),
+            tool_name: "ping".into(),
+            duration_ms: 5,
+            outcome: "ok".into(),
+        }]);
+        state.rebuild_dto_snapshot();
+        let seq_before_normal = state.seq;
+        state.flush_pending_activity_from_timer();
+        assert_eq!(
+            state.seq, seq_before_normal,
+            "normal flush without total change must remain silent"
+        );
+
+        // 2. Seed 9,999 more rows (= 10,000 stored rows), then ingest 1 pending row (total=10,001).
+        //    Timed flush inserts + prunes oldest row back to 10,000 -> MUST advance seq and rebuild!
+        let bulk: Vec<ToolCallActivityRecord> = (0..9_999)
+            .map(|i| ToolCallActivityRecord {
+                ts_unix_ms: now_ms.saturating_sub(10_000 - i),
+                client: "cursor".into(),
+                server_id: "cursor__prune_srv".into(),
+                tool_name: "ping".into(),
+                duration_ms: 1,
+                outcome: "ok".into(),
+            })
+            .collect();
+        state.db.insert_tool_call_batch(&bulk).unwrap();
+        state.activity_24h_db_cache = None;
+        state.ingest_tool_call_batch(vec![ToolCallMetaDto {
+            ts_unix_ms: now_ms.saturating_add(1),
+            client: "cursor".into(),
+            server_id: "cursor__prune_srv".into(),
+            tool_name: "ping".into(),
+            duration_ms: 2,
+            outcome: "ok".into(),
+        }]);
+        state.rebuild_dto_snapshot();
+        let entry_pre = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .find(|m| m.server_id.as_deref() == Some("cursor__prune_srv"))
+            .unwrap();
+        assert_eq!(entry_pre.tool_calls_24h, 10_001);
+
+        let seq_before_prune = state.seq;
+        state.flush_pending_activity_from_timer();
+        assert_eq!(
+            state.seq,
+            seq_before_prune + 1,
+            "timed flush that prunes recent rows must advance snapshot seq"
+        );
+        let entry_post = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .find(|m| m.server_id.as_deref() == Some("cursor__prune_srv"))
+            .unwrap();
+        assert_eq!(entry_post.tool_calls_24h, 10_000);
+    }
+
+    #[tokio::test]
+    async fn test_r4_late_sync_timeout_runs_auto_wrapped_source_side_effects() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+        let mut ev_rx = state.event_tx.subscribe();
+
+        let past_deadline = Instant::now() - Duration::from_millis(10);
+        let blocking_flag = Arc::new(AtomicBool::new(true));
+        let (tx_reply, _rx_reply) = oneshot::channel();
+        state.active_tx = Some(ActiveTx {
+            tx_id: "tx-late-wrap-sync".into(),
+            started_at: past_deadline - Duration::from_millis(20),
+            deadline: past_deadline,
+            handle: tokio::spawn(async {}),
+            cancel_flag: Arc::new(AtomicBool::new(true)),
+            blocking_in_flight: Arc::clone(&blocking_flag),
+            timed_out_waiting_for_worker: true,
+            late_outcome_recorded: false,
+            progress: None,
+            idempotency_key: None,
+            idem_binding: None,
+            request_id: Uuid::new_v4(),
+            reply_tx: Some(tx_reply),
+            coalesce_tx: None,
+        });
+
+        let wrap_out = WrapOutcome {
+            server_id: "cursor__src_srv".into(),
+            client: ClientId::Cursor,
+            server_name: "src_srv".into(),
+            dry_run: false,
+            already_wrapped: false,
+            backup_path: None,
+            sha256_before: "before_sha".into(),
+            sha256_after: "after_sha".into(),
+            wrapped_node_sha256: "wrapped_sha".into(),
+        };
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: "tx-late-wrap-sync".into(),
+            result: WalWorkResult::SyncServerToClients {
+                source_server_id: "cursor__src_srv".into(),
+                safety_class: "safe".into(),
+                auto_wrapped_source: Some(wrap_out),
+                synced_outcomes: Vec::new(),
+                remote_synced_outcomes: Vec::new(),
+                skipped_conflicts: Vec::new(),
+                warnings: Vec::new(),
+                outcome: Err(ApiError::new(ErrorCode::ErrTxTimeout, "cancelled")),
+            },
+        });
+
+        let ev = ev_rx.try_recv().expect("expected ConfigChanged event");
+        assert!(matches!(
+            ev,
+            DaemonEvent::ConfigChanged {
+                ref client,
+                ref server,
+                enabled: true,
+            } if client == "cursor" && server == "src_srv"
+        ));
     }
 }

@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::stash::{Plaintext0600Stash, StashCodec};
 use crate::config::{adapter_for, attach_config_path, ClientId, ConfigAdapter, DisableStrategy};
-use crate::fs_sync::{atomic_write_0600, full_fsync_dir, full_fsync_file};
+use crate::fs_sync::{
+    atomic_write_0600_staged, full_fsync_dir, full_fsync_file, AtomicWrite0600Error,
+};
 use crate::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
 use crate::storage::state_db::{RemoteSyncedLinkRecord, StateDb};
 use crate::{CoreError, Result};
@@ -831,22 +833,26 @@ impl<'a> WalEngine<'a> {
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => {
-                return Err(self.reconcile_post_rename_failure(
-                    tx_id,
-                    "post-rename failure during config patch",
-                    err,
-                ));
+                return Err(self
+                    .reconcile_post_rename_failure(
+                        tx_id,
+                        "post-rename failure during config patch",
+                        err,
+                    )
+                    .into_err(tx_id));
             }
         };
         let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         hook(ConfigPatchHookPoint::AfterRenameBeforeTargetRenamed)?;
         journal.state = WalState::TargetRenamed;
         if let Err(err) = self.write_journal_atomic(&journal) {
-            return Err(self.reconcile_post_rename_failure(
-                tx_id,
-                "failed to persist TargetRenamed journal after config rename",
-                err,
-            ));
+            return Err(self
+                .reconcile_post_rename_failure(
+                    tx_id,
+                    "failed to persist TargetRenamed journal after config rename",
+                    err,
+                )
+                .into_err(tx_id));
         }
 
         hook(ConfigPatchHookPoint::AfterRenameBeforeCommit)?;
@@ -864,53 +870,54 @@ impl<'a> WalEngine<'a> {
         }
 
         journal.state = WalState::Committed;
-        if let Err(err) = self.write_journal_atomic(&journal) {
-            return Err(self.reconcile_post_rename_failure(
-                tx_id,
-                "failed to persist Committed journal after config rename",
-                err,
-            ));
+        match self.write_journal_atomic_detailed(&journal) {
+            Ok(()) => {}
+            Err(JournalWriteError::PreRename(err)) => {
+                match self.reconcile_post_rename_failure(
+                    tx_id,
+                    "failed to persist Committed journal after config rename",
+                    err,
+                ) {
+                    PostRenameReconcile::CompletedCommit => {
+                        return Ok(ConfigPatchOutcome {
+                            tx_id: tx_id.to_string(),
+                            client,
+                            server_name: server_name.to_string(),
+                            resolved_path: resolved_target.resolved_path,
+                            dry_run: false,
+                            backup_path: Some(backup_path),
+                            sha256_before,
+                            sha256_after,
+                            post_commit_cleanup_error: None,
+                        });
+                    }
+                    PostRenameReconcile::Failed(e) => return Err(e),
+                }
+            }
+            Err(JournalWriteError::PostRenameDirSync(dir_sync_err)) => {
+                // `Committed` journal rename succeeded so the commit record IS visible on disk;
+                // complete the outstanding directory durability barrier before finalizing.
+                if let Err(retry_sync_err) = self.sync_journal_dir() {
+                    return Ok(ConfigPatchOutcome {
+                        tx_id: tx_id.to_string(),
+                        client,
+                        server_name: server_name.to_string(),
+                        resolved_path: resolved_target.resolved_path,
+                        dry_run: false,
+                        backup_path: Some(backup_path),
+                        sha256_before,
+                        sha256_after,
+                        post_commit_cleanup_error: Some(format!(
+                            "committed tx '{tx_id}' (Committed journal installed) but journal directory fsync failed ({dir_sync_err}; retry: {retry_sync_err}); Committed journal retained for recovery"
+                        )),
+                    });
+                }
+            }
         }
         hook(ConfigPatchHookPoint::AfterCommittedBeforeAudit)?;
 
-        let mut post_commit_cleanup_error: Option<String> = None;
-        if let Err(audit_err) = self.write_commit_audit(&journal, AuditAction::ProfileApply) {
-            match self.recover_on_startup() {
-                Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
-                    ..
-                }) => {}
-                Ok(other) => {
-                    post_commit_cleanup_error = Some(format!(
-                        "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation returned {:?}",
-                        other.outcome
-                    ));
-                }
-                Err(rec_err) => {
-                    post_commit_cleanup_error = Some(format!(
-                        "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
-                    ));
-                }
-            }
-        } else if let Err(unlink_err) = self.unlink_journal() {
-            match self.recover_on_startup() {
-                Ok(RecoveryReport {
-                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
-                    ..
-                }) => {}
-                Ok(other) => {
-                    post_commit_cleanup_error = Some(format!(
-                        "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation returned {:?}",
-                        other.outcome
-                    ));
-                }
-                Err(rec_err) => {
-                    post_commit_cleanup_error = Some(format!(
-                        "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
-                    ));
-                }
-            }
-        }
+        let post_commit_cleanup_error =
+            self.finish_committed_patch_cleanup(tx_id, &journal, AuditAction::ProfileApply);
 
         Ok(ConfigPatchOutcome {
             tx_id: tx_id.to_string(),
@@ -1299,28 +1306,34 @@ impl<'a> WalEngine<'a> {
         tx_id: &str,
         context: &str,
         err: CoreError,
-    ) -> CoreError {
+    ) -> PostRenameReconcile {
         match self.recover_on_startup() {
+            Ok(RecoveryReport {
+                outcome: RecoveryOutcome::CompletedCommit,
+                ..
+            }) => PostRenameReconcile::CompletedCommit,
             Ok(RecoveryReport {
                 outcome: RecoveryOutcome::RolledBack,
                 ..
-            }) => err,
+            }) => PostRenameReconcile::Failed(err),
             Ok(RecoveryReport {
                 outcome: RecoveryOutcome::NeedsManualReview { tx_id, detail },
                 ..
-            }) => CoreError::NeedsManualReview { tx_id, detail },
-            Ok(RecoveryReport { outcome, .. }) => CoreError::NeedsManualReview {
-                tx_id: tx_id.to_string(),
-                detail: format!(
-                    "{context} ({err}); immediate WAL recovery returned unexpected outcome {outcome:?}"
-                ),
-            },
-            Err(rec_err) => CoreError::NeedsManualReview {
+            }) => PostRenameReconcile::Failed(CoreError::NeedsManualReview { tx_id, detail }),
+            Ok(RecoveryReport { outcome, .. }) => {
+                PostRenameReconcile::Failed(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail: format!(
+                        "{context} ({err}); immediate WAL recovery returned unexpected outcome {outcome:?}"
+                    ),
+                })
+            }
+            Err(rec_err) => PostRenameReconcile::Failed(CoreError::NeedsManualReview {
                 tx_id: tx_id.to_string(),
                 detail: format!(
                     "{context} ({err}) and immediate WAL recovery failed ({rec_err}); journal retained for manual recovery"
                 ),
-            },
+            }),
         }
     }
 
@@ -1389,14 +1402,76 @@ impl<'a> WalEngine<'a> {
         ))
     }
 
-    pub(crate) fn write_journal_atomic(&self, journal: &WalJournal) -> Result<()> {
+    fn finish_committed_patch_cleanup(
+        &self,
+        tx_id: &str,
+        journal: &WalJournal,
+        action: AuditAction,
+    ) -> Option<String> {
+        if let Err(audit_err) = self.write_commit_audit(journal, action) {
+            match self.recover_on_startup() {
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    ..
+                }) => None,
+                Ok(other) => Some(format!(
+                    "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation returned {:?}",
+                    other.outcome
+                )),
+                Err(rec_err) => Some(format!(
+                    "committed tx '{tx_id}' but audit write failed ({audit_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+                )),
+            }
+        } else if let Err(unlink_err) = self.unlink_journal() {
+            match self.recover_on_startup() {
+                Ok(RecoveryReport {
+                    outcome: RecoveryOutcome::CompletedCommit | RecoveryOutcome::NoJournal,
+                    ..
+                }) => None,
+                Ok(other) => Some(format!(
+                    "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation returned {:?}",
+                    other.outcome
+                )),
+                Err(rec_err) => Some(format!(
+                    "committed tx '{tx_id}' but journal unlink failed ({unlink_err}) and immediate reconciliation failed ({rec_err}); Committed journal retained for recovery"
+                )),
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn write_journal_atomic_detailed(
+        &self,
+        journal: &WalJournal,
+    ) -> std::result::Result<(), JournalWriteError> {
         if let Some(parent) = self.journal_path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).map_err(|e| JournalWriteError::PreRename(e.into()))?;
             }
         }
-        let bytes = serde_json::to_vec_pretty(journal)?;
-        atomic_write_0600(self.journal_path, &bytes)?;
+        let bytes = serde_json::to_vec_pretty(journal)
+            .map_err(|e| JournalWriteError::PreRename(e.into()))?;
+        atomic_write_0600_staged(self.journal_path, &bytes).map_err(|e| match e {
+            AtomicWrite0600Error::PreRename(io_err) => JournalWriteError::PreRename(io_err.into()),
+            AtomicWrite0600Error::PostRenameDirSync(io_err) => {
+                JournalWriteError::PostRenameDirSync(io_err.into())
+            }
+        })
+    }
+
+    pub(crate) fn write_journal_atomic(&self, journal: &WalJournal) -> Result<()> {
+        self.write_journal_atomic_detailed(journal)
+            .map_err(JournalWriteError::into_core_error)
+    }
+
+    pub(crate) fn sync_journal_dir(&self) -> Result<()> {
+        let parent = self
+            .journal_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        full_fsync_dir(parent)?;
         Ok(())
     }
 
@@ -1533,6 +1608,40 @@ impl ResolvedTarget {
             resolved_path: self.resolved_path.clone(),
             was_symlink: self.was_symlink,
             identity,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PostRenameReconcile {
+    CompletedCommit,
+    Failed(CoreError),
+}
+
+impl PostRenameReconcile {
+    fn into_err(self, tx_id: &str) -> CoreError {
+        match self {
+            PostRenameReconcile::Failed(e) => e,
+            PostRenameReconcile::CompletedCommit => CoreError::NeedsManualReview {
+                tx_id: tx_id.to_string(),
+                detail: "unexpected CompletedCommit during pre-commit recovery".to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum JournalWriteError {
+    /// Confirmed `rename(2)` did NOT occur — previous journal state remains on disk.
+    PreRename(CoreError),
+    /// `rename(2)` succeeded (new journal state IS visible on disk), but parent-dir `F_FULLFSYNC` failed.
+    PostRenameDirSync(CoreError),
+}
+
+impl JournalWriteError {
+    pub(crate) fn into_core_error(self) -> CoreError {
+        match self {
+            JournalWriteError::PreRename(e) | JournalWriteError::PostRenameDirSync(e) => e,
         }
     }
 }

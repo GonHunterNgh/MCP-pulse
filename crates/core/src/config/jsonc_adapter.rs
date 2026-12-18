@@ -523,7 +523,7 @@ impl ConfigAdapter for JsoncAdapter {
             };
             let mut servers = Vec::new();
             for prop in container.properties() {
-                if let Some(parsed) = parse_jsonc_server_prop(&prop) {
+                if let Some(parsed) = parse_jsonc_server_prop(&prop, self.client) {
                     servers.push(parsed);
                 }
             }
@@ -550,7 +550,7 @@ impl ConfigAdapter for JsoncAdapter {
             if name == "servers" && is_opencode_servers_subcontainer_prop(&prop) {
                 if let Some(servers_obj) = prop.object_value() {
                     for sprop in servers_obj.properties() {
-                        if let Some(parsed) = parse_jsonc_server_prop(&sprop) {
+                        if let Some(parsed) = parse_jsonc_server_prop(&sprop, self.client) {
                             if seen_order.insert(parsed.name.clone()) {
                                 order.push(parsed.name.clone());
                             }
@@ -560,7 +560,7 @@ impl ConfigAdapter for JsoncAdapter {
                 }
                 continue;
             }
-            if let Some(parsed) = parse_jsonc_server_prop(&prop) {
+            if let Some(parsed) = parse_jsonc_server_prop(&prop, self.client) {
                 if seen_order.insert(parsed.name.clone()) {
                     order.push(parsed.name.clone());
                 }
@@ -1172,7 +1172,7 @@ fn is_ast_servers_subcontainer(prop: &jsonc_parser::ast::ObjectProp<'_>) -> bool
     !(has_cmd || has_url_or_type)
 }
 
-fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
+fn parse_jsonc_server_prop(prop: &CstObjectProp, client: ClientId) -> Option<ParsedServer> {
     let name = prop.decoded_name()?;
     let val = prop.to_serde_value()?;
     let obj = val.as_object()?;
@@ -1207,12 +1207,27 @@ fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
         obj.get("httpUrl").and_then(|v| v.as_str()),
     ]);
 
-    let mut env_refs: Vec<String> = obj
-        .get("env")
-        .or_else(|| obj.get("environment"))
-        .and_then(|v| v.as_object())
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
+    let has_env_key = obj.contains_key("env");
+    let has_environment_key = obj.contains_key("environment");
+    let selected_env_field =
+        select_jsonc_env_field_name(client, &name, has_env_key, has_environment_key);
+
+    let mut env_refs: Vec<String> = match selected_env_field {
+        Ok(field) => obj
+            .get(field)
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default(),
+        Err(_) => {
+            let mut merged = HashSet::new();
+            for k in ["env", "environment"] {
+                if let Some(m) = obj.get(k).and_then(|v| v.as_object()) {
+                    merged.extend(m.keys().cloned());
+                }
+            }
+            merged.into_iter().collect()
+        }
+    };
     env_refs.sort();
     let has_env = !env_refs.is_empty();
 
@@ -1232,6 +1247,27 @@ fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
             wrap_blocked_reason = Some(code.to_string());
             if warning.is_none() {
                 warning = Some(wrap_block_reason_message(code).to_string());
+            }
+        } else {
+            match selected_env_field {
+                Err(_) => {
+                    wrappable = false;
+                    blocked_reason_code = Some("ambiguous_env_fields".to_string());
+                    wrap_blocked_reason = Some("ambiguous_env_fields".to_string());
+                    if warning.is_none() {
+                        warning =
+                            Some(wrap_block_reason_message("ambiguous_env_fields").to_string());
+                    }
+                }
+                Ok(field) if obj.get(field).is_some_and(|v| !v.is_object()) => {
+                    wrappable = false;
+                    blocked_reason_code = Some("invalid_env_field".to_string());
+                    wrap_blocked_reason = Some("invalid_env_field".to_string());
+                    if warning.is_none() {
+                        warning = Some(wrap_block_reason_message("invalid_env_field").to_string());
+                    }
+                }
+                Ok(_) => {}
             }
         }
     }
