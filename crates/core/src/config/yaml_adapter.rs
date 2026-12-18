@@ -4,8 +4,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    classify_transport, ClientId, ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock,
-    StubRemovalOutcome, TransportKind, WrappedNodePatch,
+    classify_transport, sanitize_remote_url_display, select_first_nonblank_url, ClientId,
+    ConfigAdapter, ConfigFormat, ParsedServer, StashedBlock, StubRemovalOutcome, TransportKind,
+    WrappedNodePatch,
 };
 use crate::{CoreError, Result};
 
@@ -81,12 +82,7 @@ impl ConfigAdapter for YamlAdapter {
             let raw_http_url = srv_map
                 .get(Value::String("httpUrl".to_string()))
                 .and_then(|s| s.as_str());
-            let url = raw_url
-                .or(raw_server_url)
-                .or(raw_http_url)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let url = select_first_nonblank_url(&[raw_url, raw_server_url, raw_http_url]);
             let entry_type = srv_map
                 .get(Value::String("type".to_string()))
                 .and_then(|s| s.as_str());
@@ -117,6 +113,27 @@ impl ConfigAdapter for YamlAdapter {
             env_refs.sort();
             let has_env = !env_refs.is_empty();
 
+            let is_remote = classification.kind == TransportKind::Remote;
+            let remote_transport = if is_remote {
+                classification.remote_subtype
+            } else {
+                None
+            };
+            let remote_url_display = if is_remote {
+                url.as_deref()
+                    .map(sanitize_remote_url_display)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let remote_has_headers = is_remote
+                && ["headers", "http_headers"].iter().any(|k| {
+                    srv_map
+                        .get(Value::String((*k).to_string()))
+                        .and_then(|v| v.as_mapping())
+                        .is_some_and(|m| !m.is_empty())
+                });
+
             servers.push(ParsedServer {
                 name: name.to_string(),
                 enabled,
@@ -131,6 +148,10 @@ impl ConfigAdapter for YamlAdapter {
                 ambiguous: false,
                 project_scoped: false,
                 blocked_reason_code: None,
+                wrap_blocked_reason: None,
+                remote_transport,
+                remote_url_display,
+                remote_has_headers,
             });
         }
         Ok(servers)

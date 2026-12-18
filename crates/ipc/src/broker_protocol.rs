@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ApiError;
+use crate::protocol::ToolCallMetaDto;
 
 /// Default TTL in milliseconds for `BrokerChallenge` nonces (30 seconds).
 pub const BROKER_CHALLENGE_TTL_MS: u64 = 30_000;
@@ -85,6 +86,13 @@ pub enum BrokerControlCommand {
         #[serde(default = "default_drain_timeout_secs")]
         timeout_secs: u32,
     },
+    ReloadToolPolicies {
+        server_id: String,
+    },
+    ReloadToolPins {
+        server_id: String,
+    },
+    SleepAllActive,
     Shutdown,
 }
 
@@ -134,6 +142,10 @@ pub enum BrokerReport {
         server_info_json: Option<String>,
         #[serde(default)]
         instructions: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supports_server_discover: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list_meta_json: Option<String>,
     },
     PoolMetricsSnapshot(BrokerPoolStatsDto),
     DeShareNotice {
@@ -169,6 +181,21 @@ pub enum BrokerReport {
         server_id: String,
         eligible: bool,
     },
+    ToolDriftDetected {
+        server_id: String,
+        prev_sha256: String,
+        observed_sha256: String,
+        #[serde(default)]
+        added_tools: Vec<String>,
+        #[serde(default)]
+        modified_tools: Vec<String>,
+        #[serde(default)]
+        removed_tools: Vec<String>,
+        #[serde(default)]
+        risk_flags: Vec<String>,
+        detected_at: u64,
+    },
+    ToolCallBatch(Vec<ToolCallMetaDto>),
 }
 
 /// Runtime lifecycle state of an MCP proxy target or direct instance.

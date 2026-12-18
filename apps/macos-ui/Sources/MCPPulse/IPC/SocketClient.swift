@@ -815,8 +815,8 @@ public enum SocketConnectionState: Sendable, Equatable {
 
 public actor SocketClient {
     public static let supportedClientMajor: UInt16 = 2
-    public static let supportedClientMinor: UInt16 = 4
-    public static let supportedClientVersion = "2.4.1"
+    public static let supportedClientMinor: UInt16 = 5
+    public static let supportedClientVersion = "2.5.0"
     public static let processUiSessionId = UUID()
 
     public let socketPath: String
@@ -825,6 +825,9 @@ public actor SocketClient {
     public private(set) var negotiatedDaemonMinor: Int = 0
     public var supportsDevPorts: Bool {
         negotiatedDaemonMajor == Int(Self.supportedClientMajor) && negotiatedDaemonMinor >= 4
+    }
+    public var supportsV25: Bool {
+        negotiatedDaemonMajor == Int(Self.supportedClientMajor) && negotiatedDaemonMinor >= 5
     }
     private let peerVerifier: DaemonPeerVerifier.PeerVerifier
     private let backoffNanoseconds: [UInt64] = [
@@ -1426,6 +1429,112 @@ public actor SocketClient {
         )
     }
 
+    // MARK: - v2.5 Tool Governance, Token Tax, Activity & Remote Probe RPCs
+
+    public func listServerTools(serverId: String) async throws -> ServerToolsResponseDto {
+        try await send(
+            .listServerTools(serverId: serverId),
+            idempotencyKey: nil,
+            as: ServerToolsResponseDto.self
+        )
+    }
+
+    public func setServerToolPolicy(
+        serverId: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await setServerToolPolicyWithReplay(
+            serverId: serverId,
+            mode: mode,
+            setTools: setTools,
+            reset: reset,
+            idempotencyKey: idempotencyKey
+        ).value
+    }
+
+    public func setServerToolPolicyWithReplay(
+        serverId: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false,
+        idempotencyKey: String
+    ) async throws -> (value: JSONValue, replayed: Bool) {
+        try await sendWithReplayInfo(
+            .setServerToolPolicy(
+                serverId: serverId,
+                mode: mode,
+                setTools: setTools,
+                reset: reset
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func setToolPinStrictBlock(
+        serverId: String,
+        strictBlock: Bool,
+        reloadOnly: Bool = false,
+        idempotencyKey: String
+    ) async throws -> JSONValue {
+        try await setToolPinStrictBlockWithReplay(
+            serverId: serverId,
+            strictBlock: strictBlock,
+            reloadOnly: reloadOnly,
+            idempotencyKey: idempotencyKey
+        ).value
+    }
+
+    public func setToolPinStrictBlockWithReplay(
+        serverId: String,
+        strictBlock: Bool,
+        reloadOnly: Bool = false,
+        idempotencyKey: String
+    ) async throws -> (value: JSONValue, replayed: Bool) {
+        try await sendWithReplayInfo(
+            .setToolPinStrictBlock(
+                serverId: serverId,
+                strictBlock: strictBlock,
+                reloadOnly: reloadOnly
+            ),
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func proxySleepAll(idempotencyKey: String) async throws -> JSONValue {
+        try await send(
+            .proxySleepAll,
+            idempotencyKey: idempotencyKey,
+            as: JSONValue.self
+        )
+    }
+
+    public func getToolCallStats(
+        serverId: String? = nil,
+        limit: UInt32? = nil
+    ) async throws -> ToolCallStatsResponseDto {
+        try await send(
+            .getToolCallStats(serverId: serverId, limit: limit),
+            idempotencyKey: nil,
+            as: ToolCallStatsResponseDto.self
+        )
+    }
+
+    public func probeRemoteMcp(
+        client: String,
+        serverName: String
+    ) async throws -> RemoteProbeResultDto {
+        try await send(
+            .probeRemoteMcp(client: client, serverName: serverName),
+            idempotencyKey: nil,
+            as: RemoteProbeResultDto.self
+        )
+    }
+
     // MARK: - Core Framed RPC Execution
 
     public func send<T: Decodable & Sendable>(
@@ -1433,11 +1542,23 @@ public actor SocketClient {
         idempotencyKey: String?,
         as responseType: T.Type
     ) async throws -> T {
+        try await sendWithReplayInfo(
+            command,
+            idempotencyKey: idempotencyKey,
+            as: responseType
+        ).value
+    }
+
+    public func sendWithReplayInfo<T: Decodable & Sendable>(
+        _ command: Command,
+        idempotencyKey: String?,
+        as responseType: T.Type
+    ) async throws -> (value: T, replayed: Bool) {
         let data = try await executeFramedRequest(command: command, idempotencyKey: idempotencyKey)
         let envelope = try decoder.decode(TypedResponseEnvelope<T>.self, from: data)
         switch envelope.payload {
         case .ok(let value):
-            return value
+            return (value, envelope.replayed)
         case .error(let apiError):
             throw apiError
         }

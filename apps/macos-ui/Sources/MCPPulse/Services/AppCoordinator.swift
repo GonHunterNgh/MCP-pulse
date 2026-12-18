@@ -122,7 +122,12 @@ public struct IntentIdempotencyTracker: Sendable {
              .errPortMultiOwner,
              .errPortProtected,
              .errPortNotFound,
-             .errPortPartialScan:
+             .errPortPartialScan,
+             .errToolDisabled,
+             .errToolDriftBlocked,
+             .errKeychainUnavailable,
+             .errKeychainLocked,
+             .errRemoteProbeFailed:
             return true
         case .errInternal,
              .errBusy,
@@ -164,6 +169,34 @@ public enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
     case ports = "Cổng Dev"
 
     public var id: String { rawValue }
+
+    public var supportsSearchFocus: Bool {
+        switch self {
+        case .mcp, .apps, .ports:
+            return true
+        case .profiles, .audit:
+            return false
+        }
+    }
+}
+
+public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
+    case full
+    case compact
+    case iconOnly
+
+    public static let userDefaultsKey = "mcp_pulse.menu_bar_display_style"
+
+    public var id: String { rawValue }
+
+    public static func resolveInitial(defaults: UserDefaults = .standard) -> MenuBarDisplayStyle {
+        if let raw = defaults.string(forKey: userDefaultsKey),
+           let parsed = MenuBarDisplayStyle(rawValue: raw)
+        {
+            return parsed
+        }
+        return .full
+    }
 }
 
 public enum HelperInstallUIState: Sendable, Equatable {
@@ -456,6 +489,39 @@ public final class DashboardViewModel {
     public var portKillModal: PortKillModalState?
     public var lastPortKillOutcome: KillPortResponse?
     public var activeJobs: [UUID: KillJobResult] = [:]
+    public var searchFocusNonce: UInt64 = 0
+    public var saveSettingsNonce: UInt64 = 0
+    public var reviewQueueScrollNonce: UInt64 = 0
+    public private(set) var lastConsumedReviewQueueScrollNonce: UInt64 = 0
+    public var remoteProbeResults: [String: RemoteProbeResultDto] = [:]
+    public var activeProbeTokens: [String: UUID] = [:]
+
+    public var probingRemoteKeys: Set<String> {
+        Set(activeProbeTokens.keys)
+    }
+
+    public func probeResult(for entry: McpEntryDto) -> RemoteProbeResultDto? {
+        guard entry.isRemote, !entry.projectScoped else { return nil }
+        return remoteProbeResults[AppCoordinator.remoteProbeKey(for: entry)]
+    }
+
+    public func isProbingRemote(for entry: McpEntryDto) -> Bool {
+        guard entry.isRemote, !entry.projectScoped else { return false }
+        return activeProbeTokens[AppCoordinator.remoteProbeKey(for: entry)] != nil
+    }
+
+    public var hasPendingReviewQueueHighlight: Bool {
+        reviewQueueScrollNonce > lastConsumedReviewQueueScrollNonce
+    }
+
+    @discardableResult
+    public func consumePendingReviewQueueHighlight() -> Bool {
+        guard reviewQueueScrollNonce > lastConsumedReviewQueueScrollNonce else {
+            return false
+        }
+        lastConsumedReviewQueueScrollNonce = reviewQueueScrollNonce
+        return true
+    }
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
 
@@ -513,6 +579,10 @@ public final class DashboardViewModel {
         portKillModal = nil
         lastPortKillOutcome = nil
         activeJobs.removeAll()
+        reviewQueueScrollNonce = 0
+        lastConsumedReviewQueueScrollNonce = 0
+        remoteProbeResults.removeAll()
+        activeProbeTokens.removeAll()
     }
 }
 
@@ -579,6 +649,13 @@ public final class AppCoordinator {
             userDefaults.set(language.rawValue, forKey: AppLanguage.userDefaultsKey)
         }
     }
+    public var menuBarDisplayStyle: MenuBarDisplayStyle {
+        didSet {
+            guard menuBarDisplayStyle != oldValue else { return }
+            userDefaults.set(menuBarDisplayStyle.rawValue, forKey: MenuBarDisplayStyle.userDefaultsKey)
+            recomputeMenuBarTitleForCurrentState()
+        }
+    }
     public var showOnboardingSheet: Bool
     public var helperInstallState: HelperInstallUIState = .idle
     public var daemonStartupError: DaemonStartupError?
@@ -609,6 +686,39 @@ public final class AppCoordinator {
     public private(set) var menuBarIconName: String = "bolt.slash"
     public private(set) var menuBarPressure: MemoryPressureDto = .unknown("unknown")
     public private(set) var cachedProxyBinaryInstalled: Bool = false
+    public var pendingServerToolsBrokerSync: [String: [ServerToolsBrokerSyncChannel: PendingBrokerSync]] = [:]
+
+    public func pendingBrokerSyncByChannel(
+        for serverId: String
+    ) -> [ServerToolsBrokerSyncChannel: PendingBrokerSync] {
+        pendingServerToolsBrokerSync[serverId] ?? [:]
+    }
+
+    public func pendingBrokerSyncs(for serverId: String) -> [PendingBrokerSync] {
+        let map = pendingServerToolsBrokerSync[serverId] ?? [:]
+        return ServerToolsBrokerSyncChannel.allCases.compactMap { map[$0] }
+    }
+
+    /// Updates or clears a single channel's pending broker-sync warning for `serverId`
+    /// without overwriting sibling channels (prevents stale sheet instances from erasing
+    /// warnings recorded concurrently on another channel).
+    public func setPendingBrokerSync(
+        _ pending: PendingBrokerSync?,
+        for serverId: String,
+        channel: ServerToolsBrokerSyncChannel
+    ) {
+        var map = pendingServerToolsBrokerSync[serverId] ?? [:]
+        if let pending {
+            map[channel] = pending
+        } else {
+            map.removeValue(forKey: channel)
+        }
+        if map.isEmpty {
+            pendingServerToolsBrokerSync.removeValue(forKey: serverId)
+        } else {
+            pendingServerToolsBrokerSync[serverId] = map
+        }
+    }
 
     public var hasVisibleUI: Bool {
         isPopoverVisible || isDashboardVisible
@@ -623,6 +733,19 @@ public final class AppCoordinator {
     public var supportsDevPorts: Bool {
         guard let reply = handshakeReply else { return false }
         return reply.daemonMajor == SocketClient.supportedClientMajor && reply.daemonMinor >= 4
+    }
+
+    public var supportsV25: Bool {
+        guard let reply = handshakeReply else { return false }
+        return reply.daemonMajor == SocketClient.supportedClientMajor && reply.daemonMinor >= 5
+    }
+
+    public var reviewQueueCount: Int {
+        snapshot?.reviewQueue.count ?? 0
+    }
+
+    public var hasToolDriftInReviewQueue: Bool {
+        snapshot?.reviewQueue.contains(where: \.isToolDrift) ?? false
     }
 
     public var portsSearchText: String {
@@ -677,6 +800,10 @@ public final class AppCoordinator {
     private var workspaceObserver: NSObjectProtocol?
     private var appActivityObservers: [NSObjectProtocol] = []
     private var pendingInitialDashboardTab: DashboardTab?
+    @ObservationIgnored private var pendingScrollToReviewQueue: Bool = false
+    @ObservationIgnored private var lastMenuBarUsedPercent: Int?
+    @ObservationIgnored private var lastMenuBarActiveMcpCount: Int?
+    @ObservationIgnored private var lastMenuBarFallbackRam: String?
     private var lastHandledSelectedTab: DashboardTab?
     private var lastSampleSeq: UInt64 = 0
     private var inFlightActions: Set<UUID> = []
@@ -710,8 +837,11 @@ public final class AppCoordinator {
         self.portsAutoRefreshIntervalNanoseconds = max(10_000_000_000, portsAutoRefreshIntervalNanoseconds)
         self.compactPollIntervalNanoseconds = compactPollIntervalNanoseconds
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
-        self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp.isActive }
+        self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp?.isActive ?? false }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
+        let resolvedMenuStyle = MenuBarDisplayStyle.resolveInitial(defaults: userDefaults)
+        self.menuBarDisplayStyle = resolvedMenuStyle
+        self.menuBarTitle = Self.formatDisconnectedMenuBarTitle(style: resolvedMenuStyle)
         self.showOnboardingSheet = !userDefaults.bool(forKey: Self.onboardingCompletedKey)
     }
 
@@ -862,16 +992,67 @@ public final class AppCoordinator {
 
     public func applyCompactStatus(_ status: CompactStatus) {
         let parsedPressure = MemoryPressureDto.fromCompactWire(status.pressure)
-        let title = Self.formatMenuBarTitle(from: status)
+        lastMenuBarUsedPercent = Self.parsePercent(fromCompactRam: status.ram)
+        lastMenuBarActiveMcpCount = status.mcpOn
+        lastMenuBarFallbackRam = status.ram
+        let title = Self.formatMenuBarTitle(from: status, style: menuBarDisplayStyle)
         let icon = Self.menuBarIconName(for: parsedPressure, isConnected: isConnected)
         updateMenuBarSummary(title: title, iconName: icon, pressure: parsedPressure)
     }
 
     public func openPortsTab() {
+        selectOrOpenTab(.ports)
+    }
+
+    public func openSettingsTab() {
+        selectOrOpenTab(.profiles)
+    }
+
+    public func openMcpTab(scrollToReviewQueue: Bool = false) {
+        selectOrOpenTab(.mcp)
+        if scrollToReviewQueue {
+            if let vm = dashboardViewModel {
+                vm.reviewQueueScrollNonce &+= 1
+            } else {
+                pendingScrollToReviewQueue = true
+            }
+        }
+    }
+
+    public func selectOrOpenTab(_ tab: DashboardTab) {
         if dashboardViewModel != nil {
-            selectDashboardTab(.ports)
+            selectDashboardTab(tab)
         } else {
-            pendingInitialDashboardTab = .ports
+            pendingInitialDashboardTab = tab
+        }
+    }
+
+    public var canFocusSearch: Bool {
+        guard isConnected, let vm = dashboardViewModel else { return false }
+        if vm.selectedTab == .ports {
+            return supportsDevPorts
+        }
+        return vm.selectedTab.supportsSearchFocus
+    }
+
+    public func requestFocusSearch() {
+        guard canFocusSearch else { return }
+        dashboardViewModel?.searchFocusNonce &+= 1
+    }
+
+    public func refreshCurrentTab() {
+        guard isConnected else { return }
+        refreshSnapshot()
+        refreshAudit()
+        if dashboardViewModel?.selectedTab == .ports {
+            refreshDevPorts(refresh: true)
+        }
+    }
+
+    public func requestSaveSettingsDraft() {
+        guard isConnected, !isBusyAction, settingsEditor.isDirty else { return }
+        if dashboardViewModel?.selectedTab == .profiles {
+            dashboardViewModel?.saveSettingsNonce &+= 1
         }
     }
 
@@ -896,6 +1077,10 @@ public final class AppCoordinator {
         } else if let initialTab = pendingInitialDashboardTab {
             dashboardViewModel?.selectedTab = initialTab
             pendingInitialDashboardTab = nil
+        }
+        if pendingScrollToReviewQueue {
+            pendingScrollToReviewQueue = false
+            dashboardViewModel?.reviewQueueScrollNonce &+= 1
         }
         let wasVisible = isDashboardVisible
         isDashboardVisible = true
@@ -1069,15 +1254,74 @@ public final class AppCoordinator {
         }
     }
 
-    public static func formatMenuBarTitle(usedPercent: Int, activeMcpCount: Int) -> String {
-        "\(usedPercent)% · \(activeMcpCount) MCP"
+    public static func formatDisconnectedMenuBarTitle(
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        switch style {
+        case .full: return "MCP Pulse"
+        case .compact: return "MCP"
+        case .iconOnly: return ""
+        }
     }
 
-    public static func formatMenuBarTitle(from compact: CompactStatus) -> String {
-        if let pct = parsePercent(fromCompactRam: compact.ram) {
-            return formatMenuBarTitle(usedPercent: pct, activeMcpCount: compact.mcpOn)
+    public static func formatMenuBarTitle(
+        usedPercent: Int,
+        activeMcpCount: Int,
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        switch style {
+        case .full:
+            return "\(usedPercent)% · \(activeMcpCount) MCP"
+        case .compact:
+            return "\(usedPercent)%"
+        case .iconOnly:
+            return ""
         }
-        return "\(compact.ram) · \(compact.mcpOn) MCP"
+    }
+
+    public static func formatMenuBarTitle(
+        from compact: CompactStatus,
+        style: MenuBarDisplayStyle = .full
+    ) -> String {
+        if style == .iconOnly {
+            return ""
+        }
+        if let pct = parsePercent(fromCompactRam: compact.ram) {
+            return formatMenuBarTitle(usedPercent: pct, activeMcpCount: compact.mcpOn, style: style)
+        }
+        switch style {
+        case .full:
+            return "\(compact.ram) · \(compact.mcpOn) MCP"
+        case .compact:
+            return compact.ram
+        case .iconOnly:
+            return ""
+        }
+    }
+
+    private func recomputeMenuBarTitleForCurrentState() {
+        let nextTitle: String
+        if let pct = lastMenuBarUsedPercent, let count = lastMenuBarActiveMcpCount {
+            nextTitle = Self.formatMenuBarTitle(
+                usedPercent: pct,
+                activeMcpCount: count,
+                style: menuBarDisplayStyle
+            )
+        } else if let fallbackRam = lastMenuBarFallbackRam, let count = lastMenuBarActiveMcpCount {
+            switch menuBarDisplayStyle {
+            case .full:
+                nextTitle = "\(fallbackRam) · \(count) MCP"
+            case .compact:
+                nextTitle = fallbackRam
+            case .iconOnly:
+                nextTitle = ""
+            }
+        } else {
+            nextTitle = Self.formatDisconnectedMenuBarTitle(style: menuBarDisplayStyle)
+        }
+        if menuBarTitle != nextTitle {
+            menuBarTitle = nextTitle
+        }
     }
 
     public static func parsePercent(fromCompactRam raw: String) -> Int? {
@@ -1231,14 +1475,39 @@ public final class AppCoordinator {
             self.settingsEditor = nextEditor
         }
 
+        if let vm = dashboardViewModel,
+           (!vm.remoteProbeResults.isEmpty || !vm.activeProbeTokens.isEmpty)
+        {
+            let validKeys = Set(
+                snap.mcps
+                    .filter { $0.isRemote && !$0.projectScoped }
+                    .map { Self.remoteProbeKey(for: $0) }
+            )
+            let staleResultKeys = vm.remoteProbeResults.keys.filter { !validKeys.contains($0) }
+            for staleKey in staleResultKeys {
+                vm.remoteProbeResults.removeValue(forKey: staleKey)
+            }
+            let staleTokenKeys = vm.activeProbeTokens.keys.filter { !validKeys.contains($0) }
+            for staleKey in staleTokenKeys {
+                vm.activeProbeTokens.removeValue(forKey: staleKey)
+            }
+        }
+
         let total = snap.systemMemory.totalBytes
         let usedPct = total > 0
             ? Int((Double(snap.systemMemory.usedBytes) / Double(total) * 100.0).rounded())
             : 0
         let activeCount = snap.mcps.filter { $0.status != .stopped && $0.proxyState != .sleeping }.count
         let snapPressure = snap.systemMemory.pressure
+        lastMenuBarUsedPercent = usedPct
+        lastMenuBarActiveMcpCount = activeCount
+        lastMenuBarFallbackRam = nil
         updateMenuBarSummary(
-            title: Self.formatMenuBarTitle(usedPercent: usedPct, activeMcpCount: activeCount),
+            title: Self.formatMenuBarTitle(
+                usedPercent: usedPct,
+                activeMcpCount: activeCount,
+                style: menuBarDisplayStyle
+            ),
             iconName: Self.menuBarIconName(for: snapPressure, isConnected: true),
             pressure: snapPressure
         )
@@ -1565,10 +1834,17 @@ public final class AppCoordinator {
         bannerNotice = l10n.mcpCopiedProxyCommand
     }
 
-    public func copyToClipboard(_ text: String) {
+    public func copyToClipboard(_ text: String, notice: String? = nil) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        bannerNotice = l10n.copiedNotice
+        bannerNotice = notice ?? l10n.copiedNotice
+    }
+
+    public func revealConfigInFinder(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
     }
 
     public func kickstartDaemon() {
@@ -1649,8 +1925,11 @@ public final class AppCoordinator {
             case .uninstalled:
                 self.helperInstallState = .idle
                 self.snapshot = nil
+                self.lastMenuBarUsedPercent = nil
+                self.lastMenuBarActiveMcpCount = nil
+                self.lastMenuBarFallbackRam = nil
                 self.updateMenuBarSummary(
-                    title: "MCP Pulse",
+                    title: Self.formatDisconnectedMenuBarTitle(style: self.menuBarDisplayStyle),
                     iconName: "bolt.slash",
                     pressure: .unknown("unknown")
                 )
@@ -1879,17 +2158,45 @@ public final class AppCoordinator {
         approve: Bool,
         expectedConfigHmac: String
     ) {
-        let actionId = "resolve_review:\(instanceKey):\(approve)"
+        let actionId = "resolve_review:\(instanceKey):\(approve):\(expectedConfigHmac)"
         runTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
-            _ = try await sock.resolveReviewItem(
+            let result = try await sock.resolveReviewItem(
                 instanceKey: instanceKey,
                 approve: approve,
                 expectedConfigHmac: expectedConfigHmac,
                 idempotencyKey: key
             )
-            return approve ? self.l10n.noticeReviewApproved(instanceKey) : self.l10n.noticeReviewRejected(instanceKey)
+            return self.applyReviewResolutionResult(
+                result,
+                instanceKey: instanceKey,
+                approve: approve
+            )
         }
+    }
+
+    @discardableResult
+    public func applyReviewResolutionResult(
+        _ result: JSONValue,
+        instanceKey: String,
+        approve: Bool
+    ) -> String? {
+        let superseded = result["superseded_by_newer_drift"]?.boolValue == true
+        let resolved = result["resolved"]?.boolValue ?? true
+        if superseded {
+            let target = result["server"]?.stringValue ?? instanceKey
+            self.bannerNotice = nil
+            self.warningNotice = l10n.noticeReviewSupersededByNewerDrift(target)
+            return nil
+        }
+        if !resolved {
+            let target = result["server"]?.stringValue ?? instanceKey
+            self.bannerNotice = nil
+            self.warningNotice = l10n.noticeReviewNotResolved(target)
+            return nil
+        }
+        self.warningNotice = nil
+        return approve ? l10n.noticeReviewApproved(instanceKey) : l10n.noticeReviewRejected(instanceKey)
     }
 
     public func reResolveWrappedBinary(client clientName: String, serverName: String) {
@@ -2239,6 +2546,365 @@ public final class AppCoordinator {
             guard let key else { throw SocketClientError.missingIdempotencyKey }
             _ = try await sock.proxyRefresh(serverId: serverId, idempotencyKey: key)
             return self.l10n.noticeProxyRefresh(serverId)
+        }
+    }
+
+    // MARK: - v2.5 Tool Governance, Sleep All, Tool-Call Stats & Remote Probe
+
+    public func listServerTools(serverId: String) async throws -> ServerToolsResponseDto {
+        try await client.listServerTools(serverId: serverId)
+    }
+
+    @discardableResult
+    public func setServerToolPolicy(
+        serverId: String,
+        serverName: String,
+        mode: String? = nil,
+        setTools: [ToolPolicyEntryDto] = [],
+        reset: Bool = false
+    ) async throws -> Bool {
+        let toolsDesc = setTools.map { "\($0.toolName)=\($0.enabled)" }.joined(separator: ",")
+        let actionId = "set_tool_policy:\(serverId):\(mode ?? "-"):\(reset):\(toolsDesc)"
+        let reply = try await performTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            return try await sock.setServerToolPolicyWithReplay(
+                serverId: serverId,
+                mode: mode,
+                setTools: setTools,
+                reset: reset,
+                idempotencyKey: key
+            )
+        }
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        let isPureBrokerReload = (mode == nil && setTools.isEmpty && !reset)
+        lastErrorMessage = nil
+        if brokerConfirmed || !isPureBrokerReload {
+            bannerNotice = reset
+                ? l10n.noticeToolPolicyReset(serverName: serverName)
+                : l10n.noticeToolPolicyUpdated(serverName: serverName)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
+    }
+
+    @discardableResult
+    public func setToolPinStrictBlock(
+        serverId: String,
+        serverName: String,
+        strictBlock: Bool,
+        reloadOnly: Bool = false
+    ) async throws -> Bool {
+        let actionId = "set_tool_pin_strict_block:\(serverId):\(strictBlock):\(reloadOnly)"
+        let reply = try await performTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            return try await sock.setToolPinStrictBlockWithReplay(
+                serverId: serverId,
+                strictBlock: strictBlock,
+                reloadOnly: reloadOnly,
+                idempotencyKey: key
+            )
+        }
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        lastErrorMessage = nil
+        if brokerConfirmed && !reloadOnly {
+            bannerNotice = l10n.noticeStrictBlockUpdated(serverName: serverName, enabled: strictBlock)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
+    }
+
+    /// Triggers a fresh, non-destructive broker policy reload using a brand-new idempotency key
+    /// so a cached replayed ACK can never falsely clear a pending broker-sync warning.
+    @discardableResult
+    public func retryServerToolPolicyBrokerSync(
+        serverId: String,
+        serverName: String
+    ) async throws -> Bool {
+        let freshKey = UUID().uuidString.lowercased()
+        let token = beginTrackedAction()
+        defer { endTrackedAction(token) }
+        let reply = try await client.setServerToolPolicyWithReplay(
+            serverId: serverId,
+            mode: nil,
+            setTools: [],
+            reset: false,
+            idempotencyKey: freshKey
+        )
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        lastErrorMessage = nil
+        if brokerConfirmed {
+            bannerNotice = l10n.noticeToolPolicySynced(serverName: serverName)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
+    }
+
+    /// Triggers a fresh, reload-only broker pin sync (`reload_only: true`, brand-new idempotency key)
+    /// that NEVER writes `strict_block` or advances the pin revision, preventing concurrent edit clobbering
+    /// and ensuring a replayed ACK can never falsely clear a pending broker-sync warning.
+    @discardableResult
+    public func retryToolPinBrokerSync(
+        serverId: String,
+        serverName: String
+    ) async throws -> Bool {
+        let freshKey = UUID().uuidString.lowercased()
+        let token = beginTrackedAction()
+        defer { endTrackedAction(token) }
+        let reply = try await client.setToolPinStrictBlockWithReplay(
+            serverId: serverId,
+            strictBlock: false,
+            reloadOnly: true,
+            idempotencyKey: freshKey
+        )
+        let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
+        lastErrorMessage = nil
+        if brokerConfirmed {
+            bannerNotice = l10n.noticeToolPinSynced(serverName: serverName)
+        }
+        refreshSnapshot()
+        refreshAudit()
+        return brokerConfirmed
+    }
+
+    public func proxySleepAll() {
+        guard isConnected, supportsV25 else { return }
+        let actionId = "proxy_sleep_all"
+        runTrackedAction(actionId: actionId) { sock, key in
+            guard let key else { throw SocketClientError.missingIdempotencyKey }
+            let result = try await sock.proxySleepAll(idempotencyKey: key)
+            let count = result["slept_count"]?.uint64Value
+                ?? result["slept"]?.uint64Value
+                ?? result["count"]?.uint64Value
+            return self.l10n.noticeProxySleepAll(count: count)
+        }
+    }
+
+    public func getToolCallStats(
+        serverId: String? = nil,
+        limit: UInt32? = nil
+    ) async throws -> ToolCallStatsResponseDto {
+        try await client.getToolCallStats(serverId: serverId, limit: limit)
+    }
+
+    /// Canonicalizes a remote display URL for endpoint-identity comparison by lowercasing
+    /// scheme and host and normalizing numeric ports (`:08443` -> `:8443`, stripping default
+    /// `:80`/`:443`) while preserving path case and `<redacted>` tokens.
+    public static func canonicalRemoteUrlForComparison(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard let schemeRange = trimmed.range(of: "://") else {
+            return trimmed
+        }
+        let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
+        let afterScheme = trimmed[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
+            ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        let remainder = afterScheme[authorityEnd...]
+        let canonicalAuthority: String
+        if let atIdx = authority.lastIndex(of: "@") {
+            let userInfo = authority[...atIdx]
+            let hostPort = normalizeHostPort(authority[authority.index(after: atIdx)...], scheme: scheme)
+            canonicalAuthority = "\(userInfo)\(hostPort)"
+        } else {
+            canonicalAuthority = normalizeHostPort(authority, scheme: scheme)
+        }
+        return "\(scheme)://\(canonicalAuthority)\(remainder)"
+    }
+
+    private static func normalizeHostPort(_ hostPort: Substring, scheme: String) -> String {
+        let lower = hostPort.lowercased()
+        let hostPart: Substring
+        let portStr: Substring?
+        if lower.hasPrefix("[") {
+            if let closeBracket = lower.firstIndex(of: "]") {
+                let afterBracket = lower.index(after: closeBracket)
+                if afterBracket < lower.endIndex, lower[afterBracket] == ":" {
+                    hostPart = lower[...closeBracket]
+                    portStr = lower[lower.index(after: afterBracket)...]
+                } else {
+                    hostPart = lower[...]
+                    portStr = nil
+                }
+            } else {
+                return lower
+            }
+        } else if let colon = lower.lastIndex(of: ":"),
+                  lower.firstIndex(of: ":") == colon
+        {
+            hostPart = lower[..<colon]
+            portStr = lower[lower.index(after: colon)...]
+        } else {
+            hostPart = lower[...]
+            portStr = nil
+        }
+
+        guard let portStr else { return String(hostPart) }
+        if portStr.isEmpty {
+            // Preserve explicit empty port (`example.org:`) distinct from omitted port (`example.org`).
+            return "\(hostPart):"
+        }
+        guard portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let portNum = UInt16(portStr)
+        else {
+            return "\(hostPart):\(portStr)"
+        }
+        if (scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443) {
+            return String(hostPart)
+        }
+        return "\(hostPart):\(portNum)"
+    }
+
+    public static func remoteProbeKey(
+        client: String,
+        serverName: String,
+        urlDisplay: String? = nil,
+        remoteTransport: String? = nil,
+        remoteHasHeaders: Bool = false
+    ) -> String {
+        let url = canonicalRemoteUrlForComparison(urlDisplay)
+        let transport = (remoteTransport ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(client)::\(serverName)::\(url)::\(transport)::\(remoteHasHeaders ? "hdr" : "nohdr")"
+    }
+
+    public static func remoteProbeKey(for entry: McpEntryDto) -> String {
+        remoteProbeKey(
+            client: entry.client,
+            serverName: entry.name,
+            urlDisplay: entry.remoteUrlDisplay,
+            remoteTransport: entry.remoteTransport,
+            remoteHasHeaders: entry.remoteHasHeaders
+        )
+    }
+
+    private func currentGlobalRemoteEntry(matchingKey key: String) -> McpEntryDto? {
+        snapshot?.mcps.first {
+            $0.isRemote && !$0.projectScoped && Self.remoteProbeKey(for: $0) == key
+        }
+    }
+
+    public func probeRemoteMcp(for entry: McpEntryDto) {
+        guard entry.isRemote, !entry.projectScoped else { return }
+        startRemoteProbe(
+            client: entry.client,
+            serverName: entry.name,
+            urlDisplay: entry.remoteUrlDisplay,
+            remoteTransport: entry.remoteTransport,
+            remoteHasHeaders: entry.remoteHasHeaders
+        )
+    }
+
+    public func probeRemoteMcp(
+        client clientName: String,
+        serverName: String,
+        urlDisplay: String? = nil,
+        remoteTransport: String? = nil,
+        remoteHasHeaders: Bool? = nil
+    ) {
+        let matchedEntry = snapshot?.mcps.first {
+            $0.isRemote && !$0.projectScoped && $0.client == clientName && $0.name == serverName
+        }
+        startRemoteProbe(
+            client: clientName,
+            serverName: serverName,
+            urlDisplay: urlDisplay ?? matchedEntry?.remoteUrlDisplay,
+            remoteTransport: remoteTransport ?? matchedEntry?.remoteTransport,
+            remoteHasHeaders: remoteHasHeaders ?? matchedEntry?.remoteHasHeaders ?? false
+        )
+    }
+
+    private func startRemoteProbe(
+        client clientName: String,
+        serverName: String,
+        urlDisplay: String?,
+        remoteTransport: String?,
+        remoteHasHeaders: Bool
+    ) {
+        guard let vm = dashboardViewModel, isConnected, supportsV25 else { return }
+        let key = Self.remoteProbeKey(
+            client: clientName,
+            serverName: serverName,
+            urlDisplay: urlDisplay,
+            remoteTransport: remoteTransport,
+            remoteHasHeaders: remoteHasHeaders
+        )
+        guard vm.activeProbeTokens[key] == nil else { return }
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        let expectedUrl = Self.canonicalRemoteUrlForComparison(urlDisplay)
+        let probeToken = UUID()
+        vm.activeProbeTokens[key] = probeToken
+
+        vm.trackTask { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                   self.dashboardViewModel?.activeProbeTokens[key] == probeToken
+                {
+                    self.dashboardViewModel?.activeProbeTokens.removeValue(forKey: key)
+                }
+            }
+            do {
+                let result = try await self.client.probeRemoteMcp(
+                    client: clientName,
+                    serverName: serverName
+                )
+                guard !Task.isCancelled,
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      let currentVm = self.dashboardViewModel,
+                      currentVm.activeProbeTokens[key] == probeToken
+                else { return }
+                if self.snapshot != nil && self.currentGlobalRemoteEntry(matchingKey: key) == nil {
+                    return
+                }
+                let probedUrl = Self.canonicalRemoteUrlForComparison(result.urlDisplay)
+                if !expectedUrl.isEmpty && !probedUrl.isEmpty && probedUrl != expectedUrl {
+                    // Disk config changed before the snapshot caught up; drop mismatched result and resync.
+                    self.refreshSnapshot()
+                    return
+                }
+                currentVm.remoteProbeResults[key] = result
+            } catch {
+                guard !Task.isCancelled,
+                      self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                      let currentVm = self.dashboardViewModel,
+                      currentVm.activeProbeTokens[key] == probeToken
+                else { return }
+                if self.snapshot != nil && self.currentGlobalRemoteEntry(matchingKey: key) == nil {
+                    return
+                }
+                currentVm.remoteProbeResults[key] = RemoteProbeResultDto(
+                    client: clientName,
+                    serverName: serverName,
+                    urlDisplay: expectedUrl,
+                    reachable: false,
+                    statusCode: nil,
+                    latencyMs: 0,
+                    detectedTransport: "",
+                    deprecatedSse: false,
+                    oauthRequired: false,
+                    authorizationServers: [],
+                    scopesSupported: [],
+                    error: self.friendlyErrorMessage(error)
+                )
+            }
+        }
+    }
+
+    public func dismissRemoteProbeResult(for entry: McpEntryDto) {
+        let key = Self.remoteProbeKey(for: entry)
+        dashboardViewModel?.remoteProbeResults.removeValue(forKey: key)
+    }
+
+    public func dismissRemoteProbeResult(client clientName: String, serverName: String) {
+        guard let vm = dashboardViewModel else { return }
+        let prefix = "\(clientName)::\(serverName)::"
+        let matchingKeys = vm.remoteProbeResults.keys.filter { $0.hasPrefix(prefix) }
+        for key in matchingKeys {
+            vm.remoteProbeResults.removeValue(forKey: key)
         }
     }
 

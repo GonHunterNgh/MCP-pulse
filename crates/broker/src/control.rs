@@ -478,6 +478,28 @@ pub async fn run_control_task(core: Arc<BrokerCore>) {
     }
 }
 
+/// Serializes a broker report and enforces the daemon's 32 MiB (`DEFAULT_MAX_MESSAGE_SIZE`)
+/// frame limit so an oversized report is treated as non-retryable and never re-queued in an
+/// infinite disconnect loop.
+fn serialize_ctl_report_bounded(
+    rep: &BrokerReport,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CtlReportSerializeError> {
+    let bytes = serde_json::to_vec(rep).map_err(CtlReportSerializeError::Json)?;
+    if bytes.len() > max_bytes {
+        return Err(CtlReportSerializeError::Oversized {
+            bytes: bytes.len(),
+            limit: max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+enum CtlReportSerializeError {
+    Json(serde_json::Error),
+    Oversized { bytes: usize, limit: usize },
+}
+
 async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> bool {
     let (mut reader, mut writer) = stream.into_split();
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<(u32, u8, Vec<u8>)>();
@@ -490,17 +512,38 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
     let writer_task = tokio::spawn(async move {
         let mut shutdown_rx_w = core_writer.shutdown_tx.subscribe();
         loop {
-            while let Some(rep) = core_writer.reports.pop_front() {
-                if let Ok(bytes) = serde_json::to_vec(&rep) {
-                    let sid = report_stream_seq;
-                    report_stream_seq = report_stream_seq.wrapping_add(1).max(0x8000_0001);
-                    if write_chunked_message(&mut writer, sid, FLAG_JSONRPC, &bytes)
-                        .await
-                        .is_err()
-                    {
-                        return;
+            while let Some(in_flight) = core_writer.reports.pop_front_for_delivery() {
+                let bytes = match serialize_ctl_report_bounded(
+                    in_flight.report(),
+                    DEFAULT_MAX_MESSAGE_SIZE,
+                ) {
+                    Ok(b) => b,
+                    Err(CtlReportSerializeError::Oversized { bytes, limit }) => {
+                        tracing::warn!(
+                            bytes,
+                            limit,
+                            "dropping oversized broker report exceeding daemon 32 MiB frame limit"
+                        );
+                        in_flight.mark_discarded();
+                        continue;
                     }
+                    Err(CtlReportSerializeError::Json(err)) => {
+                        tracing::warn!(error = %err, "dropping non-serializable broker report");
+                        in_flight.mark_discarded();
+                        continue;
+                    }
+                };
+                let sid = report_stream_seq;
+                report_stream_seq = report_stream_seq.wrapping_add(1).max(0x8000_0001);
+                if write_chunked_message(&mut writer, sid, FLAG_JSONRPC, &bytes)
+                    .await
+                    .is_err()
+                {
+                    // Dropping `in_flight` re-queues the valid report at the front using its
+                    // reserved critical slot so reconnect delivers it without loss.
+                    return;
                 }
+                in_flight.mark_delivered();
             }
 
             tokio::select! {
@@ -517,6 +560,10 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
                 }
                 _ = core_writer.reports.notified() => {}
                 _ = metrics_tick.tick() => {
+                    let activity_batch = core_writer.drain_activity_buffer();
+                    if !activity_batch.is_empty() {
+                        core_writer.reports.push(BrokerReport::ToolCallBatch(activity_batch));
+                    }
                     let stats = core_writer.pool_stats();
                     core_writer.reports.push(BrokerReport::PoolMetricsSnapshot(stats));
                 }
@@ -572,6 +619,7 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
     }
 
     writer_task.abort();
+    let _ = writer_task.await;
     requested_shutdown
 }
 
@@ -728,11 +776,102 @@ async fn dispatch_control_command(
                 false,
             )
         }
+        BrokerControlCommand::ReloadToolPolicies { server_id } => {
+            if let Err(e) = validate_server_id(&server_id) {
+                return (
+                    BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInvalidJson,
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+            match core.reload_tool_policies(&server_id) {
+                Ok(()) => (
+                    BrokerControlReply::Ack {
+                        config_version: None,
+                    },
+                    false,
+                ),
+                Err(msg) => (
+                    BrokerControlReply::Error(ApiError::new(ErrorCode::ErrInternal, msg)),
+                    false,
+                ),
+            }
+        }
+        BrokerControlCommand::ReloadToolPins { server_id } => {
+            if let Err(e) = validate_server_id(&server_id) {
+                return (
+                    BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInvalidJson,
+                        e.to_string(),
+                    )),
+                    false,
+                );
+            }
+            match core.reload_tool_pins(&server_id) {
+                Ok(pin_revision) => (
+                    BrokerControlReply::Ack {
+                        config_version: pin_revision,
+                    },
+                    false,
+                ),
+                Err(msg) => (
+                    BrokerControlReply::Error(ApiError::new(ErrorCode::ErrInternal, msg)),
+                    false,
+                ),
+            }
+        }
+        BrokerControlCommand::SleepAllActive => {
+            let slept = core.sleep_all_active();
+            (
+                BrokerControlReply::Ack {
+                    config_version: Some(slept as u64),
+                },
+                false,
+            )
+        }
         BrokerControlCommand::Shutdown => (
             BrokerControlReply::Ack {
                 config_version: None,
             },
             true,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_ctl_report_bounded_rejects_oversized_report() {
+        let rep = BrokerReport::ManifestCaptured {
+            server_id: "cursor__big".to_string(),
+            config_fingerprint: "fp".to_string(),
+            protocol_version: "2026-07-28".to_string(),
+            capabilities_json: "{}".to_string(),
+            tools_json: "x".repeat(4096),
+            prompts_json: "[]".to_string(),
+            resources_json: "[]".to_string(),
+            captured_at: 1,
+            cache_key_hmac: "k".to_string(),
+            hmac_epoch: 1,
+            share_profile: "shared_global".to_string(),
+            binary_sha256: "b".to_string(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: Some(true),
+            list_meta_json: None,
+        };
+        assert!(matches!(
+            serialize_ctl_report_bounded(&rep, 1024),
+            Err(CtlReportSerializeError::Oversized { bytes, limit: 1024 }) if bytes > 1024
+        ));
+        assert!(serialize_ctl_report_bounded(&rep, DEFAULT_MAX_MESSAGE_SIZE).is_ok());
     }
 }

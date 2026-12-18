@@ -23,6 +23,7 @@ public enum PortsFilterHelper: Sendable {
                     owner.exeBasename.lowercased().contains(query)
                         || (owner.hostAppName?.lowercased().contains(query) ?? false)
                         || (owner.bundleId?.lowercased().contains(query) ?? false)
+                        || (owner.cwdSnippet?.lowercased().contains(query) ?? false)
                         || owner.runtimeHint.rawValue.lowercased().contains(query)
                         || String(owner.pid).contains(normalizedQuery)
                 }
@@ -61,6 +62,7 @@ public enum PortsFilterHelper: Sendable {
 struct PortsTabView: View {
     @Bindable var coordinator: AppCoordinator
     @Bindable var vm: DashboardViewModel
+    @FocusState private var isSearchFocused: Bool
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -125,6 +127,9 @@ struct PortsTabView: View {
         .onChange(of: vm.portsShowAll) { _, _ in
             coordinator.refreshDevPorts(refresh: false)
         }
+        .onChange(of: vm.searchFocusNonce) { _, _ in
+            isSearchFocused = true
+        }
     }
 
     private var toolbar: some View {
@@ -133,6 +138,7 @@ struct PortsTabView: View {
                 TextField(l10n.portsSearchPlaceholder, text: $vm.portsSearchText)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 200, maxWidth: 300)
+                    .focused($isSearchFocused)
                     .disabled(!coordinator.supportsDevPorts)
 
                 Picker("", selection: $vm.portsShowAll) {
@@ -451,6 +457,18 @@ private struct PortSocketSection: View {
 
                 if let url = openInBrowserUrl {
                     Button {
+                        coordinator.copyToClipboard(
+                            url.absoluteString,
+                            notice: l10n.portsCopiedUrlNotice(url.absoluteString)
+                        )
+                    } label: {
+                        Label(l10n.portsCopyUrlButton, systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(l10n.portsCopyUrlHelp(url.absoluteString))
+
+                    Button {
                         NSWorkspace.shared.open(url)
                     } label: {
                         Label(l10n.portsOpenInBrowserButton, systemImage: "safari")
@@ -536,12 +554,40 @@ private struct PortOwnerRow: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text("PID \(owner.pid)")
-                            .font(.caption.monospaced())
+                        Button {
+                            coordinator.copyToClipboard(
+                                String(owner.pid),
+                                notice: l10n.portsCopiedPidNotice(owner.pid)
+                            )
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("PID \(owner.pid)")
+                                    .font(.caption.monospaced())
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption2)
+                            }
                             .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(l10n.portsCopyPidHelp(owner.pid))
+
                         Text(l10n.portUptime(owner.uptimeSecs))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+
+                        if let cwd = owner.cwdSnippet, !cwd.isEmpty {
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder")
+                                    .font(.caption2)
+                                Text(cwd)
+                                    .font(.caption2.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                            .foregroundStyle(.secondary)
+                            .help(l10n.portsCwdHelp(cwd))
+                        }
+
                         if let bundleId = owner.bundleId, !bundleId.isEmpty {
                             Text(bundleId)
                                 .font(.caption2)

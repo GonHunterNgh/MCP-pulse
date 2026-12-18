@@ -259,14 +259,43 @@ struct MenuBarPopoverView: View {
             }
 
             let pendingRestarts = coordinator.pendingRestartCount
-            if pendingRestarts > 0 {
-                Text(l10n.menuBarPendingRestartsBadge(pendingRestarts))
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.orange.opacity(0.16))
-                    .foregroundStyle(.orange)
-                    .clipShape(Capsule())
+            let reviewCount = coordinator.reviewQueueCount
+            if pendingRestarts > 0 || reviewCount > 0 {
+                BadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                    if pendingRestarts > 0 {
+                        Text(l10n.menuBarPendingRestartsBadge(pendingRestarts))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16))
+                            .foregroundStyle(.orange)
+                            .clipShape(Capsule())
+                    }
+
+                    if reviewCount > 0 {
+                        let hasDrift = coordinator.hasToolDriftInReviewQueue
+                        let pillColor: Color = hasDrift ? .red : .orange
+                        Button {
+                            coordinator.openMcpTab(scrollToReviewQueue: true)
+                            NSApp.activate(ignoringOtherApps: true)
+                            openWindow(id: "dashboard")
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: hasDrift ? "exclamationmark.shield.fill" : "checklist.unchecked")
+                                    .font(.caption2)
+                                Text(l10n.menuBarReviewQueueBadge(count: reviewCount, hasDrift: hasDrift))
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(pillColor.opacity(0.16))
+                            .foregroundStyle(pillColor)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             HStack(spacing: 6) {

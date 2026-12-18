@@ -114,7 +114,7 @@ if en_sections != expected_sections:
             lineterm="",
         )
     )
-    failures.append(f"README.md sections do not match canonical v2.4 order:\n{diff}")
+    failures.append(f"README.md sections do not match canonical v2.5 order:\n{diff}")
 
 if vi_sections != expected_sections:
     diff = "\n".join(
@@ -126,16 +126,30 @@ if vi_sections != expected_sections:
             lineterm="",
         )
     )
-    failures.append(f"README.vi.md sections do not match canonical v2.4 order:\n{diff}")
+    failures.append(f"README.vi.md sections do not match canonical v2.5 order:\n{diff}")
 
 archive_re = re.compile(r"MCPPulse-v([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?)-macos-arm64\.zip")
-stale_phrases = ("sqlite schema v3", "sqlite v3")
+stale_phrases = (
+    "sqlite schema v3",
+    "sqlite v3",
+    "sqlite schema v4",
+    "sqlite v4",
+    "sqlite schema v5",
+    "sqlite v5",
+    "9-client",
+    "9 ai client",
+    "9 total",
+)
 
 for label, text in (("README.md", readme_en), ("README.vi.md", readme_vi)):
     lowered = text.lower()
     for phrase in stale_phrases:
         if phrase in lowered:
-            failures.append(f"{label}: contains stale reference '{phrase}' (expected SQLite v5)")
+            failures.append(
+                f"{label}: contains stale reference '{phrase}' (expected SQLite v6 / 13 clients)"
+            )
+    if "sqlite v6" not in lowered and "sqlite schema v6" not in lowered:
+        failures.append(f"{label}: missing expected SQLite v6 reference")
 
     found_archives = archive_re.findall(text)
     if not found_archives:
@@ -169,17 +183,21 @@ cli_commands = [
     "status",
     "list",
     "apps",
-    "ports",
-    "kill-port",
+    "snapshot",
+    "kill",
     "clean",
     "mcp",
-    "proxy",
-    "review",
-    "config",
     "profile",
+    "config",
+    "review",
     "audit",
     "daemon",
+    "proxy",
     "unwrap",
+    "ports",
+    "kill-port",
+    "tools",
+    "keychain",
 ]
 kill_port_flags = [
     "--owner",
@@ -191,6 +209,15 @@ kill_port_flags = [
 ]
 
 for label, text in (("README.md", readme_en), ("README.vi.md", readme_vi)):
+    clients_sec = extract_section(text, "supported-clients")
+    if "13" not in clients_sec:
+        failures.append(f"{label} (supported-clients): missing 13-client count")
+    for required_client in ("Gemini CLI", "VS Code Insiders", "Cline", "Roo Code"):
+        if required_client not in clients_sec:
+            failures.append(
+                f"{label} (supported-clients): missing v2.5 client '{required_client}'"
+            )
+
     cli_sec = extract_section(text, "cli-reference")
     for cmd in cli_commands:
         if not re.search(rf"\bmcp-pulse\s+{re.escape(cmd)}\b", cli_sec):
@@ -198,6 +225,14 @@ for label, text in (("README.md", readme_en), ("README.vi.md", readme_vi)):
     for flag in kill_port_flags:
         if flag not in cli_sec:
             failures.append(f"{label} (cli-reference): missing kill-port flag '{flag}'")
+
+skill_path = repo_root / "skills/mcp-pulse/SKILL.md"
+if skill_path.is_file():
+    skill_text = skill_path.read_text(encoding="utf-8")
+    if f"v{expected_version}" not in skill_text:
+        failures.append(f"skills/mcp-pulse/SKILL.md: missing version string v{expected_version}")
+    if "13-client" not in skill_text and "13 client" not in skill_text.lower():
+        failures.append("skills/mcp-pulse/SKILL.md: missing 13-client reference")
 
 # Generic machine/personal path leak checks (assembled dynamically so CI scrub-grep never matches this script).
 macos_home_prefix = "/" + "Users/"

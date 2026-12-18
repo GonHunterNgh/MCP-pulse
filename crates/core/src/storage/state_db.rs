@@ -22,7 +22,13 @@ use crate::storage::hmac::hmac_manifest_row;
 use crate::{CoreError, Result};
 
 pub const IDEMPOTENCY_TTL_SECS: i64 = 24 * 3600;
-pub const STATE_DB_SCHEMA_VERSION: u32 = 5;
+pub const STATE_DB_SCHEMA_VERSION: u32 = 6;
+pub const TOOL_CALL_ACTIVITY_MAX_ROWS: usize = 10_000;
+pub const TOOL_CALL_NAME_MAX_CHARS: usize = 128;
+
+fn default_review_queue_kind() -> String {
+    "auto_wrap".to_string()
+}
 
 const BACKUP_DEADLINE: Duration = Duration::from_secs(10);
 const BACKUP_PAGES_PER_STEP: libc::c_int = 100;
@@ -162,6 +168,10 @@ pub struct ServerManifestRecord {
     pub resources_json: String,
     pub row_hmac: String,
     pub captured_at: i64,
+    #[serde(default)]
+    pub supports_server_discover: Option<bool>,
+    #[serde(default)]
+    pub list_meta_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +306,96 @@ pub struct ReviewQueueRecord {
     pub redacted_preview_json: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default = "default_review_queue_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub drift_detail_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerToolPolicyRecord {
+    pub server_id: String,
+    pub tool_name: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPinRecord {
+    pub server_id: String,
+    pub approved_tools_sha256: String,
+    pub per_tool_hashes_json: String,
+    pub strict_block: bool,
+    pub drift_state: String,
+    pub observed_tools_sha256: Option<String>,
+    pub observed_risk_flags_json: Option<String>,
+    pub pinned_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallActivityRecord {
+    pub ts_unix_ms: u64,
+    pub client: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub duration_ms: u32,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallServerSummaryRecord {
+    pub server_id: String,
+    pub calls_count: u32,
+    pub error_calls_count: u32,
+    pub blocked_calls_count: u32,
+    pub last_call_unix_ms: Option<u64>,
+    pub avg_duration_ms: u32,
+    #[serde(default)]
+    pub total_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallStatsQueryResult {
+    pub total_calls: u32,
+    pub by_server: Vec<ToolCallServerSummaryRecord>,
+    pub recent: Vec<ToolCallActivityRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSyncedLinkRecord {
+    pub link_id: String,
+    pub source_client: ClientId,
+    pub source_server_name: String,
+    pub target_client: ClientId,
+    pub target_server_name: String,
+    pub injected_node_sha256: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub tombstoned_tx_id: Option<String>,
+}
+
+/// Deterministic authoritative owner for `(target_client, target_server_name)` across legacy
+/// multi-row databases, sync/unsync decisions, and WAL rollback/replay: chooses the
+/// non-tombstoned link with the highest `(created_at, link_id)` tuple (independent of SQLite
+/// `rowid` or slice order).
+pub fn authoritative_remote_link_owner<'a>(
+    links: &'a [RemoteSyncedLinkRecord],
+    target_client: ClientId,
+    target_server_name: &str,
+) -> Option<&'a RemoteSyncedLinkRecord> {
+    links
+        .iter()
+        .filter(|l| {
+            l.target_client == target_client
+                && l.target_server_name == target_server_name
+                && l.tombstoned_tx_id.is_none()
+        })
+        .max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.link_id.cmp(&b.link_id))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +653,69 @@ CREATE TABLE IF NOT EXISTS daemon_meta (
 );
 "#;
 
+const V6_NEW_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS server_tool_policies (
+    server_id TEXT NOT NULL REFERENCES wrapped_servers(server_id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (server_id, tool_name)
+);
+CREATE INDEX IF NOT EXISTS idx_stp_server ON server_tool_policies(server_id);
+
+CREATE TABLE IF NOT EXISTS server_tool_policy_modes (
+    server_id TEXT PRIMARY KEY REFERENCES wrapped_servers(server_id) ON DELETE CASCADE,
+    mode TEXT NOT NULL DEFAULT 'denylist' CHECK (mode IN ('denylist', 'allowlist')),
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_pins (
+    server_id TEXT PRIMARY KEY REFERENCES wrapped_servers(server_id) ON DELETE CASCADE,
+    approved_tools_sha256 TEXT NOT NULL,
+    per_tool_hashes_json TEXT NOT NULL,
+    strict_block INTEGER NOT NULL DEFAULT 0 CHECK (strict_block IN (0, 1)),
+    drift_state TEXT NOT NULL DEFAULT 'clean' CHECK (drift_state IN ('clean', 'drifted', 'blocked')),
+    observed_tools_sha256 TEXT NULL,
+    observed_risk_flags_json TEXT NULL,
+    pinned_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_call_activity (
+    id INTEGER PRIMARY KEY,
+    ts_unix_ms INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN (
+        'ok',
+        'tool_error',
+        'rpc_error',
+        'blocked_policy',
+        'blocked_drift',
+        'timeout',
+        'cancelled',
+        'upstream_error'
+    ))
+);
+CREATE INDEX IF NOT EXISTS idx_tca_server_ts ON tool_call_activity(server_id, ts_unix_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_tca_ts ON tool_call_activity(ts_unix_ms DESC);
+
+CREATE TABLE IF NOT EXISTS remote_synced_links (
+    link_id TEXT PRIMARY KEY,
+    source_client TEXT NOT NULL,
+    source_server_name TEXT NOT NULL,
+    target_client TEXT NOT NULL,
+    target_server_name TEXT NOT NULL,
+    injected_node_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    tombstoned_tx_id TEXT NULL,
+    UNIQUE(source_client, source_server_name, target_client, target_server_name)
+);
+CREATE INDEX IF NOT EXISTS idx_rsl_source ON remote_synced_links(source_client, source_server_name);
+"#;
+
 const WRAPPED_SERVER_SELECT_COLS: &str = "
     server_id, client_host, config_source, server_name,
     original_raw_node, original_command_json, original_args_json, original_env_json,
@@ -574,7 +737,7 @@ const SERVER_MANIFEST_SELECT_COLS: &str = "
     server_id, protocol_version, cache_key_hmac, hmac_epoch, share_profile,
     config_hmac, binary_sha256, client_caps_hash, cwd_hash, roots_hash, client_info_hash,
     server_info_json, instructions, capabilities_json, tools_json, prompts_json, resources_json,
-    row_hmac, captured_at
+    row_hmac, captured_at, supports_server_discover, list_meta_json
 ";
 
 #[derive(Debug)]
@@ -653,17 +816,17 @@ impl StateDb {
                 .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .map(|s| s.eq_ignore_ascii_case("ok"))
                 .unwrap_or(false);
-            if actual_fp != expected_v5_structural_fingerprint() || !quick_ok {
+            if actual_fp != expected_v6_structural_fingerprint() || !quick_ok {
                 let err_payload = serde_json::json!({
                     "schema": 1,
-                    "code": "SCHEMA_V5_VERIFICATION_FAILED",
+                    "code": "SCHEMA_V6_VERIFICATION_FAILED",
                     "quick_check_ok": quick_ok,
                 });
                 let _ = write_startup_error_beside_db(path, &err_payload);
                 return Err(CoreError::NeedsManualReview {
-                    tx_id: "sqlite-v5-verify".into(),
+                    tx_id: "sqlite-v6-verify".into(),
                     detail: format!(
-                        "SQLite v5 structural fingerprint or quick_check mismatch (quick_ok={quick_ok})"
+                        "SQLite v6 structural fingerprint or quick_check mismatch (quick_ok={quick_ok})"
                     ),
                 });
             }
@@ -680,7 +843,8 @@ impl StateDb {
             )?;
             let init_res = (|| -> Result<()> {
                 conn.execute_batch(V5_DDL_STATEMENTS)?;
-                conn.execute_batch("PRAGMA user_version = 5;")?;
+                migrate_in_tx_v5_to_v6(&conn)?;
+                conn.execute_batch("PRAGMA user_version = 6;")?;
                 before_fk_check_hook(&conn);
                 verify_fk_and_integrity_in_tx(&conn)?;
                 conn.execute_batch("COMMIT;")?;
@@ -696,9 +860,9 @@ impl StateDb {
             return Ok(Self { conn });
         }
 
-        // Non-empty DB with pre_version in 0..=4: verify historical structural fingerprint BEFORE touching anything.
+        // Non-empty DB with pre_version in 0..=5: verify historical structural fingerprint BEFORE touching anything.
         let actual_fp = compute_structural_schema_fingerprint(&conn)?;
-        if !matches_historical_v1_to_v4_fingerprint(pre_version, &actual_fp) {
+        if !matches_historical_v1_to_v5_fingerprint(pre_version, &actual_fp) {
             let err_payload = serde_json::json!({
                 "schema": 1,
                 "code": "UNKNOWN_SCHEMA_FINGERPRINT",
@@ -707,7 +871,7 @@ impl StateDb {
             });
             let _ = write_startup_error_beside_db(path, &err_payload);
             return Err(CoreError::NeedsManualReview {
-                tx_id: "sqlite-v5-precheck".into(),
+                tx_id: "sqlite-v6-precheck".into(),
                 detail: format!(
                     "unrecognized SQLite schema at user_version={pre_version} (fingerprint={actual_fp})"
                 ),
@@ -744,7 +908,7 @@ impl StateDb {
                 });
                 let _ = write_startup_error_beside_db(path, &err_payload);
                 return Err(CoreError::NeedsManualReview {
-                    tx_id: "sqlite-v5-quarantine".into(),
+                    tx_id: "sqlite-v6-quarantine".into(),
                     detail: format!(
                         "migration halted due to duplicate/orphan rows; quarantine written to {}",
                         q_path.display()
@@ -752,9 +916,12 @@ impl StateDb {
                 });
             }
 
-            // Execute step-wise v1..v4 -> v5 rebuild inside Connection A's transaction.
-            migrate_in_tx_to_v5(&conn, pre_version)?;
-            conn.execute_batch("PRAGMA user_version = 5;")?;
+            // Execute step-wise v1..v4 -> v5 -> v6 migration inside Connection A's transaction.
+            if pre_version < 5 {
+                migrate_in_tx_to_v5(&conn, pre_version)?;
+            }
+            migrate_in_tx_v5_to_v6(&conn)?;
+            conn.execute_batch("PRAGMA user_version = 6;")?;
             before_fk_check_hook(&conn);
             verify_fk_and_integrity_in_tx(&conn)?;
             conn.execute_batch("COMMIT;")?;
@@ -1730,14 +1897,17 @@ impl StateDb {
 
     pub fn upsert_manifest(&self, rec: &ServerManifestRecord) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        let supports_discover_int = rec
+            .supports_server_discover
+            .map(|b| if b { 1i64 } else { 0i64 });
         tx.execute(
             "INSERT OR REPLACE INTO server_manifests (
                  server_id, protocol_version, cache_key_hmac, hmac_epoch, share_profile,
                  config_hmac, binary_sha256, client_caps_hash, cwd_hash, roots_hash, client_info_hash,
                  server_info_json, instructions, capabilities_json, tools_json, prompts_json, resources_json,
-                 row_hmac, captured_at
+                 row_hmac, captured_at, supports_server_discover, list_meta_json
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 rec.server_id,
                 rec.protocol_version,
@@ -1758,6 +1928,8 @@ impl StateDb {
                 rec.resources_json,
                 rec.row_hmac,
                 rec.captured_at,
+                supports_discover_int,
+                rec.list_meta_json,
             ],
         )?;
         tx.execute(
@@ -2208,38 +2380,110 @@ impl StateDb {
     }
 
     // -------------------------------------------------------------------------
-    // review_queue
+    // review_queue (v6: kind + drift_detail_json)
     // -------------------------------------------------------------------------
 
     pub fn upsert_review_queue_item(&self, rec: &ReviewQueueRecord) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO review_queue
-                 (instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
-                  reason_codes_json, redacted_preview_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(instance_key) DO UPDATE SET
-                 client = excluded.client,
-                 server_name = excluded.server_name,
-                 config_path = excluded.config_path,
-                 config_hmac = excluded.config_hmac,
-                 hmac_epoch = excluded.hmac_epoch,
-                 reason_codes_json = excluded.reason_codes_json,
-                 redacted_preview_json = excluded.redacted_preview_json,
-                 updated_at = excluded.updated_at",
-            params![
-                rec.instance_key,
-                rec.client.slug(),
-                rec.server_name,
-                rec.config_path,
-                rec.config_hmac,
-                rec.hmac_epoch,
-                rec.reason_codes_json,
-                rec.redacted_preview_json,
-                rec.created_at,
-                rec.updated_at,
-            ],
-        )?;
-        Ok(())
+        let kind = if rec.kind.trim().is_empty() {
+            "auto_wrap"
+        } else {
+            rec.kind.as_str()
+        };
+        // Acquire SQLite RESERVED write lock BEFORE reading `review_queue_revision` / `rowid`
+        // when not already inside a caller transaction so concurrent WAL connections cannot hit
+        // a deferred read-to-write `SQLITE_BUSY` upgrade failure.
+        let started_tx = self.conn.is_autocommit();
+        if started_tx {
+            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT sp_upsert_rq;")?;
+        }
+        let tx_res = (|| -> Result<()> {
+            if !started_tx {
+                // Force write-lock acquisition before the first read inside a nested savepoint.
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO daemon_meta (key, value_json, updated_at)
+                     VALUES ('review_queue_revision', '0', 0)",
+                    [],
+                )?;
+            }
+            let existing_created_at: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT created_at FROM review_queue WHERE instance_key = ?1",
+                    params![rec.instance_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let stored_rev: i64 = self
+                .conn
+                .query_row(
+                    "SELECT value_json FROM daemon_meta WHERE key = 'review_queue_revision'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let max_rowid: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM review_queue",
+                [],
+                |r| r.get(0),
+            )?;
+            let next_rev = stored_rev.max(max_rowid).saturating_add(1);
+
+            self.conn.execute(
+                "INSERT INTO daemon_meta (key, value_json, updated_at)
+                 VALUES ('review_queue_revision', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at",
+                params![next_rev.to_string(), rec.updated_at],
+            )?;
+            self.conn.execute(
+                "DELETE FROM review_queue WHERE instance_key = ?1",
+                params![rec.instance_key],
+            )?;
+            self.conn.execute(
+                "INSERT INTO review_queue
+                     (rowid, instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                      reason_codes_json, redacted_preview_json, created_at, updated_at,
+                      kind, drift_detail_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    next_rev,
+                    rec.instance_key,
+                    rec.client.slug(),
+                    rec.server_name,
+                    rec.config_path,
+                    rec.config_hmac,
+                    rec.hmac_epoch,
+                    rec.reason_codes_json,
+                    rec.redacted_preview_json,
+                    existing_created_at.unwrap_or(rec.created_at),
+                    rec.updated_at,
+                    kind,
+                    rec.drift_detail_json,
+                ],
+            )?;
+            if started_tx {
+                self.conn.execute_batch("COMMIT;")?;
+            } else {
+                self.conn.execute_batch("RELEASE SAVEPOINT sp_upsert_rq;")?;
+            }
+            Ok(())
+        })();
+
+        if tx_res.is_err() {
+            if started_tx {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            } else {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT sp_upsert_rq; RELEASE SAVEPOINT sp_upsert_rq;",
+                );
+            }
+        }
+        tx_res
     }
 
     pub fn get_review_queue_item(&self, instance_key: &str) -> Result<Option<ReviewQueueRecord>> {
@@ -2247,7 +2491,8 @@ impl StateDb {
             .conn
             .query_row(
                 "SELECT instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
-                        reason_codes_json, redacted_preview_json, created_at, updated_at
+                        reason_codes_json, redacted_preview_json, created_at, updated_at,
+                        kind, drift_detail_json
                  FROM review_queue WHERE instance_key = ?1",
                 params![instance_key],
                 row_to_review_queue_item,
@@ -2256,13 +2501,54 @@ impl StateDb {
         row.transpose()
     }
 
+    /// Reads a `review_queue` item together with its strictly monotonic revision token (`rowid`),
+    /// which advances on every insert, update, or re-insert so CAS deletes can distinguish newer
+    /// review items even when they share the same `config_hmac`.
+    pub fn get_review_queue_item_with_rowid(
+        &self,
+        instance_key: &str,
+    ) -> Result<Option<(ReviewQueueRecord, i64)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                        reason_codes_json, redacted_preview_json, created_at, updated_at,
+                        kind, drift_detail_json, rowid
+                 FROM review_queue WHERE instance_key = ?1",
+                params![instance_key],
+                |r| {
+                    let rec_res = row_to_review_queue_item(r)?;
+                    let rowid: i64 = r.get(12)?;
+                    Ok(rec_res.map(|rec| (rec, rowid)))
+                },
+            )
+            .optional()?;
+        row.transpose()
+    }
+
     pub fn list_review_queue_items(&self) -> Result<Vec<ReviewQueueRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
-                    reason_codes_json, redacted_preview_json, created_at, updated_at
+                    reason_codes_json, redacted_preview_json, created_at, updated_at,
+                    kind, drift_detail_json
              FROM review_queue ORDER BY created_at ASC, instance_key ASC",
         )?;
         let rows = stmt.query_map([], row_to_review_queue_item)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_review_queue_items_by_kind(&self, kind: &str) -> Result<Vec<ReviewQueueRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                    reason_codes_json, redacted_preview_json, created_at, updated_at,
+                    kind, drift_detail_json
+             FROM review_queue WHERE kind = ?1 ORDER BY created_at ASC, instance_key ASC",
+        )?;
+        let rows = stmt.query_map(params![kind], row_to_review_queue_item)?;
         let mut out = Vec::new();
         for item in rows {
             out.push(item??);
@@ -2276,6 +2562,628 @@ impl StateDb {
             params![instance_key],
         )?;
         Ok(count > 0)
+    }
+
+    pub fn delete_review_queue_item_by_kind(&self, instance_key: &str, kind: &str) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM review_queue WHERE instance_key = ?1 AND kind = ?2",
+            params![instance_key, kind],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Conditionally deletes a `review_queue` row only when `instance_key`, `kind`, and
+    /// `config_hmac` all match, ensuring a stale resolution cannot erase a newer entry.
+    pub fn delete_review_queue_item_by_kind_and_hmac(
+        &self,
+        instance_key: &str,
+        kind: &str,
+        expected_config_hmac: &str,
+    ) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM review_queue
+             WHERE instance_key = ?1 AND kind = ?2 AND config_hmac = ?3",
+            params![instance_key, kind, expected_config_hmac],
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Conditionally deletes a `review_queue` row only when `instance_key`, `kind`,
+    /// `config_hmac`, AND the monotonic revision token (`rowid`) all match, ensuring a stale
+    /// reload cannot erase a newer review row even if it carries the same digest.
+    pub fn delete_review_queue_item_by_kind_hmac_and_rowid(
+        &self,
+        instance_key: &str,
+        kind: &str,
+        expected_config_hmac: &str,
+        expected_rowid: i64,
+    ) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM review_queue
+             WHERE instance_key = ?1 AND kind = ?2 AND config_hmac = ?3 AND rowid = ?4",
+            params![instance_key, kind, expected_config_hmac, expected_rowid],
+        )?;
+        Ok(count > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // server_tool_policies & server_tool_policy_modes (v6)
+    // -------------------------------------------------------------------------
+
+    pub fn list_tool_policies(&self, server_id: &str) -> Result<Vec<ServerToolPolicyRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT server_id, tool_name, enabled, updated_at
+             FROM server_tool_policies
+             WHERE server_id = ?1
+             ORDER BY tool_name ASC",
+        )?;
+        let rows = stmt.query_map(params![server_id], row_to_server_tool_policy)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tool_policy_mode(&self, server_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT mode FROM server_tool_policy_modes WHERE server_id = ?1",
+                params![server_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_tool_policy_mode(&self, server_id: &str, mode: &str, updated_at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO server_tool_policy_modes (server_id, mode, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(server_id) DO UPDATE SET
+                 mode = excluded.mode,
+                 updated_at = excluded.updated_at",
+            params![server_id, mode, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_tool_policy(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        enabled: bool,
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO server_tool_policies (server_id, tool_name, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 updated_at = excluded.updated_at",
+            params![
+                server_id,
+                tool_name,
+                if enabled { 1i64 } else { 0i64 },
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_tool_policies(&self, server_id: &str) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let c1 = tx.execute(
+            "DELETE FROM server_tool_policies WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        let c2 = tx.execute(
+            "DELETE FROM server_tool_policy_modes WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        tx.commit()?;
+        Ok(c1 + c2)
+    }
+
+    /// Atomically applies a tool-policy update (optional reset, optional mode change, and
+    /// per-tool enable/disable entries) inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// Any SQLite error rolls back the entire update so previous policies remain intact.
+    pub fn apply_tool_policy_update_atomic(
+        &self,
+        server_id: &str,
+        reset: bool,
+        mode: Option<&str>,
+        entries: &[(String, bool)],
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<()> {
+            if reset {
+                self.conn.execute(
+                    "DELETE FROM server_tool_policies WHERE server_id = ?1",
+                    params![server_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM server_tool_policy_modes WHERE server_id = ?1",
+                    params![server_id],
+                )?;
+            }
+            if let Some(m) = mode {
+                self.conn.execute(
+                    "INSERT INTO server_tool_policy_modes (server_id, mode, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(server_id) DO UPDATE SET
+                         mode = excluded.mode,
+                         updated_at = excluded.updated_at",
+                    params![server_id, m, updated_at],
+                )?;
+            }
+            if !entries.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "INSERT INTO server_tool_policies (server_id, tool_name, enabled, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                         enabled = excluded.enabled,
+                         updated_at = excluded.updated_at",
+                )?;
+                for (tool_name, enabled) in entries {
+                    stmt.execute(params![
+                        server_id,
+                        tool_name,
+                        if *enabled { 1i64 } else { 0i64 },
+                        updated_at,
+                    ])?;
+                }
+            }
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
+    }
+
+    // -------------------------------------------------------------------------
+    // tool_pins (v6)
+    // -------------------------------------------------------------------------
+
+    pub fn get_tool_pin(&self, server_id: &str) -> Result<Option<ToolPinRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT server_id, approved_tools_sha256, per_tool_hashes_json,
+                        strict_block, drift_state, observed_tools_sha256,
+                        observed_risk_flags_json, pinned_at, updated_at
+                 FROM tool_pins
+                 WHERE server_id = ?1",
+                params![server_id],
+                row_to_tool_pin,
+            )
+            .optional()?)
+    }
+
+    pub fn upsert_tool_pin(&self, rec: &ToolPinRecord) -> Result<()> {
+        let drift_state = if rec.drift_state.trim().is_empty() {
+            "clean"
+        } else {
+            rec.drift_state.as_str()
+        };
+        self.conn.execute(
+            "INSERT INTO tool_pins (
+                 server_id, approved_tools_sha256, per_tool_hashes_json,
+                 strict_block, drift_state, observed_tools_sha256,
+                 observed_risk_flags_json, pinned_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(server_id) DO UPDATE SET
+                 approved_tools_sha256 = excluded.approved_tools_sha256,
+                 per_tool_hashes_json = excluded.per_tool_hashes_json,
+                 strict_block = excluded.strict_block,
+                 drift_state = excluded.drift_state,
+                 observed_tools_sha256 = excluded.observed_tools_sha256,
+                 observed_risk_flags_json = excluded.observed_risk_flags_json,
+                 pinned_at = excluded.pinned_at,
+                 updated_at = excluded.updated_at",
+            params![
+                rec.server_id,
+                rec.approved_tools_sha256,
+                rec.per_tool_hashes_json,
+                if rec.strict_block { 1i64 } else { 0i64 },
+                drift_state,
+                rec.observed_tools_sha256,
+                rec.observed_risk_flags_json,
+                rec.pinned_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_tool_pin_strict_block(
+        &self,
+        server_id: &str,
+        strict_block: bool,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let count = self.conn.execute(
+            "UPDATE tool_pins SET strict_block = ?2, updated_at = ?3 WHERE server_id = ?1",
+            params![
+                server_id,
+                if strict_block { 1i64 } else { 0i64 },
+                updated_at,
+            ],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn list_tool_pins(&self) -> Result<Vec<ToolPinRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT server_id, approved_tools_sha256, per_tool_hashes_json,
+                    strict_block, drift_state, observed_tools_sha256,
+                    observed_risk_flags_json, pinned_at, updated_at
+             FROM tool_pins
+             ORDER BY server_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_tool_pin)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // tool_call_activity (v6 metadata-only, single-tx batch insert + prune)
+    // -------------------------------------------------------------------------
+
+    /// Atomically inserts a batch of metadata-only tool call records in ONE single
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction and prunes the table to the newest
+    /// `TOOL_CALL_ACTIVITY_MAX_ROWS` (`10_000`) rows.
+    /// When `batch` is empty, performs ZERO SQLite writes and ZERO fsyncs.
+    pub fn insert_tool_call_batch(&self, batch: &[ToolCallActivityRecord]) -> Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<usize> {
+            {
+                let mut stmt = self.conn.prepare(
+                    "INSERT INTO tool_call_activity
+                         (ts_unix_ms, client, server_id, tool_name, duration_ms, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for item in batch {
+                    let tool_name = clamp_chars(&item.tool_name, TOOL_CALL_NAME_MAX_CHARS);
+                    stmt.execute(params![
+                        i64::try_from(item.ts_unix_ms).unwrap_or(i64::MAX),
+                        item.client,
+                        item.server_id,
+                        tool_name,
+                        i64::from(item.duration_ms),
+                        item.outcome,
+                    ])?;
+                }
+            }
+            let total_rows: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM tool_call_activity", [], |r| r.get(0))?;
+            if total_rows > TOOL_CALL_ACTIVITY_MAX_ROWS as i64 {
+                self.conn.execute(
+                    "DELETE FROM tool_call_activity
+                     WHERE id NOT IN (
+                         SELECT id FROM tool_call_activity
+                         ORDER BY ts_unix_ms DESC, id DESC
+                         LIMIT ?1
+                     )",
+                    params![TOOL_CALL_ACTIVITY_MAX_ROWS as i64],
+                )?;
+            }
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(batch.len())
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
+    }
+
+    pub fn query_tool_call_stats(
+        &self,
+        server_id: Option<&str>,
+        since_unix_ms: u64,
+        limit: usize,
+    ) -> Result<ToolCallStatsQueryResult> {
+        let since_i64 = i64::try_from(since_unix_ms).unwrap_or(i64::MAX);
+        let by_server: Vec<ToolCallServerSummaryRecord> = if let Some(sid) = server_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT server_id,
+                        COUNT(*) AS calls_count,
+                        SUM(CASE WHEN outcome IN ('tool_error','rpc_error','timeout','upstream_error') THEN 1 ELSE 0 END) AS error_calls,
+                        SUM(CASE WHEN outcome IN ('blocked_policy','blocked_drift') THEN 1 ELSE 0 END) AS blocked_calls,
+                        MAX(ts_unix_ms) AS last_ts,
+                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur,
+                        COALESCE(SUM(duration_ms), 0) AS total_dur
+                 FROM tool_call_activity
+                 WHERE ts_unix_ms >= ?1 AND server_id = ?2
+                 GROUP BY server_id
+                 ORDER BY calls_count DESC, server_id ASC",
+            )?;
+            let rows = stmt.query_map(params![since_i64, sid], row_to_tool_call_summary)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT server_id,
+                        COUNT(*) AS calls_count,
+                        SUM(CASE WHEN outcome IN ('tool_error','rpc_error','timeout','upstream_error') THEN 1 ELSE 0 END) AS error_calls,
+                        SUM(CASE WHEN outcome IN ('blocked_policy','blocked_drift') THEN 1 ELSE 0 END) AS blocked_calls,
+                        MAX(ts_unix_ms) AS last_ts,
+                        CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_dur,
+                        COALESCE(SUM(duration_ms), 0) AS total_dur
+                 FROM tool_call_activity
+                 WHERE ts_unix_ms >= ?1
+                 GROUP BY server_id
+                 ORDER BY calls_count DESC, server_id ASC",
+            )?;
+            let rows = stmt.query_map(params![since_i64], row_to_tool_call_summary)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        };
+
+        let total_calls = by_server
+            .iter()
+            .fold(0u32, |acc, row| acc.saturating_add(row.calls_count));
+
+        let recent: Vec<ToolCallActivityRecord> = if limit == 0 {
+            Vec::new()
+        } else if let Some(sid) = server_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT ts_unix_ms, client, server_id, tool_name, duration_ms, outcome
+                 FROM tool_call_activity
+                 WHERE ts_unix_ms >= ?1 AND server_id = ?2
+                 ORDER BY ts_unix_ms DESC, id DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![since_i64, sid, i64::try_from(limit).unwrap_or(i64::MAX)],
+                row_to_tool_call_activity,
+            )?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT ts_unix_ms, client, server_id, tool_name, duration_ms, outcome
+                 FROM tool_call_activity
+                 WHERE ts_unix_ms >= ?1
+                 ORDER BY ts_unix_ms DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![since_i64, i64::try_from(limit).unwrap_or(i64::MAX)],
+                row_to_tool_call_activity,
+            )?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        };
+
+        Ok(ToolCallStatsQueryResult {
+            total_calls,
+            by_server,
+            recent,
+        })
+    }
+
+    pub fn query_per_tool_call_counts(
+        &self,
+        server_id: &str,
+        since_unix_ms: u64,
+    ) -> Result<Vec<(String, u32, Option<u64>)>> {
+        let since_i64 = i64::try_from(since_unix_ms).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT tool_name, COUNT(*) AS calls_count, MAX(ts_unix_ms) AS last_ts
+             FROM tool_call_activity
+             WHERE server_id = ?1 AND ts_unix_ms >= ?2
+             GROUP BY tool_name
+             ORDER BY calls_count DESC, tool_name ASC",
+        )?;
+        let rows = stmt.query_map(params![server_id, since_i64], |r| {
+            let name: String = r.get(0)?;
+            let cnt: i64 = r.get(1)?;
+            let last: Option<i64> = r.get(2)?;
+            Ok((
+                name,
+                u32::try_from(cnt.max(0)).unwrap_or(u32::MAX),
+                last.and_then(|v| u64::try_from(v).ok()),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // remote_synced_links (v6 cross-app sync for remote MCP servers)
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_remote_synced_link(&self, rec: &RemoteSyncedLinkRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO remote_synced_links (
+                 link_id, source_client, source_server_name,
+                 target_client, target_server_name,
+                 injected_node_sha256, created_at, tombstoned_tx_id
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.link_id,
+                rec.source_client.slug(),
+                rec.source_server_name,
+                rec.target_client.slug(),
+                rec.target_server_name,
+                rec.injected_node_sha256,
+                rec.created_at,
+                rec.tombstoned_tx_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically claims authoritative single ownership for `(rec.target_client, rec.target_server_name)`:
+    /// removes any superseded/stale link rows targeting the same `(target_client, target_server_name)`
+    /// and inserts `rec` in one `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// Returns any non-tombstoned rows that were displaced.
+    pub fn replace_remote_synced_link_for_target(
+        &self,
+        rec: &RemoteSyncedLinkRecord,
+    ) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<Vec<RemoteSyncedLinkRecord>> {
+            let displaced = self
+                .list_remote_synced_links_for_target(rec.target_client, &rec.target_server_name)?;
+            self.conn.execute(
+                "DELETE FROM remote_synced_links
+                 WHERE target_client = ?1 AND target_server_name = ?2",
+                params![rec.target_client.slug(), rec.target_server_name],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO remote_synced_links (
+                     link_id, source_client, source_server_name,
+                     target_client, target_server_name,
+                     injected_node_sha256, created_at, tombstoned_tx_id
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rec.link_id,
+                    rec.source_client.slug(),
+                    rec.source_server_name,
+                    rec.target_client.slug(),
+                    rec.target_server_name,
+                    rec.injected_node_sha256,
+                    rec.created_at,
+                    rec.tombstoned_tx_id,
+                ],
+            )?;
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(displaced)
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
+    }
+
+    pub fn list_remote_synced_links_for_target(
+        &self,
+        target_client: ClientId,
+        target_server_name: &str,
+    ) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT link_id, source_client, source_server_name,
+                    target_client, target_server_name,
+                    injected_node_sha256, created_at, tombstoned_tx_id
+             FROM remote_synced_links
+             WHERE target_client = ?1 AND target_server_name = ?2 AND tombstoned_tx_id IS NULL
+             ORDER BY created_at ASC, link_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![target_client.slug(), target_server_name],
+            row_to_remote_synced_link,
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_remote_synced_links(&self) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT link_id, source_client, source_server_name,
+                    target_client, target_server_name,
+                    injected_node_sha256, created_at, tombstoned_tx_id
+             FROM remote_synced_links
+             WHERE tombstoned_tx_id IS NULL
+             ORDER BY created_at ASC, link_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_remote_synced_link)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_remote_synced_links_for_source(
+        &self,
+        source_client: ClientId,
+        source_server_name: &str,
+    ) -> Result<Vec<RemoteSyncedLinkRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT link_id, source_client, source_server_name,
+                    target_client, target_server_name,
+                    injected_node_sha256, created_at, tombstoned_tx_id
+             FROM remote_synced_links
+             WHERE source_client = ?1 AND source_server_name = ?2 AND tombstoned_tx_id IS NULL
+             ORDER BY created_at ASC, link_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![source_client.slug(), source_server_name],
+            row_to_remote_synced_link,
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_remote_synced_link(&self, link_id: &str) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM remote_synced_links WHERE link_id = ?1",
+            params![link_id],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn tombstone_remote_synced_link(&self, link_id: &str, tx_id: &str) -> Result<bool> {
+        let count = self.conn.execute(
+            "UPDATE remote_synced_links SET tombstoned_tx_id = ?2 WHERE link_id = ?1",
+            params![link_id, tx_id],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn untombstone_remote_synced_links_for_tx(&self, tx_id: &str) -> Result<usize> {
+        let count = self.conn.execute(
+            "UPDATE remote_synced_links SET tombstoned_tx_id = NULL WHERE tombstoned_tx_id = ?1",
+            params![tx_id],
+        )?;
+        Ok(count)
+    }
+
+    pub fn delete_tombstoned_remote_synced_links_for_tx(&self, tx_id: &str) -> Result<usize> {
+        let count = self.conn.execute(
+            "DELETE FROM remote_synced_links WHERE tombstoned_tx_id = ?1",
+            params![tx_id],
+        )?;
+        Ok(count)
     }
 
     // -------------------------------------------------------------------------
@@ -2392,29 +3300,46 @@ impl StateDb {
 pub fn compute_manifest_row_hmac(key: &[u8; 32], rec: &ServerManifestRecord) -> String {
     let epoch_str = rec.hmac_epoch.to_string();
     let cap_str = rec.captured_at.to_string();
-    hmac_manifest_row(
-        key,
-        &[
-            &rec.server_id,
-            &rec.protocol_version,
-            &rec.cache_key_hmac,
-            &epoch_str,
-            &rec.share_profile,
-            &rec.config_hmac,
-            &rec.binary_sha256,
-            &rec.client_caps_hash,
-            &rec.cwd_hash,
-            &rec.roots_hash,
-            &rec.client_info_hash,
-            rec.server_info_json.as_deref().unwrap_or(""),
-            rec.instructions.as_deref().unwrap_or(""),
-            &rec.capabilities_json,
-            &rec.tools_json,
-            &rec.prompts_json,
-            &rec.resources_json,
-            &cap_str,
-        ],
-    )
+    let mut fields: Vec<&str> = vec![
+        &rec.server_id,
+        &rec.protocol_version,
+        &rec.cache_key_hmac,
+        &epoch_str,
+        &rec.share_profile,
+        &rec.config_hmac,
+        &rec.binary_sha256,
+        &rec.client_caps_hash,
+        &rec.cwd_hash,
+        &rec.roots_hash,
+        &rec.client_info_hash,
+        rec.server_info_json.as_deref().unwrap_or(""),
+        rec.instructions.as_deref().unwrap_or(""),
+        &rec.capabilities_json,
+        &rec.tools_json,
+        &rec.prompts_json,
+        &rec.resources_json,
+        &cap_str,
+    ];
+    // Preserve 100% backwards-compatible 18-field HMAC for migrated v5 rows where both
+    // new v6 columns are NULL, while cryptographically authenticating both columns whenever
+    // either is populated (domain-separated by hmac_domain_parts's element count: 18 vs 20).
+    if rec.supports_server_discover.is_some() || rec.list_meta_json.is_some() {
+        let discover_str = match rec.supports_server_discover {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "",
+        };
+        fields.push(discover_str);
+        fields.push(rec.list_meta_json.as_deref().unwrap_or(""));
+    }
+    hmac_manifest_row(key, &fields)
+}
+
+fn clamp_chars(input: &str, max_chars: usize) -> &str {
+    match input.char_indices().nth(max_chars) {
+        Some((idx, _)) => &input[..idx],
+        None => input,
+    }
 }
 
 fn constant_time_eq_hex(a: &str, b: &str) -> bool {
@@ -2484,7 +3409,9 @@ fn create_verified_online_backup(
     let pid = std::process::id();
 
     let seq = DB_BAK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.pre-v5.{ts}.{pid}.{seq}.bak.tmp"));
+    let tmp_path = parent.join(format!(
+        ".{file_name}.pre-v{STATE_DB_SCHEMA_VERSION}.{ts}.{pid}.{seq}.bak.tmp"
+    ));
     let _tmp_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2563,7 +3490,9 @@ fn create_verified_online_backup(
         full_fsync_file(&f)?;
     }
 
-    let mut bak_path = db_path.with_file_name(format!("{file_name}.pre-v5.{ts}.{pid}.pinned.bak"));
+    let mut bak_path = db_path.with_file_name(format!(
+        "{file_name}.pre-v{STATE_DB_SCHEMA_VERSION}.{ts}.{pid}.pinned.bak"
+    ));
     let mut link_attempt = 0u64;
     loop {
         match fs::hard_link(&tmp_path, &bak_path) {
@@ -2572,7 +3501,7 @@ fn create_verified_online_backup(
                 link_attempt += 1;
                 let extra_seq = DB_BAK_SEQ.fetch_add(1, Ordering::Relaxed);
                 bak_path = db_path.with_file_name(format!(
-                    "{file_name}.pre-v5.{ts}.{pid}.{extra_seq}.{link_attempt}.pinned.bak"
+                    "{file_name}.pre-v{STATE_DB_SCHEMA_VERSION}.{ts}.{pid}.{extra_seq}.{link_attempt}.pinned.bak"
                 ));
                 if link_attempt > 32 {
                     let _ = fs::remove_file(&tmp_path);
@@ -2598,7 +3527,7 @@ fn create_verified_online_backup(
     let integrity: String = bak_ro.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if !integrity.eq_ignore_ascii_case("ok") {
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-backup".into(),
+            tx_id: "sqlite-v6-backup".into(),
             detail: format!("backup integrity_check failed: {integrity}"),
         });
     }
@@ -2607,14 +3536,14 @@ fn create_verified_online_backup(
         .map(|v| v.max(0) as u32)?;
     if bak_ver != pre_version {
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-backup".into(),
+            tx_id: "sqlite-v6-backup".into(),
             detail: format!("backup user_version {bak_ver} != expected {pre_version}"),
         });
     }
     let bak_fp = compute_structural_schema_fingerprint(&bak_ro)?;
     if bak_fp != expected_fp {
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-backup".into(),
+            tx_id: "sqlite-v6-backup".into(),
             detail: "backup structural schema fingerprint mismatch".into(),
         });
     }
@@ -2622,7 +3551,7 @@ fn create_verified_online_backup(
     let bak_hash = compute_canonical_logical_db_sha256(&bak_ro)?;
     if src_hash != bak_hash {
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-backup".into(),
+            tx_id: "sqlite-v6-backup".into(),
             detail: format!("backup logical content hash mismatch ({bak_hash} != {src_hash})"),
         });
     }
@@ -2980,6 +3909,34 @@ fn migrate_in_tx_to_v5(conn: &Connection, pre_version: u32) -> Result<()> {
     Ok(())
 }
 
+fn migrate_in_tx_v5_to_v6(conn: &Connection) -> Result<()> {
+    // 1. Additive columns on review_queue (`kind`, `drift_detail_json`).
+    let rq_cols = table_column_names(conn, "review_queue")?;
+    if !rq_cols.contains("kind") {
+        conn.execute_batch(
+            "ALTER TABLE review_queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'auto_wrap' CHECK (kind IN ('auto_wrap','tool_drift'));",
+        )?;
+    }
+    if !rq_cols.contains("drift_detail_json") {
+        conn.execute_batch("ALTER TABLE review_queue ADD COLUMN drift_detail_json TEXT NULL;")?;
+    }
+
+    // 2. Additive columns on server_manifests (`supports_server_discover`, `list_meta_json`).
+    let sm_cols = table_column_names(conn, "server_manifests")?;
+    if !sm_cols.contains("supports_server_discover") {
+        conn.execute_batch(
+            "ALTER TABLE server_manifests ADD COLUMN supports_server_discover INTEGER NULL CHECK (supports_server_discover IN (0, 1));",
+        )?;
+    }
+    if !sm_cols.contains("list_meta_json") {
+        conn.execute_batch("ALTER TABLE server_manifests ADD COLUMN list_meta_json TEXT NULL;")?;
+    }
+
+    // 3. Create new v6 tables & indexes idempotently.
+    conn.execute_batch(V6_NEW_TABLES_DDL)?;
+    Ok(())
+}
+
 fn build_legacy_idempotency_summary(key: &str, response_json: &str, created_at: i64) -> String {
     let op_hint = serde_json::from_str::<serde_json::Value>(response_json)
         .ok()
@@ -3011,14 +3968,14 @@ fn verify_fk_and_integrity_in_tx(conn: &Connection) -> Result<()> {
         let rowid: i64 = first.get(1).unwrap_or(0);
         let parent: String = first.get(2).unwrap_or_default();
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-fk-check".into(),
+            tx_id: "sqlite-v6-fk-check".into(),
             detail: format!("PRAGMA foreign_key_check failed on {tbl} rowid={rowid} -> {parent}"),
         });
     }
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if !integrity.eq_ignore_ascii_case("ok") {
         return Err(CoreError::NeedsManualReview {
-            tx_id: "sqlite-v5-integrity".into(),
+            tx_id: "sqlite-v6-integrity".into(),
             detail: format!("PRAGMA integrity_check failed: {integrity}"),
         });
     }
@@ -3318,16 +4275,17 @@ fn escape_sqlite_ident(ident: &str) -> String {
     ident.replace('"', "\"\"")
 }
 
-fn expected_v5_structural_fingerprint() -> &'static str {
-    static V5_FP: OnceLock<String> = OnceLock::new();
-    V5_FP.get_or_init(|| {
+fn expected_v6_structural_fingerprint() -> &'static str {
+    static V6_FP: OnceLock<String> = OnceLock::new();
+    V6_FP.get_or_init(|| {
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         conn.execute_batch(V5_DDL_STATEMENTS).expect("v5 DDL valid");
-        compute_structural_schema_fingerprint(&conn).expect("v5 structural fingerprint")
+        migrate_in_tx_v5_to_v6(&conn).expect("v6 DDL valid");
+        compute_structural_schema_fingerprint(&conn).expect("v6 structural fingerprint")
     })
 }
 
-fn matches_historical_v1_to_v4_fingerprint(pre_version: u32, actual_fp: &str) -> bool {
+fn matches_historical_v1_to_v5_fingerprint(pre_version: u32, actual_fp: &str) -> bool {
     static HIST_FPS: OnceLock<Vec<(u32, String)>> = OnceLock::new();
     let list = HIST_FPS.get_or_init(|| {
         let mut fps = Vec::new();
@@ -3548,6 +4506,7 @@ fn matches_historical_v1_to_v4_fingerprint(pre_version: u32, actual_fp: &str) ->
                  CREATE INDEX idx_synced_links_source ON synced_links(source_server_id);"
             ),
         );
+        add(5, V5_DDL_STATEMENTS);
         fps
     });
 
@@ -3630,11 +4589,14 @@ fn cleanup_unfinished_migration_tmps(dir: &Path, db_path: &Path) {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("state.db");
-    let tmp_prefix = format!(".{file_name}.pre-v5.");
+    let prefixes = [
+        format!(".{file_name}.pre-v5."),
+        format!(".{file_name}.pre-v{STATE_DB_SCHEMA_VERSION}."),
+    ];
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with(&tmp_prefix) && name.ends_with(".bak.tmp") {
+                if prefixes.iter().any(|p| name.starts_with(p)) && name.ends_with(".bak.tmp") {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -3793,6 +4755,7 @@ fn row_to_synced_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Synced
 }
 
 fn row_to_server_manifest(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerManifestRecord> {
+    let supports_discover: Option<i64> = row.get(19)?;
     Ok(ServerManifestRecord {
         server_id: row.get(0)?,
         protocol_version: row.get(1)?,
@@ -3813,6 +4776,8 @@ fn row_to_server_manifest(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerMan
         resources_json: row.get(16)?,
         row_hmac: row.get(17)?,
         captured_at: row.get(18)?,
+        supports_server_discover: supports_discover.map(|v| v != 0),
+        list_meta_json: row.get(20)?,
     })
 }
 
@@ -3988,6 +4953,102 @@ fn row_to_review_queue_item(
         redacted_preview_json: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        kind: row.get(10)?,
+        drift_detail_json: row.get(11)?,
+    }))
+}
+
+fn row_to_server_tool_policy(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerToolPolicyRecord> {
+    let enabled: i64 = row.get(2)?;
+    Ok(ServerToolPolicyRecord {
+        server_id: row.get(0)?,
+        tool_name: row.get(1)?,
+        enabled: enabled != 0,
+        updated_at: row.get(3)?,
+    })
+}
+
+fn row_to_tool_pin(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolPinRecord> {
+    let strict_block: i64 = row.get(3)?;
+    Ok(ToolPinRecord {
+        server_id: row.get(0)?,
+        approved_tools_sha256: row.get(1)?,
+        per_tool_hashes_json: row.get(2)?,
+        strict_block: strict_block != 0,
+        drift_state: row.get(4)?,
+        observed_tools_sha256: row.get(5)?,
+        observed_risk_flags_json: row.get(6)?,
+        pinned_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn row_to_tool_call_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCallActivityRecord> {
+    let ts: i64 = row.get(0)?;
+    let dur: i64 = row.get(4)?;
+    Ok(ToolCallActivityRecord {
+        ts_unix_ms: u64::try_from(ts.max(0)).unwrap_or(0),
+        client: row.get(1)?,
+        server_id: row.get(2)?,
+        tool_name: row.get(3)?,
+        duration_ms: u32::try_from(dur.max(0)).unwrap_or(u32::MAX),
+        outcome: row.get(5)?,
+    })
+}
+
+fn row_to_tool_call_summary(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ToolCallServerSummaryRecord> {
+    let calls: i64 = row.get(1)?;
+    let errors: i64 = row.get(2)?;
+    let blocked: i64 = row.get(3)?;
+    let last_ts: Option<i64> = row.get(4)?;
+    let avg_dur: Option<i64> = row.get(5)?;
+    let total_dur: i64 = row.get(6)?;
+    Ok(ToolCallServerSummaryRecord {
+        server_id: row.get(0)?,
+        calls_count: u32::try_from(calls.max(0)).unwrap_or(u32::MAX),
+        error_calls_count: u32::try_from(errors.max(0)).unwrap_or(u32::MAX),
+        blocked_calls_count: u32::try_from(blocked.max(0)).unwrap_or(u32::MAX),
+        last_call_unix_ms: last_ts.and_then(|v| u64::try_from(v).ok()),
+        avg_duration_ms: avg_dur
+            .map(|v| u32::try_from(v.max(0)).unwrap_or(u32::MAX))
+            .unwrap_or(0),
+        total_duration_ms: u64::try_from(total_dur.max(0)).unwrap_or(u64::MAX),
+    })
+}
+
+fn row_to_remote_synced_link(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<RemoteSyncedLinkRecord>> {
+    let link_id: String = row.get(0)?;
+    let source_slug: String = row.get(1)?;
+    let source_server_name: String = row.get(2)?;
+    let target_slug: String = row.get(3)?;
+    let target_server_name: String = row.get(4)?;
+    let injected_node_sha256: String = row.get(5)?;
+    let created_at: i64 = row.get(6)?;
+    let tombstoned_tx_id: Option<String> = row.get(7)?;
+
+    let Some(source_client) = ClientId::from_slug(&source_slug) else {
+        return Ok(Err(CoreError::InvalidState(format!(
+            "unknown source_client '{source_slug}' in remote_synced_links"
+        ))));
+    };
+    let Some(target_client) = ClientId::from_slug(&target_slug) else {
+        return Ok(Err(CoreError::InvalidState(format!(
+            "unknown target_client '{target_slug}' in remote_synced_links"
+        ))));
+    };
+    Ok(Ok(RemoteSyncedLinkRecord {
+        link_id,
+        source_client,
+        source_server_name,
+        target_client,
+        target_server_name,
+        injected_node_sha256,
+        created_at,
+        tombstoned_tx_id,
     }))
 }
 
@@ -4216,7 +5277,7 @@ mod tests {
             err,
             Err(CoreError::SchemaVersionTooNew {
                 found: 9,
-                supported: 5
+                supported: STATE_DB_SCHEMA_VERSION
             })
         ));
         let startup_err: serde_json::Value = serde_json::from_str(
@@ -4440,5 +5501,795 @@ mod tests {
             .unwrap(),
             IdempotencyLookup::BindingMismatch
         );
+    }
+
+    fn seed_v5_db(db_path: &Path) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(V5_DDL_STATEMENTS).unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+    }
+
+    fn insert_test_wrapped_server(db: &StateDb, server_id: &str, client: ClientId, name: &str) {
+        db.conn()
+            .execute(
+                "INSERT INTO wrapped_servers (
+                     server_id, client_host, config_source, server_name,
+                     original_raw_node, original_command_json, original_args_json, original_env_json,
+                     wrapped_node_sha256, wrapped_at
+                 ) VALUES (?1, ?2, '/tmp/cfg.json', ?3, '{}', '\"npx\"', '[]', '{}', 'sha-wrap', 1700000000)",
+                params![server_id, client.slug(), name],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_sqlite_v5_to_v6_migration_preserves_data_manifest_hmac_and_creates_pre_v6_backup() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        seed_v5_db(&db_path);
+
+        let hmac_key = [0x42u8; 32];
+        let v5_manifest_for_hmac = ServerManifestRecord {
+            server_id: "cursor__demo".into(),
+            protocol_version: "2025-03-26".into(),
+            cache_key_hmac: "ck-v5".into(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            config_hmac: "cfg-v5".into(),
+            binary_sha256: "bin-v5".into(),
+            client_caps_hash: "caps".into(),
+            cwd_hash: "cwd".into(),
+            roots_hash: String::new(),
+            client_info_hash: "cinfo".into(),
+            server_info_json: Some("{\"name\":\"demo\"}".into()),
+            instructions: Some("demo instructions".into()),
+            capabilities_json: "{\"tools\":{}}".into(),
+            tools_json: "[{\"name\":\"ping\"}]".into(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            row_hmac: String::new(),
+            captured_at: 1_700_000_050,
+            supports_server_discover: None,
+            list_meta_json: None,
+        };
+        let v5_row_hmac = compute_manifest_row_hmac(&hmac_key, &v5_manifest_for_hmac);
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO wrapped_servers (
+                     server_id, client_host, config_source, server_name,
+                     original_raw_node, original_command_json, original_args_json, original_env_json,
+                     wrapped_node_sha256, wrapped_at
+                 ) VALUES ('cursor__demo', 'cursor', '/tmp/mcp.json', 'demo', '{}', '\"npx\"', '[]', '{}', 'sha', 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO review_queue (
+                     instance_key, client, server_name, config_path, config_hmac, hmac_epoch,
+                     reason_codes_json, redacted_preview_json, created_at, updated_at
+                 ) VALUES ('cursor:pending', 'cursor', 'pending', '/tmp/mcp.json', 'hmac-p', 1, '[\"HAS_ENV\"]', '{}', 100, 101)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO server_manifests (
+                     server_id, protocol_version, cache_key_hmac, hmac_epoch, share_profile,
+                     config_hmac, binary_sha256, client_caps_hash, cwd_hash, roots_hash, client_info_hash,
+                     server_info_json, instructions, capabilities_json, tools_json, prompts_json, resources_json,
+                     row_hmac, captured_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    v5_manifest_for_hmac.server_id,
+                    v5_manifest_for_hmac.protocol_version,
+                    v5_manifest_for_hmac.cache_key_hmac,
+                    v5_manifest_for_hmac.hmac_epoch,
+                    v5_manifest_for_hmac.share_profile,
+                    v5_manifest_for_hmac.config_hmac,
+                    v5_manifest_for_hmac.binary_sha256,
+                    v5_manifest_for_hmac.client_caps_hash,
+                    v5_manifest_for_hmac.cwd_hash,
+                    v5_manifest_for_hmac.roots_hash,
+                    v5_manifest_for_hmac.client_info_hash,
+                    v5_manifest_for_hmac.server_info_json,
+                    v5_manifest_for_hmac.instructions,
+                    v5_manifest_for_hmac.capabilities_json,
+                    v5_manifest_for_hmac.tools_json,
+                    v5_manifest_for_hmac.prompts_json,
+                    v5_manifest_for_hmac.resources_json,
+                    v5_row_hmac,
+                    v5_manifest_for_hmac.captured_at,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Open migrates v5 -> v6 atomically and writes `.pre-v6.*.pinned.bak` (0600).
+        let db = StateDb::open(&db_path).unwrap();
+        let ver: u32 = db
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 6);
+        assert_eq!(
+            compute_structural_schema_fingerprint(db.conn()).unwrap(),
+            expected_v6_structural_fingerprint()
+        );
+
+        let baks: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("state.db.pre-v6.") && n.ends_with(".pinned.bak")
+            })
+            .collect();
+        assert_eq!(baks.len(), 1, "expected 1 pre-v6 pinned backup");
+        assert_eq!(
+            fs::metadata(baks[0].path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Migrated review_queue row retains all data with default kind = 'auto_wrap'.
+        let rq = db
+            .get_review_queue_item("cursor:pending")
+            .unwrap()
+            .expect("review_queue row preserved");
+        assert_eq!(rq.kind, "auto_wrap");
+        assert_eq!(rq.drift_detail_json, None);
+
+        // Migrated v5 server_manifests row STILL passes HMAC verification with NULL v6 columns!
+        let m_v5 = db
+            .get_manifest_v5("cursor__demo", "2025-03-26", "ck-v5", Some(&hmac_key))
+            .unwrap()
+            .expect("v5 manifest row must remain HMAC-valid after v6 migration");
+        assert_eq!(m_v5.supports_server_discover, None);
+        assert_eq!(m_v5.list_meta_json, None);
+
+        // Tampering with supports_server_discover on a migrated v5 row MUST fail HMAC verification!
+        db.conn()
+            .execute(
+                "UPDATE server_manifests SET supports_server_discover = 1 WHERE cache_key_hmac = 'ck-v5'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.get_manifest_v5("cursor__demo", "2025-03-26", "ck-v5", Some(&hmac_key))
+                .unwrap()
+                .is_none(),
+            "tampered v6 column on migrated row must fail HMAC verification"
+        );
+
+        // New v6 manifest row with supports_server_discover + list_meta_json authenticates both.
+        let mut m_v6 = ServerManifestRecord {
+            protocol_version: "2026-07-28".into(),
+            cache_key_hmac: "ck-v6".into(),
+            supports_server_discover: Some(true),
+            list_meta_json: Some("{\"tools\":{\"ui\":true}}".into()),
+            captured_at: 1_700_000_200,
+            ..v5_manifest_for_hmac
+        };
+        m_v6.row_hmac = compute_manifest_row_hmac(&hmac_key, &m_v6);
+        db.upsert_manifest(&m_v6).unwrap();
+        let loaded_v6 = db
+            .get_manifest_v5("cursor__demo", "2026-07-28", "ck-v6", Some(&hmac_key))
+            .unwrap()
+            .expect("v6 manifest row must pass HMAC verification");
+        assert_eq!(loaded_v6.supports_server_discover, Some(true));
+        assert_eq!(
+            loaded_v6.list_meta_json.as_deref(),
+            Some("{\"tools\":{\"ui\":true}}")
+        );
+
+        // Re-opening migrated v6 DB must skip backup & pass v6 structural verification.
+        drop(db);
+        let _db2 = StateDb::open(&db_path).unwrap();
+        let baks_after: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
+            .collect();
+        assert_eq!(
+            baks_after.len(),
+            1,
+            "re-opening v6 DB must not create extra backups"
+        );
+    }
+
+    #[test]
+    fn test_sqlite_v6_tool_policies_and_pins_crud_and_fk_cascade() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        // FK must reject policy/pin for nonexistent server_id.
+        assert!(db
+            .upsert_tool_policy("missing__srv", "t1", false, 100)
+            .is_err());
+        assert!(db
+            .set_tool_policy_mode("missing__srv", "allowlist", 100)
+            .is_err());
+
+        insert_test_wrapped_server(&db, "cursor__demo", ClientId::Cursor, "demo");
+
+        // Policy mode + per-tool policies CRUD
+        assert_eq!(db.get_tool_policy_mode("cursor__demo").unwrap(), None);
+        assert!(db
+            .set_tool_policy_mode("cursor__demo", "invalid_mode", 100)
+            .is_err());
+        db.set_tool_policy_mode("cursor__demo", "allowlist", 100)
+            .unwrap();
+        assert_eq!(
+            db.get_tool_policy_mode("cursor__demo").unwrap().as_deref(),
+            Some("allowlist")
+        );
+
+        db.upsert_tool_policy("cursor__demo", "tool_b", false, 101)
+            .unwrap();
+        db.upsert_tool_policy("cursor__demo", "tool_a", true, 102)
+            .unwrap();
+        let policies = db.list_tool_policies("cursor__demo").unwrap();
+        assert_eq!(policies.len(), 2);
+        assert_eq!(policies[0].tool_name, "tool_a");
+        assert!(policies[0].enabled);
+        assert_eq!(policies[1].tool_name, "tool_b");
+        assert!(!policies[1].enabled);
+
+        // Reset clears both tables for server_id
+        assert_eq!(db.reset_tool_policies("cursor__demo").unwrap(), 3);
+        assert!(db.list_tool_policies("cursor__demo").unwrap().is_empty());
+        assert_eq!(db.get_tool_policy_mode("cursor__demo").unwrap(), None);
+
+        // Re-populate policy + mode + tool_pin and verify ON DELETE CASCADE on wrapped_servers
+        db.set_tool_policy_mode("cursor__demo", "denylist", 200)
+            .unwrap();
+        db.upsert_tool_policy("cursor__demo", "drop_db", false, 201)
+            .unwrap();
+        let pin = ToolPinRecord {
+            server_id: "cursor__demo".into(),
+            approved_tools_sha256: "sha-approved".into(),
+            per_tool_hashes_json: "{\"ping\":\"h1\"}".into(),
+            strict_block: false,
+            drift_state: "clean".into(),
+            observed_tools_sha256: None,
+            observed_risk_flags_json: None,
+            pinned_at: 200,
+            updated_at: 200,
+        };
+        db.upsert_tool_pin(&pin).unwrap();
+        assert_eq!(db.get_tool_pin("cursor__demo").unwrap(), Some(pin));
+        assert!(db
+            .set_tool_pin_strict_block("cursor__demo", true, 205)
+            .unwrap());
+        assert!(
+            db.get_tool_pin("cursor__demo")
+                .unwrap()
+                .unwrap()
+                .strict_block
+        );
+        assert_eq!(db.list_tool_pins().unwrap().len(), 1);
+
+        // Invalid drift_state rejected by CHECK
+        let bad_pin = ToolPinRecord {
+            server_id: "cursor__demo".into(),
+            approved_tools_sha256: "a".into(),
+            per_tool_hashes_json: "{}".into(),
+            strict_block: false,
+            drift_state: "unknown_state".into(),
+            observed_tools_sha256: None,
+            observed_risk_flags_json: None,
+            pinned_at: 200,
+            updated_at: 200,
+        };
+        assert!(db.upsert_tool_pin(&bad_pin).is_err());
+
+        // Deleting wrapped server cascades to policies, modes, and pins!
+        assert!(db.delete_wrapped_server("cursor__demo").unwrap());
+        assert!(db.list_tool_policies("cursor__demo").unwrap().is_empty());
+        assert_eq!(db.get_tool_policy_mode("cursor__demo").unwrap(), None);
+        assert_eq!(db.get_tool_pin("cursor__demo").unwrap(), None);
+    }
+
+    #[test]
+    fn test_sqlite_v6_review_queue_kind_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        let auto_wrap_item = ReviewQueueRecord {
+            instance_key: "cursor:srv".into(),
+            client: ClientId::Cursor,
+            server_name: "srv".into(),
+            config_path: "/tmp/mcp.json".into(),
+            config_hmac: "hmac-aw".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"HAS_ENV\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 100,
+            updated_at: 100,
+            kind: "auto_wrap".into(),
+            drift_detail_json: None,
+        };
+        let drift_item = ReviewQueueRecord {
+            instance_key: "drift:cursor__srv".into(),
+            client: ClientId::Cursor,
+            server_name: "srv".into(),
+            config_path: "/tmp/mcp.json".into(),
+            config_hmac: "observed-sha256".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"TOOL_DRIFT\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 110,
+            updated_at: 110,
+            kind: "tool_drift".into(),
+            drift_detail_json: Some("{\"server_id\":\"cursor__srv\"}".into()),
+        };
+
+        db.upsert_review_queue_item(&auto_wrap_item).unwrap();
+        db.upsert_review_queue_item(&drift_item).unwrap();
+
+        assert_eq!(db.list_review_queue_items().unwrap().len(), 2);
+        assert_eq!(
+            db.list_review_queue_items_by_kind("auto_wrap").unwrap(),
+            vec![auto_wrap_item.clone()]
+        );
+        assert_eq!(
+            db.list_review_queue_items_by_kind("tool_drift").unwrap(),
+            vec![drift_item.clone()]
+        );
+
+        // Auto-wrap cleanup using delete_review_queue_item_by_kind MUST NOT delete tool_drift items!
+        assert!(!db
+            .delete_review_queue_item_by_kind("drift:cursor__srv", "auto_wrap")
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__srv")
+            .unwrap()
+            .is_some());
+
+        assert!(db
+            .delete_review_queue_item_by_kind("drift:cursor__srv", "tool_drift")
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__srv")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_sqlite_v6_tool_call_activity_batch_stats_prune_and_no_autoincrement() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        // Empty batch performs zero writes.
+        assert_eq!(db.insert_tool_call_batch(&[]).unwrap(), 0);
+        // No AUTOINCREMENT -> sqlite_sequence table must not exist.
+        assert!(!table_exists(db.conn(), "sqlite_sequence").unwrap());
+
+        let long_tool = "t".repeat(200);
+        let batch = vec![
+            ToolCallActivityRecord {
+                ts_unix_ms: 1_000,
+                client: "cursor".into(),
+                server_id: "cursor__a".into(),
+                tool_name: long_tool,
+                duration_ms: 40,
+                outcome: "ok".into(),
+            },
+            ToolCallActivityRecord {
+                ts_unix_ms: 2_000,
+                client: "cursor".into(),
+                server_id: "cursor__a".into(),
+                tool_name: "search".into(),
+                duration_ms: 60,
+                outcome: "tool_error".into(),
+            },
+            ToolCallActivityRecord {
+                ts_unix_ms: 3_000,
+                client: "claude_code".into(),
+                server_id: "cursor__a".into(),
+                tool_name: "blocked_fn".into(),
+                duration_ms: 0,
+                outcome: "blocked_policy".into(),
+            },
+            ToolCallActivityRecord {
+                ts_unix_ms: 4_000,
+                client: "cursor".into(),
+                server_id: "cursor__b".into(),
+                tool_name: "fetch".into(),
+                duration_ms: 120,
+                outcome: "blocked_drift".into(),
+            },
+        ];
+        assert_eq!(db.insert_tool_call_batch(&batch).unwrap(), 4);
+        assert!(!table_exists(db.conn(), "sqlite_sequence").unwrap());
+
+        // Invalid outcome fails CHECK constraint and rolls back cleanly.
+        let bad = vec![ToolCallActivityRecord {
+            ts_unix_ms: 5_000,
+            client: "cursor".into(),
+            server_id: "cursor__a".into(),
+            tool_name: "bad".into(),
+            duration_ms: 1,
+            outcome: "not_a_valid_outcome".into(),
+        }];
+        assert!(db.insert_tool_call_batch(&bad).is_err());
+
+        let stats = db.query_tool_call_stats(None, 500, 10).unwrap();
+        assert_eq!(stats.total_calls, 4);
+        assert_eq!(stats.by_server.len(), 2);
+        assert_eq!(stats.by_server[0].server_id, "cursor__a");
+        assert_eq!(stats.by_server[0].calls_count, 3);
+        assert_eq!(stats.by_server[0].error_calls_count, 1);
+        assert_eq!(stats.by_server[0].blocked_calls_count, 1);
+        assert_eq!(stats.by_server[0].last_call_unix_ms, Some(3_000));
+        assert_eq!(stats.by_server[0].avg_duration_ms, 33);
+        assert_eq!(stats.by_server[0].total_duration_ms, 100);
+        assert_eq!(stats.by_server[1].total_duration_ms, 120);
+        assert_eq!(stats.recent.len(), 4);
+        assert_eq!(stats.recent[0].ts_unix_ms, 4_000);
+        // Verify tool_name was clamped to 128 chars.
+        assert_eq!(stats.recent[3].tool_name.chars().count(), 128);
+
+        let filtered = db
+            .query_tool_call_stats(Some("cursor__b"), 500, 10)
+            .unwrap();
+        assert_eq!(filtered.total_calls, 1);
+        assert_eq!(filtered.by_server[0].blocked_calls_count, 1);
+
+        let per_tool = db.query_per_tool_call_counts("cursor__a", 500).unwrap();
+        assert_eq!(per_tool.len(), 3);
+
+        // Prune check: insert 10_040 more rows -> capped at exactly TOOL_CALL_ACTIVITY_MAX_ROWS (10_000).
+        let big_batch: Vec<ToolCallActivityRecord> = (0..10_040u64)
+            .map(|i| ToolCallActivityRecord {
+                ts_unix_ms: 10_000 + i,
+                client: "cursor".into(),
+                server_id: "cursor__a".into(),
+                tool_name: "ping".into(),
+                duration_ms: 5,
+                outcome: "ok".into(),
+            })
+            .collect();
+        db.insert_tool_call_batch(&big_batch).unwrap();
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM tool_call_activity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, TOOL_CALL_ACTIVITY_MAX_ROWS as i64);
+        let min_ts: i64 = db
+            .conn()
+            .query_row("SELECT MIN(ts_unix_ms) FROM tool_call_activity", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(min_ts, 10_040);
+    }
+
+    #[test]
+    fn test_sqlite_v6_remote_synced_links_crud_and_tombstones() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        let rec = RemoteSyncedLinkRecord {
+            link_id: "rlink-1".into(),
+            source_client: ClientId::Cursor,
+            source_server_name: "linear".into(),
+            target_client: ClientId::ClaudeCode,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-remote-1".into(),
+            created_at: 1_700_000_000,
+            tombstoned_tx_id: None,
+        };
+        // Works without any wrapped_servers row!
+        db.upsert_remote_synced_link(&rec).unwrap();
+        assert_eq!(db.list_remote_synced_links().unwrap(), vec![rec.clone()]);
+        assert_eq!(
+            db.list_remote_synced_links_for_source(ClientId::Cursor, "linear")
+                .unwrap(),
+            vec![rec.clone()]
+        );
+
+        assert!(db.tombstone_remote_synced_link("rlink-1", "tx-r1").unwrap());
+        assert!(db.list_remote_synced_links().unwrap().is_empty());
+
+        assert_eq!(
+            db.untombstone_remote_synced_links_for_tx("tx-r1").unwrap(),
+            1
+        );
+        assert_eq!(db.list_remote_synced_links().unwrap().len(), 1);
+
+        assert!(db.tombstone_remote_synced_link("rlink-1", "tx-r2").unwrap());
+        assert_eq!(
+            db.delete_tombstoned_remote_synced_links_for_tx("tx-r2")
+                .unwrap(),
+            1
+        );
+
+        db.upsert_remote_synced_link(&rec).unwrap();
+        assert!(db.delete_remote_synced_link("rlink-1").unwrap());
+        assert!(db.list_remote_synced_links().unwrap().is_empty());
+
+        // Single-owner replacement on `(target_client, target_server_name)` displaces prior owner.
+        let owner_a = RemoteSyncedLinkRecord {
+            link_id: "rlink-a".into(),
+            source_client: ClientId::Cursor,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-same".into(),
+            created_at: 1_700_000_001,
+            tombstoned_tx_id: None,
+        };
+        let owner_b = RemoteSyncedLinkRecord {
+            link_id: "rlink-b".into(),
+            source_client: ClientId::Cline,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-same".into(),
+            created_at: 1_700_000_002,
+            tombstoned_tx_id: None,
+        };
+        assert!(db
+            .replace_remote_synced_link_for_target(&owner_a)
+            .unwrap()
+            .is_empty());
+        let displaced = db.replace_remote_synced_link_for_target(&owner_b).unwrap();
+        assert_eq!(displaced, vec![owner_a]);
+        assert_eq!(
+            db.list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+                .unwrap(),
+            vec![owner_b]
+        );
+    }
+
+    #[test]
+    fn test_query_tool_call_stats_preserves_exact_total_duration_ms_without_rounding_drift() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+        let batch = vec![
+            ToolCallActivityRecord {
+                ts_unix_ms: 1_000,
+                client: "cursor".into(),
+                server_id: "cursor__fast".into(),
+                tool_name: "ping".into(),
+                duration_ms: 0,
+                outcome: "ok".into(),
+            },
+            ToolCallActivityRecord {
+                ts_unix_ms: 2_000,
+                client: "cursor".into(),
+                server_id: "cursor__fast".into(),
+                tool_name: "ping".into(),
+                duration_ms: 1,
+                outcome: "ok".into(),
+            },
+        ];
+        db.insert_tool_call_batch(&batch).unwrap();
+        let stats = db
+            .query_tool_call_stats(Some("cursor__fast"), 0, 10)
+            .unwrap();
+        assert_eq!(stats.by_server.len(), 1);
+        assert_eq!(stats.by_server[0].calls_count, 2);
+        // SQLite ROUND(0.5) = 1, so avg_duration_ms is 1, while exact total_duration_ms is 1 (not 2!).
+        assert_eq!(stats.by_server[0].avg_duration_ms, 1);
+        assert_eq!(stats.by_server[0].total_duration_ms, 1);
+    }
+
+    #[test]
+    fn test_r2_atomic_tool_policy_update_and_compare_and_delete_review_queue() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        // Seed a wrapped server so FK constraints on server_tool_policies / modes hold.
+        insert_test_wrapped_server(&db, "cursor__demo", ClientId::Cursor, "demo");
+
+        // 1. Atomic policy update succeeds cleanly (reset + mode + multiple entries).
+        db.apply_tool_policy_update_atomic(
+            "cursor__demo",
+            true,
+            Some("allowlist"),
+            &[("read".into(), true), ("write".into(), false)],
+            1_700_000_100,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_tool_policy_mode("cursor__demo").unwrap().as_deref(),
+            Some("allowlist")
+        );
+        assert_eq!(db.list_tool_policies("cursor__demo").unwrap().len(), 2);
+
+        // 2. If a subsequent update with `reset = true` fails (invalid mode violating CHECK),
+        //    SQLite rolls back the entire transaction so prior mode + policies stay intact!
+        let err = db.apply_tool_policy_update_atomic(
+            "cursor__demo",
+            true,
+            Some("invalid_mode"),
+            &[("delete".into(), false)],
+            1_700_000_200,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            db.get_tool_policy_mode("cursor__demo").unwrap().as_deref(),
+            Some("allowlist")
+        );
+        let preserved = db.list_tool_policies("cursor__demo").unwrap();
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(preserved[0].tool_name, "read");
+        assert!(preserved[0].enabled);
+
+        // 3. Compare-and-delete on review_queue never deletes a newer drift item with different HMAC.
+        let item = ReviewQueueRecord {
+            instance_key: "tool_drift:cursor__demo".into(),
+            client: ClientId::Cursor,
+            server_name: "demo".into(),
+            config_path: "/home/dev/.cursor/mcp.json".into(),
+            config_hmac: "hmac-newer-drift".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"tool_drift\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_200,
+            kind: "tool_drift".into(),
+            drift_detail_json: Some("{}".into()),
+        };
+        db.upsert_review_queue_item(&item).unwrap();
+
+        // Stale HMAC MUST NOT delete the newer row.
+        assert!(!db
+            .delete_review_queue_item_by_kind_and_hmac(
+                "tool_drift:cursor__demo",
+                "tool_drift",
+                "hmac-older-stale"
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("tool_drift:cursor__demo")
+            .unwrap()
+            .is_some());
+
+        // Matching HMAC deletes it cleanly.
+        assert!(db
+            .delete_review_queue_item_by_kind_and_hmac(
+                "tool_drift:cursor__demo",
+                "tool_drift",
+                "hmac-newer-drift"
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("tool_drift:cursor__demo")
+            .unwrap()
+            .is_none());
+
+        // 4. `list_remote_synced_links_for_target` and `authoritative_remote_link_owner` agree
+        //    deterministically by `(created_at, link_id)` regardless of SQLite rowid / insertion order.
+        let link_z = RemoteSyncedLinkRecord {
+            link_id: "rlink-z".into(),
+            source_client: ClientId::Cursor,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-1".into(),
+            created_at: 1_700_000_500,
+            tombstoned_tx_id: None,
+        };
+        let link_a = RemoteSyncedLinkRecord {
+            link_id: "rlink-a".into(),
+            source_client: ClientId::Cline,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-1".into(),
+            created_at: 1_700_000_500,
+            tombstoned_tx_id: None,
+        };
+        // Insert `rlink-z` FIRST (lower rowid), then `rlink-a` SECOND (higher rowid).
+        db.upsert_remote_synced_link(&link_z).unwrap();
+        db.upsert_remote_synced_link(&link_a).unwrap();
+
+        let all_links = db.list_remote_synced_links().unwrap();
+        let target_links = db
+            .list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+            .unwrap();
+        assert_eq!(target_links, vec![link_a.clone(), link_z.clone()]);
+        assert_eq!(
+            authoritative_remote_link_owner(&all_links, ClientId::GeminiCli, "linear"),
+            Some(&link_z)
+        );
+        assert_eq!(
+            authoritative_remote_link_owner(&target_links, ClientId::GeminiCli, "linear"),
+            Some(&link_z)
+        );
+
+        // 5. Monotonic review revision (`rowid`) prevents a stale reload from deleting a newer
+        //    review row even when `instance_key`, `kind`, `config_hmac`, and `updated_at` match!
+        let drift_a1 = ReviewQueueRecord {
+            instance_key: "drift:cursor__demo".into(),
+            client: ClientId::Cursor,
+            server_name: "demo".into(),
+            config_path: "/home/dev/.cursor/mcp.json".into(),
+            config_hmac: "digest-same-a".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"tool_drift\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 1_700_000_600,
+            updated_at: 1_700_000_600,
+            kind: "tool_drift".into(),
+            drift_detail_json: Some("{\"risk_flags\":[]}".into()),
+        };
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a1) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+
+        // Intervening drift B and re-emitted drift A2 at the EXACT same wall-clock second.
+        let mut drift_b = drift_a1.clone();
+        drift_b.config_hmac = "digest-b".into();
+        db.upsert_review_queue_item(&drift_b).unwrap();
+        let (_, rev_b) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_b > rev_a1);
+
+        let mut drift_a2 = drift_a1.clone();
+        drift_a2.drift_detail_json = Some("{\"risk_flags\":[\"poison_hidden_unicode\"]}".into());
+        db.upsert_review_queue_item(&drift_a2).unwrap();
+        let (loaded_a2, rev_a2) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a2 > rev_b);
+        assert_eq!(loaded_a2.created_at, 1_700_000_600);
+
+        // Stale reload carrying `(digest-same-a, rev_a1)` MUST NOT delete `drift_a2`!
+        assert!(!db
+            .delete_review_queue_item_by_kind_hmac_and_rowid(
+                "drift:cursor__demo",
+                "tool_drift",
+                "digest-same-a",
+                rev_a1,
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__demo")
+            .unwrap()
+            .is_some());
+
+        // Matching `(digest-same-a, rev_a2)` deletes cleanly!
+        assert!(db
+            .delete_review_queue_item_by_kind_hmac_and_rowid(
+                "drift:cursor__demo",
+                "tool_drift",
+                "digest-same-a",
+                rev_a2,
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("drift:cursor__demo")
+            .unwrap()
+            .is_none());
+
+        // Re-inserting after empty-table delete still advances revision strictly past `rev_a2`!
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a3) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a3 > rev_a2);
+
+        // Second WAL connection interleaving writes with `upsert_review_queue_item` succeeds
+        // cleanly without deferred read-to-write `SQLITE_BUSY` upgrade errors.
+        let db2 = StateDb::open(&tmp.path().join("state.db")).unwrap();
+        let mut drift_other = drift_a1.clone();
+        drift_other.instance_key = "drift:cursor__other".into();
+        db2.upsert_review_queue_item(&drift_other).unwrap();
+        db.upsert_review_queue_item(&drift_a1).unwrap();
+        let (_, rev_a4) = db
+            .get_review_queue_item_with_rowid("drift:cursor__demo")
+            .unwrap()
+            .unwrap();
+        assert!(rev_a4 > rev_a3);
     }
 }

@@ -610,6 +610,8 @@ fn broker_protocol_round_trips_and_hello_has_no_cwd_field() {
             client_info_hash: "cinfo-h".to_string(),
             server_info_json: Some("{\"name\":\"cg\",\"version\":\"1.0\"}".to_string()),
             instructions: Some("use cg".to_string()),
+            supports_server_discover: None,
+            list_meta_json: None,
         },
         BrokerReport::PoolMetricsSnapshot(stats),
         BrokerReport::DeShareNotice {
@@ -681,6 +683,8 @@ fn v2_protocol_dtos_backwards_compatible_with_v1_json_and_commands() {
         sleeping: 2,
         saved_mb: 420,
         broker_alive: true,
+        tok_total: 0,
+        tok_grade: String::new(),
     };
     let v2_status_json = serde_json::to_vec(&v2_status).unwrap();
     assert!(

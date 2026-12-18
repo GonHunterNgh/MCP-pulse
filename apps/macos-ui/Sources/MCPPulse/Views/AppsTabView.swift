@@ -4,6 +4,7 @@ import SwiftUI
 struct AppsTabView: View {
     @Bindable var coordinator: AppCoordinator
     @Bindable var vm: DashboardViewModel
+    @FocusState private var isSearchFocused: Bool
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -41,6 +42,9 @@ struct AppsTabView: View {
                 }
                 .listStyle(.inset)
             }
+        }
+        .onChange(of: vm.searchFocusNonce) { _, _ in
+            isSearchFocused = true
         }
     }
 
@@ -90,6 +94,7 @@ struct AppsTabView: View {
             TextField(l10n.appsSearchPlaceholder, text: $vm.appSearchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 180, maxWidth: 260)
+                .focused($isSearchFocused)
 
             Toggle(l10n.appsShowSystem, isOn: $vm.showSystemProcesses)
                 .toggleStyle(.switch)

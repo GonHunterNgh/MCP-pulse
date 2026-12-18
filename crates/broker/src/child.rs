@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -13,6 +13,10 @@ use std::time::Duration;
 use mcp_pulse_core::config::parse_original_env_json_pairs;
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
 use mcp_pulse_core::macos::code_sign::static_signing_identifier;
+use mcp_pulse_core::macos::keychain::{
+    is_keychain_uri, parse_keychain_uri, read_secret as read_keychain_secret, KeychainRef,
+    KeychainResult,
+};
 use mcp_pulse_core::macos::proc_collect::{
     collect_descendants_via_proc_listchildpids, is_pid_alive_non_zombie, kill_pgid_and_descendants,
     read_process_pidpath, verify_pid_identity,
@@ -30,6 +34,7 @@ use mcp_pulse_core::policy::path_probe::{
 use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord};
 use mcp_pulse_ipc::framing_v2::HARD_MAX_MESSAGE_SIZE;
+use secrecy::zeroize::{Zeroize, Zeroizing};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -591,6 +596,28 @@ impl UpstreamChildHandle {
     }
 }
 
+pub type KeychainSecretResolver =
+    Arc<dyn Fn(&KeychainRef) -> KeychainResult<SecretString> + Send + Sync>;
+
+/// Optional override hook for resolving `keychain://...` environment references at child spawn
+/// time. Production leaves this `None` (calling `mcp_pulse_core::macos::keychain::read_secret`);
+/// tests inject a deterministic in-memory closure without touching the host login Keychain.
+#[derive(Clone)]
+pub struct KeychainResolverHook(pub KeychainSecretResolver);
+
+impl std::fmt::Debug for KeychainResolverHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeychainResolverHook(<fn>)")
+    }
+}
+
+fn zeroize_env_vec(env_vec: &mut Vec<(String, String)>) {
+    for (_, val) in env_vec.iter_mut() {
+        val.zeroize();
+    }
+    env_vec.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_upstream_child(
     spec: &UpstreamLaunchSpec,
@@ -602,22 +629,96 @@ pub fn spawn_upstream_child(
     stderr_logger: RotatingLogWriter,
     stdout_tx: mpsc::UnboundedSender<UpstreamStdoutEvent>,
 ) -> Result<UpstreamChildHandle, String> {
-    // VF1: Atomically persist epoch record (F_FULLFSYNC) BEFORE spawning child!
-    epoch_file
-        .record_server_before_spawn(ExpectedServerEpoch {
-            server_id: spec.record.server_id.clone(),
-            exe_path: spec.exe_realpath.clone(),
-            logical_fingerprint: spec.logical_fingerprint.clone(),
-        })
-        .map_err(|e| format!("failed to write epoch file before spawn: {e}"))?;
+    spawn_upstream_child_with_resolver(
+        spec,
+        cwd,
+        epoch,
+        epoch_file,
+        paths,
+        soft_stdout_limit,
+        stderr_logger,
+        stdout_tx,
+        None,
+    )
+}
 
-    let mut clean_env: Vec<(String, String)> = spec
-        .env_map
-        .iter()
-        .filter(|(k, _)| k.as_str() != "PATH" && k.as_str() != "MCP_PULSE_BROKER_EPOCH")
-        .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
-        .collect();
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_upstream_child_with_resolver(
+    spec: &UpstreamLaunchSpec,
+    cwd: Option<&str>,
+    epoch: &str,
+    epoch_file: &BrokerEpochFile,
+    paths: &AppPaths,
+    soft_stdout_limit: usize,
+    stderr_logger: RotatingLogWriter,
+    stdout_tx: mpsc::UnboundedSender<UpstreamStdoutEvent>,
+    keychain_resolver: Option<&KeychainResolverHook>,
+) -> Result<UpstreamChildHandle, String> {
+    // Resolve `keychain://...` references ONLY at spawn time (never on sleeping discovery!)
+    // so `config_hmac` stays stable across secret rotation and Keychain is never touched idle.
+    let mut clean_env: Vec<(String, String)> = Vec::with_capacity(spec.env_map.len() + 1);
+    let mut resolved_keychain_secrets: Vec<SecretString> = Vec::new();
+    for (k, v) in &spec.env_map {
+        // Keep spawn-time exclusion for broker-managed env keys (paired with daemon bind-time
+        // rejection so ordinary launches always receive broker-controlled PATH and epoch).
+        if k.as_str() == "PATH" || k.as_str() == "MCP_PULSE_BROKER_EPOCH" {
+            continue;
+        }
+        let raw_val = v.expose_secret();
+        if spec.server_only_env_map.contains_key(k) && is_keychain_uri(raw_val) {
+            let kref = match parse_keychain_uri(raw_val) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    zeroize_env_vec(&mut clean_env);
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: invalid keychain URI for env '{k}'"
+                    ));
+                }
+                Err(e) => {
+                    zeroize_env_vec(&mut clean_env);
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: invalid keychain URI for env '{k}': {e}"
+                    ));
+                }
+            };
+            let resolved = match keychain_resolver {
+                Some(hook) => (hook.0)(&kref),
+                None => read_keychain_secret(&kref),
+            };
+            match resolved {
+                Ok(secret) => {
+                    clean_env.push((k.clone(), secret.expose_secret().to_string()));
+                    resolved_keychain_secrets.push(secret);
+                }
+                Err(err) => {
+                    zeroize_env_vec(&mut clean_env);
+                    if err.is_locked() {
+                        return Err(format!(
+                            "ERR_KEYCHAIN_LOCKED: failed resolving Keychain env '{k}' ({}): {err}",
+                            kref.format_keychain_uri()
+                        ));
+                    }
+                    return Err(format!(
+                        "ERR_KEYCHAIN_UNAVAILABLE: failed resolving Keychain env '{k}' ({}): {err}",
+                        kref.format_keychain_uri()
+                    ));
+                }
+            }
+        } else {
+            clean_env.push((k.clone(), raw_val.to_string()));
+        }
+    }
     clean_env.push(("MCP_PULSE_BROKER_EPOCH".to_string(), epoch.to_string()));
+
+    // VF1: Atomically persist epoch record (F_FULLFSYNC) BEFORE spawning child!
+    if let Err(e) = epoch_file.record_server_before_spawn(ExpectedServerEpoch {
+        server_id: spec.record.server_id.clone(),
+        exe_path: spec.exe_realpath.clone(),
+        logical_fingerprint: spec.logical_fingerprint.clone(),
+    }) {
+        zeroize_env_vec(&mut clean_env);
+        return Err(format!("failed to write epoch file before spawn: {e}"));
+    }
 
     let valid_cwd = cwd.map(PathBuf::from).filter(|p| p.is_dir());
 
@@ -628,7 +729,7 @@ pub fn spawn_upstream_child(
             None
         };
 
-    let clean_spec = CleanSpawnSpec {
+    let mut clean_spec = CleanSpawnSpec {
         program: PathBuf::from(&spec.command),
         args: spec.args.clone(),
         cwd: valid_cwd,
@@ -641,7 +742,13 @@ pub fn spawn_upstream_child(
         new_process_group: true,
     };
 
-    let mut std_child = spawn_clean(&clean_spec, &[]).map_err(|e| {
+    let spawn_res = spawn_clean(&clean_spec, &[]);
+    // Immediately zeroize the broker-owned `clean_spec.env` buffer (including resolved Keychain
+    // secrets); note that the OS process builder inside `spawn_clean` holds its own temporary env
+    // copy until dropped, and resolved values are never logged or sent over IPC.
+    zeroize_env_vec(&mut clean_spec.env);
+
+    let mut std_child = spawn_res.map_err(|e| {
         format!(
             "failed to spawn upstream '{}' via spawn_clean: {e}",
             spec.command
@@ -736,15 +843,21 @@ pub fn spawn_upstream_child(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let server_label = spec.record.server_id.clone();
-    let literal_secrets = spec.server_only_env_secrets.clone();
+    let inferred_secrets = spec.server_only_env_secrets.clone();
 
     let stderr_task = tokio::spawn(async move {
         let mut stderr = stderr;
-        let mut scrubber = RollingStderrScrubber::new(&home_dir, &literal_secrets);
-        let mut buf = [0u8; STDERR_ROLLING_OVERLAP_BYTES];
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            &home_dir,
+            &inferred_secrets,
+            &resolved_keychain_secrets,
+        );
+        drop(inferred_secrets);
+        drop(resolved_keychain_secrets);
+        let mut buf = Zeroizing::new([0u8; STDERR_ROLLING_OVERLAP_BYTES]);
 
         loop {
-            match stderr.read(&mut buf).await {
+            match stderr.read(&mut *buf).await {
                 Ok(0) | Err(_) => {
                     for line in scrubber.finish() {
                         record_scrubbed_stderr_chunk(
@@ -934,89 +1047,202 @@ async fn read_bounded_ndjson_line<R: AsyncRead + Unpin>(
 }
 
 pub fn collect_literal_env_secrets(env_map: &HashMap<String, SecretString>) -> Vec<SecretString> {
-    let mut unique = HashSet::new();
+    let mut ordered: Vec<Zeroizing<String>> = Vec::new();
     for val in env_map.values() {
         let raw = val.expose_secret();
         if raw.len() >= 6 && raw != "[REDACTED]" && raw != "[REDACTED_ENV]" {
-            unique.insert(raw.to_string());
+            ordered.push(Zeroizing::new(raw.to_string()));
         }
     }
-    let mut sorted: Vec<String> = unique.into_iter().collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    sorted.into_iter().map(SecretString::from).collect()
+    ordered.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+    ordered.dedup_by(|a, b| a.as_str() == b.as_str());
+    ordered
+        .into_iter()
+        .map(|s| SecretString::from(s.as_str()))
+        .collect()
 }
 
 /// 4 KiB rolling-overlap `stderr` secret scrubber (`G0-H6`):
 /// Retains a tail overlap of at least 4 KiB (or max encoded secret length + 128) across chunk
-/// boundaries so split secrets NEVER leak. Scrubs literal env secrets, Base64/URL-encoded forms
-/// of env secrets, URL userinfo (`scheme://user:pass@host`), `Bearer`/`Authorization:`, `sk-*`,
-/// sensitive KV pairs, and `$HOME` normalization.
+/// boundaries — and retains any possible prefix of a multiline secret even across `\n` — so
+/// split secrets NEVER leak. Scrubs literal env secrets, all nonempty resolved Keychain secrets
+/// (regardless of length), Base64/URL-encoded forms, URL userinfo (`scheme://user:pass@host`),
+/// `Bearer`/`Authorization:`, `sk-*`, sensitive KV pairs, and `$HOME` normalization.
 pub struct RollingStderrScrubber {
     home_dir: String,
-    expanded_secrets: Vec<String>,
+    expanded_secrets: Vec<SecretString>,
+    first_bytes: [bool; 256],
+    max_pattern_len: usize,
     overlap_bytes: usize,
     pending: Vec<u8>,
+    /// Merged byte ranges `[start, end)` within `pending` that were already confirmed as secret
+    /// bytes before being retained (e.g., clamped overlapping spans or spans inside a held-back
+    /// strict-prefix tail). Every range lies within the valid-UTF-8 prefix of `pending`, so byte
+    /// offsets remain exact across subsequent `push_chunk` appends and `finish()`.
+    covered_spans: Vec<(usize, usize)>,
+}
+
+impl Drop for RollingStderrScrubber {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+        self.covered_spans.clear();
+    }
 }
 
 impl RollingStderrScrubber {
     pub fn new(home_dir: &str, literal_secrets: &[SecretString]) -> Self {
-        let expanded_secrets = expand_secret_variants(literal_secrets);
-        let max_secret_len = expanded_secrets.iter().map(String::len).max().unwrap_or(0);
-        let overlap_bytes = STDERR_ROLLING_OVERLAP_BYTES.max(max_secret_len.saturating_add(128));
+        Self::new_with_explicit_secrets(home_dir, literal_secrets, &[])
+    }
+
+    pub fn new_with_explicit_secrets(
+        home_dir: &str,
+        inferred_secrets: &[SecretString],
+        explicit_secrets: &[SecretString],
+    ) -> Self {
+        let expanded_secrets =
+            expand_secret_variants_with_explicit(inferred_secrets, explicit_secrets);
+        let mut first_bytes = [false; 256];
+        let mut max_pattern_len = 0usize;
+        for secret in &expanded_secrets {
+            let bytes = secret.expose_secret().as_bytes();
+            if let Some(&b0) = bytes.first() {
+                first_bytes[b0 as usize] = true;
+                max_pattern_len = max_pattern_len.max(bytes.len());
+            }
+        }
+        let overlap_bytes = STDERR_ROLLING_OVERLAP_BYTES.max(max_pattern_len.saturating_add(128));
         Self {
             home_dir: home_dir.to_string(),
             expanded_secrets,
+            first_bytes,
+            max_pattern_len,
             overlap_bytes,
             pending: Vec::with_capacity(overlap_bytes * 2),
+            covered_spans: Vec::new(),
         }
+    }
+
+    fn set_next_pending(
+        &mut self,
+        next_pending: Vec<u8>,
+        raw_start: usize,
+        retained_covered: Vec<(usize, usize)>,
+    ) {
+        self.pending.zeroize();
+        self.pending = next_pending;
+        self.covered_spans = retained_covered
+            .into_iter()
+            .map(|(s, e)| (raw_start.saturating_add(s), raw_start.saturating_add(e)))
+            .collect();
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
         self.pending.extend_from_slice(chunk);
         let mut emitted = Vec::new();
 
-        // 1. Emit complete newline-delimited lines when present, scrubbing the full pending window
-        //    so secrets split across chunk boundaries prior to `\n` are reassembled first.
+        // 1. Emit complete newline-delimited lines from left-to-right confirmed literal-scrubbed
+        //    output, retaining ONLY the unresolved suffix (< max_pattern_len bytes) across reads
+        //    even across internal newlines or overlapping repeated matches.
         if self.pending.contains(&b'\n') {
             let valid_len = utf8_complete_prefix_len(&self.pending);
             if valid_len > 0 {
-                let tail_raw = self.pending[valid_len..].to_vec();
-                let window_text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
-                let scrubbed =
-                    scrub_expanded_text(&window_text, &self.home_dir, &self.expanded_secrets);
-                if let Some(last_nl) = scrubbed.rfind('\n') {
-                    let completed = &scrubbed[..last_nl];
-                    for line in completed.split('\n') {
+                let tail_raw = Zeroizing::new(self.pending[valid_len..].to_vec());
+                let window_text = Zeroizing::new(
+                    String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
+                );
+                let (confirmed, unresolved_start, retained_covered) =
+                    consume_confirmed_literals_preserving_tail(
+                        &window_text,
+                        &self.expanded_secrets,
+                        &self.first_bytes,
+                        self.max_pattern_len,
+                        &self.covered_spans,
+                    );
+                if let Some(last_nl) = confirmed.rfind('\n') {
+                    let completed_scrubbed =
+                        scrub_regex_only(&confirmed[..last_nl], &self.home_dir);
+                    for line in completed_scrubbed.split('\n') {
                         push_bounded_emitted_lines(line, &mut emitted);
                     }
-                    let rest = &scrubbed[last_nl + 1..];
-                    self.pending.clear();
-                    self.pending.extend_from_slice(rest.as_bytes());
-                    self.pending.extend_from_slice(&tail_raw);
+                    let rest_confirmed = &confirmed[last_nl + 1..];
+                    let retained_raw = &window_text[unresolved_start..];
+                    let mut next_pending = Vec::with_capacity(
+                        rest_confirmed.len() + retained_raw.len() + tail_raw.len(),
+                    );
+                    next_pending.extend_from_slice(rest_confirmed.as_bytes());
+                    next_pending.extend_from_slice(retained_raw.as_bytes());
+                    next_pending.extend_from_slice(&tail_raw);
+                    self.set_next_pending(next_pending, rest_confirmed.len(), retained_covered);
                     return emitted;
                 }
             }
         }
 
-        // 2. When un-newlined output reaches 2 * overlap_bytes, scrub the entire rolling window
-        //    and emit only the prefix, retaining at least `overlap_bytes` tail in `self.pending`.
+        // 2. When buffered output reaches 2 * overlap_bytes without an emittable newline, consume
+        //    confirmed literal matches left-to-right (bounding unresolved tail strictly below
+        //    `max_pattern_len`), emit excess beyond `overlap_bytes`, and retain bounded tail.
         if self.pending.len() >= self.overlap_bytes.saturating_mul(2) {
             let valid_len = utf8_complete_prefix_len(&self.pending);
             if valid_len > self.overlap_bytes {
-                let tail_raw = self.pending[valid_len..].to_vec();
-                let window_text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
-                let scrubbed =
-                    scrub_expanded_text(&window_text, &self.home_dir, &self.expanded_secrets);
-                if scrubbed.len() > self.overlap_bytes {
-                    let target_split = scrubbed.len() - self.overlap_bytes;
-                    let emit_end = safe_scrubbed_split_index(&scrubbed, target_split);
-                    if emit_end > 0 {
-                        push_bounded_emitted_lines(&scrubbed[..emit_end], &mut emitted);
-                        let rest = &scrubbed[emit_end..];
-                        self.pending.clear();
-                        self.pending.extend_from_slice(rest.as_bytes());
-                        self.pending.extend_from_slice(&tail_raw);
+                let tail_raw = Zeroizing::new(self.pending[valid_len..].to_vec());
+                let window_text = Zeroizing::new(
+                    String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
+                );
+                let (confirmed, unresolved_start, retained_covered) =
+                    consume_confirmed_literals_preserving_tail(
+                        &window_text,
+                        &self.expanded_secrets,
+                        &self.first_bytes,
+                        self.max_pattern_len,
+                        &self.covered_spans,
+                    );
+                let retained_raw = &window_text[unresolved_start..];
+                if confirmed.len() > self.overlap_bytes {
+                    let scrubbed_confirmed =
+                        Zeroizing::new(scrub_regex_only(&confirmed, &self.home_dir));
+                    if scrubbed_confirmed.len() > self.overlap_bytes {
+                        let target_split = scrubbed_confirmed.len() - self.overlap_bytes;
+                        let emit_end = safe_scrubbed_split_index(&scrubbed_confirmed, target_split);
+                        if emit_end > 0 {
+                            push_bounded_emitted_lines(
+                                &scrubbed_confirmed[..emit_end],
+                                &mut emitted,
+                            );
+                            let rest_scrubbed = &scrubbed_confirmed[emit_end..];
+                            let mut next_pending = Vec::with_capacity(
+                                rest_scrubbed.len() + retained_raw.len() + tail_raw.len(),
+                            );
+                            next_pending.extend_from_slice(rest_scrubbed.as_bytes());
+                            next_pending.extend_from_slice(retained_raw.as_bytes());
+                            next_pending.extend_from_slice(&tail_raw);
+                            self.set_next_pending(
+                                next_pending,
+                                rest_scrubbed.len(),
+                                retained_covered,
+                            );
+                        }
+                    } else {
+                        let mut next_pending = Vec::with_capacity(
+                            confirmed.len() + retained_raw.len() + tail_raw.len(),
+                        );
+                        next_pending.extend_from_slice(confirmed.as_bytes());
+                        next_pending.extend_from_slice(retained_raw.as_bytes());
+                        next_pending.extend_from_slice(&tail_raw);
+                        self.set_next_pending(next_pending, confirmed.len(), retained_covered);
                     }
+                } else {
+                    // Literal replacement already compressed >= 2*overlap_bytes down to <= overlap_bytes:
+                    // store the compressed literal-scrubbed buffer so memory stays strictly bounded.
+                    let mut next_pending =
+                        Vec::with_capacity(confirmed.len() + retained_raw.len() + tail_raw.len());
+                    next_pending.extend_from_slice(confirmed.as_bytes());
+                    next_pending.extend_from_slice(retained_raw.as_bytes());
+                    next_pending.extend_from_slice(&tail_raw);
+                    self.set_next_pending(next_pending, confirmed.len(), retained_covered);
                 }
             }
         }
@@ -1026,17 +1252,205 @@ impl RollingStderrScrubber {
 
     pub fn finish(&mut self) -> Vec<String> {
         if self.pending.is_empty() {
+            self.covered_spans.clear();
             return Vec::new();
         }
-        let raw = std::mem::take(&mut self.pending);
-        let text = String::from_utf8_lossy(&raw);
-        let scrubbed = scrub_expanded_text(&text, &self.home_dir, &self.expanded_secrets);
+        let pre_covered = std::mem::take(&mut self.covered_spans);
+        let raw = Zeroizing::new(std::mem::take(&mut self.pending));
+        let text = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
+        let (confirmed, _, _) = consume_confirmed_literals(
+            &text,
+            &self.expanded_secrets,
+            &self.first_bytes,
+            self.max_pattern_len,
+            false,
+            &pre_covered,
+        );
+        let scrubbed = scrub_regex_only(&confirmed, &self.home_dir);
         let mut out = Vec::new();
         for line in scrubbed.split('\n') {
             push_bounded_emitted_lines(line, &mut out);
         }
         out
     }
+}
+
+/// Scans `text` for ALL confirmed literal secret matches, merges overlapping or adjacent match
+/// intervals `[start, end)` (including any pre-covered retained spans `pre_covered`) into union
+/// spans so an earlier shorter secret never exposes the trailing suffix of an overlapping longer
+/// secret (nor expands short diagnostics past 16 KiB), and replaces each merged span with a single
+/// `[REDACTED_ENV]` marker. When `preserve_tail` is true, returns
+/// `(confirmed, unresolved_start, retained_covered)` where `retained_covered` holds exact byte
+/// ranges relative to `unresolved_start` for already-confirmed bytes retained across reads.
+fn consume_confirmed_literals_preserving_tail(
+    text: &str,
+    patterns: &[SecretString],
+    first_bytes: &[bool; 256],
+    max_pattern_len: usize,
+    pre_covered: &[(usize, usize)],
+) -> (Zeroizing<String>, usize, Vec<(usize, usize)>) {
+    consume_confirmed_literals(
+        text,
+        patterns,
+        first_bytes,
+        max_pattern_len,
+        true,
+        pre_covered,
+    )
+}
+
+fn consume_confirmed_literals(
+    text: &str,
+    patterns: &[SecretString],
+    first_bytes: &[bool; 256],
+    max_pattern_len: usize,
+    preserve_tail: bool,
+    pre_covered: &[(usize, usize)],
+) -> (Zeroizing<String>, usize, Vec<(usize, usize)>) {
+    if (patterns.is_empty() || max_pattern_len == 0) && pre_covered.is_empty() {
+        return (Zeroizing::new(text.to_string()), text.len(), Vec::new());
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+
+    // 1. Collect all confirmed literal match spans `[start, end)` across every starting byte
+    //    position, include any pre-covered retained spans, and merge overlapping/adjacent
+    //    intervals (`start <= prev_end`).
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    for &(ps, pe) in pre_covered {
+        if ps < pe && ps < len {
+            let mut pre_start = ps.min(len);
+            while pre_start > 0 && !text.is_char_boundary(pre_start) {
+                pre_start -= 1;
+            }
+            let mut pre_end = pe.min(len);
+            while pre_end < len && !text.is_char_boundary(pre_end) {
+                pre_end += 1;
+            }
+            if pre_start < pre_end {
+                raw_spans.push((pre_start, pre_end));
+            }
+        }
+    }
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if !first_bytes[b as usize] {
+            i += 1;
+            continue;
+        }
+        let rem = &bytes[i..];
+        let mut longest_match = 0usize;
+        for secret in patterns {
+            let p = secret.expose_secret().as_bytes();
+            if !p.is_empty() && rem.starts_with(p) {
+                // `patterns` is sorted longest-first, so the first match at `i` is the longest.
+                longest_match = p.len();
+                break;
+            }
+        }
+        if longest_match > 0 {
+            raw_spans.push((i, i + longest_match));
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    raw_spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (s, e) in raw_spans {
+        if let Some(last) = spans.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+            } else {
+                spans.push((s, e));
+            }
+        } else {
+            spans.push((s, e));
+        }
+    }
+
+    // 2. When streaming (`preserve_tail`), locate the earliest unresolved strict-prefix tail in
+    //    the final `max_pattern_len - 1` bytes so a split pattern completes on the next chunk.
+    let mut unresolved_start = len;
+    let mut retained_covered_abs: Vec<(usize, usize)> = Vec::new();
+    if preserve_tail && max_pattern_len > 1 {
+        let scan_start = len.saturating_sub(max_pattern_len - 1);
+        for pos in scan_start..len {
+            if !first_bytes[bytes[pos] as usize] {
+                continue;
+            }
+            let rem = &bytes[pos..];
+            let is_strict_prefix = patterns.iter().any(|s| {
+                let p = s.expose_secret().as_bytes();
+                p.len() > rem.len() && p.starts_with(rem)
+            });
+            if is_strict_prefix {
+                unresolved_start = pos;
+                break;
+            }
+        }
+
+        // Handle any trailing merged spans extending past `unresolved_start`:
+        // - If `s >= unresolved_start`, keep `unresolved_start` untouched (never advance past an
+        //   earlier strict prefix) and record `[s, e)` in `retained_covered_abs`.
+        // - If a short span straddles `unresolved_start` (`len - s <= 2 * max_pattern_len`), hold
+        //   the whole span back (`unresolved_start = s`) while preserving its coverage.
+        // - For long repeated streams exceeding `2 * max_pattern_len`, clamp at `unresolved_start`
+        //   so buffered memory stays O(`max_pattern_len`), and record `[unresolved_start, e)` so
+        //   clamped secret bytes NEVER leak at EOF or on subsequent chunks.
+        while let Some(&(s, e)) = spans.last() {
+            if e <= unresolved_start {
+                break;
+            }
+            if s >= unresolved_start {
+                retained_covered_abs.push((s, e));
+                spans.pop();
+            } else if len.saturating_sub(s) <= max_pattern_len.saturating_mul(2) {
+                unresolved_start = s;
+                retained_covered_abs.push((s, e));
+                spans.pop();
+            } else {
+                retained_covered_abs.push((unresolved_start, e));
+                if let Some(last) = spans.last_mut() {
+                    last.1 = unresolved_start;
+                }
+                break;
+            }
+        }
+    }
+    retained_covered_abs.reverse();
+    let retained_covered: Vec<(usize, usize)> = retained_covered_abs
+        .into_iter()
+        .map(|(s, e)| (s - unresolved_start, e - unresolved_start))
+        .collect();
+
+    // 3. Emit confirmed prefix `[0..unresolved_start)`, replacing each merged span with one
+    //    `[REDACTED_ENV]` marker (and collapsing adjacent markers across chunk re-scans).
+    let mut confirmed = Zeroizing::new(String::with_capacity(unresolved_start));
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if start >= unresolved_start {
+            break;
+        }
+        let clamped_end = end.min(unresolved_start);
+        if start > cursor {
+            confirmed.push_str(&text[cursor..start]);
+        }
+        if !confirmed.ends_with("[REDACTED_ENV]") {
+            confirmed.push_str("[REDACTED_ENV]");
+        }
+        cursor = clamped_end;
+    }
+    if cursor < unresolved_start {
+        confirmed.push_str(&text[cursor..unresolved_start]);
+    }
+
+    (confirmed, unresolved_start, retained_covered)
+}
+
+fn scrub_regex_only(input: &str, home_dir: &str) -> String {
+    let url_scrubbed = Zeroizing::new(redact_url_userinfo(input));
+    redact_log_line(&url_scrubbed, home_dir)
 }
 
 fn push_bounded_emitted_lines(line: &str, out: &mut Vec<String>) {
@@ -1078,15 +1492,22 @@ fn safe_scrubbed_split_index(s: &str, mut idx: usize) -> usize {
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
     }
+    let bytes = s.as_bytes();
     for marker in ["[REDACTED_ENV]", "[REDACTED]", "$HOME"] {
-        let search_from = idx.saturating_sub(marker.len());
-        if let Some(rel) = s[search_from..].find(marker) {
-            let start = search_from + rel;
-            let end = start + marker.len();
-            if start < idx && idx < end {
-                idx = if start > 0 { start } else { end };
-                break;
+        let mbytes = marker.as_bytes();
+        let search_from = idx.saturating_sub(mbytes.len());
+        let search_end = (idx + mbytes.len()).min(bytes.len());
+        let window = &bytes[search_from..search_end];
+        if let Some((rel, _)) = window.windows(mbytes.len()).enumerate().find(|(rel, w)| {
+            *w == mbytes && {
+                let start = search_from + *rel;
+                start < idx && idx < start + mbytes.len()
             }
+        }) {
+            let start = search_from + rel;
+            let end = start + mbytes.len();
+            idx = if start > 0 { start } else { end };
+            break;
         }
     }
     idx
@@ -1097,43 +1518,76 @@ pub fn scrub_stderr_line(
     home_dir: &str,
     literal_secrets: &[SecretString],
 ) -> String {
-    let expanded = expand_secret_variants(literal_secrets);
+    let expanded = expand_secret_variants_with_explicit(literal_secrets, &[]);
     scrub_expanded_text(trimmed, home_dir, &expanded)
 }
 
-fn scrub_expanded_text(input: &str, home_dir: &str, expanded_secrets: &[String]) -> String {
-    let mut pre = input.to_string();
+fn scrub_expanded_text(input: &str, home_dir: &str, expanded_secrets: &[SecretString]) -> String {
+    let mut pre = Zeroizing::new(input.to_string());
     for secret in expanded_secrets {
-        if pre.contains(secret.as_str()) {
-            pre = pre.replace(secret.as_str(), "[REDACTED_ENV]");
+        let pat = secret.expose_secret();
+        if !pat.is_empty() && pre.contains(pat) {
+            pre = Zeroizing::new(pre.replace(pat, "[REDACTED_ENV]"));
         }
     }
-    let url_scrubbed = redact_url_userinfo(&pre);
+    let url_scrubbed = Zeroizing::new(redact_url_userinfo(&pre));
     redact_log_line(&url_scrubbed, home_dir)
 }
 
-fn expand_secret_variants(literal_secrets: &[SecretString]) -> Vec<String> {
-    let mut set: HashSet<String> = HashSet::new();
-    for s in literal_secrets {
-        let raw = s.expose_secret();
-        if raw.len() < 6 || raw == "[REDACTED]" || raw == "[REDACTED_ENV]" {
-            continue;
-        }
-        set.insert(raw.to_string());
-        let bytes = raw.as_bytes();
-        set.insert(encode_base64(bytes, false, true));
-        set.insert(encode_base64(bytes, false, false));
-        set.insert(encode_base64(bytes, true, true));
-        set.insert(encode_base64(bytes, true, false));
-        set.insert(percent_encode(bytes, true, false));
-        set.insert(percent_encode(bytes, false, false));
-        if raw.contains(' ') {
-            set.insert(percent_encode(bytes, true, true));
-        }
+fn push_expanded_variants(raw: &str, min_len: usize, out: &mut Vec<Zeroizing<String>>) {
+    if raw.len() < min_len || raw.is_empty() {
+        return;
     }
-    let mut ordered: Vec<String> = set.into_iter().filter(|v| v.len() >= 6).collect();
-    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let bytes = raw.as_bytes();
+    let mut push_if_valid = |cand: String| {
+        if cand.len() >= min_len
+            && !cand.is_empty()
+            && cand != "[REDACTED]"
+            && cand != "[REDACTED_ENV]"
+        {
+            out.push(Zeroizing::new(cand));
+        } else {
+            let mut z = cand;
+            z.zeroize();
+        }
+    };
+    push_if_valid(raw.to_string());
+    push_if_valid(encode_base64(bytes, false, true));
+    push_if_valid(encode_base64(bytes, false, false));
+    push_if_valid(encode_base64(bytes, true, true));
+    push_if_valid(encode_base64(bytes, true, false));
+    push_if_valid(percent_encode(bytes, true, false));
+    push_if_valid(percent_encode(bytes, false, false));
+    if raw.contains(' ') {
+        push_if_valid(percent_encode(bytes, true, true));
+    }
+}
+
+fn expand_secret_variants_with_explicit(
+    inferred_secrets: &[SecretString],
+    explicit_secrets: &[SecretString],
+) -> Vec<SecretString> {
+    let mut ordered: Vec<Zeroizing<String>> = Vec::new();
+    // Inferred ordinary env secrets retain the >= 6 byte heuristic to avoid redacting short
+    // non-secret flags like `true`/`1`/`dev`.
+    for s in inferred_secrets {
+        push_expanded_variants(s.expose_secret(), 6, &mut ordered);
+    }
+    // Resolved Keychain secrets are explicitly user-designated credentials: include EVERY
+    // nonempty value regardless of byte length.
+    for s in explicit_secrets {
+        push_expanded_variants(s.expose_secret(), 1, &mut ordered);
+    }
+    ordered.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+    ordered.dedup_by(|a, b| a.as_str() == b.as_str());
     ordered
+        .into_iter()
+        .map(|s| SecretString::from(s.as_str()))
+        .collect()
 }
 
 fn encode_base64(input: &[u8], url_safe: bool, padded: bool) -> String {
@@ -1441,6 +1895,158 @@ mod tests {
     }
 
     #[test]
+    fn test_rolling_stderr_scrubber_retains_multiline_keychain_prefix_across_newlines() {
+        let multiline_secret = "KEYCHAIN_LINE_ONE\nKEYCHAIN_LINE_TWO";
+        let explicit = vec![SecretString::from(multiline_secret.to_string())];
+        let mut scrubber =
+            RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
+
+        // Chunk 1 ends right at the internal newline: "before" may emit, but "KEYCHAIN_LINE_ONE"
+        // MUST NOT leak before chunk 2 arrives!
+        let out1 = scrubber.push_chunk(b"before\nKEYCHAIN_LINE_ONE\n");
+        assert_eq!(out1, vec!["before".to_string()]);
+        assert!(
+            !out1.join("\n").contains("KEYCHAIN_LINE_ONE"),
+            "partial multiline Keychain secret leaked on chunk 1: {out1:?}"
+        );
+
+        // Chunk 2 completes the multiline secret: full secret must be redacted.
+        let out2 = scrubber.push_chunk(b"KEYCHAIN_LINE_TWO\nafter\n");
+        let joined2 = out2.join("\n");
+        assert!(
+            !joined2.contains("KEYCHAIN_LINE_ONE"),
+            "leaked line 1: {joined2}"
+        );
+        assert!(
+            !joined2.contains("KEYCHAIN_LINE_TWO"),
+            "leaked line 2: {joined2}"
+        );
+        assert!(
+            joined2.contains("[REDACTED_ENV]"),
+            "missing redaction marker: {joined2}"
+        );
+        assert!(
+            joined2.contains("after"),
+            "missing trailing line: {joined2}"
+        );
+
+        // False-alarm prefix: chunk 1 holds partial prefix, chunk 2 disambiguates and flushes.
+        let out3 = scrubber.push_chunk(b"KEYCHAIN_LINE_ONE\n");
+        assert!(
+            out3.is_empty(),
+            "must hold ambiguous multiline prefix: {out3:?}"
+        );
+        let out4 = scrubber.push_chunk(b"DIFFERENT_SECOND_LINE\n");
+        assert_eq!(
+            out4,
+            vec![
+                "KEYCHAIN_LINE_ONE".to_string(),
+                "DIFFERENT_SECOND_LINE".to_string()
+            ]
+        );
+        assert!(scrubber.finish().is_empty());
+    }
+
+    #[test]
+    fn test_rolling_stderr_scrubber_redacts_short_keychain_secrets_only() {
+        let inferred_short = vec![SecretString::from("dev".to_string())];
+        let explicit_short = vec![SecretString::from("k9z".to_string())];
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/Users/example",
+            &inferred_short,
+            &explicit_short,
+        );
+
+        let b64_short = encode_base64(b"k9z", false, true);
+        let line = format!("mode=dev raw=k9z b64={b64_short}\n");
+        let mut out = scrubber.push_chunk(line.as_bytes());
+        out.extend(scrubber.finish());
+        let joined = out.join("\n");
+
+        assert!(
+            joined.contains("mode=dev"),
+            "short inferred env value should keep >= 6 byte heuristic: {joined}"
+        );
+        assert!(
+            !joined.contains("k9z"),
+            "short explicit Keychain secret MUST be redacted: {joined}"
+        );
+        assert!(
+            !joined.contains(&b64_short),
+            "encoded short explicit Keychain secret MUST be redacted: {joined}"
+        );
+        assert!(joined.contains("[REDACTED_ENV]"));
+    }
+
+    #[test]
+    fn test_rolling_stderr_scrubber_bounds_buffering_on_overlapping_short_secret() {
+        let explicit = vec![SecretString::from("xxx".to_string())];
+        let mut scrubber =
+            RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
+
+        // Stream 32 KiB of pure repeated `'x'` without newlines: adjacent matches collapse to one
+        // `[REDACTED_ENV]` marker so `pending` stays strictly bounded at O(1) bytes!
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..8 {
+            let out = scrubber.push_chunk(&chunk);
+            assert!(
+                scrubber.pending.len() <= scrubber.overlap_bytes.saturating_mul(2) + 256,
+                "pending buffer grew unboundedly on overlapping matches: {}",
+                scrubber.pending.len()
+            );
+            for line in &out {
+                assert!(
+                    !line.contains("xxx"),
+                    "overlapping short secret leaked during rolling emission: {line}"
+                );
+            }
+        }
+        let tail = scrubber.finish();
+        assert!(
+            tail.iter().any(|l| l.contains("[REDACTED_ENV]")),
+            "collapsed repeated secret stream must emit [REDACTED_ENV] at EOF"
+        );
+        for line in &tail {
+            assert!(
+                !line.contains("xxx"),
+                "overlapping short secret leaked at EOF: {line}"
+            );
+        }
+
+        // Stream 32 KiB of separated `"xxx "` without newlines: scrubber MUST make streaming
+        // progress before EOF while keeping `pending` strictly bounded.
+        let mut scrubber2 =
+            RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
+        let sep_chunk = "xxx ".repeat(1024);
+        let mut emitted_count = 0usize;
+        for _ in 0..8 {
+            let out = scrubber2.push_chunk(sep_chunk.as_bytes());
+            emitted_count += out.len();
+            assert!(
+                scrubber2.pending.len() <= scrubber2.overlap_bytes.saturating_mul(2) + 256,
+                "pending buffer grew unboundedly on separated matches: {}",
+                scrubber2.pending.len()
+            );
+            for line in &out {
+                assert!(
+                    !line.contains("xxx"),
+                    "overlapping short secret leaked during rolling emission: {line}"
+                );
+            }
+        }
+        assert!(
+            emitted_count > 0,
+            "separated short secret stream MUST make streaming progress before EOF"
+        );
+        for line in scrubber2.finish() {
+            assert!(
+                !line.contains("xxx"),
+                "overlapping short secret leaked at EOF: {line}"
+            );
+        }
+    }
+
+    #[test]
     fn test_original_env_json_non_string_values_match_config_hmac() {
         let tmp = TempDir::new().unwrap();
         let db_path = tmp.path().join("state.db");
@@ -1541,5 +2147,234 @@ mod tests {
             spec.env_map.get("DEBUG").map(ExposeSecret::expose_secret),
             Some("true")
         );
+    }
+
+    #[test]
+    fn test_safe_scrubbed_split_index_multibyte_char_boundary_no_panic() {
+        // Reproduces exact boundary where `idx - marker.len()` falls inside a multibyte `é`:
+        // `é` at bytes 4094..4096 with 1-byte secret replacement shifting target_split to 4109
+        // (`4109 - "[REDACTED_ENV]".len() == 4095`, the continuation byte of `é`).
+        let mut s = "a".repeat(4094);
+        s.push('é'); // bytes 4094..4096
+        s.push_str(&"b".repeat(4096));
+        assert!(!s.is_char_boundary(4095));
+        let split = safe_scrubbed_split_index(&s, 4109);
+        assert!(s.is_char_boundary(split));
+        assert_eq!(split, 4109);
+
+        // Also ensure rolling scrubber does not panic on multibyte stderr with 1-byte Keychain secret.
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[SecretString::from("z".to_string())],
+        );
+        let mut chunk = "a".repeat(4094);
+        chunk.push('é');
+        chunk.push_str(&"b".repeat(4000));
+        chunk.push('z');
+        chunk.push_str(&"c".repeat(200));
+        let mut out = scrubber.push_chunk(chunk.as_bytes());
+        out.extend(scrubber.finish());
+        let joined = out.join("");
+        assert!(joined.contains('é'));
+        assert!(joined.contains("[REDACTED_ENV]"));
+    }
+
+    #[test]
+    fn test_marker_shaped_keychain_secret_still_scrubs_base64_and_percent_encoded() {
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[
+                SecretString::from("[REDACTED]".to_string()),
+                SecretString::from("[REDACTED_ENV]".to_string()),
+            ],
+        );
+        // Base64 of "[REDACTED]" is "W1JFREFDVEVEXQ=="; percent-encoded is "%5BREDACTED%5D".
+        // Base64 of "[REDACTED_ENV]" is "W1JFREFDVEVEX0VOVl0=".
+        let line =
+            "b64=W1JFREFDVEVEXQ== pct=%5BREDACTED%5D envb64=W1JFREFDVEVEX0VOVl0= lit=[REDACTED]\n";
+        let mut out = scrubber.push_chunk(line.as_bytes());
+        out.extend(scrubber.finish());
+        let joined = out.join("\n");
+        assert!(
+            !joined.contains("W1JFREFDVEVEXQ=="),
+            "Base64 of [REDACTED] must be scrubbed: {joined}"
+        );
+        assert!(
+            !joined.contains("%5BREDACTED%5D"),
+            "percent-encoded [REDACTED] must be scrubbed: {joined}"
+        );
+        assert!(
+            !joined.contains("W1JFREFDVEVEX0VOVl0="),
+            "Base64 of [REDACTED_ENV] must be scrubbed: {joined}"
+        );
+        assert!(
+            joined.contains("lit=[REDACTED]"),
+            "literal [REDACTED] marker must remain intact without self-redaction: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_adjacent_one_byte_secret_matches_collapse_without_16kib_truncation() {
+        let mut scrubber = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[SecretString::from("x".to_string())],
+        );
+        // 1,200 adjacent matches would expand to 16,800 bytes without collapsing and truncate the
+        // diagnostic suffix at the 16 KiB line cap!
+        let mut line = "x".repeat(1200);
+        line.push_str(" ERROR: trailing diagnostic preserved (x sep x)\n");
+        let mut out = scrubber.push_chunk(line.as_bytes());
+        out.extend(scrubber.finish());
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].contains(
+                "ERROR: trailing diagnostic preserved ([REDACTED_ENV] sep [REDACTED_ENV])"
+            ),
+            "adjacent matches must collapse to one marker while keeping unmatched text intact: {}",
+            out[0]
+        );
+        assert!(
+            !out[0].contains("truncated > 16KB"),
+            "collapsed short diagnostic must not be truncated: {}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn test_overlapping_keychain_literal_matches_merge_without_leaking_suffix() {
+        // Case 1: `["abc", "bcdef"]` on `"abcdef"` (both streaming with newline and EOF `finish()`).
+        let mut s1 = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &[
+                SecretString::from("abc".to_string()),
+                SecretString::from("bcdef".to_string()),
+            ],
+        );
+        let mut out1 = s1.push_chunk(b"lead abcdef tail\n");
+        out1.extend(s1.finish());
+        assert_eq!(out1, vec!["lead [REDACTED_ENV] tail"]);
+
+        // Case 2: `["xxab", "abcdef"]` on `"xxabcdef"` via `finish()` (no trailing newline) AND
+        // split across two streaming chunks (`"xxabc"` + `"def\n"`).
+        let explicit2 = [
+            SecretString::from("xxab".to_string()),
+            SecretString::from("abcdef".to_string()),
+        ];
+        let mut s2_eof =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit2);
+        let mut out2 = s2_eof.push_chunk(b"xxabcdef");
+        out2.extend(s2_eof.finish());
+        assert_eq!(out2, vec!["[REDACTED_ENV]"]);
+
+        let mut s2_split =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit2);
+        let mut out3 = s2_split.push_chunk(b"pre xxabc");
+        out3.extend(s2_split.push_chunk(b"def post\n"));
+        out3.extend(s2_split.finish());
+        assert_eq!(out3, vec!["pre [REDACTED_ENV] post"]);
+    }
+
+    #[test]
+    fn test_clamped_overlapping_span_preserves_coverage_through_eof_and_next_chunk() {
+        // Reproduces exact PRRT_kwDOWMZQe87GIE1G scenario: long merged span (`"x".repeat(30) +
+        // "SECRET_TAIL"`) clamped before strict prefix `"SECRET_TAIL"` (prefix of `"SECRET_TAILz"`).
+        // `SECRET_TAIL` was already matched by `"xxxSECRET_TAIL"` and MUST remain redacted both at
+        // EOF (`finish()`) AND when a subsequent non-matching chunk arrives!
+        let explicit = [
+            SecretString::from("xxx".to_string()),
+            SecretString::from("xxxSECRET_TAIL".to_string()),
+            SecretString::from("SECRET_TAILz".to_string()),
+        ];
+
+        // Case 1: EOF immediately after clamped newline chunk.
+        let mut s_eof =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let payload = format!("lead\n{}SECRET_TAIL", "x".repeat(30));
+        let mut out_eof = s_eof.push_chunk(payload.as_bytes());
+        out_eof.extend(s_eof.finish());
+        assert_eq!(out_eof, vec!["lead", "[REDACTED_ENV]"]);
+        assert!(
+            !out_eof.join("\n").contains("SECRET_TAIL"),
+            "clamped covered suffix must never leak at EOF: {out_eof:?}"
+        );
+
+        // Case 2: Subsequent chunk does NOT complete `SECRET_TAILz`, yet `SECRET_TAIL` stays redacted.
+        let mut s_nonmatch =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let mut out_nm = s_nonmatch.push_chunk(payload.as_bytes());
+        out_nm.extend(s_nonmatch.push_chunk(b"_plain after\n"));
+        out_nm.extend(s_nonmatch.finish());
+        assert_eq!(out_nm, vec!["lead", "[REDACTED_ENV]_plain after"]);
+
+        // Case 3: Subsequent chunk DOES complete `SECRET_TAILz`, redacting the entire `SECRET_TAILz`.
+        let mut s_match =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let mut out_m = s_match.push_chunk(payload.as_bytes());
+        out_m.extend(s_match.push_chunk(b"z after\n"));
+        out_m.extend(s_match.finish());
+        assert_eq!(out_m, vec!["lead", "[REDACTED_ENV] after"]);
+
+        // Case 4: Long newline-free stream hits Branch 2 clamp while keeping `pending` strictly
+        // bounded and redacting `SECRET_TAIL` at EOF.
+        let mut s_nonl =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let nonl_payload = format!("{}SECRET_TAIL", "x".repeat(20_000));
+        let mut out_nonl = s_nonl.push_chunk(nonl_payload.as_bytes());
+        assert!(
+            s_nonl.pending.len() <= s_nonl.overlap_bytes * 2,
+            "pending buffer must stay strictly bounded: {}",
+            s_nonl.pending.len()
+        );
+        out_nonl.extend(s_nonl.finish());
+        assert_eq!(out_nonl, vec!["[REDACTED_ENV]"]);
+
+        // Case 5: Short secret (`XY`) inside an earlier strict prefix (`AB_XY` of `AB_XY_ZZ`)
+        // must NOT advance `unresolved_start` past `AB_` nor leak `AB_` when `_ZZ` completes.
+        let nested_explicit = [
+            SecretString::from("AB_XY_ZZ".to_string()),
+            SecretString::from("XY".to_string()),
+        ];
+        let mut s_nested = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &nested_explicit,
+        );
+        let mut out_n = s_nested.push_chunk(b"lead\nAB_XY");
+        out_n.extend(s_nested.push_chunk(b"_ZZ\n"));
+        out_n.extend(s_nested.finish());
+        assert_eq!(out_n, vec!["lead", "[REDACTED_ENV]"]);
+
+        // Case 6: Long clamped span (`xxx...AB`) + plaintext gap (`_p_`) + trailing short secret
+        // (`XY`) inside strict prefix (`AB_p_XY` of `AB_p_XY_ZZ`) preserves exact per-span
+        // coverage without falsely redacting `_p_` at EOF or leaking `AB`/`XY`.
+        let gapped_explicit = [
+            SecretString::from("xxx".to_string()),
+            SecretString::from("xxxAB".to_string()),
+            SecretString::from("XY".to_string()),
+            SecretString::from("AB_p_XY_ZZ".to_string()),
+        ];
+        let gapped_payload = format!("lead\n{}AB_p_XY", "x".repeat(30));
+        let mut s_gap_eof = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &gapped_explicit,
+        );
+        let mut out_ge = s_gap_eof.push_chunk(gapped_payload.as_bytes());
+        out_ge.extend(s_gap_eof.finish());
+        assert_eq!(out_ge, vec!["lead", "[REDACTED_ENV]_p_[REDACTED_ENV]"]);
+
+        let mut s_gap_complete = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &gapped_explicit,
+        );
+        let mut out_gc = s_gap_complete.push_chunk(gapped_payload.as_bytes());
+        out_gc.extend(s_gap_complete.push_chunk(b"_ZZ\n"));
+        out_gc.extend(s_gap_complete.finish());
+        assert_eq!(out_gc, vec!["lead", "[REDACTED_ENV]"]);
     }
 }

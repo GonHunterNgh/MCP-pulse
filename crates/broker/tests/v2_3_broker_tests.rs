@@ -1502,7 +1502,7 @@ for line in sys.stdin:
         connect_and_handshake(&broker.broker_socket_path, &budget, &server_id, "codex").await;
 
     // 1. Initialize with interactive client caps -> broker must strip `roots`, `sampling`, `elicitation`, `logging`
-    //    and send fixed clientInfo 2.3.0 to shared upstream!
+    //    and send broker CARGO_PKG_VERSION clientInfo to shared upstream!
     let init_res = send_jsonrpc_and_read_next(
         &mut s,
         &budget,
@@ -1524,7 +1524,10 @@ for line in sys.stdin:
     let seen_init: Value =
         serde_json::from_str(&fs::read_to_string(&init_caps_file).unwrap()).unwrap();
     assert_eq!(seen_init["clientInfo"]["name"], "mcp-pulse-broker");
-    assert_eq!(seen_init["clientInfo"]["version"], "2.3.0");
+    assert_eq!(
+        seen_init["clientInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     let caps_obj = seen_init["capabilities"].as_object().unwrap();
     for forbidden in ["roots", "sampling", "elicitation", "logging"] {
         assert!(

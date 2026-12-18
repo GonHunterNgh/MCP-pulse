@@ -666,3 +666,689 @@ fn test_antigravity_ide_and_agy_cli_host_attribution_and_denylist() {
         .expect("child_mcp");
     assert_eq!(mcp.real_host, "Antigravity");
 }
+
+#[test]
+fn test_v2_5_vscode_insiders_gemini_cli_and_cline_roo_host_attribution() {
+    use mcp_pulse_core::macos::bundle::{map_bundle_id_to_host, VSCODE_INSIDERS_BUNDLE_ID};
+
+    assert_eq!(
+        map_bundle_id_to_host(VSCODE_INSIDERS_BUNDLE_ID),
+        Some("VS Code Insiders")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let live_cwd = tmp.path().to_str().unwrap();
+
+    let configured = vec![
+        ConfiguredServer {
+            client: ClientId::VsCode,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::VsCodeInsiders,
+            server_name: "codegraph".into(),
+            command: Some("/usr/local/bin/codegraph-mcp".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::GeminiCli,
+            server_name: "gemini-tool".into(),
+            command: Some("/usr/local/bin/gemini-tool-mcp".into()),
+            args: vec![],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::Cline,
+            server_name: "cline-tool".into(),
+            command: Some("/usr/local/bin/cline-tool-mcp".into()),
+            args: vec![],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+    ];
+
+    let insiders_helper = make_proc(
+        1100,
+        1,
+        1100,
+        "Code - Insiders Helper (Plugin)",
+        "/Applications/Visual Studio Code - Insiders.app/Contents/Frameworks/Code - Insiders Helper (Plugin).app/Contents/MacOS/Code - Insiders Helper (Plugin)",
+        &["Code - Insiders Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let insiders_mcp = make_proc(
+        1101,
+        1100,
+        1101,
+        "codegraph-mcp",
+        "/usr/local/bin/codegraph-mcp",
+        &["codegraph-mcp", "--stdio"],
+        Some(live_cwd),
+        vec![],
+        30_000_000,
+    );
+
+    let gemini_cli = make_proc(
+        1200,
+        1,
+        1200,
+        "node",
+        "/opt/homebrew/bin/node",
+        &[
+            "node",
+            "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js",
+        ],
+        None,
+        vec![],
+        90_000_000,
+    );
+    let gemini_mcp = make_proc(
+        1201,
+        1200,
+        1201,
+        "gemini-tool-mcp",
+        "/usr/local/bin/gemini-tool-mcp",
+        &["gemini-tool-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let vscode_helper = make_proc(
+        1300,
+        1,
+        1300,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let cline_mcp = make_proc(
+        1301,
+        1300,
+        1301,
+        "cline-tool-mcp",
+        "/usr/local/bin/cline-tool-mcp",
+        &["cline-tool-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            insiders_helper,
+            insiders_mcp,
+            gemini_cli,
+            gemini_mcp,
+            vscode_helper,
+            cline_mcp,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x55u8; 32],
+            include_system: false,
+        },
+    );
+
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find(1101).real_host, "VS Code Insiders");
+    assert_eq!(find(1101).client, Some(ClientId::VsCodeInsiders));
+    assert_eq!(find(1201).real_host, "Gemini CLI");
+    assert_eq!(find(1201).client, Some(ClientId::GeminiCli));
+    assert_eq!(find(1301).real_host, "VS Code");
+    assert_eq!(find(1301).client, Some(ClientId::Cline));
+}
+
+#[test]
+fn test_r1_gemini_cli_entrypoint_matching_and_vscode_native_vs_extension_tie_break() {
+    let tmp = TempDir::new().unwrap();
+    let live_cwd = tmp.path().to_str().unwrap();
+
+    // 1. `node check-dependency.js @google/gemini-cli` MUST NOT be classified as Gemini CLI!
+    let unrelated_node = make_proc(
+        2100,
+        1,
+        2100,
+        "node",
+        "/opt/homebrew/bin/node",
+        &["node", "check-dependency.js", "@google/gemini-cli"],
+        Some(live_cwd),
+        vec![],
+        50_000_000,
+    );
+    let unrelated_child = make_proc(
+        2101,
+        2100,
+        2101,
+        "dummy-mcp",
+        "/usr/local/bin/dummy-mcp",
+        &["dummy-mcp"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    // Direct `gemini` executable AND `npx -y @google/gemini-cli@latest` MUST match Gemini CLI.
+    let direct_gemini = make_proc(
+        2200,
+        1,
+        2200,
+        "gemini",
+        "/opt/homebrew/bin/gemini",
+        &["gemini"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+    let direct_gemini_mcp = make_proc(
+        2201,
+        2200,
+        2201,
+        "gemini-mcp-a",
+        "/usr/local/bin/gemini-mcp-a",
+        &["gemini-mcp-a"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let npx_gemini = make_proc(
+        2300,
+        1,
+        2300,
+        "npx",
+        "/opt/homebrew/bin/npx",
+        &["npx", "-y", "@google/gemini-cli@latest"],
+        Some(live_cwd),
+        vec![],
+        60_000_000,
+    );
+    let npx_gemini_mcp = make_proc(
+        2301,
+        2300,
+        2301,
+        "gemini-mcp-b",
+        "/usr/local/bin/gemini-mcp-b",
+        &["gemini-mcp-b"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    // 2. Identical VS Code native + Cline + RooCode definitions for `shared-fs`
+    let vscode_helper = make_proc(
+        2400,
+        1,
+        2400,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        None,
+        vec![],
+        120_000_000,
+    );
+    let native_vscode_mcp = make_proc(
+        2401,
+        2400,
+        2401,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+    // Same server launched with explicit Cline extension evidence MUST attribute to Cline!
+    let cline_evidenced_mcp = make_proc(
+        2402,
+        2400,
+        2402,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/globalStorage/saoudrizwan.claude-dev/mcp",
+        ],
+        Some(live_cwd),
+        vec![],
+        20_000_000,
+    );
+
+    let make_configured =
+        |client: ClientId, server_name: &str, command: &str, args: &[&str]| -> ConfiguredServer {
+            ConfiguredServer {
+                client,
+                server_name: server_name.into(),
+                command: Some(command.into()),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                url: None,
+                enabled: true,
+                project_level: false,
+                expected_fingerprint: None,
+            }
+        };
+
+    let configured = vec![
+        make_configured(
+            ClientId::GeminiCli,
+            "gemini-mcp-a",
+            "/usr/local/bin/gemini-mcp-a",
+            &[],
+        ),
+        make_configured(
+            ClientId::GeminiCli,
+            "gemini-mcp-b",
+            "/usr/local/bin/gemini-mcp-b",
+            &[],
+        ),
+        make_configured(
+            ClientId::VsCode,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+        make_configured(
+            ClientId::Cline,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+        make_configured(
+            ClientId::RooCode,
+            "shared-fs",
+            "/usr/local/bin/shared-fs",
+            &["--stdio"],
+        ),
+    ];
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            unrelated_node,
+            unrelated_child,
+            direct_gemini,
+            direct_gemini_mcp,
+            npx_gemini,
+            npx_gemini_mcp,
+            vscode_helper,
+            native_vscode_mcp,
+            cline_evidenced_mcp,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x66u8; 32],
+            include_system: false,
+        },
+    );
+
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_ne!(find(2101).real_host, "Gemini CLI");
+    assert_eq!(find(2201).real_host, "Gemini CLI");
+    assert_eq!(find(2201).client, Some(ClientId::GeminiCli));
+    assert_eq!(find(2301).real_host, "Gemini CLI");
+    assert_eq!(find(2301).client, Some(ClientId::GeminiCli));
+
+    // Native VS Code attribution MUST be preserved when no extension-specific evidence exists!
+    assert_eq!(find(2401).real_host, "VS Code");
+    assert_eq!(find(2401).client, Some(ClientId::VsCode));
+    assert_eq!(find(2401).server_name, "shared-fs");
+
+    // Extension-specific evidence (`saoudrizwan.claude-dev`) MUST attribute to Cline!
+    assert_eq!(find(2402).real_host, "VS Code");
+    assert_eq!(find(2402).client, Some(ClientId::Cline));
+}
+
+#[test]
+fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attribution() {
+    let vscode_helper = make_proc(
+        3400,
+        1,
+        3400,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)", "--type=extensionHost"],
+        Some("/home/dev/cline/project"),
+        vec![],
+        80_000_000,
+    );
+    let native_in_cline_repo = make_proc(
+        3401,
+        3400,
+        3401,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio", "--root=/home/dev/cline/project"],
+        Some("/home/dev/cline/project"),
+        vec![],
+        20_000_000,
+    );
+    let native_in_roo_repo = make_proc(
+        3402,
+        3400,
+        3402,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio", "--root=/home/dev/roo-code/project"],
+        Some("/home/dev/roo-code/project"),
+        vec![],
+        20_000_000,
+    );
+    let explicit_roo_ext = make_proc(
+        3403,
+        3400,
+        3403,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/globalStorage/rooveterinaryinc.roo-cline/mcp",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+
+    let configured = vec![
+        ConfiguredServer {
+            client: ClientId::VsCode,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::Cline,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::RooCode,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+    ];
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            vscode_helper,
+            native_in_cline_repo,
+            native_in_roo_repo,
+            explicit_roo_ext,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x77u8; 32],
+            include_system: false,
+        },
+    );
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+
+    // Workspace paths containing `/cline/` or `/roo-code/` MUST NOT steal native VS Code attribution.
+    assert_eq!(find(3401).client, Some(ClientId::VsCode));
+    assert_eq!(find(3402).client, Some(ClientId::VsCode));
+    // Explicit Roo Code extension ID (`rooveterinaryinc.roo-cline`) MUST still attribute to RooCode.
+    assert_eq!(find(3403).client, Some(ClientId::RooCode));
+
+    // Non-path argument naming `saoudrizwan.claude-dev` (e.g. `--package=saoudrizwan.claude-dev`)
+    // MUST NOT steal native VS Code attribution, while `extensions/saoudrizwan.claude-dev-...` DOES!
+    let vscode_helper_r3 = make_proc(
+        3500,
+        1,
+        3500,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)", "--type=extensionHost"],
+        Some("/home/dev/work/app"),
+        vec![],
+        80_000_000,
+    );
+    let native_pkg_arg = make_proc(
+        3501,
+        3500,
+        3501,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--package=saoudrizwan.claude-dev",
+            "--repo=/home/dev/project/extensions/saoudrizwan.claude-dev",
+        ],
+        Some("/home/dev/project/extensions/saoudrizwan.claude-dev"),
+        vec![],
+        20_000_000,
+    );
+    let real_cline_ext_dir = make_proc(
+        3502,
+        3500,
+        3502,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/extensions/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let real_cline_app_support = make_proc(
+        3503,
+        3500,
+        3503,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/home/dev/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings"),
+        vec![],
+        20_000_000,
+    );
+    let mut lineage2 = LineageTracker::new();
+    let snap2 = classify_snapshot_with_options(
+        &[
+            vscode_helper_r3,
+            native_pkg_arg,
+            real_cline_ext_dir,
+            real_cline_app_support,
+        ],
+        &configured,
+        &mut lineage2,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x78u8; 32],
+            include_system: false,
+        },
+    );
+    let find2 = |pid: u32| snap2.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find2(3501).client, Some(ClientId::VsCode));
+    assert_eq!(find2(3502).client, Some(ClientId::Cline));
+    assert_eq!(find2(3503).client, Some(ClientId::Cline));
+
+    // Round 5: Configured VS Code extension roots (`--extensions-dir`, `VSCODE_EXTENSIONS`,
+    // `--user-data-dir`) MUST be recognized on the actual host ancestry while generic workspace
+    // `extensions/<id>` paths still stay attributed to native VS Code!
+    let vscode_custom_ext_host = make_proc(
+        3600,
+        1,
+        3600,
+        "Electron",
+        "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+        &[
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            "--extensions-dir=/opt/company/extensions",
+            "--user-data-dir",
+            "/opt/company/userdata",
+        ],
+        Some("/home/dev"),
+        vec![],
+        300_000_000,
+    );
+    let cline_under_flag_root = make_proc(
+        3601,
+        3600,
+        3601,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/opt/company/extensions/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let cline_under_userdata_root = make_proc(
+        3602,
+        3600,
+        3602,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/opt/company/userdata/User/globalStorage/saoudrizwan.claude-dev/settings"),
+        vec![],
+        20_000_000,
+    );
+    let workspace_still_native = make_proc(
+        3603,
+        3600,
+        3603,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio"],
+        Some("/home/dev/project/extensions/saoudrizwan.claude-dev"),
+        vec![],
+        20_000_000,
+    );
+    let cline_under_env_root = make_proc(
+        3604,
+        3500,
+        3604,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/opt/env-ext/saoudrizwan.claude-dev-4.0.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![("VSCODE_EXTENSIONS", "/opt/env-ext")],
+        20_000_000,
+    );
+    let vscode_default_host_for_env = make_proc(
+        3500,
+        1,
+        3500,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)"],
+        Some("/home/dev"),
+        vec![],
+        200_000_000,
+    );
+    // Round 6: An unrelated intermediate wrapper process passing its own `--extensions-dir` MUST
+    // NOT be treated as the VS Code host's configured extension root!
+    let unrelated_wrapper = make_proc(
+        3650,
+        3500,
+        3650,
+        "my-wrapper",
+        "/usr/local/bin/my-wrapper",
+        &[
+            "/usr/local/bin/my-wrapper",
+            "--extensions-dir=/home/dev/wrapper-ext",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        10_000_000,
+    );
+    let child_under_wrapper = make_proc(
+        3651,
+        3650,
+        3651,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/wrapper-ext/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+    let mut lineage3 = LineageTracker::new();
+    let snap3 = classify_snapshot_with_options(
+        &[
+            vscode_custom_ext_host,
+            vscode_default_host_for_env,
+            cline_under_flag_root,
+            cline_under_userdata_root,
+            workspace_still_native,
+            cline_under_env_root,
+            unrelated_wrapper,
+            child_under_wrapper,
+        ],
+        &configured,
+        &mut lineage3,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x79u8; 32],
+            include_system: false,
+        },
+    );
+    let find3 = |pid: u32| snap3.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+    assert_eq!(find3(3601).client, Some(ClientId::Cline));
+    assert_eq!(find3(3602).client, Some(ClientId::Cline));
+    assert_eq!(find3(3603).client, Some(ClientId::VsCode));
+    assert_eq!(find3(3604).client, Some(ClientId::Cline));
+    assert_eq!(
+        find3(3651).client,
+        Some(ClientId::VsCode),
+        "unrelated wrapper's --extensions-dir must NOT attribute child to Cline"
+    );
+}

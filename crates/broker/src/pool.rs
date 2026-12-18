@@ -212,12 +212,140 @@ pub fn check_6_share_gates(
 }
 
 /// Bounded ring queue (`cap = 100`) for Broker -> Daemon reports.
-/// `ManifestCaptured`, `DeShareNotice`, `SharedIneligibleDetected`, and `ServerUnhealthy` have priority
-/// over droppable `PoolMetricsSnapshot`s so JSON-RPC never blocks.
+/// `ManifestCaptured`, `ToolDriftDetected`, `DeShareNotice`, `SharedIneligibleDetected`, and
+/// `ServerUnhealthy` have priority over droppable `PoolMetricsSnapshot` and `ToolCallBatch`
+/// reports so JSON-RPC never blocks and security/manifest events are never evicted by telemetry.
+#[derive(Debug)]
+struct ReportQueueInner {
+    queue: VecDeque<BrokerReport>,
+    in_flight_critical: usize,
+    manifest_invalidation_gens: HashMap<String, u64>,
+}
+
 #[derive(Debug)]
 pub struct ReportQueue {
-    inner: std::sync::Mutex<VecDeque<BrokerReport>>,
+    inner: std::sync::Mutex<ReportQueueInner>,
     notify: Notify,
+}
+
+/// RAII handle for a report popped for control-stream delivery.
+/// Reserves queue capacity for in-flight critical reports (`ManifestCaptured` / `ToolDriftDetected`)
+/// until `mark_delivered()` or `mark_discarded()` is called, so dropping on I/O disconnect or task
+/// abort is guaranteed to restore current reports at the front without hitting the hard cap, while
+/// skipping invalidated `ManifestCaptured` reports whose server generation advanced in-flight.
+pub struct InFlightReport<'a> {
+    queue: &'a ReportQueue,
+    report: Option<BrokerReport>,
+    reserved_critical: bool,
+    manifest_invalidation_gen: Option<(String, u64)>,
+}
+
+impl InFlightReport<'_> {
+    pub fn report(&self) -> &BrokerReport {
+        self.report
+            .as_ref()
+            .expect("InFlightReport::report called after completion")
+    }
+
+    pub fn mark_delivered(mut self) {
+        self.report = None;
+        self.release_reservation();
+    }
+
+    pub fn mark_discarded(mut self) {
+        self.report = None;
+        self.release_reservation();
+    }
+
+    fn release_reservation(&mut self) {
+        if self.reserved_critical {
+            let mut guard = match self.queue.inner.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.in_flight_critical = guard.in_flight_critical.saturating_sub(1);
+            self.reserved_critical = false;
+        }
+    }
+}
+
+impl Drop for InFlightReport<'_> {
+    fn drop(&mut self) {
+        if let Some(rep) = self.report.take() {
+            let mut guard = match self.queue.inner.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if self.reserved_critical {
+                guard.in_flight_critical = guard.in_flight_critical.saturating_sub(1);
+                self.reserved_critical = false;
+            }
+            if let Some((ref server_id, popped_gen)) = self.manifest_invalidation_gen {
+                let current_gen = guard
+                    .manifest_invalidation_gens
+                    .get(server_id)
+                    .copied()
+                    .unwrap_or(0);
+                if current_gen != popped_gen {
+                    // Server's manifest was invalidated while this report was in flight; do not
+                    // restore or replay the stale capture after disconnect.
+                    return;
+                }
+            }
+            if !matches!(rep, BrokerReport::PoolMetricsSnapshot(_)) {
+                let inserted = push_front_locked(&mut guard, rep);
+                drop(guard);
+                if inserted {
+                    self.queue.notify.notify_one();
+                }
+            }
+        } else {
+            self.release_reservation();
+        }
+    }
+}
+
+fn is_droppable_report(report: &BrokerReport) -> bool {
+    matches!(
+        report,
+        BrokerReport::PoolMetricsSnapshot(_) | BrokerReport::ToolCallBatch(_)
+    )
+}
+
+fn is_critical_non_droppable_report(report: &BrokerReport) -> bool {
+    matches!(
+        report,
+        BrokerReport::ManifestCaptured { .. } | BrokerReport::ToolDriftDetected { .. }
+    )
+}
+
+fn push_front_locked(inner: &mut ReportQueueInner, report: BrokerReport) -> bool {
+    let effective_len = inner.queue.len().saturating_add(inner.in_flight_critical);
+    if effective_len >= REPORT_QUEUE_CAP {
+        if let Some(pos) = inner
+            .queue
+            .iter()
+            .rposition(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+        {
+            inner.queue.remove(pos);
+        } else if !is_critical_non_droppable_report(&report) {
+            if let Some(pos) = inner.queue.iter().rposition(is_droppable_report) {
+                inner.queue.remove(pos);
+            } else {
+                return false;
+            }
+        } else if let Some(pos) = inner
+            .queue
+            .iter()
+            .rposition(|r| !is_critical_non_droppable_report(r))
+        {
+            inner.queue.remove(pos);
+        } else if effective_len >= REPORT_QUEUE_CAP.saturating_mul(2) {
+            return false;
+        }
+    }
+    inner.queue.push_front(report);
+    true
 }
 
 impl Default for ReportQueue {
@@ -229,7 +357,11 @@ impl Default for ReportQueue {
 impl ReportQueue {
     pub fn new() -> Self {
         Self {
-            inner: std::sync::Mutex::new(VecDeque::with_capacity(REPORT_QUEUE_CAP)),
+            inner: std::sync::Mutex::new(ReportQueueInner {
+                queue: VecDeque::with_capacity(REPORT_QUEUE_CAP),
+                in_flight_critical: 0,
+                manifest_invalidation_gens: HashMap::new(),
+            }),
             notify: Notify::new(),
         }
     }
@@ -239,22 +371,135 @@ impl ReportQueue {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        if guard.len() >= REPORT_QUEUE_CAP {
-            if matches!(report, BrokerReport::PoolMetricsSnapshot(_)) {
+        let effective_len = guard.queue.len().saturating_add(guard.in_flight_critical);
+        if effective_len >= REPORT_QUEUE_CAP {
+            if is_droppable_report(&report) {
                 return;
             }
-            if let Some(pos) = guard
+            if let Some(pos) = guard.queue.iter().position(is_droppable_report) {
+                guard.queue.remove(pos);
+            } else if let Some(pos) = guard
+                .queue
                 .iter()
-                .position(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+                .position(|r| !is_critical_non_droppable_report(r))
             {
-                guard.remove(pos);
+                guard.queue.remove(pos);
+            } else if !is_critical_non_droppable_report(&report) {
+                // Queue is full of critical `ManifestCaptured`/`ToolDriftDetected` reports:
+                // never evict a critical report for a lower-priority diagnostic.
+                tracing::warn!(
+                    "ReportQueue full of critical reports; dropping lower-priority diagnostic"
+                );
+                return;
             } else {
-                guard.pop_front();
+                // Critical-only overflow: coalesce any older ManifestCaptured ONLY when
+                // `(server_id, protocol_version, cache_key_hmac)` all match so distinct directory
+                // or protocol contexts are never lost; otherwise allow bounded critical overflow
+                // up to `2 * REPORT_QUEUE_CAP` (including reserved in-flight critical slots).
+                if let BrokerReport::ManifestCaptured {
+                    server_id,
+                    protocol_version,
+                    cache_key_hmac,
+                    ..
+                } = &report
+                {
+                    if let Some(pos) = guard.queue.iter().position(|r| {
+                        matches!(
+                            r,
+                            BrokerReport::ManifestCaptured {
+                                server_id: sid,
+                                protocol_version: pv,
+                                cache_key_hmac: ck,
+                                ..
+                            } if sid == server_id
+                                && pv == protocol_version
+                                && ck == cache_key_hmac
+                        )
+                    }) {
+                        guard.queue.remove(pos);
+                    }
+                }
+                if guard.queue.len().saturating_add(guard.in_flight_critical)
+                    >= REPORT_QUEUE_CAP.saturating_mul(2)
+                {
+                    tracing::error!(
+                        "ReportQueue reached hard critical overflow cap; dropping oldest critical report"
+                    );
+                    guard.queue.pop_front();
+                }
             }
         }
-        guard.push_back(report);
+        guard.queue.push_back(report);
         drop(guard);
         self.notify.notify_one();
+    }
+
+    /// Re-queues an unsent report at the front (e.g. after a control-stream disconnect) so
+    /// pending `ToolCallBatch`, `ManifestCaptured`, and `ToolDriftDetected` reports survive
+    /// daemon reconnects without losing order.
+    pub fn push_front(&self, report: BrokerReport) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let inserted = push_front_locked(&mut guard, report);
+        drop(guard);
+        if inserted {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Pops the next report for delivery while reserving capacity for in-flight critical reports
+    /// and capturing the server's current manifest invalidation generation for `ManifestCaptured`.
+    pub fn pop_front_for_delivery(&self) -> Option<InFlightReport<'_>> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let rep = guard.queue.pop_front()?;
+        let reserved_critical = is_critical_non_droppable_report(&rep);
+        if reserved_critical {
+            guard.in_flight_critical = guard.in_flight_critical.saturating_add(1);
+        }
+        let manifest_invalidation_gen = match &rep {
+            BrokerReport::ManifestCaptured { server_id, .. } => {
+                let gen = guard
+                    .manifest_invalidation_gens
+                    .get(server_id)
+                    .copied()
+                    .unwrap_or(0);
+                Some((server_id.clone(), gen))
+            }
+            _ => None,
+        };
+        Some(InFlightReport {
+            queue: self,
+            report: Some(rep),
+            reserved_critical,
+            manifest_invalidation_gen,
+        })
+    }
+
+    /// Bumps the per-server manifest invalidation generation (preventing in-flight
+    /// `ManifestCaptured` reports from being restored on disconnect) and removes any still-queued
+    /// pre-invalidation `ManifestCaptured` reports for `server_id` without disturbing
+    /// `ToolDriftDetected` or other servers' reports.
+    pub fn discard_manifest_captured_for_server(&self, server_id: &str) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let entry = guard
+            .manifest_invalidation_gens
+            .entry(server_id.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        guard.queue.retain(|r| {
+            !matches!(
+                r,
+                BrokerReport::ManifestCaptured { server_id: sid, .. } if sid == server_id
+            )
+        });
     }
 
     pub fn pop_front(&self) -> Option<BrokerReport> {
@@ -262,7 +507,7 @@ impl ReportQueue {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        guard.pop_front()
+        guard.queue.pop_front()
     }
 
     pub async fn notified(&self) {
@@ -275,7 +520,9 @@ pub struct QueuedCall {
     pub session_id: Uuid,
     pub stream_id: u32,
     pub downstream_id: Value,
+    pub client: String,
     pub method: String,
+    pub tool_name: Option<String>,
     pub payload_json: Value,
     pub progress_token: Option<Value>,
     pub queued_at: Instant,
@@ -291,7 +538,9 @@ pub struct InFlightCall {
     pub session_id: Uuid,
     pub stream_id: u32,
     pub downstream_id: Value,
+    pub client: String,
     pub method: String,
+    pub tool_name: Option<String>,
     pub downstream_progress_token: Option<Value>,
     pub upstream_progress_token: Option<String>,
     pub cancelled: bool,
@@ -309,6 +558,24 @@ pub struct PendingUpstreamRequest {
     pub upstream_id: Value,
     pub session_id: Uuid,
     pub method: String,
+}
+
+#[derive(Debug)]
+pub struct InternalWaiter {
+    pub tx: oneshot::Sender<Value>,
+    /// True for client-facing probes (`server/discover`, foreground manifest captures, `initialize`)
+    /// that must keep the upstream awake; false for best-effort background post-wake refreshes.
+    pub blocks_sleep: bool,
+}
+
+#[derive(Debug)]
+pub struct TrackedDiscoverRequest {
+    pub session_id: Uuid,
+    pub stream_id: u32,
+    pub downstream_id: Value,
+    pub upstream_id: u64,
+    pub cancelled: bool,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -352,7 +619,8 @@ pub struct PoolInstance {
     pub warming_waiters: Vec<QueuedCall>,
     pub warming_started_at: Option<Instant>,
     pub next_upstream_id: u64,
-    pub internal_waiters: HashMap<u64, oneshot::Sender<Value>>,
+    pub internal_waiters: HashMap<u64, InternalWaiter>,
+    pub active_discover_requests: Vec<TrackedDiscoverRequest>,
     pub pending_upstream_reqs: HashMap<u64, PendingUpstreamRequest>,
     pub progress_token_to_up_id: HashMap<String, u64>,
     pub attached_sessions: HashSet<Uuid>,
@@ -377,6 +645,8 @@ pub struct PoolInstance {
     pub tools_count: Option<u32>,
     pub cached_protocol_version: Option<String>,
     pub cached_capabilities: Option<Value>,
+    pub known_server_discover: Option<bool>,
+    pub known_discover_meta: Option<Value>,
     pub upstream_init: Option<UpstreamInitState>,
     pub auto_sleep_probed: bool,
     pub replay_queue: NotificationReplayQueue,
@@ -441,6 +711,7 @@ impl PoolInstance {
             warming_started_at: None,
             next_upstream_id: 1,
             internal_waiters: HashMap::new(),
+            active_discover_requests: Vec::new(),
             pending_upstream_reqs: HashMap::new(),
             progress_token_to_up_id: HashMap::new(),
             attached_sessions: HashSet::new(),
@@ -465,6 +736,8 @@ impl PoolInstance {
             tools_count: None,
             cached_protocol_version: None,
             cached_capabilities: None,
+            known_server_discover: None,
+            known_discover_meta: None,
             upstream_init: None,
             auto_sleep_probed: false,
             replay_queue: NotificationReplayQueue::new(),
@@ -484,6 +757,15 @@ impl PoolInstance {
         self.idle_since = None;
     }
 
+    /// Returns `true` when any client RPC, queued waiter, or live foreground internal probe is pending.
+    pub fn has_pending_work(&self) -> bool {
+        !self.in_flight.is_empty()
+            || !self.fifo_queue.is_empty()
+            || !self.warming_waiters.is_empty()
+            || self.internal_waiters.values().any(|w| w.blocks_sleep)
+            || !self.active_discover_requests.is_empty()
+    }
+
     /// Fast in-memory check for Signals 1 & 3 (zero child-tree syscalls).
     pub fn passes_idle_rpc_signals(&mut self, now: Instant) -> bool {
         if self.state != ProxyInstanceStateDto::Active || self.dirty_draining {
@@ -495,11 +777,8 @@ impl PoolInstance {
             return false;
         }
 
-        // Signal 1: in_flight == 0 and no queued RPCs.
-        if !self.in_flight.is_empty()
-            || !self.fifo_queue.is_empty()
-            || !self.warming_waiters.is_empty()
-        {
+        // Signal 1: no in-flight RPCs, no queued RPCs, and no pending internal probes.
+        if self.has_pending_work() {
             self.idle_since = None;
             self.rusage_prev.clear();
             return false;
@@ -596,7 +875,7 @@ impl PoolInstance {
             0
         };
         let idle_seconds_remaining =
-            if self.state == ProxyInstanceStateDto::Active && self.in_flight.is_empty() {
+            if self.state == ProxyInstanceStateDto::Active && !self.has_pending_work() {
                 let elapsed = now.duration_since(self.last_rpc_activity);
                 Some(self.idle_timeout.saturating_sub(elapsed).as_secs())
             } else {

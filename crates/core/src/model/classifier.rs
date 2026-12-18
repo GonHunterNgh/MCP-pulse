@@ -264,6 +264,7 @@ pub fn classify_snapshot_with_options(
             &proc_canon_exe,
             fp_precomputed.as_deref(),
             &real_host,
+            &by_pid,
             configured,
             &prepared_configs,
             &mut lineage.path_cache,
@@ -686,6 +687,16 @@ pub fn match_host_signature(proc: &RawProcess) -> Option<&'static str> {
         return Some("Codex");
     }
 
+    if exe_lower.contains("/visual studio code - insiders.app/")
+        || exe_lower.contains("/code - insiders helper")
+        || comm_lower.starts_with("code - insiders helper")
+        || ((base == "code-insiders" || comm_lower == "code-insiders")
+            && (exe_lower.contains("visual studio code - insiders")
+                || exe_lower.contains("/code - insiders.app/")))
+    {
+        return Some("VS Code Insiders");
+    }
+
     if exe_lower.contains("/visual studio code.app/")
         || exe_lower.contains("/code helper")
         || comm_lower.starts_with("code helper")
@@ -695,7 +706,487 @@ pub fn match_host_signature(proc: &RawProcess) -> Option<&'static str> {
         return Some("VS Code");
     }
 
+    if base == "gemini"
+        || comm_lower == "gemini"
+        || is_gemini_cli_runner_invocation(&base, &proc.args)
+    {
+        return Some("Gemini CLI");
+    }
+
     None
+}
+
+fn is_gemini_cli_script_entrypoint(arg: &str) -> bool {
+    let al = arg.to_ascii_lowercase();
+    al.contains("/@google/gemini-cli/")
+        || al.ends_with("/@google/gemini-cli")
+        || al.ends_with("/gemini-cli")
+        || al.contains("/gemini-cli/")
+        || al.ends_with("/bin/gemini")
+        || al.ends_with("/.bin/gemini")
+}
+
+fn is_gemini_cli_package_spec(arg: &str) -> bool {
+    let al = arg.to_ascii_lowercase();
+    al == "@google/gemini-cli"
+        || al.starts_with("@google/gemini-cli@")
+        || al == "gemini-cli"
+        || al.starts_with("gemini-cli@")
+}
+
+fn is_gemini_cli_pkg_runner_invocation(args: &[String]) -> bool {
+    let mut saw_gemini_pkg_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            let Some(cmd) = args.get(i + 1) else {
+                return false;
+            };
+            let cmd_lower = cmd.to_ascii_lowercase();
+            return is_gemini_cli_package_spec(cmd)
+                || is_gemini_cli_script_entrypoint(cmd)
+                || (saw_gemini_pkg_flag && matches!(cmd_lower.as_str(), "gemini" | "gemini-cli"));
+        }
+        if arg == "-p" || arg == "--package" {
+            if let Some(pkg) = args.get(i + 1) {
+                if is_gemini_cli_package_spec(pkg) {
+                    saw_gemini_pkg_flag = true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(pkg) = arg
+            .strip_prefix("--package=")
+            .or_else(|| arg.strip_prefix("-p="))
+        {
+            if is_gemini_cli_package_spec(pkg) {
+                saw_gemini_pkg_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--cache" | "--userconfig" | "--node-arg" | "-n" | "--workspace" | "-w"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == "-c" || arg == "--call" {
+            if saw_gemini_pkg_flag {
+                if let Some(cmd_str) = args.get(i + 1) {
+                    if let Some(first_tok) = cmd_str.split_whitespace().next() {
+                        let first_lower = first_tok.to_ascii_lowercase();
+                        return matches!(first_lower.as_str(), "gemini" | "gemini-cli")
+                            || is_gemini_cli_script_entrypoint(first_tok);
+                    }
+                }
+            }
+            return false;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let cmd_lower = arg.to_ascii_lowercase();
+        return is_gemini_cli_package_spec(arg)
+            || is_gemini_cli_script_entrypoint(arg)
+            || (saw_gemini_pkg_flag && matches!(cmd_lower.as_str(), "gemini" | "gemini-cli"));
+    }
+    false
+}
+
+fn is_gemini_cli_runner_invocation(base: &str, args: &[String]) -> bool {
+    if !matches!(base, "node" | "bun" | "npx" | "bunx") {
+        return false;
+    }
+    let rest = if let Some(first) = args.first() {
+        let first_base = file_name_lower(first);
+        if first_base == base || (base == "node" && first_base.starts_with("node")) {
+            &args[1..]
+        } else {
+            args
+        }
+    } else {
+        return false;
+    };
+
+    match base {
+        "npx" | "bunx" => is_gemini_cli_pkg_runner_invocation(rest),
+        "node" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--" {
+                    return rest
+                        .get(i + 1)
+                        .is_some_and(|s| is_gemini_cli_script_entrypoint(s));
+                }
+                if matches!(arg, "-e" | "--eval" | "-p" | "--print")
+                    || arg.starts_with("--eval=")
+                    || arg.starts_with("--print=")
+                {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "-C"
+                        | "--conditions"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--max-old-space-size"
+                        | "--redirect-warnings"
+                        | "--title"
+                        | "--input-type"
+                        | "--dns-result-order"
+                        | "--diagnostic-dir"
+                        | "--cpu-prof-dir"
+                        | "--heap-prof-dir"
+                        | "--heapsnapshot-signal"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return is_gemini_cli_script_entrypoint(arg);
+            }
+            false
+        }
+        "bun" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--" {
+                    return rest
+                        .get(i + 1)
+                        .is_some_and(|s| is_gemini_cli_script_entrypoint(s));
+                }
+                if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "--cwd" | "--env-file" | "--preload" | "-r" | "--config" | "-c"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if arg == "x" {
+                    return is_gemini_cli_pkg_runner_invocation(&rest[i + 1..]);
+                }
+                if arg == "run" {
+                    let mut j = i + 1;
+                    while j < rest.len() && rest[j].starts_with('-') {
+                        j += 1;
+                    }
+                    return rest.get(j).is_some_and(|target| {
+                        is_gemini_cli_script_entrypoint(target)
+                            || is_gemini_cli_package_spec(target)
+                    });
+                }
+                return is_gemini_cli_script_entrypoint(arg);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_vscode_extension_client(client: ClientId) -> bool {
+    matches!(client, ClientId::Cline | ClientId::RooCode)
+}
+
+fn is_vscode_root_dir(seg: &str) -> bool {
+    matches!(
+        seg,
+        ".vscode"
+            | ".vscode-insiders"
+            | ".vscode-oss"
+            | ".vscode-server"
+            | ".vscode-server-insiders"
+    )
+}
+
+fn is_vscode_app_support_dir(seg: &str) -> bool {
+    matches!(seg, "code" | "code - insiders" | "code - oss" | "vscodium")
+}
+
+#[derive(Debug, Default)]
+struct ConfiguredVsCodeRoots {
+    ext_roots: Vec<Vec<String>>,
+    user_data_roots: Vec<Vec<String>>,
+}
+
+fn is_vscode_ext_dir_name(child: &str, ext_id: &str) -> bool {
+    child == ext_id
+        || child
+            .strip_prefix(ext_id)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn normalize_path_segments(raw: &str) -> (bool, Vec<String>) {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    let normalized = trimmed.replace('\\', "/");
+    let is_abs = normalized.starts_with('/');
+    let mut out: Vec<String> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if is_abs || out.last().is_some_and(|last| last != "..") {
+                    out.pop();
+                } else {
+                    out.push("..".to_string());
+                }
+            }
+            other => out.push(other.to_ascii_lowercase()),
+        }
+    }
+    (is_abs, out)
+}
+
+fn push_configured_root(dst: &mut Vec<Vec<String>>, raw: &str, cwd: Option<&str>) {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    if trimmed.is_empty() {
+        return;
+    }
+    let resolved = if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        trimmed.to_string()
+    } else if let Some(base) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Path::new(base).join(trimmed).to_string_lossy().into_owned()
+    } else {
+        return;
+    };
+
+    let (is_abs, segs) = normalize_path_segments(&resolved);
+    if is_abs && !segs.is_empty() && !dst.contains(&segs) {
+        dst.push(segs);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        let (c_abs, c_segs) = normalize_path_segments(&canon.to_string_lossy());
+        if c_abs && !c_segs.is_empty() && !dst.contains(&c_segs) {
+            dst.push(c_segs);
+        }
+    }
+}
+
+fn extract_vscode_flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let eq_prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix(&eq_prefix) {
+            if !val.trim().is_empty() {
+                out.push(val.to_string());
+            }
+            i += 1;
+        } else if arg == flag {
+            if let Some(next) = args.get(i + 1) {
+                if !next.trim().is_empty() && !next.starts_with('-') {
+                    out.push(next.clone());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collect_configured_vscode_roots(
+    proc: &RawProcess,
+    by_pid: Option<&HashMap<u32, &RawProcess>>,
+) -> ConfiguredVsCodeRoots {
+    use secrecy::ExposeSecret;
+
+    let mut roots = ConfiguredVsCodeRoots::default();
+    let mut visited = HashSet::new();
+    let mut current: Option<&RawProcess> = Some(proc);
+    let mut hops = 0usize;
+    let mut saw_vscode_host = false;
+
+    while let Some(cur) = current {
+        if hops >= 16 || !visited.insert(cur.pid) {
+            break;
+        }
+        let is_vscode_host = cur.pid != proc.pid && match_host_signature(cur) == Some("VS Code");
+        if saw_vscode_host && !is_vscode_host {
+            // Left the contiguous VS Code host process tree that established attribution.
+            break;
+        }
+        if is_vscode_host {
+            saw_vscode_host = true;
+        }
+        let cwd = cur.cwd.as_deref();
+        if cur.pid == proc.pid || is_vscode_host {
+            for (k, v) in &cur.env_pairs_redacted_handle {
+                if k.eq_ignore_ascii_case("VSCODE_EXTENSIONS") {
+                    push_configured_root(&mut roots.ext_roots, v.expose_secret(), cwd);
+                }
+            }
+        }
+        if is_vscode_host {
+            for val in extract_vscode_flag_values(&cur.args, "--extensions-dir") {
+                push_configured_root(&mut roots.ext_roots, &val, cwd);
+            }
+            for val in extract_vscode_flag_values(&cur.args, "--user-data-dir") {
+                push_configured_root(&mut roots.user_data_roots, &val, cwd);
+            }
+        }
+        if cur.ppid <= 1 {
+            break;
+        }
+        current = by_pid.and_then(|map| map.get(&cur.ppid).copied());
+        hops += 1;
+    }
+
+    roots
+}
+
+fn path_has_vscode_extension_marker(
+    raw: &str,
+    ext_id: &str,
+    configured_roots: &ConfiguredVsCodeRoots,
+) -> bool {
+    // Only recognize VS Code extension IDs under an actual VS Code installation/storage root
+    // (e.g. `.vscode/extensions/<id>`, `.vscode/globalStorage/<id>`, `Code/User/globalStorage/<id>`)
+    // OR under the actual host's configured `--extensions-dir` / `VSCODE_EXTENSIONS` /
+    // `--user-data-dir` root. Arbitrary workspace paths (`/home/dev/project/extensions/<id>`) and
+    // non-path arguments (`--package=<id>`) MUST NOT match.
+    let candidate = if let Some(rest) = raw.strip_prefix('-') {
+        match rest.split_once('=') {
+            Some((_, val)) => val,
+            None => return false,
+        }
+    } else {
+        raw
+    };
+    if !candidate.contains('/') && !candidate.contains('\\') {
+        return false;
+    }
+    let (is_abs, segments) = normalize_path_segments(candidate);
+    if is_abs {
+        for ext_root in &configured_roots.ext_roots {
+            if segments.len() > ext_root.len()
+                && segments[..ext_root.len()] == ext_root[..]
+                && is_vscode_ext_dir_name(&segments[ext_root.len()], ext_id)
+            {
+                return true;
+            }
+        }
+        for ud_root in &configured_roots.user_data_roots {
+            if segments.len() >= ud_root.len() + 3
+                && segments[..ud_root.len()] == ud_root[..]
+                && segments[ud_root.len()] == "user"
+                && matches!(
+                    segments[ud_root.len() + 1].as_str(),
+                    "globalstorage" | "workspacestorage"
+                )
+                && is_vscode_ext_dir_name(&segments[ud_root.len() + 2], ext_id)
+            {
+                return true;
+            }
+        }
+    }
+    for i in 2..segments.len() {
+        let child = segments[i].as_str();
+        let parent = segments[i - 1].as_str();
+        let grand = segments[i - 2].as_str();
+        if !is_vscode_ext_dir_name(child, ext_id) {
+            continue;
+        }
+        if parent == "extensions" && is_vscode_root_dir(grand) {
+            return true;
+        }
+        if matches!(parent, "globalstorage" | "workspacestorage") {
+            if is_vscode_root_dir(grand) {
+                return true;
+            }
+            if i >= 3 && grand == "user" && is_vscode_app_support_dir(segments[i - 3].as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_vscode_extension_hint(
+    proc: &RawProcess,
+    by_pid: Option<&HashMap<u32, &RawProcess>>,
+) -> Option<ClientId> {
+    let mut saw_cline = false;
+    let mut saw_roo = false;
+    let configured_roots = collect_configured_vscode_roots(proc, by_pid);
+
+    // Only recognize explicit VS Code extension installation / storage path components
+    // (default roots or the host's configured `--extensions-dir` / `VSCODE_EXTENSIONS` /
+    // `--user-data-dir`) or extension-owned env vars — NEVER ordinary workspace paths or
+    // package-name arguments!
+    let mut check_extension_marker = |text: &str| {
+        if path_has_vscode_extension_marker(text, "saoudrizwan.claude-dev", &configured_roots) {
+            saw_cline = true;
+        }
+        if path_has_vscode_extension_marker(text, "rooveterinaryinc.roo-cline", &configured_roots) {
+            saw_roo = true;
+        }
+    };
+
+    check_extension_marker(&proc.exe_path);
+    for arg in &proc.args {
+        check_extension_marker(arg);
+    }
+    if let Some(ref cwd) = proc.cwd {
+        check_extension_marker(cwd);
+    }
+    for (k, _) in &proc.env_pairs_redacted_handle {
+        let kl = k.to_ascii_lowercase();
+        if kl.starts_with("cline_") {
+            saw_cline = true;
+        }
+        if kl.starts_with("roo_code_") || kl.starts_with("roo_cline_") {
+            saw_roo = true;
+        }
+    }
+
+    match (saw_cline, saw_roo) {
+        (true, false) => Some(ClientId::Cline),
+        (false, true) => Some(ClientId::RooCode),
+        _ => None,
+    }
+}
+
+fn host_matches_client_with_hint(
+    real_host: &str,
+    client: ClientId,
+    vscode_ext_hint: Option<ClientId>,
+) -> bool {
+    if real_host == "VS Code" {
+        return match vscode_ext_hint {
+            Some(ext) => client == ext,
+            None => matches!(
+                client,
+                ClientId::VsCode | ClientId::Cline | ClientId::RooCode
+            ),
+        };
+    }
+    real_host_matches_client(real_host, client)
 }
 
 fn real_host_matches_client(real_host: &str, client: ClientId) -> bool {
@@ -705,7 +1196,12 @@ fn real_host_matches_client(real_host: &str, client: ClientId) -> bool {
         "Hermes" => client == ClientId::Hermes,
         "Claude" => matches!(client, ClientId::ClaudeDesktop | ClientId::ClaudeCode),
         "Codex" => client == ClientId::Codex,
-        "VS Code" => client == ClientId::VsCode,
+        "VS Code" => matches!(
+            client,
+            ClientId::VsCode | ClientId::Cline | ClientId::RooCode
+        ),
+        "VS Code Insiders" => client == ClientId::VsCodeInsiders,
+        "Gemini CLI" => client == ClientId::GeminiCli,
         "Cursor" => client == ClientId::Cursor,
         "Windsurf" => client == ClientId::Windsurf,
         "Orca" => false,
@@ -861,6 +1357,11 @@ fn score_process_to_config_with_cache(
     let proc_id = PreparedProcessIdentity::from_input(input, cache);
     let proc_stems = extract_process_stems(input.proc);
     let mut proc_cwd_lazy: Option<CwdState> = None;
+    let vscode_ext_hint = if input.real_host == "VS Code" {
+        detect_vscode_extension_hint(input.proc, None)
+    } else {
+        None
+    };
 
     let mut scored: Vec<CandidateCorrelationScore> = Vec::new();
     for cfg in candidates {
@@ -880,8 +1381,8 @@ fn score_process_to_config_with_cache(
             CwdState::Unknown => CwdState::Unknown,
         };
         let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cfg_cwd);
-        let host_matched =
-            input.real_host != "Unknown" && real_host_matches_client(input.real_host, cfg.client);
+        let host_matched = input.real_host != "Unknown"
+            && host_matches_client_with_hint(input.real_host, cfg.client, vscode_ext_hint);
         let host_pts = if host_matched { 20 } else { 0 };
         let exe_pts = if exe_args_matched { 45 } else { 0 };
         let name_pts = if name_matched { 10 } else { 0 };
@@ -909,18 +1410,28 @@ fn score_process_to_config_with_cache(
         });
     }
 
-    finalize_correlation_decision(scored)
+    finalize_correlation_decision(scored, input.real_host, vscode_ext_hint)
 }
 
 fn finalize_correlation_decision(
     mut scored: Vec<CandidateCorrelationScore>,
+    real_host: &str,
+    vscode_ext_hint: Option<ClientId>,
 ) -> CorrelationDecision {
+    let prefer_native_vscode = real_host == "VS Code" && vscode_ext_hint.is_none();
     scored.sort_by(|a, b| {
         b.clamped_score
             .cmp(&a.clamped_score)
             .then_with(|| b.exe_args_matched.cmp(&a.exe_args_matched))
             .then_with(|| b.host_matched.cmp(&a.host_matched))
             .then_with(|| b.cwd_matched.cmp(&a.cwd_matched))
+            .then_with(|| {
+                if prefer_native_vscode {
+                    (a.client != ClientId::VsCode).cmp(&(b.client != ClientId::VsCode))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.client.slug().cmp(b.client.slug()))
             .then_with(|| a.server_name.cmp(&b.server_name))
     });
@@ -938,8 +1449,19 @@ fn finalize_correlation_decision(
     let top2 = scored.get(1).cloned();
 
     let status = if let Some(ref second) = top2 {
-        if second.clamped_score > 0 && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
-        {
+        let has_close_competitor = if prefer_native_vscode && top1.client == ClientId::VsCode {
+            // Without extension-specific evidence, an identical Cline/RooCode definition must not
+            // erase native VS Code attribution; only a non-extension competitor can make it ambiguous.
+            scored[1..].iter().any(|cand| {
+                !is_vscode_extension_client(cand.client)
+                    && cand.clamped_score > 0
+                    && top1.clamped_score.saturating_sub(cand.clamped_score) <= 10
+            })
+        } else {
+            second.clamped_score > 0
+                && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
+        };
+        if has_close_competitor {
             CorrelationStatus::Ambiguous
         } else {
             band_for_winner(&top1)
@@ -1376,26 +1898,47 @@ fn canonicalize_path_or_keep(raw: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_configured_server_prepared<'a>(
     proc: &RawProcess,
     proc_canon_exe: &str,
     fp: Option<&str>,
     real_host: &str,
+    by_pid: &HashMap<u32, &RawProcess>,
     configured: &'a [ConfiguredServer],
     prepared: &[PreparedConfigCandidate<'a>],
     cache: &mut PathResolutionCache,
 ) -> Option<&'a ConfiguredServer> {
+    let vscode_ext_hint = if real_host == "VS Code" {
+        detect_vscode_extension_hint(proc, Some(by_pid))
+    } else {
+        None
+    };
+    let prefer_native_vscode = real_host == "VS Code" && vscode_ext_hint.is_none();
     let filter_by_host =
         |client: ClientId| real_host == "Unknown" || real_host_matches_client(real_host, client);
 
     // 1. Exact fingerprint match wins unconditionally (scoped to real_host if known).
     if let Some(pfp) = fp {
-        if let Some(exact) = configured
+        let mut exact_matches: Vec<&'a ConfiguredServer> = configured
             .iter()
             .filter(|c| filter_by_host(c.client))
-            .find(|c| c.expected_fingerprint.as_deref() == Some(pfp))
-        {
-            return Some(exact);
+            .filter(|c| c.expected_fingerprint.as_deref() == Some(pfp))
+            .collect();
+        if !exact_matches.is_empty() {
+            if let Some(ext) = vscode_ext_hint {
+                if let Some(ext_match) = exact_matches.iter().find(|c| c.client == ext) {
+                    return Some(*ext_match);
+                }
+            }
+            if prefer_native_vscode {
+                if let Some(native_match) =
+                    exact_matches.iter().find(|c| c.client == ClientId::VsCode)
+                {
+                    return Some(*native_match);
+                }
+            }
+            return exact_matches.drain(..).next();
         }
     }
 
@@ -1429,8 +1972,8 @@ fn match_configured_server_prepared<'a>(
         let proc_cwd =
             proc_cwd_lazy.get_or_insert_with(|| derive_proc_cwd_state_cached(proc, cache));
         let (cwd_pts, cwd_matched) = score_cwd_pair(proc_cwd, &cand.cfg_cwd_canon);
-        let host_matched =
-            real_host != "Unknown" && real_host_matches_client(real_host, cand.client);
+        let host_matched = real_host != "Unknown"
+            && host_matches_client_with_hint(real_host, cand.client, vscode_ext_hint);
         let host_pts = if host_matched { 20 } else { 0 };
         let exe_pts = if exe_args_matched { 45 } else { 0 };
         let name_pts = if name_matched { 10 } else { 0 };
@@ -1471,6 +2014,13 @@ fn match_configured_server_prepared<'a>(
             .then_with(|| b.exe_args_matched.cmp(&a.exe_args_matched))
             .then_with(|| b.host_matched.cmp(&a.host_matched))
             .then_with(|| b.cwd_matched.cmp(&a.cwd_matched))
+            .then_with(|| {
+                if prefer_native_vscode {
+                    (a.client != ClientId::VsCode).cmp(&(b.client != ClientId::VsCode))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.client.slug().cmp(b.client.slug()))
             .then_with(|| a.server_name.cmp(&b.server_name))
     });
@@ -1480,8 +2030,17 @@ fn match_configured_server_prepared<'a>(
         return None;
     }
     let status = if let Some((_, second)) = scored.get(1) {
-        if second.clamped_score > 0 && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
-        {
+        let has_close_competitor = if prefer_native_vscode && top1.client == ClientId::VsCode {
+            scored[1..].iter().any(|(_, cand)| {
+                !is_vscode_extension_client(cand.client)
+                    && cand.clamped_score > 0
+                    && top1.clamped_score.saturating_sub(cand.clamped_score) <= 10
+            })
+        } else {
+            second.clamped_score > 0
+                && top1.clamped_score.saturating_sub(second.clamped_score) <= 10
+        };
+        if has_close_competitor {
             CorrelationStatus::Ambiguous
         } else {
             band_for_winner(top1)

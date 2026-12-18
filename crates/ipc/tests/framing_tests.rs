@@ -201,6 +201,8 @@ fn compact_status_json_stays_under_280_bytes() {
         sleeping: 0,
         saved_mb: 0,
         broker_alive: false,
+        tok_total: 0,
+        tok_grade: String::new(),
     };
     let json = serde_json::to_vec(&status).expect("serialize CompactStatus");
     assert!(
@@ -405,6 +407,11 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
         dup_group: None,
         stale_cwd: None,
         proxy: None,
+        tok: None,
+        grade: None,
+        calls: None,
+        remote_type: None,
+        project: false,
     };
     let item_json = serde_json::to_string(&compact_item).expect("serialize CompactMcpItem");
     assert!(
@@ -567,6 +574,7 @@ fn protocol_dtos_round_trip_and_omit_nulls_in_compact_items() {
         path_snapshot: None,
         post_wake_grace_until_unix_ms: None,
         pending_unwrap_restarts: Vec::new(),
+        client_token_tax: Vec::new(),
     };
     let audit = AuditRecordDto {
         tx_id: "tx-001".to_string(),

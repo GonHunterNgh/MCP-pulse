@@ -282,7 +282,8 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("state.db.pre-v5.") && name.ends_with(&pid_suffix)
+            name.starts_with(&format!("state.db.pre-v{STATE_DB_SCHEMA_VERSION}."))
+                && name.ends_with(&pid_suffix)
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected exactly 1 v3 backup");
@@ -300,7 +301,7 @@ fn test_sqlite_v3_to_v4_atomic_migration_backup_backfill_and_synced_links_crud()
             .unwrap()
     };
     assert_eq!(ver, STATE_DB_SCHEMA_VERSION);
-    assert_eq!(STATE_DB_SCHEMA_VERSION, 5);
+    const { assert!(STATE_DB_SCHEMA_VERSION >= 5) };
 
     assert_eq!(
         db.get_wrapped_server("antigravity__pw")
@@ -1138,6 +1139,10 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         created_at_epoch_secs: 1_700_000_000,
         wrap_server_id: None,
         sync_link_id: Some("link-intent-1".into()),
+        previous_remote_links: Vec::new(),
+        staged_path: None,
+        staged_dev: None,
+        staged_ino: None,
     };
     fs::write(
         &h.paths.journal_path,
@@ -1198,8 +1203,9 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
     assert!(bak_path.exists());
     fs::remove_file(&h.paths.journal_path).unwrap();
 
-    // 4. TargetRenamed + live SHA == after -> restores backup atomically, deletes partial DB row, unlinks journal
+    // 4. TargetRenamed + live SHA == after + matching staged (dev, ino) -> restores backup atomically, deletes partial DB row, unlinks journal
     fs::write(&cur_path, after_cur).unwrap();
+    let cur_after_meta = fs::metadata(&cur_path).unwrap();
     h.db.insert_synced_link(&SyncedLinkRecord {
         link_id: "link-tr-1".into(),
         source_server_id: "ag__cg".into(),
@@ -1229,6 +1235,10 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         created_at_epoch_secs: 1_700_000_005,
         wrap_server_id: None,
         sync_link_id: Some("link-tr-1".into()),
+        previous_remote_links: Vec::new(),
+        staged_path: None,
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&cur_after_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&cur_after_meta)),
     };
     fs::write(
         &h.paths.journal_path,
@@ -1242,10 +1252,11 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
     assert!(!h.paths.journal_path.exists());
     assert!(h.db.list_synced_links().unwrap().is_empty());
 
-    // 5. TargetRenamed for newly created file -> removes newly created file
+    // 5. TargetRenamed for newly created file + matching staged (dev, ino) -> removes newly created file
     let new_file_content =
         r#"{"mcp":{"servers":{"cg":{"type":"local","command":["mcp-pulse"],"enabled":true}}}}"#;
     fs::write(&oc_new, new_file_content).unwrap();
+    let oc_new_meta = fs::metadata(&oc_new).unwrap();
     let j_renamed_new = WalJournal {
         tx_id: "tx-tr-new".into(),
         client: ClientId::OpenCodeJsonc,
@@ -1254,6 +1265,8 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         sha256_before: EMPTY_NEW_FILE_SHA.into(),
         sha256_after: hex_sha(new_file_content.as_bytes()),
         sync_link_id: None,
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&oc_new_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&oc_new_meta)),
         ..j_renamed_ok.clone()
     };
     fs::write(
@@ -1289,6 +1302,7 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
 
     // 7. UnsyncLink TargetRenamed rollback restores stub AND keeps synced_links DB row intact
     fs::write(&cur_path, orig_cur).unwrap();
+    let cur_unsync_meta = fs::metadata(&cur_path).unwrap();
     let bak_after = h
         .stash
         .create_backup(ClientId::Cursor, &cur_path, after_cur.as_bytes())
@@ -1313,6 +1327,8 @@ fn test_wal_two_phase_intent_written_and_target_renamed_recovery() {
         sha256_after: sha_before.clone(),
         expected_server_exists_after: false,
         sync_link_id: Some("link-unsync-keep".into()),
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&cur_unsync_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&cur_unsync_meta)),
         ..j_renamed_ok.clone()
     };
     fs::write(

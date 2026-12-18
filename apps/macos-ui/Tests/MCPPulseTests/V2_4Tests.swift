@@ -89,7 +89,7 @@ final class V2_4Tests: XCTestCase {
 
         // Protocol version constants
         XCTAssertEqual(SocketClient.supportedClientMajor, 2)
-        XCTAssertEqual(SocketClient.supportedClientMinor, 4)
+        XCTAssertGreaterThanOrEqual(SocketClient.supportedClientMinor, 4)
 
         // All 10 new ErrorCode cases + resilient unknown
         let errPairs: [(ErrorCode, String)] = [

@@ -90,7 +90,7 @@ final class V2_4_1Tests: XCTestCase {
     func testSyncClientTargetMutuallyExcludesOpenCodeVariantsAndL10nParity() {
         for openCodeSource in ["opencode", "opencode_jsonc", "opencode_json", "opencode-jsonc", "opencode-json"] {
             let targets = SyncClientTarget.availableTargets(excluding: openCodeSource)
-            XCTAssertEqual(targets.count, 7, "Source \(openCodeSource) should exclude both opencode_jsonc and opencode_json")
+            XCTAssertEqual(targets.count, 11, "Source \(openCodeSource) should exclude both opencode_jsonc and opencode_json")
             XCTAssertFalse(targets.contains { $0.slug == "opencode_jsonc" }, "opencode_jsonc leaked for source \(openCodeSource)")
             XCTAssertFalse(targets.contains { $0.slug == "opencode_json" }, "opencode_json leaked for source \(openCodeSource)")
         }

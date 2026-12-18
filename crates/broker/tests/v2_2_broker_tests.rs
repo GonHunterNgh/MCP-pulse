@@ -136,6 +136,10 @@ fn write_test_manifest(paths: &AppPaths, server_id: &str) {
             tools: json!([{"name": "work", "inputSchema": {"type": "object"}}]),
             prompts: json!([{"name": "p1"}]),
             resources: json!([{"uri": "mem://r1", "name": "r1"}]),
+            server_info: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta: None,
         },
     )
     .unwrap();

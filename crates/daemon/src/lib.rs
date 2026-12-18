@@ -4,6 +4,7 @@ pub mod engine_v2_3;
 pub mod logging;
 pub mod ports_manager;
 pub mod reaper;
+pub mod remote_probe;
 pub mod server;
 pub mod startup;
 pub mod watcher;
@@ -131,14 +132,53 @@ impl TestDaemonHandle {
 
     #[doc(hidden)]
     pub async fn send_broker_status_for_test(&self, alive: bool, pid: Option<u32>) {
-        let _ = self.internal_tx.send(InternalMsg::BrokerStatsUpdated {
-            alive,
-            pid,
-            stats: None,
-        });
+        self.internal_tx
+            .send(InternalMsg::BrokerStatsUpdated {
+                alive,
+                pid,
+                stats: None,
+            })
+            .expect("actor internal channel closed before send_broker_status_for_test");
         let (tx, rx) = oneshot::channel();
-        let _ = self.internal_tx.send(InternalMsg::QueryAutoIdlePaused(tx));
-        let _ = rx.await;
+        self.internal_tx
+            .send(InternalMsg::QueryAutoIdlePaused(tx))
+            .expect("actor internal channel closed before send_broker_status_for_test barrier");
+        let _ = rx
+            .await
+            .expect("actor dropped barrier reply in send_broker_status_for_test");
+    }
+
+    #[doc(hidden)]
+    pub async fn attach_broker_supervisor_for_test(&self, sup: BrokerSupervisorHandle) {
+        self.internal_tx
+            .send(InternalMsg::AttachBrokerSupervisor(sup))
+            .expect("actor internal channel closed before attach_broker_supervisor_for_test");
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalMsg::QueryAutoIdlePaused(tx))
+            .expect(
+                "actor internal channel closed before attach_broker_supervisor_for_test barrier",
+            );
+        let _ = rx
+            .await
+            .expect("actor dropped barrier reply in attach_broker_supervisor_for_test");
+    }
+
+    #[doc(hidden)]
+    pub async fn send_broker_report_for_test(
+        &self,
+        report: mcp_pulse_ipc::broker_protocol::BrokerReport,
+    ) {
+        self.internal_tx
+            .send(InternalMsg::BrokerReportReceived(report))
+            .expect("actor internal channel closed before send_broker_report_for_test");
+        let (tx, rx) = oneshot::channel();
+        self.internal_tx
+            .send(InternalMsg::QueryAutoIdlePaused(tx))
+            .expect("actor internal channel closed before send_broker_report_for_test barrier");
+        let _ = rx
+            .await
+            .expect("actor dropped barrier reply in send_broker_report_for_test");
     }
 
     #[doc(hidden)]

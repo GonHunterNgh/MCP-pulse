@@ -8,7 +8,24 @@ use crate::errors::{ApiError, ConflictDetail};
 pub const IPC_PROTOCOL_MAJOR: u16 = 2;
 
 /// Minor IPC protocol version negotiated via `Command::Handshake`.
-pub const IPC_PROTOCOL_MINOR: u16 = 4;
+pub const IPC_PROTOCOL_MINOR: u16 = 5;
+
+/// Canonical closed set of metadata-only `ToolCallMetaDto.outcome` values.
+pub const VALID_TOOL_CALL_OUTCOMES: &[&str] = &[
+    "ok",
+    "tool_error",
+    "rpc_error",
+    "blocked_policy",
+    "blocked_drift",
+    "timeout",
+    "cancelled",
+    "upstream_error",
+];
+
+/// Returns `true` when `outcome` belongs to the closed v2.5 tool-call outcome set.
+pub fn is_valid_tool_call_outcome(outcome: &str) -> bool {
+    VALID_TOOL_CALL_OUTCOMES.contains(&outcome)
+}
 
 /// Canonical verification scope string emitted in Dev Ports responses.
 pub const VERIFICATION_SCOPE_SAME_UID: &str = "same_uid_processes";
@@ -31,8 +48,16 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_review_queue_kind() -> String {
+    "auto_wrap".to_string()
 }
 
 fn default_true() -> bool {
@@ -248,6 +273,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
+    /// Approves or rejects a pending review queue item (`auto_wrap` or `tool_drift`).
+    ///
+    /// **IPC minor version gate:** Approving (`approve: true`) a `"tool_drift"` review item
+    /// requires a negotiated IPC minor version `>= TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR` (5),
+    /// because pre-v2.5 peers ignore `kind` and `drift_detail` and cannot present the changed
+    /// tool names or risk flags to the user. Rejecting (`approve: false`) remains available
+    /// to older peers (`negotiated_minor < 5`).
     ResolveReviewItem {
         instance_key: String,
         approve: bool,
@@ -314,6 +346,43 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirm_nonce: Option<String>,
     },
+    ListServerTools {
+        server_id: String,
+    },
+    SetServerToolPolicy {
+        server_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set_tools: Vec<ToolPolicyEntryDto>,
+        #[serde(default)]
+        reset: bool,
+    },
+    SetToolPinStrictBlock {
+        server_id: String,
+        strict_block: bool,
+        #[serde(default)]
+        reload_only: bool,
+    },
+    ProxySleepAll,
+    GetToolCallStats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ProbeRemoteMcp {
+        client: String,
+        server_name: String,
+    },
+    BindKeychainEnv {
+        client: String,
+        server_name: String,
+        env_key: String,
+        keychain_ref: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 impl Command {
@@ -331,7 +400,8 @@ impl Command {
             | Self::WrapAllSafe { dry_run, .. }
             | Self::SyncServerToClients { dry_run, .. }
             | Self::UnsyncServer { dry_run, .. }
-            | Self::UndoAuditEntry { dry_run, .. } => !dry_run,
+            | Self::UndoAuditEntry { dry_run, .. }
+            | Self::BindKeychainEnv { dry_run, .. } => !dry_run,
             Self::UpdateAutoReap { .. }
             | Self::ProxyWake { .. }
             | Self::ProxySleep { .. }
@@ -349,7 +419,10 @@ impl Command {
             | Self::SetServerAutoSleepEligible { .. }
             | Self::RefreshPathSnapshot { .. }
             | Self::ReconcileLegacyIdempotency { .. }
-            | Self::KillPort { .. } => true,
+            | Self::KillPort { .. }
+            | Self::SetServerToolPolicy { .. }
+            | Self::SetToolPinStrictBlock { .. }
+            | Self::ProxySleepAll => true,
             Self::Status { .. }
             | Self::ListMcps { .. }
             | Self::ListApps { .. }
@@ -363,7 +436,10 @@ impl Command {
             | Self::ProxyList
             | Self::Handshake { .. }
             | Self::ListDevPorts { .. }
-            | Self::PrepareKillPort { .. } => false,
+            | Self::PrepareKillPort { .. }
+            | Self::ListServerTools { .. }
+            | Self::GetToolCallStats { .. }
+            | Self::ProbeRemoteMcp { .. } => false,
         }
     }
 }
@@ -424,6 +500,10 @@ pub struct CompactStatus {
     pub saved_mb: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub broker_alive: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tok_total: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tok_grade: String,
 }
 
 /// Compact MCP item (`mcp-pulse list --compact`), omitting null fields.
@@ -456,6 +536,16 @@ pub struct CompactMcpItem {
     pub stale_cwd: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tok: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_type: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub project: bool,
 }
 
 /// Compact `.app` group item (`mcp-pulse apps --compact`).
@@ -601,6 +691,8 @@ pub struct FullSnapshotDto {
     pub post_wake_grace_until_unix_ms: Option<i64>,
     #[serde(default)]
     pub pending_unwrap_restarts: Vec<PendingUnwrapRestartDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_token_tax: Vec<ClientTokenTaxDto>,
 }
 
 /// Reply returned by `Command::Handshake` negotiating protocol compatibility and capabilities.
@@ -613,8 +705,9 @@ pub struct HandshakeReply {
     pub capabilities: Vec<String>,
 }
 
-/// Secret-free Review Queue entry awaiting explicit user approval before wrapping.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Secret-free Review Queue entry awaiting explicit user approval before wrapping
+/// or resolving a tool-definition rug-pull / drift event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewQueueItemDto {
     pub instance_key: String,
@@ -628,6 +721,35 @@ pub struct ReviewQueueItemDto {
     pub redacted_command_preview: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Review item kind (`"auto_wrap"` or `"tool_drift"`).
+    /// Approving a `"tool_drift"` item via `Command::ResolveReviewItem` requires IPC minor >= 5
+    /// (`TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR`) so pre-v2.5 UIs cannot approve drift blindly.
+    #[serde(default = "default_review_queue_kind")]
+    pub kind: String,
+    /// Structured secret-free drift metadata present when `kind == "tool_drift"`.
+    /// Requires IPC minor >= 5 (`TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR`) to approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_detail: Option<ToolDriftDetailDto>,
+}
+
+impl Default for ReviewQueueItemDto {
+    fn default() -> Self {
+        Self {
+            instance_key: String::new(),
+            client: String::new(),
+            server_name: String::new(),
+            config_path: String::new(),
+            config_hmac: String::new(),
+            reason_codes: Vec::new(),
+            redacted_env_keys: Vec::new(),
+            redacted_args_preview: Vec::new(),
+            redacted_command_preview: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            kind: default_review_queue_kind(),
+            drift_detail: None,
+        }
+    }
 }
 
 /// Per-client Auto-Wrap policy and circuit breaker summary.
@@ -931,6 +1053,32 @@ pub struct McpEntryDto {
     pub legacy_direct_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_sleep_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_grade: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disabled_tools_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub saved_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_call_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tool_calls_24h: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keychain_env_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_transport: Option<String>,
+    /// Secret-free display URL (`scheme://host[:port]/safe-path`): userinfo, query string,
+    /// fragment, and credential-bearing path segments are always stripped/redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url_display: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_has_headers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1234,6 +1382,8 @@ pub struct DevPortOwnerDto {
     pub other_listening_ports: Vec<u16>,
     #[serde(default)]
     pub other_listening_ports_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1391,4 +1541,280 @@ pub enum PrepareKillPortResponse {
 pub enum IdempotentKillPortResult {
     Ok { response: KillPortResponse },
     Err { error: ApiError },
+}
+
+// =============================================================================
+// IPC v2.5 — Tool Governance, Token Tax, Drift Guard, Activity & Remote Probes
+// (Strictly Zero-Secret DTOs — NEVER secret values or tool call arguments)
+// =============================================================================
+
+/// Minimum negotiated IPC minor version required to approve (`approve: true`) a
+/// `"tool_drift"` review queue item via `Command::ResolveReviewItem`.
+pub const TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR: u32 = 5;
+
+/// Maximum character length for secret-free display descriptions returned in
+/// `ServerToolInfoDto::description` so large tool catalogs never exceed `MAX_FRAME_SIZE`.
+pub const MAX_TOOL_DESCRIPTION_CHARS: usize = 240;
+
+/// Maximum number of `ServerToolInfoDto` entries returned in a single
+/// `ServerToolsResponseDto::tools` payload so responses stay safely below `MAX_FRAME_SIZE`.
+pub const MAX_SERVER_TOOLS_IPC_ITEMS: usize = 512;
+
+/// Maximum character length for canonical activity tool keys stored in `tool_call_activity`
+/// and `ToolCallMetaDto::tool_name`.
+pub const MAX_ACTIVITY_TOOL_KEY_CHARS: usize = 128;
+
+/// Computes an injective, collision-free `<= 128`-character canonical activity key for a tool name.
+///
+/// - Ordinary short names (`<= 128` Unicode scalar values and not starting with `'~'`) are returned
+///   unchanged.
+/// - Names longer than `128` chars OR starting with `'~'` are encoded as
+///   `~<first-110-chars>#<16-hex-sha256>` (at most `1 + 110 + 1 + 16 = 128` chars), guaranteeing
+///   that no short name (even one crafted to look like `~<prefix>#<hash>`) can ever collide with
+///   a truncated long tool name or another escaped name.
+pub fn canonical_activity_tool_key(raw: &str) -> String {
+    if raw.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS && !raw.starts_with('~') {
+        raw.to_string()
+    } else {
+        let prefix: String = raw.chars().take(110).collect();
+        let digest = sha256_hex_compact(raw.as_bytes());
+        format!("~{prefix}#{}", &digest[..16])
+    }
+}
+
+/// Compact FIPS 180-4 SHA-256 hex digest (zero extra crate dependencies in `mcp-pulse-ipc`).
+fn sha256_hex_compact(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block_start in (0..padded.len()).step_by(64) {
+        let chunk = &padded[block_start..block_start + 64];
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Per-tool enable/disable entry sent in `Command::SetServerToolPolicy`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPolicyEntryDto {
+    pub tool_name: String,
+    pub enabled: bool,
+}
+
+/// Secret-free per-tool inspection item returned by `Command::ListServerTools`.
+///
+/// `description` MUST be scrubbed of plaintext credentials/tokens and bounded to at most
+/// `MAX_TOOL_DESCRIPTION_CHARS` characters before serialization (keep raw descriptions
+/// internal for token estimation and JCS drift pinning).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerToolInfoDto {
+    pub name: String,
+    /// Secret-free, redacted display summary bounded to `MAX_TOOL_DESCRIPTION_CHARS` chars.
+    pub description: String,
+    pub estimated_tokens: u32,
+    pub enabled: bool,
+    pub pin_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub calls_24h: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_called_unix_ms: Option<u64>,
+}
+
+/// Bounded, secret-free response returned by `Command::ListServerTools`.
+///
+/// `tools` is bounded to at most `MAX_SERVER_TOOLS_IPC_ITEMS` items with each `description`
+/// redacted and bounded to `MAX_TOOL_DESCRIPTION_CHARS` chars so replies stay well below
+/// `MAX_FRAME_SIZE`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerToolsResponseDto {
+    pub server_id: String,
+    pub mode: String,
+    pub strict_block: bool,
+    pub drift_state: String,
+    pub raw_tokens: u32,
+    pub enabled_tokens: u32,
+    pub saved_tokens: u32,
+    pub token_grade: String,
+    #[serde(default)]
+    pub tools: Vec<ServerToolInfoDto>,
+    /// Whether the live broker confirmed reloading updated policy state (`Some(true)` on
+    /// confirmed ACK, `Some(false)` when persisted to `state.db` while broker was offline or
+    /// unconfirmed, `None` on read-only `ListServerTools` replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_applied: Option<bool>,
+}
+
+/// Aggregate context token tax summary per AI client host (`FullSnapshotDto.client_token_tax`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientTokenTaxDto {
+    pub client: String,
+    pub enabled_servers: u32,
+    pub total_tools: u32,
+    pub disabled_tools: u32,
+    pub estimated_tokens: u32,
+    pub saved_tokens: u32,
+    pub grade: String,
+}
+
+/// Secret-free rug-pull / tool-definition drift detail embedded in `ReviewQueueItemDto`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolDriftDetailDto {
+    pub server_id: String,
+    pub prev_sha256: String,
+    pub observed_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_flags: Vec<String>,
+    #[serde(default)]
+    pub strict_block: bool,
+}
+
+/// Strictly metadata-only tool call activity record (ZERO arguments, ZERO payloads).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolCallMetaDto {
+    pub ts_unix_ms: u64,
+    pub client: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub duration_ms: u32,
+    pub outcome: String,
+}
+
+/// Aggregated 24h tool call statistics per wrapped server.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerCallSummaryDto {
+    pub server_id: String,
+    pub calls_24h: u32,
+    pub error_calls_24h: u32,
+    pub blocked_calls_24h: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_call_unix_ms: Option<u64>,
+    pub avg_duration_ms: u32,
+}
+
+/// Response returned by `Command::GetToolCallStats`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolCallStatsResponseDto {
+    pub total_calls_24h: u32,
+    #[serde(default)]
+    pub by_server: Vec<ServerCallSummaryDto>,
+    #[serde(default)]
+    pub recent: Vec<ToolCallMetaDto>,
+}
+
+/// Secret-free on-demand remote MCP endpoint probe result (`Command::ProbeRemoteMcp`).
+///
+/// Both `url_display` and every entry in `authorization_servers` MUST be sanitized via
+/// `sanitize_remote_url_display` so userinfo, query strings, fragments, and credential-bearing
+/// path segments are never exposed over IPC.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteProbeResultDto {
+    pub client: String,
+    pub server_name: String,
+    /// Secret-free display URL (userinfo, query, fragment, and credential-bearing path segments scrubbed).
+    pub url_display: String,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    pub latency_ms: u32,
+    pub detected_transport: String,
+    #[serde(default)]
+    pub deprecated_sse: bool,
+    #[serde(default)]
+    pub oauth_required: bool,
+    /// Secret-free display URLs of discovered OAuth authorization servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser};
 use mcp_pulse_cli::{command_preview_for_contract, Cli};
-use mcp_pulse_ipc::protocol::{Command, PortOwnerRef, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR};
+use mcp_pulse_ipc::protocol::{
+    Command, PortOwnerRef, ToolPolicyEntryDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +239,42 @@ fn classify_command_contract(cmd: &Command) -> CliContractMapping {
             "1234:999",
             "--yes",
         ]),
+        Command::ListServerTools { .. } => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "tools", "list", "cursor__fs"])
+        }
+        Command::SetServerToolPolicy { .. } => CliContractMapping::Subcommand(&[
+            "mcp-pulse",
+            "tools",
+            "disable",
+            "cursor__fs",
+            "write_file",
+        ]),
+        Command::SetToolPinStrictBlock { .. } => CliContractMapping::Subcommand(&[
+            "mcp-pulse",
+            "tools",
+            "strict-block",
+            "cursor__fs",
+            "--enabled",
+            "true",
+        ]),
+        Command::ProxySleepAll => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "proxy", "sleep-all"])
+        }
+        Command::GetToolCallStats { .. } => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "proxy", "stats", "--compact"])
+        }
+        Command::ProbeRemoteMcp { .. } => {
+            CliContractMapping::Subcommand(&["mcp-pulse", "mcp", "probe", "cursor", "linear"])
+        }
+        Command::BindKeychainEnv { .. } => CliContractMapping::Subcommand(&[
+            "mcp-pulse",
+            "keychain",
+            "bind",
+            "cursor",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://github_token",
+        ]),
     }
 }
 
@@ -431,6 +469,39 @@ fn all_protocol_command_samples() -> Vec<Command> {
             plan_id: "plan-1".into(),
             confirm_nonce: None,
         },
+        Command::ListServerTools {
+            server_id: "cursor__fs".into(),
+        },
+        Command::SetServerToolPolicy {
+            server_id: "cursor__fs".into(),
+            mode: None,
+            set_tools: vec![ToolPolicyEntryDto {
+                tool_name: "write_file".into(),
+                enabled: false,
+            }],
+            reset: false,
+        },
+        Command::SetToolPinStrictBlock {
+            server_id: "cursor__fs".into(),
+            strict_block: true,
+            reload_only: false,
+        },
+        Command::ProxySleepAll,
+        Command::GetToolCallStats {
+            server_id: None,
+            limit: None,
+        },
+        Command::ProbeRemoteMcp {
+            client: "cursor".into(),
+            server_name: "linear".into(),
+        },
+        Command::BindKeychainEnv {
+            client: "cursor".into(),
+            server_name: "github".into(),
+            env_key: "GITHUB_TOKEN".into(),
+            keychain_ref: "keychain://github_token".into(),
+            dry_run: false,
+        },
     ]
 }
 
@@ -532,10 +603,243 @@ fn test_clap_debug_assert_and_exhaustive_command_parity() {
             "--yes",
             "--json",
         ],
+        &["mcp-pulse", "list", "--compact", "--sort", "tokens"],
+        &["mcp-pulse", "list", "--sort", "mb"],
+        &["mcp-pulse", "list", "--sort", "calls", "--limit", "5"],
+        &["mcp-pulse", "tools", "list", "cursor__fs", "--compact"],
+        &["mcp-pulse", "tools", "list", "cursor__fs", "--json"],
+        &[
+            "mcp-pulse",
+            "tools",
+            "disable",
+            "cursor__fs",
+            "write_file",
+            "delete_file",
+        ],
+        &[
+            "mcp-pulse",
+            "tools",
+            "enable",
+            "cursor__fs",
+            "write_file",
+            "delete_file",
+        ],
+        &["mcp-pulse", "tools", "mode", "cursor__fs", "allowlist"],
+        &["mcp-pulse", "tools", "mode", "cursor__fs", "denylist"],
+        &["mcp-pulse", "tools", "reset", "cursor__fs"],
+        &[
+            "mcp-pulse",
+            "tools",
+            "strict-block",
+            "cursor__fs",
+            "--enabled",
+            "false",
+        ],
+        &["mcp-pulse", "keychain", "set", "github_token", "--stdin"],
+        &[
+            "mcp-pulse",
+            "keychain",
+            "set",
+            "github_token",
+            "--env",
+            "GITHUB_TOKEN",
+            "--service",
+            "com.acme.mcp",
+        ],
+        &["mcp-pulse", "keychain", "list"],
+        &[
+            "mcp-pulse",
+            "keychain",
+            "list",
+            "--service",
+            "com.acme.mcp",
+            "--json",
+        ],
+        &["mcp-pulse", "keychain", "delete", "github_token", "--yes"],
+        &[
+            "mcp-pulse",
+            "keychain",
+            "bind",
+            "gemini-cli",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://github_token",
+            "--dry-run",
+        ],
+        &[
+            "mcp-pulse",
+            "proxy",
+            "stats",
+            "--server",
+            "cursor__fs",
+            "--limit",
+            "20",
+            "--compact",
+        ],
+        &["mcp-pulse", "proxy", "sleep-all", "--json"],
+        &["mcp-pulse", "mcp", "probe", "vscode-insiders", "linear"],
     ] {
         Cli::try_parse_from(extra_argv)
             .unwrap_or_else(|e| panic!("failed to parse fixture {extra_argv:?}: {e}"));
     }
+}
+
+#[test]
+fn test_v2_5_cli_top_level_commands_keychain_guards_sort_and_13_clients() {
+    let root_cmd = Cli::command();
+    let subcommand_names: std::collections::BTreeSet<String> = root_cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+
+    let expected_top: std::collections::BTreeSet<String> = [
+        "status",
+        "list",
+        "apps",
+        "snapshot",
+        "kill",
+        "clean",
+        "mcp",
+        "profile",
+        "config",
+        "review",
+        "audit",
+        "daemon",
+        "proxy",
+        "unwrap",
+        "ports",
+        "kill-port",
+        "tools",
+        "keychain",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(subcommand_names, expected_top);
+
+    // Top-level `mcp` help text must advertise 13-client support (not stale 9-client).
+    let mcp_about = root_cmd
+        .find_subcommand("mcp")
+        .and_then(|c| c.get_about())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    assert!(
+        mcp_about.contains("13-client"),
+        "expected `mcp` description to reference 13-client, got: {mcp_about:?}"
+    );
+    assert!(
+        !mcp_about.contains("9-client"),
+        "stale 9-client string remains in `mcp` description: {mcp_about:?}"
+    );
+
+    // Keychain security invariants at argument-parse level:
+    // 1. Positional secret argument MUST be rejected.
+    assert!(
+        Cli::try_parse_from(["mcp-pulse", "keychain", "set", "tok", "secret_in_argv"]).is_err()
+    );
+    assert!(Cli::try_parse_from([
+        "mcp-pulse",
+        "keychain",
+        "set",
+        "tok",
+        "secret_in_argv",
+        "--stdin"
+    ])
+    .is_err());
+    // 2. Neither --stdin nor --env MUST be rejected.
+    assert!(Cli::try_parse_from(["mcp-pulse", "keychain", "set", "tok"]).is_err());
+    // 3. Both --stdin and --env simultaneously MUST be rejected.
+    assert!(Cli::try_parse_from([
+        "mcp-pulse",
+        "keychain",
+        "set",
+        "tok",
+        "--stdin",
+        "--env",
+        "TOK"
+    ])
+    .is_err());
+
+    // Local keychain commands must have NO IPC mapping (zero secrets across Unix socket).
+    for local_kc in [
+        &["mcp-pulse", "keychain", "set", "tok", "--stdin"][..],
+        &["mcp-pulse", "keychain", "list"][..],
+        &["mcp-pulse", "keychain", "delete", "tok", "--yes"][..],
+    ] {
+        let parsed = Cli::try_parse_from(local_kc).unwrap();
+        assert!(
+            command_preview_for_contract(&parsed.command.unwrap()).is_none(),
+            "local keychain command {local_kc:?} must never map to an IPC command"
+        );
+    }
+
+    // Invalid `--sort` value must be rejected, and valid `--sort` must never pre-truncate.
+    assert!(Cli::try_parse_from(["mcp-pulse", "list", "--sort", "bogus"]).is_err());
+    let compact_sort = Cli::try_parse_from([
+        "mcp-pulse",
+        "list",
+        "--compact",
+        "--sort",
+        "tokens",
+        "--limit",
+        "1",
+    ])
+    .unwrap();
+    assert!(matches!(
+        command_preview_for_contract(&compact_sort.command.unwrap()),
+        Some(Command::ListMcps {
+            compact: true,
+            limit: Some(usize::MAX),
+            ..
+        })
+    ));
+    let full_sort =
+        Cli::try_parse_from(["mcp-pulse", "list", "--sort", "tokens", "--limit", "1"]).unwrap();
+    assert!(matches!(
+        command_preview_for_contract(&full_sort.command.unwrap()),
+        Some(Command::ListMcps {
+            compact: false,
+            limit: None,
+            ..
+        })
+    ));
+
+    // All 13 AI client slugs (including kebab-case aliases) parse & normalize cleanly.
+    let client_cases = [
+        ("antigravity", "antigravity"),
+        ("opencode", "opencode"),
+        ("opencode_jsonc", "opencode_jsonc"),
+        ("opencode-jsonc", "opencode_jsonc"),
+        ("opencode_json", "opencode_json"),
+        ("opencode-json", "opencode_json"),
+        ("claude_desktop", "claude_desktop"),
+        ("claude-desktop", "claude_desktop"),
+        ("claude_code", "claude_code"),
+        ("claude-code", "claude_code"),
+        ("vscode", "vscode"),
+        ("vs-code", "vscode"),
+        ("vscode_insiders", "vscode_insiders"),
+        ("vscode-insiders", "vscode_insiders"),
+        ("codex", "codex"),
+        ("hermes", "hermes"),
+        ("cursor", "cursor"),
+        ("windsurf", "windsurf"),
+        ("gemini_cli", "gemini_cli"),
+        ("gemini-cli", "gemini_cli"),
+        ("cline", "cline"),
+        ("roo_code", "roo_code"),
+        ("roo-code", "roo_code"),
+    ];
+    for (raw_slug, expected_canonical) in client_cases {
+        let parsed = Cli::try_parse_from(["mcp-pulse", "mcp", "enable", raw_slug, "fs"])
+            .unwrap_or_else(|e| panic!("client slug '{raw_slug}' failed to parse: {e}"));
+        let ipc = command_preview_for_contract(&parsed.command.unwrap()).unwrap();
+        assert!(
+            matches!(&ipc, Command::SetMcp { client, .. } if client == expected_canonical),
+            "client slug '{raw_slug}' mapped to {ipc:?} instead of '{expected_canonical}'"
+        );
+    }
+    assert!(Cli::try_parse_from(["mcp-pulse", "mcp", "enable", "not_a_client", "fs"]).is_err());
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

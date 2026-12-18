@@ -54,7 +54,7 @@ fn assert_zero_secret_json_keys(val: &Value) {
 #[test]
 fn v2_4_protocol_version_constants() {
     assert_eq!(IPC_PROTOCOL_MAJOR, 2);
-    assert_eq!(IPC_PROTOCOL_MINOR, 4);
+    const { assert!(IPC_PROTOCOL_MINOR >= 4) };
     assert_eq!(VERIFICATION_SCOPE_SAME_UID, "same_uid_processes");
 }
 
@@ -242,6 +242,7 @@ fn v2_4_enums_severity_and_zero_secret_dto_round_trips() {
         collateral_ports_count: 17,
         other_listening_ports: (4001..=4016).collect(),
         other_listening_ports_truncated: true,
+        cwd_snippet: None,
     };
 
     let socket_dto = DevPortSocketDto {
