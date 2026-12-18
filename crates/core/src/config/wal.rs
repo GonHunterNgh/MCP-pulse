@@ -1,7 +1,7 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -219,13 +219,17 @@ impl<'a> WalEngine<'a> {
     {
         self.ensure_no_active_tx()?;
 
-        let strategy = self
-            .db
-            .get_strategy_override(client, server_name)?
-            .unwrap_or_else(|| client.default_strategy());
+        let strategy = if client == ClientId::Hermes {
+            DisableStrategy::ToggleFlag
+        } else {
+            self.db
+                .get_strategy_override(client, server_name)?
+                .unwrap_or_else(|| client.default_strategy())
+        };
         let adapter = adapter_for(client);
 
-        let raw_before_bytes = fs::read(target_path)?;
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
+        let raw_before_bytes = raw_before_opt.unwrap_or_default();
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
             String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
@@ -257,9 +261,9 @@ impl<'a> WalEngine<'a> {
         let sha256_after = sha256_hex(patched_text.as_bytes());
 
         // Step 1: Atomic rolling backup + F_FULLFSYNC -> journal PREPARING.
-        let backup_path = self
-            .stash
-            .create_backup(client, target_path, &raw_before_bytes)?;
+        let backup_path =
+            self.stash
+                .create_backup(client, &resolved_target.resolved_path, &raw_before_bytes)?;
 
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
@@ -268,7 +272,7 @@ impl<'a> WalEngine<'a> {
             state: WalState::Preparing,
             client,
             server_name: server_name.to_string(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: Some(backup_path.clone()),
             stash_path: None,
             sha256_before: sha256_before.clone(),
@@ -292,7 +296,7 @@ impl<'a> WalEngine<'a> {
             hook(WalCrashPoint::AfterStashWritten, &journal)?;
         }
 
-        // Step 3: Poll cancel_flag & CAS check `sha256(target) == sha256_before` before touching target.
+        // Step 3: Poll cancel_flag & CAS + identity check before touching target.
         hook(WalCrashPoint::BeforeTargetCas, &journal)?;
         if is_cancelled(cancel_flag) {
             if stashed_block.is_some() {
@@ -303,27 +307,41 @@ impl<'a> WalEngine<'a> {
                 "transaction cancelled before target rename".into(),
             ));
         }
-        let current_hash = sha256_hex(&fs::read(target_path)?);
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             if stashed_block.is_some() {
                 let _ = self.stash.remove_stash(client, server_name);
             }
             let _ = self.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
         // Step 4: target.tmp + F_FULLFSYNC + re-parse validate + rename + F_FULLFSYNC(dir) -> TARGET_WRITTEN.
-        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                if stashed_block.is_some() {
+                    let _ = self.stash.remove_stash(client, server_name);
+                }
+                let _ = self.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetWritten;
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterTargetWritten, &journal)?;
 
         if is_cancelled(cancel_flag) {
-            self.rollback_post_rename_or_manual_review(&mut journal, &raw_before_bytes)?;
+            self.rollback_post_rename_or_manual_review(
+                &mut journal,
+                &after_target,
+                &raw_before_bytes,
+            )?;
             if stashed_block.is_some() {
                 let _ = self.stash.remove_stash(client, server_name);
             }
@@ -439,7 +457,8 @@ impl<'a> WalEngine<'a> {
         self.ensure_no_active_tx()?;
 
         let adapter = adapter_for(client);
-        let raw_before_bytes = fs::read(target_path)?;
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
+        let raw_before_bytes = raw_before_opt.unwrap_or_default();
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
             String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
@@ -478,9 +497,9 @@ impl<'a> WalEngine<'a> {
         let sha256_after = sha256_hex(patched_text.as_bytes());
 
         // Step 1: Backup + sync -> PREPARING.
-        let backup_path = self
-            .stash
-            .create_backup(client, target_path, &raw_before_bytes)?;
+        let backup_path =
+            self.stash
+                .create_backup(client, &resolved_target.resolved_path, &raw_before_bytes)?;
 
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
@@ -489,7 +508,7 @@ impl<'a> WalEngine<'a> {
             state: WalState::Preparing,
             client,
             server_name: server_name.to_string(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: Some(backup_path.clone()),
             stash_path,
             sha256_before: sha256_before.clone(),
@@ -508,7 +527,7 @@ impl<'a> WalEngine<'a> {
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
 
-        // Step 2: Poll cancel_flag & CAS check before writing target.
+        // Step 2: Poll cancel_flag & CAS + identity check before writing target.
         hook(WalCrashPoint::BeforeTargetCas, &journal)?;
         if is_cancelled(cancel_flag) {
             let _ = self.unlink_journal();
@@ -516,24 +535,35 @@ impl<'a> WalEngine<'a> {
                 "transaction cancelled before target rename".into(),
             ));
         }
-        let current_hash = sha256_hex(&fs::read(target_path)?);
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = self.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
         // Step 3: Write target validated -> TARGET_WRITTEN.
-        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = self.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetWritten;
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterTargetWritten, &journal)?;
 
         if is_cancelled(cancel_flag) {
-            self.rollback_post_rename_or_manual_review(&mut journal, &raw_before_bytes)?;
+            self.rollback_post_rename_or_manual_review(
+                &mut journal,
+                &after_target,
+                &raw_before_bytes,
+            )?;
             self.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "transaction cancelled before commit; target rolled back".into(),
@@ -608,15 +638,23 @@ impl<'a> WalEngine<'a> {
         }
 
         if journal.state == WalState::IntentWritten {
-            let (matches_before, live_desc) = if journal.target_path.exists() {
-                let target_bytes = fs::read(&journal.target_path)?;
-                let live_sha = sha256_hex(&target_bytes);
-                (live_sha == journal.sha256_before, live_sha)
-            } else {
-                (
+            let (matches_before, live_desc) = match read_resolved_target(&journal.target_path, true)
+            {
+                Ok((_, Some(target_bytes))) => {
+                    let live_sha = sha256_hex(&target_bytes);
+                    (live_sha == journal.sha256_before, live_sha)
+                }
+                Ok((_, None)) => (
                     journal.sha256_before == EMPTY_NEW_FILE_SHA,
                     "<missing>".to_string(),
-                )
+                ),
+                Err(err) => {
+                    let detail = format!(
+                        "unable to resolve target {} during IntentWritten recovery: {err}",
+                        journal.target_path.display()
+                    );
+                    return self.enter_manual_review(&mut journal, detail);
+                }
             };
 
             if matches_before {
@@ -639,11 +677,18 @@ impl<'a> WalEngine<'a> {
         }
 
         if journal.state == WalState::TargetRenamed {
-            let current_hash_opt = if journal.target_path.exists() {
-                Some(sha256_hex(&fs::read(&journal.target_path)?))
-            } else {
-                None
-            };
+            let (rec_target, current_hash_opt) =
+                match read_resolved_target(&journal.target_path, true) {
+                    Ok((target, Some(bytes))) => (target, Some(sha256_hex(&bytes))),
+                    Ok((target, None)) => (target, None),
+                    Err(err) => {
+                        let detail = format!(
+                            "unable to resolve target {} during TargetRenamed recovery: {err}",
+                            journal.target_path.display()
+                        );
+                        return self.enter_manual_review(&mut journal, detail);
+                    }
+                };
 
             if current_hash_opt.as_deref() == Some(journal.sha256_after.as_str()) {
                 if let Some(ref bak_path) = journal.backup_path {
@@ -656,12 +701,13 @@ impl<'a> WalEngine<'a> {
                         return self.enter_manual_review(&mut journal, detail);
                     }
                     let bak_bytes = fs::read(bak_path)?;
-                    atomic_write_target_raw(&journal.target_path, &bak_bytes)?;
+                    atomic_write_target_bound(&rec_target, &bak_bytes, None)
+                        .map_err(AtomicWriteError::into_core_error)?;
                 } else if journal.sha256_before == EMPTY_NEW_FILE_SHA {
-                    if journal.target_path.exists() {
-                        fs::remove_file(&journal.target_path)?;
-                        let parent = journal
-                            .target_path
+                    if rec_target.resolved_path.exists() {
+                        fs::remove_file(&rec_target.resolved_path)?;
+                        let parent = rec_target
+                            .resolved_path
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty())
                             .unwrap_or_else(|| Path::new("."));
@@ -675,7 +721,7 @@ impl<'a> WalEngine<'a> {
                     return self.enter_manual_review(&mut journal, detail);
                 }
 
-                cleanup_leftover_tmp_files(&journal.target_path);
+                cleanup_leftover_tmp_files(&rec_target.resolved_path);
                 self.cleanup_partial_db_rows(&journal);
                 self.unlink_journal()?;
                 return Ok(RecoveryReport {
@@ -690,7 +736,7 @@ impl<'a> WalEngine<'a> {
                     && journal.sha256_before == EMPTY_NEW_FILE_SHA
                     && journal.backup_path.is_none());
             if already_before {
-                cleanup_leftover_tmp_files(&journal.target_path);
+                cleanup_leftover_tmp_files(&rec_target.resolved_path);
                 self.cleanup_partial_db_rows(&journal);
                 self.unlink_journal()?;
                 return Ok(RecoveryReport {
@@ -710,16 +756,25 @@ impl<'a> WalEngine<'a> {
             return self.enter_manual_review(&mut journal, detail);
         }
 
-        if !journal.target_path.exists() {
-            let detail = format!(
-                "target config {} missing during recovery of state {:?}",
-                journal.target_path.display(),
-                journal.state
-            );
-            return self.enter_manual_review(&mut journal, detail);
-        }
-
-        let target_bytes = fs::read(&journal.target_path)?;
+        let target_bytes = match read_resolved_target(&journal.target_path, true) {
+            Ok((_, Some(bytes))) => bytes,
+            Ok((_, None)) => {
+                let detail = format!(
+                    "target config {} missing during recovery of state {:?}",
+                    journal.target_path.display(),
+                    journal.state
+                );
+                return self.enter_manual_review(&mut journal, detail);
+            }
+            Err(err) => {
+                let detail = format!(
+                    "unable to resolve target {} during recovery of state {:?}: {err}",
+                    journal.target_path.display(),
+                    journal.state
+                );
+                return self.enter_manual_review(&mut journal, detail);
+            }
+        };
         let current_hash = sha256_hex(&target_bytes);
 
         if current_hash != journal.sha256_before && current_hash != journal.sha256_after {
@@ -826,28 +881,27 @@ impl<'a> WalEngine<'a> {
     fn rollback_post_rename_or_manual_review(
         &self,
         journal: &mut WalJournal,
+        after_target: &ResolvedTarget,
         raw_before_bytes: &[u8],
     ) -> Result<()> {
-        let live_sha = if journal.target_path.exists() {
-            sha256_hex(&fs::read(&journal.target_path)?)
-        } else {
-            "<missing>".to_string()
-        };
-        if live_sha == journal.sha256_after {
-            atomic_write_target_raw(&journal.target_path, raw_before_bytes)?;
-            return Ok(());
+        match verify_target_cas_and_identity(after_target, &journal.sha256_after) {
+            Ok(_) => {
+                atomic_write_target_bound(after_target, raw_before_bytes, None)
+                    .map_err(AtomicWriteError::into_core_error)?;
+                Ok(())
+            }
+            Err(err) => {
+                let detail = format!(
+                    "external modification detected during post-rename cancel rollback on {}: {err}",
+                    after_target.resolved_path.display(),
+                );
+                let _ = self.enter_manual_review(journal, detail.clone())?;
+                Err(CoreError::NeedsManualReview {
+                    tx_id: journal.tx_id.clone(),
+                    detail,
+                })
+            }
         }
-        let detail = format!(
-            "external modification detected during post-rename cancel rollback on {} (live {} != after {})",
-            journal.target_path.display(),
-            live_sha,
-            journal.sha256_after
-        );
-        let _ = self.enter_manual_review(journal, detail.clone())?;
-        Err(CoreError::NeedsManualReview {
-            tx_id: journal.tx_id.clone(),
-            detail,
-        })
     }
 
     pub(crate) fn enter_manual_review(
@@ -985,7 +1039,7 @@ fn audit_action_for_op(op: WalOpKind) -> AuditAction {
     }
 }
 
-fn cleanup_leftover_tmp_files(target_path: &Path) {
+fn cleanup_leftover_tmp_files_in_dir(target_path: &Path) {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1005,38 +1059,326 @@ fn cleanup_leftover_tmp_files(target_path: &Path) {
     }
 }
 
+fn cleanup_leftover_tmp_files(target_path: &Path) {
+    cleanup_leftover_tmp_files_in_dir(target_path);
+    if fs::symlink_metadata(target_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(resolved) = fs::canonicalize(target_path) {
+            if resolved != target_path {
+                cleanup_leftover_tmp_files_in_dir(&resolved);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTarget {
+    pub requested_path: PathBuf,
+    pub resolved_path: PathBuf,
+    pub was_symlink: bool,
+    pub identity: Option<(u64, u64)>,
+}
+
+impl ResolvedTarget {
+    pub(crate) fn with_identity(&self, identity: Option<(u64, u64)>) -> Self {
+        Self {
+            requested_path: self.requested_path.clone(),
+            resolved_path: self.resolved_path.clone(),
+            was_symlink: self.was_symlink,
+            identity,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum AtomicWriteError {
+    /// Confirmed that `rename(2)` did NOT occur — target file was never modified.
+    PreRename(CoreError),
+    /// Error occurred after `rename(2)` succeeded (e.g., parent dir `F_FULLFSYNC`).
+    RenameOrPost(CoreError),
+}
+
+impl AtomicWriteError {
+    pub(crate) fn into_core_error(self) -> CoreError {
+        match self {
+            AtomicWriteError::PreRename(e) | AtomicWriteError::RenameOrPost(e) => e,
+        }
+    }
+}
+
+fn validate_parent_for_new_file(target_path: &Path) -> Result<()> {
+    let mut cur = target_path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let real = fs::canonicalize(ancestor).map_err(|e| {
+                    CoreError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "failed to resolve symlink ancestor {} for {}: {e}",
+                            ancestor.display(),
+                            target_path.display()
+                        ),
+                    ))
+                })?;
+                if !fs::metadata(&real)?.is_dir() {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!(
+                            "resolved parent {} for {} is not a directory",
+                            real.display(),
+                            target_path.display()
+                        ),
+                    )));
+                }
+                return Ok(());
+            }
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!(
+                            "parent path {} for {} is not a directory",
+                            ancestor.display(),
+                            target_path.display()
+                        ),
+                    )));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = ancestor.parent();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `target_path` BEFORE reading/hashing and binds the concrete target's `(path, dev, ino)`.
+/// Dangling symlinks and non-regular targets always fail cleanly (even when `allow_missing == true`).
+pub(crate) fn read_resolved_target(
+    target_path: &Path,
+    allow_missing: bool,
+) -> Result<(ResolvedTarget, Option<Vec<u8>>)> {
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let canonical = fs::canonicalize(target_path).map_err(|e| {
+                CoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to resolve symlink target for {}: {e}",
+                        target_path.display()
+                    ),
+                ))
+            })?;
+            let mut file = File::open(&canonical)?;
+            let fmeta = file.metadata()?;
+            if !fmeta.is_file() {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "resolved symlink target {} is not a regular file",
+                        canonical.display()
+                    ),
+                )));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok((
+                ResolvedTarget {
+                    requested_path: target_path.to_path_buf(),
+                    resolved_path: canonical,
+                    was_symlink: true,
+                    identity: Some((fmeta.dev(), fmeta.ino())),
+                },
+                Some(bytes),
+            ))
+        }
+        Ok(_) => {
+            let mut file = File::open(target_path)?;
+            let fmeta = file.metadata()?;
+            if !fmeta.is_file() {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("target {} is not a regular file", target_path.display()),
+                )));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok((
+                ResolvedTarget {
+                    requested_path: target_path.to_path_buf(),
+                    resolved_path: target_path.to_path_buf(),
+                    was_symlink: false,
+                    identity: Some((fmeta.dev(), fmeta.ino())),
+                },
+                Some(bytes),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+            validate_parent_for_new_file(target_path)?;
+            Ok((
+                ResolvedTarget {
+                    requested_path: target_path.to_path_buf(),
+                    resolved_path: target_path.to_path_buf(),
+                    was_symlink: false,
+                    identity: None,
+                },
+                None,
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn verify_target_identity_unchanged(target: &ResolvedTarget) -> Result<()> {
+    if target.was_symlink {
+        let link_meta =
+            fs::symlink_metadata(&target.requested_path).map_err(|_| CoreError::CasMismatch {
+                path: target.requested_path.display().to_string(),
+                expected: format!("symlink->{}", target.resolved_path.display()),
+                actual: "<missing>".to_string(),
+            })?;
+        if !link_meta.file_type().is_symlink() {
+            return Err(CoreError::CasMismatch {
+                path: target.requested_path.display().to_string(),
+                expected: format!("symlink->{}", target.resolved_path.display()),
+                actual: "<non-symlink>".to_string(),
+            });
+        }
+        let current_canon =
+            fs::canonicalize(&target.requested_path).map_err(|_| CoreError::CasMismatch {
+                path: target.requested_path.display().to_string(),
+                expected: format!("symlink->{}", target.resolved_path.display()),
+                actual: "<dangling-symlink>".to_string(),
+            })?;
+        if current_canon != target.resolved_path {
+            return Err(CoreError::CasMismatch {
+                path: target.requested_path.display().to_string(),
+                expected: format!("symlink->{}", target.resolved_path.display()),
+                actual: format!("symlink->{}", current_canon.display()),
+            });
+        }
+    }
+
+    match target.identity {
+        Some((expected_dev, expected_ino)) => {
+            let meta = fs::symlink_metadata(&target.resolved_path).map_err(|_| {
+                CoreError::CasMismatch {
+                    path: target.resolved_path.display().to_string(),
+                    expected: format!("{expected_dev}:{expected_ino}"),
+                    actual: "<missing>".to_string(),
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CoreError::CasMismatch {
+                    path: target.resolved_path.display().to_string(),
+                    expected: format!("{expected_dev}:{expected_ino}"),
+                    actual: "<non-regular-file>".to_string(),
+                });
+            }
+            if (meta.dev(), meta.ino()) != (expected_dev, expected_ino) {
+                return Err(CoreError::CasMismatch {
+                    path: target.resolved_path.display().to_string(),
+                    expected: format!("{expected_dev}:{expected_ino}"),
+                    actual: format!("{}:{}", meta.dev(), meta.ino()),
+                });
+            }
+        }
+        None => match fs::symlink_metadata(&target.resolved_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) => {
+                return Err(CoreError::CasMismatch {
+                    path: target.resolved_path.display().to_string(),
+                    expected: EMPTY_NEW_FILE_SHA.to_string(),
+                    actual: if meta.file_type().is_symlink() {
+                        "<symlink-created>".to_string()
+                    } else {
+                        "<file-created>".to_string()
+                    },
+                });
+            }
+            Err(e) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
+/// Revalidates symlink binding, `(dev, ino)` identity, and content SHA-256 atomically against
+/// the same opened file descriptor.
+pub(crate) fn verify_target_cas_and_identity(
+    target: &ResolvedTarget,
+    expected_sha: &str,
+) -> Result<Vec<u8>> {
+    verify_target_identity_unchanged(target)?;
+    let Some((expected_dev, expected_ino)) = target.identity else {
+        if expected_sha != EMPTY_NEW_FILE_SHA {
+            return Err(CoreError::CasMismatch {
+                path: target.resolved_path.display().to_string(),
+                expected: expected_sha.to_string(),
+                actual: EMPTY_NEW_FILE_SHA.to_string(),
+            });
+        }
+        return Ok(Vec::new());
+    };
+
+    let mut file = File::open(&target.resolved_path)?;
+    let fmeta = file.metadata()?;
+    if (fmeta.dev(), fmeta.ino()) != (expected_dev, expected_ino) {
+        return Err(CoreError::CasMismatch {
+            path: target.resolved_path.display().to_string(),
+            expected: format!("{expected_dev}:{expected_ino}"),
+            actual: format!("{}:{}", fmeta.dev(), fmeta.ino()),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha {
+        return Err(CoreError::CasMismatch {
+            path: target.resolved_path.display().to_string(),
+            expected: expected_sha.to_string(),
+            actual: actual_sha,
+        });
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn atomic_write_target_raw(target_path: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_write_target_inner(target_path, bytes, None)
+    let (resolved, _) = read_resolved_target(target_path, true)?;
+    atomic_write_target_bound(&resolved, bytes, None)
+        .map(|_| ())
+        .map_err(AtomicWriteError::into_core_error)
 }
 
-pub(crate) fn atomic_write_target_validated(
-    target_path: &Path,
-    bytes: &[u8],
-    adapter: &dyn ConfigAdapter,
-) -> Result<()> {
-    atomic_write_target_inner(target_path, bytes, Some(adapter))
-}
-
-fn atomic_write_target_inner(
-    target_path: &Path,
+/// Performs temp creation + `F_FULLFSYNC` + optional syntax validation + final identity check +
+/// `rename(2)` + parent dir `F_FULLFSYNC` strictly bound to `target.resolved_path`.
+/// Returns the new `(dev, ino)` of the written file upon success.
+pub(crate) fn atomic_write_target_bound(
+    target: &ResolvedTarget,
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
-) -> Result<()> {
-    let parent = target_path
+) -> std::result::Result<(u64, u64), AtomicWriteError> {
+    let effective_target = target.resolved_path.as_path();
+    let parent = effective_target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file_name = target_path
+    let file_name = effective_target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let mode = fs::metadata(target_path)
+    let mode = fs::metadata(effective_target)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
     let seq = TARGET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-    let res = (|| -> Result<()> {
+    let pre_rename_res = (|| -> Result<(u64, u64)> {
         let mut tmp_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1048,6 +1390,8 @@ fn atomic_write_target_inner(
         }
         tmp_file.write_all(bytes)?;
         full_fsync_file(&tmp_file)?;
+        let tmp_meta = tmp_file.metadata()?;
+        let new_id = (tmp_meta.dev(), tmp_meta.ino());
         drop(tmp_file);
 
         if let Some(ad) = adapter {
@@ -1055,15 +1399,26 @@ fn atomic_write_target_inner(
             ad.validate_syntax(&verify_raw)?;
         }
 
-        fs::rename(&tmp_path, target_path)?;
-        full_fsync_dir(parent)?;
-        Ok(())
+        // Re-validate symlink and `(dev, ino)` identity immediately prior to `rename(2)` so
+        // an external symlink retarget (`A -> B`) or inode replacement cannot overwrite `B`.
+        verify_target_identity_unchanged(target)?;
+
+        fs::rename(&tmp_path, effective_target)?;
+        Ok(new_id)
     })();
 
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    let new_id = match pre_rename_res {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AtomicWriteError::PreRename(err));
+        }
+    };
+
+    if let Err(err) = full_fsync_dir(parent) {
+        return Err(AtomicWriteError::RenameOrPost(err.into()));
     }
-    res
+    Ok(new_id)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -1072,4 +1427,100 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
     cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_write_preserves_symlink_and_fails_cleanly_on_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let dotfiles_dir = tmp.path().join("dotfiles");
+        let client_dir = tmp.path().join("client");
+        fs::create_dir_all(&dotfiles_dir).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        let real_target = dotfiles_dir.join("mcp_config.json");
+        fs::write(&real_target, b"{\"mcpServers\":{}}\n").unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link_path = client_dir.join("mcp_config.json");
+        symlink(&real_target, &link_path).unwrap();
+
+        let updated = b"{\"mcpServers\":{\"a\":{\"command\":\"node\"}}}\n";
+        atomic_write_target_raw(&link_path, updated).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink itself must remain a symlink"
+        );
+        assert_eq!(fs::read_link(&link_path).unwrap(), real_target);
+        assert_eq!(fs::read(&real_target).unwrap(), updated);
+        assert_eq!(fs::read(&link_path).unwrap(), updated);
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let missing_target = dotfiles_dir.join("does-not-exist.json");
+        let dangling_link = client_dir.join("dangling.json");
+        symlink(&missing_target, &dangling_link).unwrap();
+
+        let err = atomic_write_target_raw(&dangling_link, b"{}").unwrap_err();
+        assert!(matches!(err, CoreError::Io(_)));
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must not be replaced by a regular file"
+        );
+        assert!(!missing_target.exists());
+    }
+
+    #[test]
+    fn atomic_write_bound_rejects_mid_tx_symlink_retarget_without_touching_new_target() {
+        let tmp = TempDir::new().unwrap();
+        let dotfiles_dir = tmp.path().join("dotfiles");
+        let client_dir = tmp.path().join("client");
+        fs::create_dir_all(&dotfiles_dir).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        let file_a = dotfiles_dir.join("a.json");
+        let file_b = dotfiles_dir.join("b.json");
+        fs::write(&file_a, b"{\"mcpServers\":{\"a\":{\"command\":\"a\"}}}\n").unwrap();
+        fs::write(&file_b, b"{\"mcpServers\":{\"b\":{\"command\":\"b\"}}}\n").unwrap();
+
+        let link_path = client_dir.join("mcp_config.json");
+        symlink(&file_a, &link_path).unwrap();
+
+        let (resolved, _) = read_resolved_target(&link_path, false).unwrap();
+        assert!(resolved.was_symlink);
+        assert_eq!(resolved.resolved_path, fs::canonicalize(&file_a).unwrap());
+
+        // Externally retarget symlink A -> B before write commits.
+        fs::remove_file(&link_path).unwrap();
+        symlink(&file_b, &link_path).unwrap();
+
+        let err = atomic_write_target_bound(&resolved, b"{\"overwritten\":true}", None)
+            .expect_err("retargeted symlink must fail pre-rename identity check");
+        assert!(matches!(
+            err,
+            AtomicWriteError::PreRename(CoreError::CasMismatch { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "{\"mcpServers\":{\"a\":{\"command\":\"a\"}}}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&file_b).unwrap(),
+            "{\"mcpServers\":{\"b\":{\"command\":\"b\"}}}\n"
+        );
+    }
 }

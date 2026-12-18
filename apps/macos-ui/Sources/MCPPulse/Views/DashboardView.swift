@@ -53,22 +53,35 @@ struct DashboardView: View {
     private var l10n: L10n { coordinator.l10n }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider()
-            statusBanners
+        Group {
+            if let vm = coordinator.dashboardViewModel {
+                VStack(spacing: 0) {
+                    headerBar
+                    Divider()
+                    statusBanners
 
-            if !coordinator.isConnected {
-                BackgroundHelperDisconnectedView(coordinator: coordinator)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let vm = coordinator.dashboardViewModel {
-                tabContent(vm: vm)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !coordinator.isConnected {
+                        BackgroundHelperDisconnectedView(coordinator: coordinator)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        tabContent(vm: vm)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             } else {
-                ProgressView(l10n.initializingDashboard)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear
             }
         }
+        .background(
+            WindowVisibilityObserver(
+                onVisibilityChange: { visible in
+                    coordinator.setDashboardVisibility(visible)
+                },
+                onWindowClose: {
+                    coordinator.closeDashboard()
+                }
+            )
+        )
         .onAppear {
             coordinator.openDashboard()
         }
@@ -77,6 +90,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $coordinator.showOnboardingSheet) {
             OnboardingSheetView(coordinator: coordinator)
+        }
+        .sheet(isPresented: $coordinator.showWrapAllSafeSheet) {
+            WrapAllSafePreviewSheet(coordinator: coordinator)
         }
         .sheet(
             item: Binding(
@@ -704,6 +720,7 @@ private struct KillConfirmationSheet: View {
 private struct PortKillConfirmationSheet: View {
     @Bindable var coordinator: AppCoordinator
     let modal: PortKillModalState
+    @State private var isPlanExpired: Bool = false
 
     private var l10n: L10n { coordinator.l10n }
     private var liveModal: PortKillModalState {
@@ -711,60 +728,75 @@ private struct PortKillConfirmationSheet: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            let current = liveModal
-            let plan = current.plan
-            let isExpired = current.isExpired(at: context.date)
-            let remainingSecs = current.remainingSeconds(at: context.date)
+        let current = liveModal
+        let plan = current.plan
+        let isExpired = isPlanExpired || current.isExpired(at: Date())
 
-            VStack(alignment: .leading, spacing: 12) {
-                headerView(plan: plan, isExpired: isExpired, remainingSecs: remainingSecs)
+        VStack(alignment: .leading, spacing: 12) {
+            headerView(plan: plan, isExpired: isExpired)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        bannersView(current: current, plan: plan, isExpired: isExpired)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    bannersView(current: current, plan: plan, isExpired: isExpired)
 
-                        ForEach(plan.verifiedOwners) { owner in
-                            ownerBreakdownCard(owner: owner, warningCode: plan.warningCode)
-                        }
-
-                        immediateKillCard(current: current, plan: plan)
-
-                        if current.requiresTypedConfirmation
-                            && !current.isHardBlocked
-                            && !isExpired
-                            && !current.needsRePrepareForImmediateKillChange
-                            && !current.requiresReReview
-                        {
-                            typedConfirmationCard(current: current)
-                        }
+                    ForEach(plan.verifiedOwners) { owner in
+                        ownerBreakdownCard(owner: owner, warningCode: plan.warningCode)
                     }
-                    .padding(.vertical, 2)
-                }
-                .frame(maxHeight: 420)
 
-                if let errorMessage = current.errorMessage {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if current.retryableErrorCode != nil {
-                            Text(l10n.portKillRetrySameKeyHint)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
+                    immediateKillCard(current: current, plan: plan)
+
+                    if current.requiresTypedConfirmation
+                        && !current.isHardBlocked
+                        && !isExpired
+                        && !current.needsRePrepareForImmediateKillChange
+                        && !current.requiresReReview
+                    {
+                        typedConfirmationCard(current: current)
                     }
                 }
-
-                footerView(current: current, plan: plan, isExpired: isExpired, now: context.date)
+                .padding(.vertical, 2)
             }
-            .padding(20)
-            .frame(width: 560)
+            .frame(maxHeight: 420)
+
+            if let errorMessage = current.errorMessage {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if current.retryableErrorCode != nil {
+                        Text(l10n.portKillRetrySameKeyHint)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            footerView(current: current, plan: plan, isExpired: isExpired)
+        }
+        .padding(20)
+        .frame(width: 560)
+        .task(id: current.plan.expiresAtUnixMs) {
+            guard let expiresAt = current.plan.expiresAtUnixMs else {
+                isPlanExpired = false
+                return
+            }
+            let nowMs = Int64(max(0, Date().timeIntervalSince1970 * 1000.0))
+            let deltaMs = Int64(expiresAt) - nowMs
+            if deltaMs <= 0 {
+                isPlanExpired = true
+                return
+            }
+            isPlanExpired = false
+            let sleepNs = UInt64(deltaMs) * 1_000_000
+            try? await Task.sleep(nanoseconds: sleepNs)
+            if !Task.isCancelled {
+                isPlanExpired = liveModal.isExpired(at: Date())
+            }
         }
     }
 
-    private func headerView(plan: KillPortPlanDto, isExpired: Bool, remainingSecs: Int?) -> some View {
+    private func headerView(plan: KillPortPlanDto, isExpired: Bool) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: liveModal.isHardBlocked ? "lock.octagon.fill" : "exclamationmark.shield.fill")
                 .foregroundStyle(liveModal.isHardBlocked || plan.protectionCompleteness == .collateralUnknown ? .red : .orange)
@@ -774,7 +806,7 @@ private struct PortKillConfirmationSheet: View {
                 Text(l10n.portKillSheetTitle(port: plan.port))
                     .font(.headline)
                 HStack(spacing: 8) {
-                    Text("Risk: \(plan.riskDigest)")
+                    Text(l10n.portKillRiskDigestLabel(plan.riskDigest))
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                     Text("·")
@@ -786,14 +818,12 @@ private struct PortKillConfirmationSheet: View {
 
             Spacer()
 
-            if let remainingSecs {
-                Text(isExpired ? l10n.portKillReReviewButton : l10n.portKillPlanExpiresIn(remainingSecs))
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background((isExpired ? Color.red : Color.secondary).opacity(0.15))
-                    .foregroundStyle(isExpired ? .red : .secondary)
-                    .clipShape(Capsule())
+            if let expiresAt = plan.expiresAtUnixMs {
+                PortKillCountdownBadge(
+                    expiresAtUnixMs: expiresAt,
+                    isExpired: isExpired,
+                    l10n: l10n
+                )
             }
         }
     }
@@ -1011,8 +1041,7 @@ private struct PortKillConfirmationSheet: View {
     private func footerView(
         current: PortKillModalState,
         plan: KillPortPlanDto,
-        isExpired: Bool,
-        now: Date
+        isExpired: Bool
     ) -> some View {
         HStack {
             Button(l10n.cancel) {
@@ -1047,7 +1076,7 @@ private struct PortKillConfirmationSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
-            .disabled(!current.canConfirm(at: now, expectedPhrase: l10n.killConfirmPhrase))
+            .disabled(isExpired || !current.canConfirm(at: Date(), expectedPhrase: l10n.killConfirmPhrase))
             .accessibilityLabel(l10n.a11yPortKillConfirmButton(count: plan.verifiedOwners.count, port: plan.port))
         }
     }
@@ -1074,6 +1103,41 @@ private struct PortKillConfirmationSheet: View {
             .padding(.vertical, 1)
             .background(color.opacity(0.15))
             .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+}
+
+/// Scopes the 1Hz `TimelineView` strictly to the expiration countdown pill so the surrounding
+/// `PortKillConfirmationSheet` (ScrollView, owner cards, collateral grid, TextField) never re-renders at 1Hz.
+private struct PortKillCountdownBadge: View {
+    let expiresAtUnixMs: UInt64
+    let isExpired: Bool
+    let l10n: L10n
+
+    var body: some View {
+        if isExpired {
+            badgeLabel(text: l10n.portKillReReviewButton, expired: true)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let nowMs = Int64(max(0, context.date.timeIntervalSince1970 * 1000.0))
+                let deltaMs = Int64(expiresAtUnixMs) - nowMs
+                let expired = deltaMs <= 0
+                let remainingSecs = expired ? 0 : Int((deltaMs + 999) / 1000)
+                badgeLabel(
+                    text: expired ? l10n.portKillReReviewButton : l10n.portKillPlanExpiresIn(remainingSecs),
+                    expired: expired
+                )
+            }
+        }
+    }
+
+    private func badgeLabel(text: String, expired: Bool) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background((expired ? Color.red : Color.secondary).opacity(0.15))
+            .foregroundStyle(expired ? .red : .secondary)
             .clipShape(Capsule())
     }
 }

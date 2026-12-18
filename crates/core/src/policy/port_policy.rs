@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::macos::bundle::map_bundle_id_to_host;
+use crate::macos::bundle::{extract_outermost_app_root, map_bundle_id_to_host, resolve_bundle_id};
+use crate::macos::code_sign::{read_proc_start_abstime, static_signing_identifier};
 use crate::macos::port_probe::{
     BindExposure, DevPortGroup, DevPortOwner, IpFamily, ListeningPortScanResult, PortEndpoint,
     ProcessTreeNode, RuntimeHint, ScannedProcessMeta,
 };
+use crate::macos::proc_collect::read_process_pidpath;
 use crate::policy::denylist::is_protected_ai_host_fields;
 use crate::{CoreError, Result};
 
@@ -459,6 +461,29 @@ pub fn evaluate_owner_policy(
     peer_ancestry: &PeerAncestryCache,
     ctx: &PortPolicyContext,
 ) -> OwnerPolicyEvaluation {
+    evaluate_owner_policy_inner(
+        meta,
+        all_listening_endpoints,
+        target_port,
+        scan_truncated_globally,
+        process_tree,
+        None,
+        peer_ancestry,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_owner_policy_inner(
+    meta: &ScannedProcessMeta,
+    all_listening_endpoints: &BTreeSet<(u16, String, IpFamily)>,
+    target_port: u16,
+    scan_truncated_globally: bool,
+    process_tree: &BTreeMap<u32, ProcessTreeNode>,
+    processes_by_pid: Option<&BTreeMap<u32, ScannedProcessMeta>>,
+    peer_ancestry: &PeerAncestryCache,
+    ctx: &PortPolicyContext,
+) -> OwnerPolicyEvaluation {
     let owner_ref = (meta.pid, meta.start_abstime);
     let self_descendant_set: BTreeSet<(u32, u64)> = ctx
         .self_descendant_roots
@@ -608,7 +633,7 @@ pub fn evaluate_owner_policy(
     let mut protection = ProtectionTier::Unprotected;
     let mut protection_reason_code: Option<String> = None;
 
-    if is_ai_host_meta(meta) {
+    if is_ai_host_meta(meta) || has_ai_host_ancestor(meta, process_tree, processes_by_pid, ctx) {
         protection = ProtectionTier::ProtectedOverrideableByUi;
         protection_reason_code = Some("protected_ai_host".into());
     } else if is_user_protected_app(meta, &ctx.user_protected_apps) {
@@ -705,12 +730,13 @@ fn evaluate_single_group(
                     let eval = eval_cache
                         .entry((o.pid, o.start_abstime, group.port))
                         .or_insert_with(|| {
-                            evaluate_owner_policy(
+                            evaluate_owner_policy_inner(
                                 &o.meta,
                                 &o.all_listening_endpoints,
                                 group.port,
                                 scan.scan_truncated_globally,
                                 &scan.process_tree,
+                                Some(&scan.processes_by_pid),
                                 peer_ancestry,
                                 ctx,
                             )
@@ -757,18 +783,22 @@ fn evaluate_single_group(
 }
 
 /// Filters `EvaluatedDevPortGroup` list for default `Dev & Debug` view (`include_all == false`).
+/// Excludes consumer desktop GUI `.app` bundles (e.g., cloud-sync/chat/browser/media apps without
+/// a dev runtime hint) from the default view; they remain visible under `include_all == true`.
 pub fn filter_default_dev_groups(groups: Vec<EvaluatedDevPortGroup>) -> Vec<EvaluatedDevPortGroup> {
     groups
         .into_iter()
         .filter(|g| {
             g.sockets.iter().any(|s| {
                 s.owners.iter().any(|o| {
+                    let consumer_gui = is_consumer_gui_app_without_dev_hint(o);
                     (o.protection == ProtectionTier::Unprotected
                         && o.protection_completeness
-                            != ProtectionCompleteness::IdentityOrRegistryUnknown)
+                            != ProtectionCompleteness::IdentityOrRegistryUnknown
+                        && !consumer_gui)
                         || (o.protection != ProtectionTier::AbsoluteHardDeny
                             && (g.port == 9222
-                                || g.is_known_dev_port_hint
+                                || (g.is_known_dev_port_hint && !consumer_gui)
                                 || matches!(
                                     o.protection_reason_code.as_deref(),
                                     Some("database_server") | Some("container_runtime")
@@ -777,6 +807,57 @@ pub fn filter_default_dev_groups(groups: Vec<EvaluatedDevPortGroup>) -> Vec<Eval
             })
         })
         .collect()
+}
+
+fn is_known_consumer_bundle_id(bid_l: &str) -> bool {
+    bid_l.starts_with("com.google.drivefs")
+        || bid_l.starts_with("com.getdropbox.")
+        || bid_l.starts_with("com.microsoft.onedrive")
+        || bid_l.starts_with("com.box.desktop")
+        || bid_l.starts_with("com.apple.cloudd")
+        || bid_l.starts_with("com.apple.controlcenter")
+        || bid_l.starts_with("com.apple.airplay")
+        || bid_l.starts_with("com.apple.music")
+        || bid_l.starts_with("com.apple.podcasts")
+        || bid_l.starts_with("com.tinyspeck.slackmacgap")
+        || bid_l.starts_with("com.hnc.discord")
+        || bid_l.starts_with("us.zoom.xos")
+        || bid_l.starts_with("ru.keepcoder.telegram")
+        || bid_l.starts_with("net.whatsapp.")
+        || bid_l.starts_with("com.microsoft.teams")
+        || bid_l.starts_with("com.viber.")
+        || bid_l.starts_with("com.spotify.")
+        || bid_l.starts_with("com.figma.")
+        || bid_l == "notion.id"
+        || bid_l.starts_with("com.1password.")
+        || bid_l.starts_with("com.agilebits.onepassword")
+        || bid_l.starts_with("com.raycast.")
+        || bid_l.starts_with("com.adobe.")
+        || bid_l.starts_with("com.logi.")
+        || bid_l.starts_with("com.logitech.")
+        || bid_l.starts_with("com.google.chrome")
+        || bid_l.starts_with("org.chromium.")
+        || bid_l.starts_with("com.microsoft.edgemac")
+        || bid_l.starts_with("com.apple.safari")
+        || bid_l.starts_with("org.mozilla.firefox")
+        || bid_l == "company.thebrowser.browser"
+        || bid_l.starts_with("com.brave.browser")
+        || bid_l.starts_with("com.operasoftware.")
+        || bid_l.starts_with("com.vivaldi.")
+}
+
+fn is_consumer_gui_app_without_dev_hint(o: &EvaluatedDevPortOwner) -> bool {
+    if !matches!(o.runtime_hint, RuntimeHint::Unknown | RuntimeHint::Chrome) {
+        return false;
+    }
+    if o.bundle_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|b| is_known_consumer_bundle_id(&b))
+    {
+        return true;
+    }
+    o.host_app_name.is_some()
 }
 
 /// Builds a `PreparedKillPlanEvaluation` (`KillPortPlan` + per-owner `ConsentedOwnerSnapshot` + canonical `risk_digest`)
@@ -844,12 +925,13 @@ pub fn evaluate_kill_port_plan(
 
     for &owner_key in selected_owners {
         let owner = owner_meta_map[&owner_key];
-        let eval = evaluate_owner_policy(
+        let eval = evaluate_owner_policy_inner(
             &owner.meta,
             &owner.all_listening_endpoints,
             port,
             scan.scan_truncated_globally,
             &scan.process_tree,
+            Some(&scan.processes_by_pid),
             &peer_ancestry,
             ctx,
         );
@@ -1467,19 +1549,31 @@ fn is_self_identity(meta: &ScannedProcessMeta, ctx: &PortPolicyContext) -> bool 
     )
 }
 
+fn is_ai_host_bundle_or_signing_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    map_bundle_id_to_host(trimmed).is_some()
+        || lower == "com.nousresearch.hermes"
+        || lower.starts_with("com.nousresearch.hermes.")
+        || matches!(
+            trimmed,
+            "com.anthropic.claudefordesktop"
+                | "com.microsoft.VSCode"
+                | "com.microsoft.VSCodeInsiders"
+        )
+}
+
 fn is_ai_host_meta(meta: &ScannedProcessMeta) -> bool {
-    if let Some(bid) = meta.bundle_id.as_deref() {
-        let trimmed = bid.trim();
-        if map_bundle_id_to_host(trimmed).is_some()
-            || matches!(
-                trimmed,
-                "com.anthropic.claudefordesktop"
-                    | "com.microsoft.VSCode"
-                    | "com.microsoft.VSCodeInsiders"
-            )
-        {
-            return true;
-        }
+    if meta
+        .bundle_id
+        .as_deref()
+        .is_some_and(is_ai_host_bundle_or_signing_id)
+        || meta
+            .signing_id
+            .as_deref()
+            .is_some_and(is_ai_host_bundle_or_signing_id)
+    {
+        return true;
     }
     if is_protected_ai_host_fields(&meta.exe_path, &meta.comm, &[]) {
         return true;
@@ -1496,8 +1590,154 @@ fn is_ai_host_meta(meta: &ScannedProcessMeta) -> bool {
         || canon_l.contains("/visual studio code")
         || exe_l.contains("/orca.app/")
         || exe_l.contains("/chatgpt.app/")
-        || matches!(base_l.as_str(), "orca" | "chatgpt" | "code" | "code helper")
-        || matches!(comm_l.as_str(), "orca" | "chatgpt")
+        || exe_l.contains("/.hermes/")
+        || canon_l.contains("/.hermes/")
+        || matches!(
+            base_l.as_str(),
+            "orca" | "chatgpt" | "code" | "code helper" | "hermes"
+        )
+        || matches!(comm_l.as_str(), "orca" | "chatgpt" | "hermes")
+}
+
+fn is_live_ancestor_ai_host(exe_path: &str) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    let base = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if is_protected_ai_host_fields(exe_path, base, &[]) {
+        return true;
+    }
+    let exe_l = exe_path.to_ascii_lowercase();
+    let base_l = base.to_ascii_lowercase();
+    if exe_l.contains("/visual studio code")
+        || exe_l.contains("/orca.app/")
+        || exe_l.contains("/chatgpt.app/")
+        || exe_l.contains("/.hermes/")
+        || matches!(
+            base_l.as_str(),
+            "orca" | "chatgpt" | "code" | "code helper" | "hermes"
+        )
+    {
+        return true;
+    }
+    if (exe_path.contains(".app/") || exe_path.ends_with(".app"))
+        && extract_outermost_app_root(exe_path)
+            .and_then(|(_, root)| resolve_bundle_id(Path::new(&root)))
+            .as_deref()
+            .is_some_and(is_ai_host_bundle_or_signing_id)
+    {
+        return true;
+    }
+    static_signing_identifier(Path::new(exe_path))
+        .as_deref()
+        .is_some_and(is_ai_host_bundle_or_signing_id)
+}
+
+fn is_live_ancestor_shell_or_terminal(exe_path: &str) -> bool {
+    let exe_l = exe_path.to_ascii_lowercase();
+    if exe_l.contains("/terminal.app/")
+        || exe_l.contains("/iterm.app/")
+        || exe_l.contains("/ghostty.app/")
+        || exe_l.contains("/warp.app/")
+        || exe_l.contains("/wezterm.app/")
+        || exe_l.contains("/alacritty.app/")
+    {
+        return true;
+    }
+    let base_l = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base_l.as_str(),
+        "zsh"
+            | "bash"
+            | "fish"
+            | "sh"
+            | "dash"
+            | "ksh"
+            | "tcsh"
+            | "csh"
+            | "tmux"
+            | "screen"
+            | "terminal"
+            | "iterm2"
+            | "ghostty"
+            | "warp"
+            | "wezterm"
+            | "wezterm-gui"
+            | "wezterm-mux-server"
+            | "alacritty"
+            | "kitty"
+    )
+}
+
+/// Walks the bounded child-to-parent chain to detect headless AI host child servers (e.g.,
+/// Hermes's managed Python children or IDE internal language/helper servers). Interactive
+/// PTY processes (`has_controlling_tty`), processes beneath a shell/terminal, and processes
+/// spawned by the requesting CLI peer itself do not inherit `protected_ai_host` from an IDE
+/// ancestor so developer servers started inside IDE terminals remain killable dev ports.
+fn has_ai_host_ancestor(
+    meta: &ScannedProcessMeta,
+    process_tree: &BTreeMap<u32, ProcessTreeNode>,
+    processes_by_pid: Option<&BTreeMap<u32, ScannedProcessMeta>>,
+    ctx: &PortPolicyContext,
+) -> bool {
+    if meta.pid <= 1 || meta.has_controlling_tty {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    visited.insert(meta.pid);
+    let mut cur_ppid = meta.ppid;
+    let mut cur_start = meta.start_abstime;
+
+    for _ in 0..ANCESTOR_WALK_DEPTH_CAP {
+        if cur_ppid <= 1 || !visited.insert(cur_ppid) {
+            return false;
+        }
+        let Some(parent) = process_tree.get(&cur_ppid) else {
+            return false;
+        };
+        if parent.start_abstime > 0 && cur_start > 0 && parent.start_abstime > cur_start {
+            return false;
+        }
+        if ctx
+            .protected_peer_roots
+            .iter()
+            .any(|p| p.pid == parent.pid && p.start_abstime == parent.start_abstime)
+        {
+            return false;
+        }
+        if let Some(pm) = processes_by_pid
+            .and_then(|map| map.get(&parent.pid))
+            .filter(|m| m.start_abstime == parent.start_abstime)
+        {
+            if is_ai_host_meta(pm) {
+                return true;
+            }
+            if is_shell_or_terminal(pm) {
+                return false;
+            }
+        } else if parent.start_abstime > 0
+            && read_proc_start_abstime(parent.pid) == Some(parent.start_abstime)
+        {
+            if let Some(exe_path) = read_process_pidpath(parent.pid) {
+                if is_live_ancestor_ai_host(&exe_path) {
+                    return true;
+                }
+                if is_live_ancestor_shell_or_terminal(&exe_path) {
+                    return false;
+                }
+            }
+        }
+        cur_ppid = parent.ppid;
+        cur_start = parent.start_abstime;
+    }
+    false
 }
 
 fn is_user_protected_app(meta: &ScannedProcessMeta, protected_apps: &BTreeSet<String>) -> bool {
@@ -1901,4 +2141,360 @@ fn is_dev_runtime(meta: &ScannedProcessMeta) -> bool {
             base_l.as_str(),
             "bun" | "deno" | "go" | "php" | "cargo" | "uvicorn" | "gunicorn" | "vite" | "tsx"
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::port_probe::{DevPortSocket, VerificationCompleteness};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_meta(
+        pid: u32,
+        ppid: u32,
+        start_abstime: u64,
+        exe_path: &str,
+        exe_basename: &str,
+        bundle_id: Option<&str>,
+        host_app_name: Option<&str>,
+        runtime_hint: RuntimeHint,
+    ) -> ScannedProcessMeta {
+        ScannedProcessMeta {
+            pid,
+            ppid,
+            uid: unsafe { libc::geteuid() },
+            start_abstime,
+            comm: exe_basename.to_string(),
+            exe_path: exe_path.to_string(),
+            canonical_exe_path: Some(exe_path.to_string()),
+            exe_basename: exe_basename.to_string(),
+            exe_dev: Some(1),
+            exe_ino: Some(u64::from(pid)),
+            exe_identity_readable: true,
+            bundle_id: bundle_id.map(str::to_string),
+            host_app_name: host_app_name.map(str::to_string),
+            signing_id: bundle_id.map(str::to_string),
+            rss_mb: 32,
+            uptime_secs: 60,
+            has_controlling_tty: false,
+            runtime_hint,
+            fd_truncated: false,
+        }
+    }
+
+    fn make_owner(meta: ScannedProcessMeta, port: u16) -> DevPortOwner {
+        DevPortOwner {
+            pid: meta.pid,
+            start_abstime: meta.start_abstime,
+            ppid: meta.ppid,
+            parent_in_same_port_group: None,
+            runtime_hint: meta.runtime_hint,
+            all_listening_endpoints: BTreeSet::from([(port, "127.0.0.1".into(), IpFamily::Ipv4)]),
+            collateral_ports_count: 0,
+            other_listening_ports: vec![],
+            other_listening_ports_truncated: false,
+            meta,
+        }
+    }
+
+    #[test]
+    fn test_hermes_and_ai_host_ancestor_protection_respects_shell_boundary() {
+        let hermes_parent = make_meta(
+            4100,
+            1,
+            100,
+            "/Users/dev/.hermes/python/bin/python3",
+            "python3",
+            Some("com.nousresearch.hermes.managed-python"),
+            None,
+            RuntimeHint::Python,
+        );
+        let hermes_child = make_meta(
+            4101,
+            4100,
+            200,
+            "/opt/homebrew/bin/node",
+            "node",
+            None,
+            None,
+            RuntimeHint::Node,
+        );
+        let ide_app = make_meta(
+            4200,
+            1,
+            100,
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            "Antigravity",
+            None,
+            Some("Antigravity"),
+            RuntimeHint::Unknown,
+        );
+        let ide_internal_child = make_meta(
+            4201,
+            4200,
+            200,
+            "/opt/homebrew/bin/python3",
+            "python3",
+            None,
+            None,
+            RuntimeHint::Python,
+        );
+        let ide_shell = make_meta(
+            4210,
+            4200,
+            150,
+            "/bin/zsh",
+            "zsh",
+            None,
+            None,
+            RuntimeHint::Unknown,
+        );
+        let user_vite = make_meta(
+            4211,
+            4210,
+            250,
+            "/opt/homebrew/bin/node",
+            "node",
+            None,
+            None,
+            RuntimeHint::Vite,
+        );
+        let mut pty_dev_server = make_meta(
+            4212,
+            4200,
+            260,
+            "/opt/homebrew/bin/node",
+            "node",
+            None,
+            None,
+            RuntimeHint::Node,
+        );
+        pty_dev_server.has_controlling_tty = true;
+
+        let metas = [
+            &hermes_parent,
+            &hermes_child,
+            &ide_app,
+            &ide_internal_child,
+            &ide_shell,
+            &user_vite,
+            &pty_dev_server,
+        ];
+        let process_tree: BTreeMap<u32, ProcessTreeNode> = metas
+            .iter()
+            .map(|m| {
+                (
+                    m.pid,
+                    ProcessTreeNode {
+                        pid: m.pid,
+                        ppid: m.ppid,
+                        uid: m.uid,
+                        start_abstime: m.start_abstime,
+                    },
+                )
+            })
+            .collect();
+        let processes_by_pid: BTreeMap<u32, ScannedProcessMeta> =
+            metas.iter().map(|m| (m.pid, (*m).clone())).collect();
+
+        let make_group = |port: u16, m: &ScannedProcessMeta| DevPortGroup {
+            port,
+            sockets: vec![DevPortSocket {
+                bind_addr: "127.0.0.1".into(),
+                family: IpFamily::Ipv4,
+                exposure: BindExposure::Loopback,
+                owners: vec![make_owner(m.clone(), port)],
+            }],
+            total_rss_mb: 32,
+            any_lan_exposed: false,
+            is_known_dev_port_hint: false,
+        };
+
+        let scan = ListeningPortScanResult {
+            groups: vec![
+                make_group(8765, &hermes_parent),
+                make_group(8766, &hermes_child),
+                make_group(8767, &ide_internal_child),
+                make_group(5173, &user_vite),
+                make_group(3001, &pty_dev_server),
+            ],
+            verification_completeness: VerificationCompleteness::SameUidComplete,
+            partial_reasons: vec![],
+            other_uid_pids_skipped: 0,
+            total_listeners_observed: 5,
+            scan_truncated_globally: false,
+            processes_by_pid,
+            process_tree,
+        };
+
+        let evaluated = evaluate_scan_groups(&scan, &PortPolicyContext::default());
+        let by_port =
+            |p: u16| &evaluated.iter().find(|g| g.port == p).unwrap().sockets[0].owners[0];
+
+        assert_eq!(
+            by_port(8765).protection,
+            ProtectionTier::ProtectedOverrideableByUi
+        );
+        assert_eq!(
+            by_port(8765).protection_reason_code.as_deref(),
+            Some("protected_ai_host")
+        );
+
+        assert_eq!(
+            by_port(8766).protection,
+            ProtectionTier::ProtectedOverrideableByUi
+        );
+        assert_eq!(
+            by_port(8766).protection_reason_code.as_deref(),
+            Some("protected_ai_host")
+        );
+
+        assert_eq!(
+            by_port(8767).protection,
+            ProtectionTier::ProtectedOverrideableByUi
+        );
+        assert_eq!(
+            by_port(8767).protection_reason_code.as_deref(),
+            Some("protected_ai_host")
+        );
+
+        // User Vite dev server inside IDE integrated terminal shell or interactive PTY stays Unprotected.
+        assert_eq!(by_port(5173).protection, ProtectionTier::Unprotected);
+        assert_eq!(by_port(3001).protection, ProtectionTier::Unprotected);
+    }
+
+    #[test]
+    fn test_filter_default_dev_groups_excludes_consumer_gui_apps_but_keeps_dev_and_debug() {
+        let make_eval_group =
+            |port: u16, known_dev: bool, owner: EvaluatedDevPortOwner| EvaluatedDevPortGroup {
+                port,
+                sockets: vec![EvaluatedDevPortSocket {
+                    bind_addr: "127.0.0.1".into(),
+                    family: IpFamily::Ipv4,
+                    exposure: BindExposure::Loopback,
+                    owners: vec![owner],
+                }],
+                total_rss_mb: 32,
+                any_lan_exposed: false,
+                is_known_dev_port_hint: known_dev,
+            };
+
+        let base_owner = |pid: u32,
+                          exe: &str,
+                          bundle_id: Option<&str>,
+                          host_app: Option<&str>,
+                          hint: RuntimeHint,
+                          prot: ProtectionTier,
+                          reason: Option<&str>| EvaluatedDevPortOwner {
+            pid,
+            start_abstime: 100,
+            ppid: 1,
+            parent_in_same_port_group: None,
+            exe_basename: exe.into(),
+            bundle_id: bundle_id.map(str::to_string),
+            host_app_name: host_app.map(str::to_string),
+            rss_mb: 32,
+            uptime_secs: 60,
+            runtime_hint: hint,
+            protection: prot,
+            protection_reason_code: reason.map(str::to_string),
+            protection_completeness: ProtectionCompleteness::Complete,
+            supervisor_tier: SupervisorTier::Normal,
+            supervisor_hint_code: None,
+            collateral_ports_count: 0,
+            other_listening_ports: vec![],
+            other_listening_ports_truncated: false,
+        };
+
+        let groups = vec![
+            // Google DriveFS consumer GUI app -> excluded in default view
+            make_eval_group(
+                54321,
+                false,
+                base_owner(
+                    10,
+                    "Google Drive",
+                    Some("com.google.drivefs"),
+                    Some("Google Drive"),
+                    RuntimeHint::Unknown,
+                    ProtectionTier::Unprotected,
+                    None,
+                ),
+            ),
+            // Consumer chat app with no dev runtime hint -> excluded even on high port
+            make_eval_group(
+                6463,
+                false,
+                base_owner(
+                    11,
+                    "Discord",
+                    Some("com.hnc.discord"),
+                    Some("Discord"),
+                    RuntimeHint::Unknown,
+                    ProtectionTier::Unprotected,
+                    None,
+                ),
+            ),
+            // Chrome remote debugging on 9222 -> KEPT
+            make_eval_group(
+                9222,
+                true,
+                base_owner(
+                    12,
+                    "Google Chrome",
+                    Some("com.google.Chrome"),
+                    Some("Google Chrome"),
+                    RuntimeHint::Chrome,
+                    ProtectionTier::ProtectedOverrideableByUi,
+                    Some("browser_or_debug_port"),
+                ),
+            ),
+            // Local Node dev server -> KEPT
+            make_eval_group(
+                3000,
+                true,
+                base_owner(
+                    13,
+                    "node",
+                    None,
+                    None,
+                    RuntimeHint::Node,
+                    ProtectionTier::Unprotected,
+                    None,
+                ),
+            ),
+            // Custom compiled CLI dev binary -> KEPT
+            make_eval_group(
+                44444,
+                false,
+                base_owner(
+                    14,
+                    "my-dev-api",
+                    None,
+                    None,
+                    RuntimeHint::Unknown,
+                    ProtectionTier::Unprotected,
+                    None,
+                ),
+            ),
+            // Docker Desktop container runtime -> KEPT
+            make_eval_group(
+                2375,
+                false,
+                base_owner(
+                    15,
+                    "com.docker.backend",
+                    Some("com.docker.docker"),
+                    Some("Docker"),
+                    RuntimeHint::Docker,
+                    ProtectionTier::ProtectedOverrideableByUi,
+                    Some("container_runtime"),
+                ),
+            ),
+        ];
+
+        let filtered = filter_default_dev_groups(groups);
+        let ports: Vec<u16> = filtered.iter().map(|g| g.port).collect();
+        assert_eq!(ports, vec![9222, 3000, 44444, 2375]);
+    }
 }

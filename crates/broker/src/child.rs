@@ -14,7 +14,7 @@ use mcp_pulse_core::config::parse_original_env_json_pairs;
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
 use mcp_pulse_core::macos::code_sign::static_signing_identifier;
 use mcp_pulse_core::macos::proc_collect::{
-    collect_descendant_pids, is_pid_alive_non_zombie, kill_pgid_and_descendants,
+    collect_descendants_via_proc_listchildpids, is_pid_alive_non_zombie, kill_pgid_and_descendants,
     read_process_pidpath, verify_pid_identity,
 };
 use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
@@ -527,9 +527,10 @@ impl UpstreamChildHandle {
         let start_abstime = self.start_abstime;
 
         // Collect descendants before killing root so workers don't outlive the parent.
-        let desc_pids = tokio::task::spawn_blocking(move || collect_descendant_pids(pid))
-            .await
-            .unwrap_or_default();
+        let desc_pids =
+            tokio::task::spawn_blocking(move || collect_descendants_via_proc_listchildpids(pid))
+                .await
+                .unwrap_or_default();
 
         let self_pgid = unsafe { libc::getpgrp() };
         if let Ok(Some(ident)) = verify_pid_identity(pid) {

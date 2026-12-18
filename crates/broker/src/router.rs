@@ -30,7 +30,7 @@ use mcp_pulse_ipc::framing_v2::{
 };
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -41,9 +41,9 @@ use crate::child::{
 use crate::control::CtlToken;
 use crate::epoch::BrokerEpochFile;
 use crate::pool::{
-    check_6_share_gates, ClientSessionInfo, InFlightCall, NotificationReplayQueue,
-    PendingUpstreamRequest, PoolInstance, PoolKey, PoolState, QueuedCall, ReportQueue, ServerLock,
-    ShareMode, UpstreamInitState, MAX_IN_FLIGHT_PER_INSTANCE,
+    check_6_share_gates, probe_process_tree_idle_rusage, ClientSessionInfo, InFlightCall,
+    NotificationReplayQueue, PendingUpstreamRequest, PoolInstance, PoolKey, PoolState, QueuedCall,
+    ReportQueue, ServerLock, ShareMode, UpstreamInitState, MAX_IN_FLIGHT_PER_INSTANCE,
 };
 use crate::{sha256_hex, BrokerConfig};
 
@@ -105,6 +105,7 @@ pub struct BrokerCore {
     pub probed_auto_sleep_servers: Mutex<HashSet<String>>,
     pub next_progress_seq: AtomicU64,
     pub drain_mode: AtomicBool,
+    pub fast_tick_wake: Notify,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -143,6 +144,7 @@ impl BrokerCore {
             probed_auto_sleep_servers: Mutex::new(HashSet::new()),
             next_progress_seq: AtomicU64::new(1),
             drain_mode: AtomicBool::new(false),
+            fast_tick_wake: Notify::new(),
             shutdown_tx,
         }
     }
@@ -541,6 +543,7 @@ impl BrokerCore {
             {
                 inst.state = ProxyInstanceStateDto::Warming;
                 inst.warming_started_at = Some(Instant::now());
+                self.fast_tick_wake.notify_one();
                 Some(inst.instance_id)
             } else {
                 None
@@ -1016,6 +1019,7 @@ pub async fn handle_stub_connection(core: Arc<BrokerCore>, stream: UnixStream, a
         broker_epoch: core.epoch.clone(),
     });
 
+    let (write_done_tx, mut write_done_rx) = oneshot::channel::<()>();
     let write_task = tokio::spawn(async move {
         while let Some((stream_id, flags, payload)) = writer_rx.recv().await {
             if write_chunked_message(&mut writer, stream_id, flags, &payload)
@@ -1025,6 +1029,7 @@ pub async fn handle_stub_connection(core: Arc<BrokerCore>, stream: UnixStream, a
                 break;
             }
         }
+        let _ = write_done_tx.send(());
     });
 
     let mut shutdown_rx = core.shutdown_tx.subscribe();
@@ -1034,6 +1039,9 @@ pub async fn handle_stub_connection(core: Arc<BrokerCore>, stream: UnixStream, a
                 if *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            _ = &mut write_done_rx => {
+                break;
             }
             msg_res = read_chunked_message(
                 &mut reader,
@@ -2161,6 +2169,7 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
                         inst.state = ProxyInstanceStateDto::Warming;
                         inst.warming_started_at = Some(now);
                         inst.warming_waiters.push(call);
+                        core.fast_tick_wake.notify_one();
                         Action::SpawnWake(inst.instance_id, prior_children)
                     }
                 } else {
@@ -2169,6 +2178,7 @@ async fn dispatch_or_queue_call(core: &Arc<BrokerCore>, auth: &AuthSession, call
                             inst.state = ProxyInstanceStateDto::Warming;
                             inst.warming_started_at = Some(now);
                             inst.warming_waiters.push(call);
+                            core.fast_tick_wake.notify_one();
                             Action::SpawnWake(inst.instance_id, prior_children)
                         }
                         ProxyInstanceStateDto::Warming => {
@@ -2344,6 +2354,7 @@ fn dispatch_call_to_active_instance(
     if serde_json::to_string(&call.payload_json).is_ok_and(|line| child.stdin_tx.send(line).is_ok())
     {
         inst.in_flight.insert(up_id, slot);
+        core.fast_tick_wake.notify_one();
     } else {
         if let Some(tok) = up_prog_token {
             inst.progress_token_to_up_id.remove(&tok);
@@ -4030,8 +4041,12 @@ async fn drain_dirty_instance(core: Arc<BrokerCore>, instance_id: Uuid) {
 pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
     let mut shutdown_rx = core.shutdown_tx.subscribe();
     let mut idle_tick = tokio::time::interval(core.config.idle_check_interval);
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut fast_tick = tokio::time::interval(Duration::from_millis(100));
+    fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut liveness_tick = tokio::time::interval(core.config.liveness_sweep_interval);
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fast_tick_enabled = false;
 
     loop {
         tokio::select! {
@@ -4044,20 +4059,71 @@ pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
                 if core.is_in_post_wake_grace() {
                     continue;
                 }
+                // Phase 1: snapshot candidate PIDs briefly under `core.pool` lock (zero syscalls).
+                let (candidates, pool_has_fast_work) = {
+                    let now = Instant::now();
+                    let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cands = Vec::new();
+                    for (key, inst) in pool.instances.iter_mut() {
+                        if let Some(ref child) = inst.child {
+                            let pid = child.pid;
+                            let start_abstime = child.start_abstime;
+                            let needs_rusage = inst.passes_idle_rpc_signals(now);
+                            cands.push((key.clone(), pid, start_abstime, needs_rusage));
+                        }
+                    }
+                    let has_fast = pool.instances.values().chain(pool.draining.values()).any(|i| {
+                        i.state == ProxyInstanceStateDto::Warming
+                            || !i.in_flight.is_empty()
+                            || i.dirty_draining
+                    });
+                    (cands, has_fast)
+                };
+                if pool_has_fast_work && !fast_tick_enabled {
+                    fast_tick_enabled = true;
+                    fast_tick.reset_immediately();
+                }
+
+                if candidates.is_empty() {
+                    continue;
+                }
+
+                // Phase 2: probe footprint + descendant rusage outside `core.pool` lock!
+                let probed = tokio::task::spawn_blocking(move || {
+                    candidates
+                        .into_iter()
+                        .map(|(key, pid, start_abstime, needs_rusage)| {
+                            let probe = probe_process_tree_idle_rusage(pid, needs_rusage);
+                            (key, pid, start_abstime, needs_rusage, probe)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+
+                // Phase 3: apply footprint updates & sleep confirmed-idle instances under lock.
                 let mut to_sleep = Vec::new();
                 {
                     let now = Instant::now();
                     let mut pool = core.pool.lock().unwrap_or_else(|e| e.into_inner());
                     let mut slept_servers = Vec::new();
-                    for inst in pool.instances.values_mut() {
-                        if let Some(ref child) = inst.child {
-                            if let Some(bytes) = mcp_pulse_core::macos::proc_collect::read_process_footprint_bytes(child.pid) {
-                                let mb = bytes.saturating_add(524_288) / 1_048_576;
-                                inst.last_phys_footprint_mb = mb;
-                                inst.peak_saved_mb = inst.peak_saved_mb.max(mb);
-                            }
+                    for (key, pid, start_abstime, needs_rusage, probe) in probed {
+                        let Some(inst) = pool.instances.get_mut(&key) else {
+                            continue;
+                        };
+                        let same_child = inst
+                            .child
+                            .as_ref()
+                            .is_some_and(|c| c.pid == pid && c.start_abstime == start_abstime);
+                        if !same_child {
+                            continue;
                         }
-                        if inst.is_idle_ready_4_signals(now) {
+                        if let Some(bytes) = probe.footprint_bytes {
+                            let mb = bytes.saturating_add(524_288) / 1_048_576;
+                            inst.last_phys_footprint_mb = mb;
+                            inst.peak_saved_mb = inst.peak_saved_mb.max(mb);
+                        }
+                        if needs_rusage && inst.evaluate_idle_rusage_samples(now, &probe.samples) {
                             inst.state = ProxyInstanceStateDto::Sleeping;
                             inst.upstream_init = None;
                             inst.rusage_prev.clear();
@@ -4123,7 +4189,11 @@ pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
                     }
                 }
             }
-            _ = fast_tick.tick() => {
+            _ = core.fast_tick_wake.notified(), if !fast_tick_enabled => {
+                fast_tick_enabled = true;
+                fast_tick.reset_immediately();
+            }
+            _ = fast_tick.tick(), if fast_tick_enabled => {
                 let mut progress_msgs = Vec::new();
                 let mut timeout_replies = Vec::new();
                 let mut forward_cancels = Vec::new();
@@ -4232,6 +4302,15 @@ pub async fn run_idle_and_timeout_loop(core: Arc<BrokerCore>) {
 
                     // Clean out any `dirty_draining` instance from `instances` that hit the 60s hard ceiling.
                     pool.instances.retain(|_, inst| !inst.dirty_draining);
+                    fast_tick_enabled = pool
+                        .instances
+                        .values()
+                        .chain(pool.draining.values())
+                        .any(|inst| {
+                            inst.state == ProxyInstanceStateDto::Warming
+                                || !inst.in_flight.is_empty()
+                                || inst.dirty_draining
+                        });
                 }
 
                 for child in hard_kill_children {

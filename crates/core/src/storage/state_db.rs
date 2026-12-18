@@ -625,6 +625,7 @@ impl StateDb {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;",
         )?;
+        harden_wal_sidecar_permissions(path)?;
 
         let pre_version: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
@@ -667,6 +668,7 @@ impl StateDb {
                 });
             }
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            harden_wal_sidecar_permissions(path)?;
             remove_startup_error_beside_db(path);
             return Ok(Self { conn });
         }
@@ -689,6 +691,7 @@ impl StateDb {
                 return Err(err);
             }
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            harden_wal_sidecar_permissions(path)?;
             remove_startup_error_beside_db(path);
             return Ok(Self { conn });
         }
@@ -764,6 +767,7 @@ impl StateDb {
         }
 
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        harden_wal_sidecar_permissions(path)?;
         remove_startup_error_beside_db(path);
         Ok(Self { conn })
     }
@@ -3591,6 +3595,20 @@ fn is_busy_or_locked(err: &rusqlite::Error) -> bool {
                 ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
             )
     )
+}
+
+fn harden_wal_sidecar_permissions(db_path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        match fs::set_permissions(&sidecar, Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn write_startup_error_beside_db(db_path: &Path, payload: &serde_json::Value) -> Result<()> {

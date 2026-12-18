@@ -816,7 +816,7 @@ public enum SocketConnectionState: Sendable, Equatable {
 public actor SocketClient {
     public static let supportedClientMajor: UInt16 = 2
     public static let supportedClientMinor: UInt16 = 4
-    public static let supportedClientVersion = "2.4.0"
+    public static let supportedClientVersion = "2.4.1"
     public static let processUiSessionId = UUID()
 
     public let socketPath: String
@@ -840,6 +840,7 @@ public actor SocketClient {
     private var reconnectTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var eventGeneration: UInt64 = 0
+    private var eventStreamEnabled: Bool
     private var lastSyncedSeq: UInt64 = 0
     private var isStarted = false
 
@@ -857,10 +858,12 @@ public actor SocketClient {
     public init(
         socketPath: String = SocketPathResolver.resolveSocketPath(),
         uiSessionId: UUID = SocketClient.processUiSessionId,
+        autoSubscribeEvents: Bool = true,
         peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
     ) {
         self.socketPath = socketPath
         self.uiSessionId = uiSessionId
+        self.eventStreamEnabled = autoSubscribeEvents
         self.peerVerifier = peerVerifier
     }
 
@@ -905,6 +908,29 @@ public actor SocketClient {
         reconnectTask?.cancel()
         reconnectTask = nil
         scheduleReconnect(initialError: nil)
+    }
+
+    public func setEventStreamEnabled(_ enabled: Bool) async {
+        if enabled {
+            let wasEnabled = eventStreamEnabled
+            eventStreamEnabled = true
+            if isStarted && rpcStream != nil && (!wasEnabled || (eventTask == nil && eventStream == nil)) {
+                startEventSubscription()
+            }
+        } else {
+            eventStreamEnabled = false
+            eventGeneration &+= 1
+            eventTask?.cancel()
+            eventTask = nil
+            if let stream = eventStream {
+                eventStream = nil
+                await stream.close()
+            }
+        }
+    }
+
+    public var isEventStreamEnabled: Bool {
+        eventStreamEnabled
     }
 
     // MARK: - Typed RPC Methods
@@ -1571,7 +1597,9 @@ public actor SocketClient {
                 onSnapshotResync?(snapshot)
                 onStateChange?(.connected)
 
-                startEventSubscription()
+                if eventStreamEnabled {
+                    startEventSubscription()
+                }
                 reconnectTask = nil
                 return
             } catch {
@@ -1641,7 +1669,7 @@ public actor SocketClient {
             stream = connected
             try peerVerifier(connected.unsafeFileDescriptor)
 
-            guard isStarted && !Task.isCancelled && eventGeneration == generation else {
+            guard isStarted && eventStreamEnabled && !Task.isCancelled && eventGeneration == generation else {
                 await connected.close()
                 return
             }
@@ -1655,7 +1683,7 @@ public actor SocketClient {
             let frame = try IPCFrameCodec.encodeFrame(encoder.encode(subscribeEnv))
             try await connected.writeAll(frame)
 
-            while isStarted && !Task.isCancelled && eventGeneration == generation {
+            while isStarted && eventStreamEnabled && !Task.isCancelled && eventGeneration == generation {
                 let bytes = try await IPCFrameCodec.readFrame { count in
                     try await connected.readExact(count)
                 }
@@ -1689,7 +1717,7 @@ public actor SocketClient {
                 }
                 await owned.close()
             }
-            if isStarted && !Task.isCancelled && eventGeneration == generation {
+            if isStarted && eventStreamEnabled && !Task.isCancelled && eventGeneration == generation {
                 scheduleReconnect(initialError: describeTransportError(error))
             }
         }

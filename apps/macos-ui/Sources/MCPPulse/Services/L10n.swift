@@ -50,35 +50,97 @@ public struct L10n: Sendable {
         language == .en ? en : vi
     }
 
-    private var locale: Locale {
-        Locale(identifier: language == .en ? "en_US" : "vi_VN")
+    // MARK: - Cached MainActor Formatters (zero per-render ICU allocations)
+
+    private struct DecimalFormatterKey: Hashable {
+        let language: AppLanguage
+        let fractionDigits: Int
     }
 
-    // MARK: - Formatters & Plurals
-
-    public func formatInt(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = locale
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
-    }
-
-    public func formatDecimal(_ value: Double, fractionDigits: Int = 1) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = fractionDigits
-        formatter.maximumFractionDigits = fractionDigits
-        formatter.locale = locale
-        return formatter.string(from: NSNumber(value: value))
-            ?? String(format: "%.\(fractionDigits)f", value)
-    }
-
-    public func formatByteCount(_ bytes: UInt64) -> String {
+    private static var intFormatters: [AppLanguage: NumberFormatter] = [:]
+    private static var decimalFormatters: [DecimalFormatterKey: NumberFormatter] = [:]
+    private static var timeFormatters: [AppLanguage: DateFormatter] = [:]
+    private static var shortDateTimeFormatters: [AppLanguage: DateFormatter] = [:]
+    private static let sharedByteCountFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useMB, .useGB]
         formatter.countStyle = .memory
         formatter.includesUnit = true
         formatter.isAdaptive = true
+        return formatter
+    }()
+
+    private static func locale(for language: AppLanguage) -> Locale {
+        Locale(identifier: language == .en ? "en_US" : "vi_VN")
+    }
+
+    internal static func cachedIntFormatter(for language: AppLanguage) -> NumberFormatter {
+        if let existing = intFormatters[language] {
+            return existing
+        }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = locale(for: language)
+        intFormatters[language] = formatter
+        return formatter
+    }
+
+    internal static func cachedDecimalFormatter(for language: AppLanguage, fractionDigits: Int) -> NumberFormatter {
+        let key = DecimalFormatterKey(language: language, fractionDigits: fractionDigits)
+        if let existing = decimalFormatters[key] {
+            return existing
+        }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = fractionDigits
+        formatter.maximumFractionDigits = fractionDigits
+        formatter.locale = locale(for: language)
+        decimalFormatters[key] = formatter
+        return formatter
+    }
+
+    internal static func cachedByteCountFormatter() -> ByteCountFormatter {
+        sharedByteCountFormatter
+    }
+
+    internal static func cachedTimeFormatter(for language: AppLanguage) -> DateFormatter {
+        if let existing = timeFormatters[language] {
+            return existing
+        }
+        let formatter = DateFormatter()
+        formatter.locale = locale(for: language)
+        formatter.dateFormat = "HH:mm:ss"
+        timeFormatters[language] = formatter
+        return formatter
+    }
+
+    internal static func cachedShortDateTimeFormatter(for language: AppLanguage) -> DateFormatter {
+        if let existing = shortDateTimeFormatters[language] {
+            return existing
+        }
+        let formatter = DateFormatter()
+        formatter.locale = locale(for: language)
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        shortDateTimeFormatters[language] = formatter
+        return formatter
+    }
+
+    // MARK: - Formatters & Plurals
+
+    public func formatInt(_ value: Int) -> String {
+        let formatter = Self.cachedIntFormatter(for: language)
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    public func formatDecimal(_ value: Double, fractionDigits: Int = 1) -> String {
+        let formatter = Self.cachedDecimalFormatter(for: language, fractionDigits: fractionDigits)
+        return formatter.string(from: NSNumber(value: value))
+            ?? String(format: "%.\(fractionDigits)f", value)
+    }
+
+    public func formatByteCount(_ bytes: UInt64) -> String {
+        let formatter = Self.cachedByteCountFormatter()
         let clamped = bytes > UInt64(Int64.max) ? Int64.max : Int64(bytes)
         return formatter.string(fromByteCount: clamped)
     }
@@ -92,9 +154,7 @@ public struct L10n: Sendable {
     }
 
     public func formatTime(unixMs: UInt64) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.dateFormat = "HH:mm:ss"
+        let formatter = Self.cachedTimeFormatter(for: language)
         let date = Date(timeIntervalSince1970: Double(unixMs) / 1000.0)
         return formatter.string(from: date)
     }
@@ -179,16 +239,17 @@ public struct L10n: Sendable {
     // MARK: - Client & DTO Display Helpers
 
     public func clientDisplayName(_ raw: String) -> String {
-        switch raw.lowercased() {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "antigravity": return "Antigravity"
         case "opencode": return "OpenCode"
-        case "opencode_jsonc": return "OpenCode (JSONC)"
-        case "opencode_json": return "OpenCode (JSON)"
+        case "opencode_jsonc", "opencode-jsonc": return "OpenCode (JSONC)"
+        case "opencode_json", "opencode-json": return "OpenCode (JSON)"
         case "hermes": return "Hermes"
-        case "claude", "claude-desktop": return "Claude"
-        case "claude_desktop": return "Claude Desktop"
+        case "orca": return "Orca"
+        case "claude": return "Claude"
+        case "claude-desktop", "claude_desktop": return "Claude Desktop"
         case "claude-code", "claude_code": return "Claude Code"
-        case "vscode": return "VS Code"
+        case "vscode", "vs-code", "vs code": return "VS Code"
         case "codex": return "Codex"
         case "cursor": return "Cursor"
         case "windsurf": return "Windsurf"
@@ -197,10 +258,7 @@ public struct L10n: Sendable {
     }
 
     public func formatUnixDate(_ unixSeconds: Int64) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
+        let formatter = Self.cachedShortDateTimeFormatter(for: language)
         let date = Date(timeIntervalSince1970: TimeInterval(unixSeconds))
         return formatter.string(from: date)
     }
@@ -865,7 +923,7 @@ public struct L10n: Sendable {
     public var menuNoAppsData: String { t("No app data yet", "Chưa có dữ liệu ứng dụng") }
     public var menuWaitingHelper: String { t("Waiting for background helper...", "Chờ kết nối trình nền...") }
     public func menuGracefulQuitHelp(_ name: String) -> String { t("Quit \(name)", "Đóng nhẹ \(name)") }
-    public var menuOpenDashboard: String { t("Open Dashboard ⌘D", "Mở Dashboard ⌘D") }
+    public var menuOpenDashboard: String { t("Open Dashboard", "Mở Dashboard") }
     public var menuQuitApp: String { t("Quit", "Thoát") }
 
     // MARK: - MCP Tab
@@ -1382,8 +1440,16 @@ public struct L10n: Sendable {
     public func mcpAggregateRestartBanner(count: Int) -> String {
         t(
             "Restart \(count) apps to activate Start on Demand",
-            "Khởi động lại \(count) ứng dụng để kích hoạt Start on Demand"
+            "Khởi động lại \(count) ứng dụng để kích hoạt Khởi động khi cần"
         )
+    }
+
+    public func mcpConfigSourceBadge(_ clientDisplayName: String) -> String {
+        t("Config: \(clientDisplayName)", "Cấu hình: \(clientDisplayName)")
+    }
+
+    public func portKillRiskDigestLabel(_ digest: String) -> String {
+        t("Risk: \(digest)", "Rủi ro: \(digest)")
     }
     public var mcpPendingFirstLaunchPill: String {
         t("Pending first launch", "Chờ mở lần đầu")
@@ -1884,8 +1950,7 @@ public struct L10n: Sendable {
     public var autoWrapPause24hButton: String { t("Pause 24h", "Tạm dừng 24 giờ") }
     public var autoWrapResumeButton: String { t("Resume Auto-Wrap", "Tiếp tục Tự bọc") }
     public func autoWrapPausedUntilLabel(_ timestampUnix: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(timestampUnix))
-        let formatted = DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        let formatted = formatUnixDate(timestampUnix)
         return t("Paused until \(formatted)", "Đang tạm dừng tới \(formatted)")
     }
     public var autoWrapCircuitBreakerBadge: String { t("Circuit Breaker Tripped", "Đã ngắt mạch an toàn") }
@@ -1895,8 +1960,7 @@ public struct L10n: Sendable {
 
     public var pathSnapshotSectionTitle: String { t("Shell PATH Snapshot", "Ảnh chụp Shell PATH") }
     public func pathSnapshotMetaLabel(source: String, updatedUnix: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(updatedUnix))
-        let formatted = DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        let formatted = formatUnixDate(updatedUnix)
         return t("Source: \(source) · Updated \(formatted)", "Nguồn: \(source) · Cập nhật \(formatted)")
     }
     public var pathSnapshotEmpty: String {

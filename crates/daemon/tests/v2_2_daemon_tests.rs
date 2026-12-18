@@ -1583,3 +1583,409 @@ async fn test_v2_2_kill_switch_proceeds_when_enter_drain_mode_errors() {
     broker_task.abort();
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_apply_user_snapshot_unsyncs_before_unwrap_and_handles_unwrapped_stashed() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let ag_path = ClientId::Antigravity.default_config_path(home);
+    let cursor_path = ClientId::Cursor.default_config_path(home);
+    let windsurf_path = ClientId::Windsurf.default_config_path(home);
+    fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(windsurf_path.parent().unwrap()).unwrap();
+
+    fs::write(
+        &ag_path,
+        r#"{"mcpServers":{"context7":{"command":"/bin/echo","args":["ctx7"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &cursor_path,
+        r#"{"mcpServers":{"alpha":{"command":"/bin/echo","args":["alpha"]}}}"#,
+    )
+    .unwrap();
+    fs::write(&windsurf_path, r#"{"mcpServers":{}}"#).unwrap();
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.enable_watcher = false;
+    cfg.enable_broker = false;
+    cfg.proxy_bin = Some(test_proxy_bin(home));
+    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // Disable both servers while unwrapped, then save "bare_off" snapshot (enabled=false, wrapped=false).
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("dis-ag-init"),
+            Command::SetMcp {
+                client: "antigravity".into(),
+                server: "context7".into(),
+                enabled: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("dis-cur-init"),
+            Command::SetMcp {
+                client: "cursor".into(),
+                server: "alpha".into(),
+                enabled: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("save-bare-off"),
+            Command::SaveCurrentProfile {
+                name: "bare_off".into(),
+                description: "Both disabled and unwrapped".into(),
+                overwrite: true,
+            },
+        )
+        .await,
+    );
+
+    // Re-enable both, wrap & sync antigravity:context7 -> windsurf, and wrap + stash-disable cursor:alpha.
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("en-ag"),
+            Command::SetMcp {
+                client: "antigravity".into(),
+                server: "context7".into(),
+                enabled: true,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("en-cur"),
+            Command::SetMcp {
+                client: "cursor".into(),
+                server: "alpha".into(),
+                enabled: true,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-ag-ws"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "context7".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert!(
+        fs::read_to_string(&windsurf_path)
+            .unwrap()
+            .contains("antigravity__context7"),
+        "windsurf must contain synced proxy stub before profile apply"
+    );
+
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("wrap-cur-alpha"),
+            Command::WrapMcp {
+                client: "cursor".into(),
+                server: "alpha".into(),
+                share_mode: None,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    // Disable cursor:alpha (StashAndRemove) while wrapped -> entry is now stashed & wrapped.
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("stash-cur-alpha"),
+            Command::SetMcp {
+                client: "cursor".into(),
+                server: "alpha".into(),
+                enabled: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert!(
+        !fs::read_to_string(&cursor_path).unwrap().contains("alpha"),
+        "cursor:alpha must be stashed (absent from live config)"
+    );
+
+    // Apply "bare_off":
+    // 1. antigravity:context7 must unsync windsurf stub BEFORE unwrapping source (no orphaned proxy stub!).
+    // 2. cursor:alpha (stashed + wrapped) unwraps in stash (`UNWRAPPED_STASHED`) and must NOT fail with ServerNotFound!
+    let apply_res: ApplyProfileResult = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("apply-bare-off"),
+            Command::ApplyProfile {
+                name: "bare_off".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(apply_res.applied_count, 2);
+
+    let ws_after = fs::read_to_string(&windsurf_path).unwrap();
+    assert!(
+        !ws_after.contains("antigravity__context7") && !ws_after.contains("context7"),
+        "windsurf must have no orphaned proxy stub after ApplyUserSnapshot unwrap: {ws_after}"
+    );
+    let snap: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&daemon.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    for m in &snap.mcps {
+        assert!(
+            m.synced_links.is_empty(),
+            "no stale synced_links may remain after ApplyUserSnapshot unwrap"
+        );
+        assert_eq!(
+            m.proxy_state,
+            ProxyInstanceStateDto::Direct,
+            "all servers in bare_off must be unwrapped"
+        );
+    }
+
+    // Re-enabling cursor:alpha from stash must restore the UNWRAPPED original command, not a proxy stub!
+    unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("reen-cur-alpha"),
+            Command::SetMcp {
+                client: "cursor".into(),
+                server: "alpha".into(),
+                enabled: true,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    let cur_after = fs::read_to_string(&cursor_path).unwrap();
+    assert!(
+        cur_after.contains("/bin/echo") && !cur_after.contains("cursor__alpha"),
+        "restored stashed entry must contain original unwrapped command: {cur_after}"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_sync_server_preflight_avoids_mutating_source_on_target_conflict_or_parse_error() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let ag_path = ClientId::Antigravity.default_config_path(home);
+    let cursor_path = ClientId::Cursor.default_config_path(home);
+    let windsurf_path = ClientId::Windsurf.default_config_path(home);
+    fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(windsurf_path.parent().unwrap()).unwrap();
+
+    let ag_original = r#"{"mcpServers":{"context7":{"command":"/bin/echo","args":["ctx7"]},"alpha":{"command":"/bin/echo","args":["alpha"]}}}"#;
+    fs::write(&ag_path, ag_original).unwrap();
+    fs::write(
+        &cursor_path,
+        r#"{"mcpServers":{"context7":{"command":"/bin/echo","args":["existing-cursor"]}}}"#,
+    )
+    .unwrap();
+    fs::write(&windsurf_path, "{broken json").unwrap();
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.enable_watcher = false;
+    cfg.enable_broker = false;
+    cfg.proxy_bin = Some(test_proxy_bin(home));
+    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // 1. Target conflict under conflict_policy="skip" must fail BEFORE auto-wrapping source.
+    let conflict_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-preflight-conflict"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "context7".into(),
+                target_clients: vec!["cursor".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(conflict_err.code, ErrorCode::ErrConfigConflict);
+    assert_eq!(
+        fs::read_to_string(&ag_path).unwrap(),
+        ag_original,
+        "source config must remain untouched when target fails preflight with conflict"
+    );
+
+    // 2. Target parse error must fail BEFORE auto-wrapping source.
+    let parse_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-preflight-parse"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "alpha".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(parse_err.code, ErrorCode::ErrConfigParse);
+    assert_eq!(
+        fs::read_to_string(&ag_path).unwrap(),
+        ag_original,
+        "source config must remain untouched when target fails preflight with parse error"
+    );
+
+    let snap: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&daemon.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    for m in &snap.mcps {
+        assert_eq!(
+            m.proxy_state,
+            ProxyInstanceStateDto::Direct,
+            "failed sync preflight must leave 0 wrapped servers"
+        );
+    }
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_sync_server_preflight_rejects_dangling_symlink_target_before_wrapping_source() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let ag_path = ClientId::Antigravity.default_config_path(home);
+    let windsurf_path = ClientId::Windsurf.default_config_path(home);
+    fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(windsurf_path.parent().unwrap()).unwrap();
+
+    let ag_original = r#"{"mcpServers":{"alpha":{"command":"/bin/echo","args":["alpha"]}}}"#;
+    fs::write(&ag_path, ag_original).unwrap();
+
+    // Target config path is a dangling symlink (`exists() == false`, `symlink_metadata().is_ok()`).
+    let missing_target = home.join("dotfiles/nonexistent_windsurf_mcp.json");
+    symlink(&missing_target, &windsurf_path).unwrap();
+    assert!(!windsurf_path.exists());
+    assert!(fs::symlink_metadata(&windsurf_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.enable_watcher = false;
+    cfg.enable_broker = false;
+    cfg.proxy_bin = Some(test_proxy_bin(home));
+    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // 1. Dry-run must reject dangling symlink target cleanly.
+    let dry_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-dangling-dry"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "alpha".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: true,
+            },
+        )
+        .await,
+    );
+    assert!(
+        dry_err.message.contains("symlink"),
+        "dry-run error should report dangling symlink target: {:?}",
+        dry_err
+    );
+
+    // 2. Live sync must fail in preflight BEFORE auto-wrapping source and leave zero WAL lock.
+    let live_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-dangling-live"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "alpha".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert!(
+        live_err.message.contains("symlink"),
+        "live preflight error should report dangling symlink target: {:?}",
+        live_err
+    );
+    assert_eq!(
+        fs::read_to_string(&ag_path).unwrap(),
+        ag_original,
+        "source config must remain untouched when target is a dangling symlink"
+    );
+    assert!(
+        fs::symlink_metadata(&windsurf_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "dangling symlink target must remain untouched"
+    );
+    assert!(!missing_target.exists());
+
+    // 3. Subsequent mutation succeeds (proving zero leftover WAL journal / no ErrTxInProgress).
+    let dis_ok = unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("post-dangling-disable"),
+            Command::SetMcp {
+                client: "antigravity".into(),
+                server: "alpha".into(),
+                enabled: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(dis_ok["enabled"], false);
+
+    daemon.shutdown().await;
+}

@@ -5,7 +5,7 @@ use std::path::Path;
 use chrono::NaiveDate;
 use mcp_pulse_core::config::stash::Plaintext0600Stash;
 use mcp_pulse_core::config::wrap::{
-    canonical_server_id, check_kill_switch_file, wrap_denylist_reason, WrapEngine, WrapOutcome,
+    check_kill_switch_file, wrap_denylist_reason, WrapEngine, WrapOutcome,
 };
 use mcp_pulse_core::config::{
     adapter_for, parse_original_env_json_pairs, ClientId, ParsedServer, TransportKind,
@@ -19,6 +19,7 @@ use mcp_pulse_core::model::classifier::match_host_signature;
 use mcp_pulse_core::model::fingerprint::{
     compute_workspace_scoped_logical_id, normalize_cross_client_server_group, CwdState,
 };
+use mcp_pulse_core::model::orphan::LineageTracker;
 use mcp_pulse_core::model::ConfiguredServer;
 use mcp_pulse_core::policy::auto_wrap::{
     evaluate_auto_wrap_eligibility, AutoWrapCandidateInput, AutoWrapClassification,
@@ -48,6 +49,7 @@ use crate::watcher::RecentWrites;
 
 pub const SLEEP_GAP_THRESHOLD_SECS: u64 = 30;
 pub const POST_WAKE_GRACE_SECS: u64 = 120;
+pub const SLEEP_WAKE_PERSIST_INTERVAL_SECS: u64 = 60;
 pub const PAUSE_AUTO_WRAP_24H_SECS: u64 = 86_400;
 pub const AUTO_WRAP_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 
@@ -96,6 +98,8 @@ pub struct SleepWakeTracker {
     pub last_uptime_secs: Option<u64>,
     pub post_wake_grace_until_uptime_secs: Option<u64>,
     pub post_wake_grace_until_unix_ms: Option<i64>,
+    last_persisted_boot_uuid: Option<String>,
+    last_persisted_mono_secs: Option<u64>,
 }
 
 impl SleepWakeTracker {
@@ -109,6 +113,8 @@ impl SleepWakeTracker {
                 if meta.boot_uuid == tracker.boot_uuid {
                     tracker.last_mono_secs = Some(meta.mono_secs);
                     tracker.last_uptime_secs = Some(meta.uptime_secs);
+                    tracker.last_persisted_boot_uuid = Some(meta.boot_uuid);
+                    tracker.last_persisted_mono_secs = Some(meta.mono_secs);
                 }
             }
         }
@@ -161,22 +167,31 @@ impl SleepWakeTracker {
             }
         }
 
-        let changed = self.boot_uuid != boot_uuid
-            || self.last_mono_secs != Some(mono_secs)
-            || self.last_uptime_secs != Some(uptime_secs)
-            || newly_armed.is_some();
+        let is_initial = self.last_persisted_mono_secs.is_none();
+        let boot_changed = self.last_persisted_boot_uuid.as_deref() != Some(boot_uuid.as_str());
+        let persist_interval_elapsed = self
+            .last_persisted_mono_secs
+            .is_none_or(|prev| mono_secs.saturating_sub(prev) >= SLEEP_WAKE_PERSIST_INTERVAL_SECS);
+        let should_persist =
+            is_initial || boot_changed || newly_armed.is_some() || persist_interval_elapsed;
 
         self.boot_uuid = boot_uuid.clone();
         self.last_mono_secs = Some(mono_secs);
         self.last_uptime_secs = Some(uptime_secs);
 
-        if changed {
+        if should_persist {
             if let Ok(json_str) = serde_json::to_string(&SleepWakeClockMeta {
-                boot_uuid,
+                boot_uuid: boot_uuid.clone(),
                 mono_secs,
                 uptime_secs,
             }) {
-                let _ = db.set_daemon_meta("sleep_wake_clock_pair", &json_str, now_secs);
+                if db
+                    .set_daemon_meta("sleep_wake_clock_pair", &json_str, now_secs)
+                    .is_ok()
+                {
+                    self.last_persisted_boot_uuid = Some(boot_uuid);
+                    self.last_persisted_mono_secs = Some(mono_secs);
+                }
             }
         }
 
@@ -318,6 +333,35 @@ pub fn compute_logical_and_group(
         .collect();
     let logical_id = if let Some(cmd) = command {
         compute_workspace_scoped_logical_id(hmac_key, cmd, args, cwd_state, &secret_env).0
+    } else {
+        let mut h = Sha256::new();
+        h.update(b"remote_or_stashed:");
+        h.update(server_name.as_bytes());
+        hex::encode(h.finalize())
+    };
+    let group = normalize_cross_client_server_group(server_name, command, args).map(|g| g.0);
+    (logical_id, group)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_logical_and_group_cached(
+    hmac_key: &HmacKey,
+    lineage: &mut LineageTracker,
+    _client: Option<ClientId>,
+    server_name: &str,
+    command: Option<&str>,
+    args: &[String],
+    cwd_state: &CwdState,
+    env_pairs: &[(String, String)],
+) -> (String, Option<String>) {
+    let logical_id = if let Some(cmd) = command {
+        let canonical_exe = lineage.canonicalize_path_cached(cmd);
+        let canonical_cwd = match cwd_state {
+            CwdState::Known(path) => CwdState::Known(lineage.canonicalize_path_cached(path)),
+            CwdState::Global => CwdState::Global,
+            CwdState::Unknown => CwdState::Unknown,
+        };
+        hmac_key.hmac_identity(&canonical_exe, args, &canonical_cwd, env_pairs)
     } else {
         let mut h = Sha256::new();
         h.update(b"remote_or_stashed:");
@@ -842,12 +886,6 @@ pub fn run_auto_wrap_pass_for_client(
         Err(_) => return AutoWrapPassOutcome::RetryParseLater,
     };
 
-    let wrapped_ids: HashSet<String> = db
-        .list_wrapped_servers()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| w.server_id)
-        .collect();
     let synced_targets: HashSet<(ClientId, String)> = db
         .list_synced_links()
         .unwrap_or_default()
@@ -875,8 +913,11 @@ pub fn run_auto_wrap_pass_for_client(
     for (idx, parsed) in parsed_list.into_iter().enumerate() {
         let server_name = parsed.name.clone();
         let instance_key = format!("{}:{}", client.slug(), server_name);
-        let sid = canonical_server_id(client, &server_name);
-        let already_wrapped = wrapped_ids.contains(&sid);
+        let already_wrapped = db
+            .get_wrapped_server_by_client_server(client, &server_name)
+            .ok()
+            .flatten()
+            .is_some();
         let is_synced_stub = synced_targets.contains(&(client, server_name.clone()));
 
         if already_wrapped || is_synced_stub || !parsed.enabled {
@@ -930,6 +971,7 @@ pub fn run_auto_wrap_pass_for_client(
                 resolved_binary, ..
             } => {
                 let tx_id = format!("{tx_prefix}-{idx}");
+                let _in_flight = recent_writes.record_in_flight(&cfg_path);
                 match engine.wrap_server_at(
                     &tx_id,
                     client,

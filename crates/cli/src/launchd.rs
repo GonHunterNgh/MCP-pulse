@@ -1,11 +1,19 @@
 use std::fs::{self, Permissions};
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::paths::AppPaths;
 use mcp_pulse_core::policy::path_probe::build_deterministic_macos_path;
 use mcp_pulse_core::storage::state_db::StateDb;
+use mcp_pulse_ipc::framing::{MAX_FRAME_SIZE, PROTOCOL_VERSION};
+use mcp_pulse_ipc::protocol::{
+    Command, RequestEnvelope, ResponseEnvelope, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+};
+use uuid::Uuid;
 
 use crate::client::{
     current_uid, resolve_plist_path, resolve_socket_path, LAUNCHCTL_PATH, LAUNCHD_LABEL,
@@ -195,11 +203,71 @@ pub fn stop() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "stopped": true, "label": LAUNCHD_LABEL }))
 }
 
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Probes `pulse.sock` cleanly via a lightweight framed `Handshake` RPC so the peer
+/// stays open while `mcp-pulsed` inspects `LOCAL_PEERPID` / `LOCAL_PEERTOKEN` (avoiding
+/// false `rejected unauthorized Unix socket peer` warnings from immediate connect-and-drop).
+fn probe_daemon_socket_alive(socket_path: &Path) -> bool {
+    if !socket_path.exists() {
+        return false;
+    }
+    let Ok(mut stream) = StdUnixStream::connect(socket_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(STATUS_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(STATUS_PROBE_TIMEOUT));
+
+    let req = RequestEnvelope {
+        request_id: Uuid::new_v4(),
+        idempotency_key: None,
+        command: Command::Handshake {
+            client_major: IPC_PROTOCOL_MAJOR,
+            client_minor: IPC_PROTOCOL_MINOR,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    };
+    let Ok(payload) = serde_json::to_vec(&req) else {
+        return false;
+    };
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return false;
+    };
+    let mut header = [0u8; 5];
+    header[0] = PROTOCOL_VERSION;
+    header[1..5].copy_from_slice(&len.to_be_bytes());
+    if stream.write_all(&header).is_err()
+        || stream.write_all(&payload).is_err()
+        || stream.flush().is_err()
+    {
+        return false;
+    }
+
+    let mut resp_header = [0u8; 5];
+    if stream.read_exact(&mut resp_header).is_err() || resp_header[0] != PROTOCOL_VERSION {
+        return false;
+    }
+    let resp_len = u32::from_be_bytes([
+        resp_header[1],
+        resp_header[2],
+        resp_header[3],
+        resp_header[4],
+    ]) as usize;
+    if resp_len == 0 || resp_len > MAX_FRAME_SIZE {
+        return false;
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    if stream.read_exact(&mut resp_buf).is_err() {
+        return false;
+    }
+    serde_json::from_slice::<ResponseEnvelope>(&resp_buf).is_ok()
+}
+
 pub fn status(home: &Path) -> serde_json::Value {
     let plist_path = resolve_plist_path(home);
     let socket_path = resolve_socket_path(home);
     let installed = plist_path.exists();
-    let socket_alive = std::os::unix::net::UnixStream::connect(&socket_path).is_ok();
+    let socket_alive = probe_daemon_socket_alive(&socket_path);
     let target = format!("gui/{}/{LAUNCHD_LABEL}", current_uid());
     let launchctl_loaded = run_launchctl_raw(&["print", &target]).is_ok_and(|o| o.status.success());
 
@@ -271,5 +339,60 @@ mod tests {
         assert!(xml.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(xml.contains("<key>SuccessfulExit</key>\n        <false/>"));
         assert!(xml.contains("<key>ThrottleInterval</key>\n    <integer>30</integer>"));
+    }
+
+    #[test]
+    fn test_probe_daemon_socket_alive_performs_clean_handshake_roundtrip() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock_path = tmp.path().join("pulse.sock");
+        assert!(!probe_daemon_socket_alive(&sock_path));
+
+        let listener = StdUnixListener::bind(&sock_path).unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            // Verify LOCAL_PEERPID is readable while probe client keeps stream open.
+            let mut peer_pid: libc::pid_t = 0;
+            let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    conn.as_raw_fd(),
+                    0,     // SOL_LOCAL
+                    0x002, // LOCAL_PEERPID
+                    (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
+                    &mut pid_len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(peer_pid as u32, std::process::id());
+
+            let mut hdr = [0u8; 5];
+            conn.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], PROTOCOL_VERSION);
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).unwrap();
+            let req: RequestEnvelope = serde_json::from_slice(&body).unwrap();
+            assert!(matches!(req.command, Command::Handshake { .. }));
+
+            let resp = ResponseEnvelope::ok(
+                req.request_id,
+                false,
+                serde_json::json!({ "negotiated_major": IPC_PROTOCOL_MAJOR, "negotiated_minor": IPC_PROTOCOL_MINOR }),
+            )
+            .unwrap();
+            let resp_bytes = serde_json::to_vec(&resp).unwrap();
+            let mut out_hdr = [0u8; 5];
+            out_hdr[0] = PROTOCOL_VERSION;
+            out_hdr[1..5].copy_from_slice(&(resp_bytes.len() as u32).to_be_bytes());
+            conn.write_all(&out_hdr).unwrap();
+            conn.write_all(&resp_bytes).unwrap();
+            conn.flush().unwrap();
+        });
+
+        assert!(probe_daemon_socket_alive(&sock_path));
+        server_thread.join().unwrap();
     }
 }

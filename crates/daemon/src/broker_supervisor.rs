@@ -15,8 +15,8 @@ use mcp_pulse_core::macos::code_sign::{
     read_proc_start_abstime, verify_peer_audit_token_strict, verify_socket_dir_0700, PeerAuditToken,
 };
 use mcp_pulse_core::macos::proc_collect::{
-    collect_all_processes, collect_descendant_pids, kill_pgid_and_descendants, verify_pid_identity,
-    RawProcess,
+    collect_all_processes, collect_descendants_via_proc_listchildpids, kill_pgid_and_descendants,
+    verify_pid_identity, RawProcess,
 };
 use mcp_pulse_core::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
 use mcp_pulse_core::model::classifier::{
@@ -391,7 +391,7 @@ pub fn reap_stale_broker_epochs(paths: &AppPaths, skip_live_broker: Option<(u32,
         let mut all_pids = HashSet::new();
         for pid in target_pids {
             all_pids.insert(pid);
-            for desc in collect_descendant_pids(pid) {
+            for desc in collect_descendants_via_proc_listchildpids(pid) {
                 if let Some(desc_proc) = proc_by_pid.get(&desc) {
                     if is_safe_reap_descendant(desc_proc, self_uid) {
                         all_pids.insert(desc);
@@ -430,7 +430,8 @@ pub fn spawn_broker_supervisor(
     let ks_tx = internal_tx.clone();
     let ks_sup_tx = cmd_tx.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut was_active = false;
         loop {
             tick.tick().await;
@@ -635,6 +636,7 @@ async fn supervisor_loop(
     let mut backoff_ms: u64 = 50;
     let mut shutting_down = false;
     let mut next_conn_id: u64 = 1;
+    let mut skip_first_respawn_reap = true;
 
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<(UnixStream, CtlAuthInit)>();
     let (conn_closed_tx, mut conn_closed_rx) = mpsc::unbounded_channel::<u64>();
@@ -652,10 +654,15 @@ async fn supervisor_loop(
 
         if config.enable_broker && !check_kill_switch_file(&paths) {
             if let Some(ref bin) = broker_bin {
-                // Reap stale epochs before EVERY broker respawn (RC1).
-                let rp = paths.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || reap_stale_broker_epochs(&rp, None)).await;
+                if skip_first_respawn_reap {
+                    skip_first_respawn_reap = false;
+                } else {
+                    // Reap stale epochs before EVERY broker respawn (RC1).
+                    let rp = paths.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || reap_stale_broker_epochs(&rp, None))
+                            .await;
+                }
 
                 // Avoid spawning a broker if Shutdown arrived during startup epoch reaping.
                 while let Ok(pending_cmd) = cmd_rx.try_recv() {
@@ -713,8 +720,9 @@ async fn supervisor_loop(
 
         let spawned_at = Instant::now();
         let mut audit_tick = tokio::time::interval(ZOMBIE_AUDIT_INTERVAL);
-        let mut child_poll = tokio::time::interval(Duration::from_millis(25));
-        child_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        audit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut child_poll = tokio::time::interval(Duration::from_millis(250));
+        child_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut respawn_at: Option<Instant> =
             if config.enable_broker && child.is_none() && !check_kill_switch_file(&paths) {
                 Some(Instant::now() + Duration::from_millis(backoff_ms))
@@ -850,6 +858,7 @@ async fn supervisor_loop(
                             pid: expected_pid,
                             stats: None,
                         });
+                        child_poll.reset_immediately();
                     }
                 }
                 _ = child_poll.tick(), if child.is_some() => {

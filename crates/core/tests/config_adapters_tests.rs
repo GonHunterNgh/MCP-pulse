@@ -508,3 +508,127 @@ fn test_discover_client_configs_and_detect_project_level_configs() {
     let serialized = serde_json::to_string(&hints).unwrap();
     assert!(!serialized.contains("dont-leak"));
 }
+
+#[test]
+fn test_vscode_jsonc_comments_and_trailing_commas_parse_toggle_stash_restore() {
+    use mcp_pulse_core::config::ConfigFormat;
+
+    assert_eq!(ClientId::VsCode.format(), ConfigFormat::Jsonc);
+    let vscode = adapter_for(ClientId::VsCode);
+    let raw = r#"{
+  // VS Code user MCP config with comments and trailing commas
+  "inputs": [
+    {
+      "id": "api-token",
+      "type": "promptString",
+      "password": true,
+    },
+  ],
+  "servers": {
+    /* Primary stdio server */
+    "codegraph": {
+      "type": "stdio",
+      "command": "codegraph-mcp",
+      "args": ["--stdio",],
+      "enabled": true,
+    },
+  },
+}
+"#;
+
+    let servers = vscode.list_servers(raw).unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "codegraph");
+    assert!(servers[0].enabled);
+
+    let toggled = vscode.patch_toggle_flag(raw, "codegraph", false).unwrap();
+    vscode.validate_syntax(&toggled).unwrap();
+    assert!(toggled.contains("// VS Code user MCP config"));
+    assert!(toggled.contains("/* Primary stdio server */"));
+    assert!(!vscode.list_servers(&toggled).unwrap()[0].enabled);
+
+    let (removed, stash) = vscode.patch_remove_for_stash(raw, "codegraph").unwrap();
+    vscode.validate_syntax(&removed).unwrap();
+    assert!(removed.contains("// VS Code user MCP config"));
+    assert!(vscode.list_servers(&removed).unwrap().is_empty());
+
+    let restored = vscode
+        .patch_restore_from_stash(&removed, "codegraph", &stash)
+        .unwrap();
+    vscode.validate_syntax(&restored).unwrap();
+    assert!(restored.contains("// VS Code user MCP config"));
+    assert_eq!(vscode.list_servers(&restored).unwrap().len(), 1);
+}
+
+#[test]
+fn test_opencode_jsonc_fresh_insert_targets_top_level_mcp_while_preserving_legacy_servers() {
+    let adapter = adapter_for(ClientId::OpenCodeJsonc);
+
+    // 1. Fresh/empty opencode.jsonc without `mcp.servers` MUST insert at top-level `mcp.<name>`.
+    for fresh_raw in [
+        "",
+        "{}\n",
+        "{\n  // Official OpenCode config\n  \"theme\": \"dark\",\n}\n",
+        "{\n  \"mcp\": {}\n}\n",
+    ] {
+        let (injected, _) = adapter
+            .patch_inject_proxy_stub(
+                fresh_raw,
+                "codegraph",
+                "antigravity__codegraph",
+                "/opt/homebrew/bin/mcp-pulse",
+                "opencode",
+            )
+            .unwrap();
+        adapter.validate_syntax(&injected).unwrap();
+        let val: serde_json::Value =
+            jsonc_parser::cst::CstRootNode::parse(injected.as_str(), &Default::default())
+                .unwrap()
+                .to_serde_value()
+                .unwrap();
+        assert!(
+            val["mcp"].get("codegraph").is_some(),
+            "fresh opencode.jsonc insert must target mcp.<name>, got:\n{injected}"
+        );
+        assert!(
+            val["mcp"].get("servers").is_none(),
+            "fresh opencode.jsonc insert must NOT create legacy mcp.servers, got:\n{injected}"
+        );
+        let parsed = adapter.list_servers(&injected).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "codegraph");
+    }
+
+    // 2. Legacy opencode.jsonc that already has `mcp.servers` preserves that container for inserts.
+    let legacy_raw = r#"{
+  // Legacy layout
+  "mcp": {
+    "servers": {
+      "existing": {
+        "type": "local",
+        "command": ["npx", "existing-mcp"],
+        "enabled": true,
+      },
+    },
+  },
+}
+"#;
+    let (legacy_injected, _) = adapter
+        .patch_inject_proxy_stub(
+            legacy_raw,
+            "added",
+            "antigravity__added",
+            "/opt/homebrew/bin/mcp-pulse",
+            "opencode",
+        )
+        .unwrap();
+    adapter.validate_syntax(&legacy_injected).unwrap();
+    let legacy_val: serde_json::Value =
+        jsonc_parser::cst::CstRootNode::parse(legacy_injected.as_str(), &Default::default())
+            .unwrap()
+            .to_serde_value()
+            .unwrap();
+    assert!(legacy_val["mcp"]["servers"].get("existing").is_some());
+    assert!(legacy_val["mcp"]["servers"].get("added").is_some());
+    assert!(legacy_val["mcp"].get("added").is_none());
+}

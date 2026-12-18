@@ -5,6 +5,7 @@ pub mod epoch;
 pub mod pool;
 pub mod router;
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::future::Future;
 use std::io::{ErrorKind, Write};
@@ -13,8 +14,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mcp_pulse_core::fs_sync::RotatingLogWriter;
 use mcp_pulse_core::macos::code_sign::{verify_self_code_signature, verify_socket_dir_0700};
@@ -26,7 +27,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
-use crate::auth::authenticate_stub_connection;
+use crate::auth::{authenticate_stub_connection, read_peer_pid_best_effort};
 use crate::control::{run_control_task, CtlToken};
 use crate::epoch::BrokerEpochFile;
 use crate::router::{handle_stub_connection, run_idle_and_timeout_loop, BrokerCore};
@@ -406,6 +407,58 @@ pub fn init_broker_logging(logs_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const PEER_REJECT_LOG_WINDOW: Duration = Duration::from_secs(60);
+const PEER_REJECT_LOG_MAX_PIDS: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+struct PeerRejectLogState {
+    last_logged_at: Instant,
+    suppressed: u64,
+}
+
+#[derive(Debug, Default)]
+struct PeerRejectLogLimiter {
+    entries: HashMap<Option<u32>, PeerRejectLogState>,
+}
+
+impl PeerRejectLogLimiter {
+    /// Returns `Some(suppressed_count)` when a warning should be emitted for `peer_pid`,
+    /// or `None` if suppressed within the 60s per-PID window.
+    fn should_log(&mut self, peer_pid: Option<u32>, now: Instant) -> Option<u64> {
+        if let Some(entry) = self.entries.get_mut(&peer_pid) {
+            if now.duration_since(entry.last_logged_at) < PEER_REJECT_LOG_WINDOW {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                return None;
+            }
+            let suppressed = entry.suppressed;
+            entry.last_logged_at = now;
+            entry.suppressed = 0;
+            return Some(suppressed);
+        }
+
+        if self.entries.len() >= PEER_REJECT_LOG_MAX_PIDS {
+            self.entries
+                .retain(|_, v| now.duration_since(v.last_logged_at) < PEER_REJECT_LOG_WINDOW);
+            if self.entries.len() >= PEER_REJECT_LOG_MAX_PIDS {
+                if let Some((&oldest_key, _)) =
+                    self.entries.iter().min_by_key(|(_, v)| v.last_logged_at)
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+
+        self.entries.insert(
+            peer_pid,
+            PeerRejectLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        );
+        Some(0)
+    }
+}
+
 pub async fn run_broker(
     config: BrokerConfig,
     shutdown: impl Future<Output = ()>,
@@ -434,6 +487,7 @@ pub async fn run_broker(
     let idle_task = tokio::spawn(run_idle_and_timeout_loop(Arc::clone(&core)));
 
     let core_accept = Arc::clone(&core);
+    let reject_log_limiter = Arc::new(Mutex::new(PeerRejectLogLimiter::default()));
     let listener = acquired.listener;
     let accept_task = tokio::spawn(async move {
         let mut s_rx = core_accept.shutdown_tx.subscribe();
@@ -447,6 +501,7 @@ pub async fn run_broker(
                         Ok((mut stream, _)) => {
                             let core_conn = Arc::clone(&core_accept);
                             let allowed = allowed_exes.clone();
+                            let limiter = Arc::clone(&reject_log_limiter);
                             tokio::spawn(async move {
                                 if core_conn.drain_mode.load(Ordering::Acquire) {
                                     let err = ApiError::new(
@@ -464,6 +519,7 @@ pub async fn run_broker(
                                     }
                                     return;
                                 }
+                                let peer_pid = read_peer_pid_best_effort(stream.as_raw_fd());
                                 match authenticate_stub_connection(
                                     &mut stream,
                                     &core_conn.budget,
@@ -477,7 +533,18 @@ pub async fn run_broker(
                                         handle_stub_connection(core_conn, stream, auth).await;
                                     }
                                     Err(err) => {
-                                        tracing::warn!(error = %err, "rejected broker.sock peer");
+                                        let suppressed = limiter
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .should_log(peer_pid, Instant::now());
+                                        if let Some(suppressed) = suppressed {
+                                            tracing::warn!(
+                                                peer_pid = ?peer_pid,
+                                                suppressed,
+                                                error = %err,
+                                                "rejected broker.sock peer"
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -629,5 +696,37 @@ mod tests {
         let err = acquire_lockfile_0600(&sym_lock).unwrap_err();
         assert!(matches!(err, BrokerError::Io(_)));
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn test_peer_reject_log_limiter_rate_limits_and_bounds_pids() {
+        let mut limiter = PeerRejectLogLimiter::default();
+        let t0 = Instant::now();
+
+        assert_eq!(limiter.should_log(Some(4242), t0), Some(0));
+        assert_eq!(
+            limiter.should_log(Some(4242), t0 + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.should_log(Some(4242), t0 + Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(
+            limiter.should_log(Some(4242), t0 + PEER_REJECT_LOG_WINDOW),
+            Some(2)
+        );
+        assert_eq!(
+            limiter.should_log(
+                Some(4242),
+                t0 + PEER_REJECT_LOG_WINDOW + Duration::from_secs(1)
+            ),
+            None
+        );
+
+        for pid in 1..=(PEER_REJECT_LOG_MAX_PIDS as u32 + 32) {
+            let _ = limiter.should_log(Some(pid), t0 + Duration::from_millis(u64::from(pid)));
+        }
+        assert!(limiter.entries.len() <= PEER_REJECT_LOG_MAX_PIDS);
     }
 }

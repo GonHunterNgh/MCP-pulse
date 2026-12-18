@@ -1197,6 +1197,34 @@ public struct CompactStatus: Sendable, Codable, Equatable {
         case brokerAlive = "broker_alive"
     }
 
+    public init(
+        ram: String,
+        pressure: String,
+        mcpOn: Int,
+        dup: Int = 0,
+        dupMb: UInt64 = 0,
+        orphan: Int = 0,
+        canFreeMb: UInt64 = 0,
+        seq: UInt64 = 0,
+        summary: String = "",
+        sleeping: Int = 0,
+        savedMb: UInt64 = 0,
+        brokerAlive: Bool = false
+    ) {
+        self.ram = ram
+        self.pressure = pressure
+        self.mcpOn = mcpOn
+        self.dup = dup
+        self.dupMb = dupMb
+        self.orphan = orphan
+        self.canFreeMb = canFreeMb
+        self.seq = seq
+        self.summary = summary
+        self.sleeping = sleeping
+        self.savedMb = savedMb
+        self.brokerAlive = brokerAlive
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ram = try c.decode(String.self, forKey: .ram)
@@ -1883,8 +1911,11 @@ public enum SyncClientTarget: Sendable, Equatable {
 
     public static func availableTargets(excluding sourceClient: String) -> [TargetInfo] {
         let normalized = canonicalSlug(sourceClient)
+        let isOpenCode = normalized == "opencode"
+            || normalized == "opencode_jsonc"
+            || normalized == "opencode_json"
         return wrappableTargets.filter { target in
-            if normalized == "opencode" {
+            if isOpenCode {
                 return target.slug != "opencode_jsonc" && target.slug != "opencode_json"
             }
             return target.slug != normalized
@@ -2781,6 +2812,16 @@ public enum MemoryPressureDto: RawRepresentable, Sendable, Codable, Equatable, H
         case "warn": self = .warn
         case "critical": self = .critical
         default: self = .unknown(wireValue)
+        }
+    }
+
+    /// Parses compact status pressure strings (`green`/`yellow`/`red`) as well as standard wire values.
+    public static func fromCompactWire(_ raw: String) -> MemoryPressureDto {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "green", "normal": return .normal
+        case "yellow", "warn": return .warn
+        case "red", "critical": return .critical
+        default: return .unknown(raw)
         }
     }
 

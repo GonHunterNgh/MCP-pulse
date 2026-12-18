@@ -258,8 +258,7 @@ struct MenuBarPopoverView: View {
                 brokerStatusPill
             }
 
-            let pendingRestarts = (coordinator.snapshot?.pendingUnwrapRestarts.count ?? 0)
-                + (coordinator.snapshot?.mcps.filter { $0.restartState == "restart_required" }.count ?? 0)
+            let pendingRestarts = coordinator.pendingRestartCount
             if pendingRestarts > 0 {
                 Text(l10n.menuBarPendingRestartsBadge(pendingRestarts))
                     .font(.caption2.weight(.semibold))
@@ -272,9 +271,10 @@ struct MenuBarPopoverView: View {
 
             HStack(spacing: 6) {
                 Button {
-                    Task {
-                        _ = try? await coordinator.executeWrapAllSafe()
-                    }
+                    coordinator.openWrapAllSafePreview()
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "dashboard")
+                    dismiss()
                 } label: {
                     Label(l10n.menuBarWrapAllSafeButton, systemImage: "moon.zzz.fill")
                         .frame(maxWidth: .infinity)

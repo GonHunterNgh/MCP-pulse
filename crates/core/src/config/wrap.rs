@@ -10,12 +10,14 @@ use uuid::Uuid;
 use crate::config::jsonc_adapter::replace_json_stash_payload_raw_node;
 use crate::config::stash::{sanitize_server_filename, Plaintext0600Stash, StashCodec};
 use crate::config::wal::{
-    atomic_write_target_raw, atomic_write_target_validated, is_cancelled, sha256_hex, WalEngine,
-    WalJournal, WalOpKind, WalState, EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
+    atomic_write_target_bound, is_cancelled, read_resolved_target, sha256_hex,
+    verify_target_cas_and_identity, AtomicWriteError, WalEngine, WalJournal, WalOpKind, WalState,
+    EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
 };
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, extract_pulse_proxy_server_id,
-    matches_canonical_proxy_stub_exact, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
+    matches_canonical_proxy_stub_exact, matches_equivalent_proxy_stub,
+    proxy_args_mention_server_id, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
     TransportKind,
 };
 use crate::model::classifier::classify_safety_class;
@@ -49,6 +51,7 @@ pub struct UnwrapOutcome {
     pub server_id: String,
     pub client: ClientId,
     pub server_name: String,
+    pub status: String,
     pub dry_run: bool,
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
@@ -384,7 +387,8 @@ impl<'a> WrapEngine<'a> {
         }
 
         let adapter = adapter_for(client);
-        let raw_before_bytes = fs::read(target_path)?;
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
+        let raw_before_bytes = raw_before_opt.unwrap_or_default();
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
             String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
@@ -486,9 +490,9 @@ impl<'a> WrapEngine<'a> {
         let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
         wal.ensure_no_active_tx()?;
 
-        let backup_path = self
-            .stash
-            .create_backup(client, target_path, &raw_before_bytes)?;
+        let backup_path =
+            self.stash
+                .create_backup(client, &resolved_target.resolved_path, &raw_before_bytes)?;
 
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
@@ -497,7 +501,7 @@ impl<'a> WrapEngine<'a> {
             state: WalState::Preparing,
             client,
             server_name: server_name.to_string(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: Some(backup_path.clone()),
             stash_path: None,
             sha256_before: sha256_before.clone(),
@@ -600,46 +604,49 @@ impl<'a> WrapEngine<'a> {
                 CoreError::InvalidState("wrap cancelled before target rename".into())
             });
         }
-        let current_hash = sha256_hex(&fs::read(target_path)?);
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = self.db.delete_wrapped_server(&server_id);
             let _ = wal.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
-        atomic_write_target_validated(
-            target_path,
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
             patch.patched_text.as_bytes(),
-            adapter.as_ref(),
-        )?;
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = self.db.delete_wrapped_server(&server_id);
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetWritten;
         wal.write_journal_atomic(&journal)?;
 
         hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
 
         // Post-rename kill-switch / cancel_flag race guard (`G0-C3`, `NEW-H5`):
-        // Entry-level CAS rollback verifying live hash == sha256_after; if externally modified -> NeedsManualReview.
+        // Entry-level CAS + identity rollback verifying live hash & identity == after; if externally modified -> NeedsManualReview.
         if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
             let ks = self.is_kill_switch_active();
-            let live_bytes = fs::read(target_path)?;
-            let live_sha = sha256_hex(&live_bytes);
-            if live_sha != sha256_after {
-                let detail = format!(
-                    "external modification detected during post-rename wrap rollback on {} (live {} != after {})",
-                    target_path.display(),
-                    live_sha,
-                    sha256_after
-                );
-                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
-                return Err(CoreError::NeedsManualReview {
-                    tx_id: tx_id.to_string(),
-                    detail,
-                });
-            }
+            let live_bytes = match verify_target_cas_and_identity(&after_target, &sha256_after) {
+                Ok(b) => b,
+                Err(err) => {
+                    let detail = format!(
+                        "external modification detected during post-rename wrap rollback on {}: {err}",
+                        after_target.resolved_path.display(),
+                    );
+                    let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                    return Err(CoreError::NeedsManualReview {
+                        tx_id: tx_id.to_string(),
+                        detail,
+                    });
+                }
+            };
             let live_str = String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
                 client: client.slug().to_string(),
                 detail: e.to_string(),
@@ -649,7 +656,12 @@ impl<'a> WrapEngine<'a> {
                 server_name,
                 &original_raw_node_for_rollback,
             )?;
-            atomic_write_target_validated(target_path, rolled_back.as_bytes(), adapter.as_ref())?;
+            atomic_write_target_bound(
+                &after_target,
+                rolled_back.as_bytes(),
+                Some(adapter.as_ref()),
+            )
+            .map_err(AtomicWriteError::into_core_error)?;
             let _ = self.db.delete_wrapped_server(&server_id);
             wal.unlink_journal()?;
             return Err(if ks {
@@ -811,7 +823,8 @@ impl<'a> WrapEngine<'a> {
         let server_id = rec.server_id.clone();
 
         let adapter = adapter_for(client);
-        let raw_before_bytes = fs::read(target_path)?;
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
+        let raw_before_bytes = raw_before_opt.unwrap_or_default();
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
             String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
@@ -826,7 +839,7 @@ impl<'a> WrapEngine<'a> {
             .inspect_server_entry(&raw_before, server_name)
             .map_err(|e| attach_config_path(e, target_path))?;
 
-        if let (Some(mut block), None) = (stashed_block, live_entry_opt) {
+        if let (Some(mut block), None) = (stashed_block, &live_entry_opt) {
             let updated_payload = match client.format() {
                 ConfigFormat::Json | ConfigFormat::Jsonc => replace_json_stash_payload_raw_node(
                     block.payload.expose_secret(),
@@ -847,6 +860,7 @@ impl<'a> WrapEngine<'a> {
                     server_id,
                     client,
                     server_name: server_name.to_string(),
+                    status: "UNWRAPPED_STASHED".to_string(),
                     dry_run: true,
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
@@ -883,11 +897,84 @@ impl<'a> WrapEngine<'a> {
                 server_id,
                 client,
                 server_name: server_name.to_string(),
+                status: "UNWRAPPED_STASHED".to_string(),
                 dry_run: false,
                 backup_path: None,
                 sha256_before: sha256_before.clone(),
                 sha256_after: sha256_before,
             });
+        }
+
+        // Manual-edit guard: before overwriting a live server entry with `original_raw_node`,
+        // verify it still matches `wrapped_node_sha256` OR is an equivalent `mcp-pulse proxy`
+        // stub for this server (regardless of flag order or `--flag=value` syntax).
+        // If the live entry still invokes this server's proxy with customized flags/binary,
+        // retain the `wrapped_servers` record and return `ConfigConflict` so the live proxy is
+        // never broken. Only when the live entry no longer invokes this server's proxy do we
+        // skip overwriting, clean up the stale DB record, audit it, and return `USER_MODIFIED_SKIPPED`.
+        if let Some((ref live_cmd, ref live_args)) = live_entry_opt {
+            let live_node_sha = adapter
+                .extract_server_node_sha256(&raw_before, server_name)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            let matches_wrapped_sha =
+                live_node_sha.as_deref() == Some(rec.wrapped_node_sha256.as_str());
+            let client_flag = client_cli_flag(client)?;
+            let proxy_bin_str = self.proxy_bin.to_string_lossy();
+            let is_equivalent_stub = matches_equivalent_proxy_stub(
+                live_cmd.as_deref(),
+                live_args,
+                &proxy_bin_str,
+                &server_id,
+                client_flag,
+            );
+            if !matches_wrapped_sha && !is_equivalent_stub {
+                if proxy_args_mention_server_id(live_cmd.as_deref(), live_args, &server_id) {
+                    return Err(CoreError::ConfigConflict {
+                        detail: format!(
+                            "live entry '{server_name}' in {} still invokes mcp-pulse proxy for '{server_id}' with customized arguments; retained wrapped_servers record to preserve upstream state",
+                            client.slug()
+                        ),
+                    });
+                }
+                if !dry_run {
+                    let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
+                    wal.ensure_no_active_tx()?;
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "unwrap cancelled before cleaning stale wrapped record".into(),
+                        ));
+                    }
+                    self.db.delete_wrapped_server(&server_id)?;
+                    self.audit.append_idempotent(
+                        self.db,
+                        &AuditEntry {
+                            tx_id: tx_id.to_string(),
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::ProfileApply,
+                            client: Some(client),
+                            server_name: Some(server_name.to_string()),
+                            caller_exe: caller_exe.to_string(),
+                            pid: None,
+                            freed_bytes: None,
+                            outcome: "USER_MODIFIED_SKIPPED".to_string(),
+                            detail: Some(format!(
+                                "server_id={server_id}; live entry was manually modified and no longer matches wrapped proxy stub"
+                            )),
+                        },
+                    )?;
+                }
+                return Ok(UnwrapOutcome {
+                    server_id,
+                    client,
+                    server_name: server_name.to_string(),
+                    status: "USER_MODIFIED_SKIPPED".to_string(),
+                    dry_run,
+                    backup_path: None,
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: sha256_before,
+                });
+            }
         }
 
         // Check live ToggleFlag disabled state (`F-10`): preserve disabled if wrapped stub was disabled.
@@ -917,6 +1004,7 @@ impl<'a> WrapEngine<'a> {
                 server_id,
                 client,
                 server_name: server_name.to_string(),
+                status: "UNWRAPPED".to_string(),
                 dry_run: true,
                 backup_path: None,
                 sha256_before,
@@ -927,9 +1015,9 @@ impl<'a> WrapEngine<'a> {
         let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
         wal.ensure_no_active_tx()?;
 
-        let backup_path = self
-            .stash
-            .create_backup(client, target_path, &raw_before_bytes)?;
+        let backup_path =
+            self.stash
+                .create_backup(client, &resolved_target.resolved_path, &raw_before_bytes)?;
 
         let mut journal = WalJournal {
             schema_version: JOURNAL_SCHEMA_VERSION,
@@ -938,7 +1026,7 @@ impl<'a> WrapEngine<'a> {
             state: WalState::Preparing,
             client,
             server_name: server_name.to_string(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: Some(backup_path.clone()),
             stash_path: None,
             sha256_before: sha256_before.clone(),
@@ -961,30 +1049,34 @@ impl<'a> WrapEngine<'a> {
             ));
         }
 
-        let current_hash = sha256_hex(&fs::read(target_path)?);
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = wal.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
-        atomic_write_target_validated(target_path, restored_text.as_bytes(), adapter.as_ref())?;
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            restored_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetWritten;
         wal.write_journal_atomic(&journal)?;
 
         hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
 
         if is_cancelled(cancel_flag) {
-            let live_sha = sha256_hex(&fs::read(target_path)?);
-            if live_sha != sha256_after {
+            if let Err(err) = verify_target_cas_and_identity(&after_target, &sha256_after) {
                 let detail = format!(
-                    "external modification detected during post-rename unwrap cancel on {} (live {} != after {})",
-                    target_path.display(),
-                    live_sha,
-                    sha256_after
+                    "external modification detected during post-rename unwrap cancel on {}: {err}",
+                    after_target.resolved_path.display(),
                 );
                 let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
                 return Err(CoreError::NeedsManualReview {
@@ -992,7 +1084,8 @@ impl<'a> WrapEngine<'a> {
                     detail,
                 });
             }
-            atomic_write_target_raw(target_path, &raw_before_bytes)?;
+            atomic_write_target_bound(&after_target, &raw_before_bytes, None)
+                .map_err(AtomicWriteError::into_core_error)?;
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unwrap cancelled post-rename before commit; rolled back cleanly".into(),
@@ -1026,6 +1119,7 @@ impl<'a> WrapEngine<'a> {
             server_id,
             client,
             server_name: server_name.to_string(),
+            status: "UNWRAPPED".to_string(),
             dry_run: false,
             backup_path: Some(backup_path),
             sha256_before,
@@ -1183,9 +1277,9 @@ impl<'a> WrapEngine<'a> {
 
         let adapter = adapter_for(target_client);
         let proxy_bin_str = self.proxy_bin.to_string_lossy();
-        let target_existed = target_path.exists();
-        let (raw_before_bytes, sha256_before, raw_before) = if target_existed {
-            let bytes = fs::read(target_path)?;
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
+        let target_existed = raw_before_opt.is_some();
+        let (raw_before_bytes, sha256_before, raw_before) = if let Some(bytes) = raw_before_opt {
             let sha = sha256_hex(&bytes);
             let txt = String::from_utf8(bytes.clone()).map_err(|e| CoreError::ConfigParse {
                 client: target_client.slug().to_string(),
@@ -1348,7 +1442,7 @@ impl<'a> WrapEngine<'a> {
         wal.ensure_no_active_tx()?;
 
         if !target_existed {
-            if let Some(parent) = target_path.parent() {
+            if let Some(parent) = resolved_target.resolved_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
@@ -1356,10 +1450,11 @@ impl<'a> WrapEngine<'a> {
         }
 
         let backup_path = if target_existed {
-            Some(
-                self.stash
-                    .create_backup(target_client, target_path, &raw_before_bytes)?,
-            )
+            Some(self.stash.create_backup(
+                target_client,
+                &resolved_target.resolved_path,
+                &raw_before_bytes,
+            )?)
         } else {
             None
         };
@@ -1371,7 +1466,7 @@ impl<'a> WrapEngine<'a> {
             state: WalState::IntentWritten,
             client: target_client,
             server_name: target_server_name.clone(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: backup_path.clone(),
             stash_path: None,
             sha256_before: sha256_before.clone(),
@@ -1387,7 +1482,7 @@ impl<'a> WrapEngine<'a> {
 
         hook(WrapMutationHookPoint::BeforeRename)?;
 
-        // Pre-rename kill-switch, cancel_flag, and CAS check (`G0-C3`, `NEW-H5`).
+        // Pre-rename kill-switch, cancel_flag, and CAS + identity check (`G0-C3`, `NEW-H5`).
         if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
             let ks = self.is_kill_switch_active();
             let _ = wal.unlink_journal();
@@ -1401,21 +1496,24 @@ impl<'a> WrapEngine<'a> {
             });
         }
 
-        let current_hash = if target_path.exists() {
-            sha256_hex(&fs::read(target_path)?)
-        } else {
-            EMPTY_NEW_FILE_SHA.to_string()
-        };
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = wal.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
-        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetRenamed;
         wal.write_journal_atomic(&journal)?;
 
@@ -1426,24 +1524,23 @@ impl<'a> WrapEngine<'a> {
         // Post-rename kill-switch / cancel_flag race guard (`G0-C3`, `NEW-H5`).
         if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
             let ks = self.is_kill_switch_active();
-            let live_bytes = fs::read(target_path)?;
-            let live_sha = sha256_hex(&live_bytes);
-            if live_sha != sha256_after {
-                let detail = format!(
-                    "external modification detected during post-rename sync rollback on {} (live {} != after {})",
-                    target_path.display(),
-                    live_sha,
-                    sha256_after
-                );
-                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
-                return Err(CoreError::NeedsManualReview {
-                    tx_id: tx_id.to_string(),
-                    detail,
-                });
-            }
+            let live_bytes = match verify_target_cas_and_identity(&after_target, &sha256_after) {
+                Ok(b) => b,
+                Err(err) => {
+                    let detail = format!(
+                        "external modification detected during post-rename sync rollback on {}: {err}",
+                        after_target.resolved_path.display(),
+                    );
+                    let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                    return Err(CoreError::NeedsManualReview {
+                        tx_id: tx_id.to_string(),
+                        detail,
+                    });
+                }
+            };
             if !target_existed {
-                if target_path.exists() {
-                    fs::remove_file(target_path)?;
+                if after_target.resolved_path.exists() {
+                    fs::remove_file(&after_target.resolved_path)?;
                 }
             } else {
                 let live_str =
@@ -1460,13 +1557,15 @@ impl<'a> WrapEngine<'a> {
                     &proxy_bin_str,
                     client_flag,
                 )? {
-                    atomic_write_target_validated(
-                        target_path,
+                    atomic_write_target_bound(
+                        &after_target,
                         rolled_back.as_bytes(),
-                        adapter.as_ref(),
-                    )?;
+                        Some(adapter.as_ref()),
+                    )
+                    .map_err(AtomicWriteError::into_core_error)?;
                 } else {
-                    atomic_write_target_raw(target_path, &raw_before_bytes)?;
+                    atomic_write_target_bound(&after_target, &raw_before_bytes, None)
+                        .map_err(AtomicWriteError::into_core_error)?;
                 }
             }
             let _ = self.db.delete_synced_link_by_id(&link_id);
@@ -1646,7 +1745,8 @@ impl<'a> WrapEngine<'a> {
         }
         let client_flag = client_cli_flag(target_client)?;
 
-        if !target_path.exists() {
+        let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
+        let Some(raw_before_bytes) = raw_before_opt else {
             if !dry_run {
                 self.db
                     .delete_synced_link(source_server_id, target_client, target_server_name)?;
@@ -1664,11 +1764,10 @@ impl<'a> WrapEngine<'a> {
                 sha256_before: EMPTY_NEW_FILE_SHA.to_string(),
                 sha256_after: EMPTY_NEW_FILE_SHA.to_string(),
             });
-        }
+        };
 
         let adapter = adapter_for(target_client);
         let proxy_bin_str = self.proxy_bin.to_string_lossy();
-        let raw_before_bytes = fs::read(target_path)?;
         let sha256_before = sha256_hex(&raw_before_bytes);
         let raw_before =
             String::from_utf8(raw_before_bytes.clone()).map_err(|e| CoreError::ConfigParse {
@@ -1776,9 +1875,11 @@ impl<'a> WrapEngine<'a> {
         let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
         wal.ensure_no_active_tx()?;
 
-        let backup_path =
-            self.stash
-                .create_backup(target_client, target_path, &raw_before_bytes)?;
+        let backup_path = self.stash.create_backup(
+            target_client,
+            &resolved_target.resolved_path,
+            &raw_before_bytes,
+        )?;
         let sync_link_id = self
             .db
             .find_synced_link_at_target(target_client, target_server_name)?
@@ -1792,7 +1893,7 @@ impl<'a> WrapEngine<'a> {
             state: WalState::IntentWritten,
             client: target_client,
             server_name: target_server_name.to_string(),
-            target_path: target_path.to_path_buf(),
+            target_path: resolved_target.resolved_path.clone(),
             backup_path: Some(backup_path.clone()),
             stash_path: None,
             sha256_before: sha256_before.clone(),
@@ -1822,31 +1923,36 @@ impl<'a> WrapEngine<'a> {
             ));
         }
 
-        let current_hash = sha256_hex(&fs::read(target_path)?);
-        if current_hash != sha256_before {
+        if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = self.db.untombstone_synced_links_for_tx(tx_id);
             let _ = wal.unlink_journal();
-            return Err(CoreError::CasMismatch {
-                path: target_path.display().to_string(),
-                expected: sha256_before,
-                actual: current_hash,
-            });
+            return Err(err);
         }
 
-        atomic_write_target_validated(target_path, patched_text.as_bytes(), adapter.as_ref())?;
+        let (dev_after, ino_after) = match atomic_write_target_bound(
+            &resolved_target,
+            patched_text.as_bytes(),
+            Some(adapter.as_ref()),
+        ) {
+            Ok(id) => id,
+            Err(AtomicWriteError::PreRename(err)) => {
+                let _ = self.db.untombstone_synced_links_for_tx(tx_id);
+                let _ = wal.unlink_journal();
+                return Err(err);
+            }
+            Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
         journal.state = WalState::TargetRenamed;
         wal.write_journal_atomic(&journal)?;
 
         hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
 
         if is_cancelled(cancel_flag) {
-            let live_sha = sha256_hex(&fs::read(target_path)?);
-            if live_sha != sha256_after {
+            if let Err(err) = verify_target_cas_and_identity(&after_target, &sha256_after) {
                 let detail = format!(
-                    "external modification detected during post-rename unsync cancel on {} (live {} != after {})",
-                    target_path.display(),
-                    live_sha,
-                    sha256_after
+                    "external modification detected during post-rename unsync cancel on {}: {err}",
+                    after_target.resolved_path.display(),
                 );
                 let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
                 return Err(CoreError::NeedsManualReview {
@@ -1854,7 +1960,8 @@ impl<'a> WrapEngine<'a> {
                     detail,
                 });
             }
-            atomic_write_target_raw(target_path, &raw_before_bytes)?;
+            atomic_write_target_bound(&after_target, &raw_before_bytes, None)
+                .map_err(AtomicWriteError::into_core_error)?;
             let _ = self.db.untombstone_synced_links_for_tx(tx_id);
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(

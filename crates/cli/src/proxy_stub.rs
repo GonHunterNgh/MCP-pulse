@@ -29,6 +29,9 @@ const OFFLINE_QUEUE_WINDOW: Duration = Duration::from_secs(5);
 const DRAIN_AFTER_EOF_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_AUTH_REJECT_BACKOFF: Duration = Duration::from_secs(60);
+const AUTH_REJECT_ESCALATION_THRESHOLD: u32 = 3;
+const FAST_AUTH_REJECT_WINDOW: Duration = Duration::from_secs(1);
 const V2_HEADER_LEN: usize = 10;
 const REPLAY_INIT_ID_PREFIX: &str = "__mcp_pulse_replay_init_";
 
@@ -79,7 +82,112 @@ enum HandshakeResult {
         ack: BrokerHelloAck,
     },
     RetryChallengeExpired,
+    /// Broker accepted the connection then rejected auth (or closed immediately before HelloAck).
+    AuthRejected {
+        upgrade_mismatch: bool,
+    },
     Failed,
+}
+
+#[derive(Debug, Default)]
+struct ReconnectBackoffState {
+    consecutive_auth_rejects: u32,
+    logged_upgrade_hint: bool,
+}
+
+impl ReconnectBackoffState {
+    fn on_connected(&mut self, backoff: &mut Duration) {
+        *backoff = INITIAL_BACKOFF;
+        self.consecutive_auth_rejects = 0;
+        self.logged_upgrade_hint = false;
+    }
+
+    /// Updates `backoff` for a failed connect attempt. Returns `true` the single time
+    /// an upgrade/auth-mismatch stderr hint should be emitted.
+    fn on_failure(&mut self, backoff: &mut Duration, auth_rejected: Option<bool>) -> bool {
+        match auth_rejected {
+            Some(upgrade_mismatch) => {
+                self.consecutive_auth_rejects = self.consecutive_auth_rejects.saturating_add(1);
+                if upgrade_mismatch
+                    || self.consecutive_auth_rejects >= AUTH_REJECT_ESCALATION_THRESHOLD
+                {
+                    *backoff = (*backoff * 2).min(MAX_AUTH_REJECT_BACKOFF);
+                    if !self.logged_upgrade_hint {
+                        self.logged_upgrade_hint = true;
+                        return true;
+                    }
+                    false
+                } else {
+                    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+                    false
+                }
+            }
+            None => {
+                self.consecutive_auth_rejects = 0;
+                *backoff = (*backoff * 2).min(MAX_BACKOFF);
+                false
+            }
+        }
+    }
+}
+
+fn compute_poll_timeout_ms(
+    now: Instant,
+    connected: bool,
+    stdin_eof_at: Option<Instant>,
+    disconnected_at: Option<Instant>,
+    next_reconnect_at: Instant,
+    has_pending_calls: bool,
+    has_in_flight: bool,
+) -> libc::c_int {
+    let stdin_eof = stdin_eof_at.is_some();
+    if connected {
+        let Some(eof_at) = stdin_eof_at else {
+            return -1;
+        };
+        let rem = eof_at
+            .checked_add(DRAIN_AFTER_EOF_TIMEOUT)
+            .unwrap_or(now)
+            .saturating_duration_since(now);
+        return rem.as_millis().clamp(10, 15_000) as libc::c_int;
+    }
+
+    let mut min_wait: Option<Duration> = None;
+    let mut push_deadline = |d: Duration| {
+        min_wait = Some(match min_wait {
+            Some(cur) => cur.min(d),
+            None => d,
+        });
+    };
+
+    let can_reconnect = !stdin_eof || has_pending_calls || has_in_flight;
+    if can_reconnect {
+        push_deadline(next_reconnect_at.saturating_duration_since(now));
+    }
+    if (has_pending_calls || stdin_eof) && disconnected_at.is_some() {
+        if let Some(disc_at) = disconnected_at {
+            push_deadline(
+                disc_at
+                    .checked_add(OFFLINE_QUEUE_WINDOW)
+                    .unwrap_or(now)
+                    .saturating_duration_since(now),
+            );
+        }
+    }
+    if stdin_eof {
+        if let Some(eof_at) = stdin_eof_at {
+            push_deadline(
+                eof_at
+                    .checked_add(DRAIN_AFTER_EOF_TIMEOUT)
+                    .unwrap_or(now)
+                    .saturating_duration_since(now),
+            );
+        }
+    }
+
+    min_wait
+        .map(|d| d.as_millis().clamp(10, 60_000) as libc::c_int)
+        .unwrap_or(-1)
 }
 
 /// Incremental non-blocking v2 frame decoder so partial reads (`WouldBlock`) inside
@@ -384,6 +492,7 @@ pub fn run_proxy_stub(home: &Path, server_id: &str, client: &str) -> i32 {
     let mut frame_reader = NonblockingV2Reader::new(DEFAULT_MAX_MESSAGE_SIZE);
     let mut disconnected_at: Option<Instant> = None;
     let mut backoff = INITIAL_BACKOFF;
+    let mut backoff_state = ReconnectBackoffState::default();
     let mut next_reconnect_at = Instant::now();
     let mut pending_calls: VecDeque<Vec<u8>> = VecDeque::with_capacity(MAX_OFFLINE_QUEUE);
     let mut in_flight_ids: HashSet<String> = HashSet::new();
@@ -403,7 +512,7 @@ pub fn run_proxy_stub(home: &Path, server_id: &str, client: &str) -> i32 {
         client,
         &mut session_id,
     ) {
-        Some((s, ack)) => {
+        HandshakeResult::Connected { stream: s, ack } => {
             if let Some(safe_manifest) = validate_manifest_path_containment(
                 &manifest_cache_dir,
                 server_id,
@@ -413,8 +522,18 @@ pub fn run_proxy_stub(home: &Path, server_id: &str, client: &str) -> i32 {
             }
             stream = Some(s);
             frame_reader.reset();
+            backoff_state.on_connected(&mut backoff);
         }
-        None => {
+        HandshakeResult::AuthRejected { upgrade_mismatch } => {
+            disconnected_at = Some(Instant::now());
+            if backoff_state.on_failure(&mut backoff, Some(upgrade_mismatch)) {
+                eprintln!(
+                    "mcp-pulse proxy ({server_id}): broker rejected connection (likely binary/code-signature mismatch after mcp-pulse upgrade); backing off up to 60s. Reload MCP servers in {client}."
+                );
+            }
+            next_reconnect_at = Instant::now() + backoff;
+        }
+        HandshakeResult::Failed | HandshakeResult::RetryChallengeExpired => {
             disconnected_at = Some(Instant::now());
             next_reconnect_at = Instant::now() + backoff;
         }
@@ -431,56 +550,67 @@ pub fn run_proxy_stub(home: &Path, server_id: &str, client: &str) -> i32 {
             let can_reconnect =
                 !stdin_eof || !pending_calls.is_empty() || !in_flight_ids.is_empty();
             if can_reconnect && Instant::now() >= next_reconnect_at {
-                if let Some((s, ack)) = connect_and_handshake(
+                match connect_and_handshake(
                     &broker_sock,
                     &allowed_exes,
                     server_id,
                     client,
                     &mut session_id,
                 ) {
-                    if let Some(safe_manifest) = validate_manifest_path_containment(
-                        &manifest_cache_dir,
-                        server_id,
-                        &ack.manifest_path,
-                    ) {
-                        manifest_path = safe_manifest;
-                    }
-                    stream = Some(s);
-                    frame_reader.reset();
-                    disconnected_at = None;
-                    backoff = INITIAL_BACKOFF;
-
-                    let failed = stream.as_mut().is_some_and(|connected| {
-                        if pending_replay_init && last_initialized_notif.is_some() {
-                            if let Some(ref init_bytes) = last_init_line {
-                                if !replay_offline_handshake_state(
-                                    connected,
-                                    &mut next_stream_id,
-                                    init_bytes,
-                                    last_initialized_notif.as_deref(),
-                                    &mut suppressed_stream_ids,
-                                ) {
-                                    return true;
-                                }
-                            }
-                            pending_replay_init = false;
+                    HandshakeResult::Connected { stream: s, ack } => {
+                        if let Some(safe_manifest) = validate_manifest_path_containment(
+                            &manifest_cache_dir,
+                            server_id,
+                            &ack.manifest_path,
+                        ) {
+                            manifest_path = safe_manifest;
                         }
-                        !flush_pending_calls(connected, &mut next_stream_id, &mut pending_calls)
-                    });
-                    if failed {
-                        mark_disconnected(
-                            &mut stream,
-                            &mut frame_reader,
-                            &mut disconnected_at,
-                            &mut backoff,
-                            &mut next_reconnect_at,
-                            &mut pending_replay_init,
-                            last_init_line.is_some() && last_initialized_notif.is_some(),
-                        );
+                        stream = Some(s);
+                        frame_reader.reset();
+                        disconnected_at = None;
+                        backoff_state.on_connected(&mut backoff);
+
+                        let failed = stream.as_mut().is_some_and(|connected| {
+                            if pending_replay_init && last_initialized_notif.is_some() {
+                                if let Some(ref init_bytes) = last_init_line {
+                                    if !replay_offline_handshake_state(
+                                        connected,
+                                        &mut next_stream_id,
+                                        init_bytes,
+                                        last_initialized_notif.as_deref(),
+                                        &mut suppressed_stream_ids,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                                pending_replay_init = false;
+                            }
+                            !flush_pending_calls(connected, &mut next_stream_id, &mut pending_calls)
+                        });
+                        if failed {
+                            mark_disconnected(
+                                &mut stream,
+                                &mut frame_reader,
+                                &mut disconnected_at,
+                                &mut backoff,
+                                &mut next_reconnect_at,
+                                &mut pending_replay_init,
+                                last_init_line.is_some() && last_initialized_notif.is_some(),
+                            );
+                        }
                     }
-                } else {
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    next_reconnect_at = Instant::now() + backoff;
+                    HandshakeResult::AuthRejected { upgrade_mismatch } => {
+                        if backoff_state.on_failure(&mut backoff, Some(upgrade_mismatch)) {
+                            eprintln!(
+                                "mcp-pulse proxy ({server_id}): broker rejected connection (likely binary/code-signature mismatch after mcp-pulse upgrade); backing off up to 60s. Reload MCP servers in {client}."
+                            );
+                        }
+                        next_reconnect_at = Instant::now() + backoff;
+                    }
+                    HandshakeResult::Failed | HandshakeResult::RetryChallengeExpired => {
+                        let _ = backoff_state.on_failure(&mut backoff, None);
+                        next_reconnect_at = Instant::now() + backoff;
+                    }
                 }
             }
         }
@@ -501,12 +631,15 @@ pub fn run_proxy_stub(home: &Path, server_id: &str, client: &str) -> i32 {
             }
         }
 
-        let timeout_ms: libc::c_int = if stream.is_some() {
-            200
-        } else {
-            let until = next_reconnect_at.saturating_duration_since(Instant::now());
-            until.as_millis().clamp(10, 100) as libc::c_int
-        };
+        let timeout_ms = compute_poll_timeout_ms(
+            Instant::now(),
+            stream.is_some(),
+            stdin_eof_at,
+            disconnected_at,
+            next_reconnect_at,
+            !pending_calls.is_empty(),
+            !in_flight_ids.is_empty(),
+        );
 
         let mut pollfds = [
             libc::pollfd {
@@ -795,7 +928,7 @@ fn connect_and_handshake(
     server_id: &str,
     client: &str,
     session_id: &mut Option<Uuid>,
-) -> Option<(UnixStream, BrokerHelloAck)> {
+) -> HandshakeResult {
     for attempt in 0..2 {
         match try_single_handshake(
             broker_sock,
@@ -806,13 +939,13 @@ fn connect_and_handshake(
         ) {
             HandshakeResult::Connected { stream, ack } => {
                 *session_id = Some(ack.session_id);
-                return Some((stream, ack));
+                return HandshakeResult::Connected { stream, ack };
             }
             HandshakeResult::RetryChallengeExpired if attempt == 0 => continue,
-            HandshakeResult::RetryChallengeExpired | HandshakeResult::Failed => return None,
+            other => return other,
         }
     }
-    None
+    HandshakeResult::Failed
 }
 
 fn try_single_handshake(
@@ -822,24 +955,49 @@ fn try_single_handshake(
     client: &str,
     session_id: Option<Uuid>,
 ) -> HandshakeResult {
+    let connect_started = Instant::now();
     let Ok(mut stream) = UnixStream::connect(broker_sock) else {
         return HandshakeResult::Failed;
     };
-    if verify_peer_identity_on_fd(stream.as_raw_fd(), "broker", allowed_broker_exes).is_err() {
-        return HandshakeResult::Failed;
+    if let Err(err) = verify_peer_identity_on_fd(stream.as_raw_fd(), "broker", allowed_broker_exes)
+    {
+        return HandshakeResult::AuthRejected {
+            upgrade_mismatch: err.contains("-67034") || err.contains("non-symlink helper binary"),
+        };
     }
     set_socket_timeouts(&stream, Duration::from_secs(STREAM_FIN_TIMEOUT_SECS));
 
     let ch_msg = match read_chunked_message(&mut stream, DEFAULT_MAX_MESSAGE_SIZE) {
         Ok(m) => m,
-        Err(_) => return HandshakeResult::Failed,
+        Err(_) => {
+            return if connect_started.elapsed() < FAST_AUTH_REJECT_WINDOW {
+                HandshakeResult::AuthRejected {
+                    upgrade_mismatch: false,
+                }
+            } else {
+                HandshakeResult::Failed
+            };
+        }
     };
     if (ch_msg.flags & FLAG_CONTROL) == 0 {
         return HandshakeResult::Failed;
     }
     let challenge: BrokerChallenge = match serde_json::from_slice(&ch_msg.payload) {
         Ok(c) => c,
-        Err(_) => return HandshakeResult::Failed,
+        Err(_) => {
+            if let Ok(api_err) = serde_json::from_slice::<ApiError>(&ch_msg.payload) {
+                let msg_l = api_err.message.to_ascii_lowercase();
+                if msg_l.contains("-67034") || msg_l.contains("upgrade") {
+                    return HandshakeResult::AuthRejected {
+                        upgrade_mismatch: true,
+                    };
+                }
+                if api_err.code == ErrorCode::ErrBrokerUnavailable && msg_l.contains("draining") {
+                    return HandshakeResult::Failed;
+                }
+            }
+            return HandshakeResult::Failed;
+        }
     };
 
     let hello = BrokerHello {
@@ -852,12 +1010,26 @@ fn try_single_handshake(
         return HandshakeResult::Failed;
     };
     if write_chunked_message(&mut stream, 0, FLAG_CONTROL, &hello_bytes).is_err() {
-        return HandshakeResult::Failed;
+        return if connect_started.elapsed() < FAST_AUTH_REJECT_WINDOW {
+            HandshakeResult::AuthRejected {
+                upgrade_mismatch: false,
+            }
+        } else {
+            HandshakeResult::Failed
+        };
     }
 
     let ack_msg = match read_chunked_message(&mut stream, DEFAULT_MAX_MESSAGE_SIZE) {
         Ok(m) => m,
-        Err(_) => return HandshakeResult::Failed,
+        Err(_) => {
+            return if connect_started.elapsed() < FAST_AUTH_REJECT_WINDOW {
+                HandshakeResult::AuthRejected {
+                    upgrade_mismatch: false,
+                }
+            } else {
+                HandshakeResult::Failed
+            };
+        }
     };
     if let Ok(ack) = serde_json::from_slice::<BrokerHelloAck>(&ack_msg.payload) {
         if stream.set_nonblocking(true).is_err() {
@@ -868,6 +1040,15 @@ fn try_single_handshake(
     if let Ok(api_err) = serde_json::from_slice::<ApiError>(&ack_msg.payload) {
         if api_err.code == ErrorCode::ErrChallengeExpired {
             return HandshakeResult::RetryChallengeExpired;
+        }
+        if matches!(
+            api_err.code,
+            ErrorCode::ErrProtocolOrder | ErrorCode::ErrStubClientMismatch
+        ) {
+            let msg_l = api_err.message.to_ascii_lowercase();
+            return HandshakeResult::AuthRejected {
+                upgrade_mismatch: msg_l.contains("allowlisted binary") || msg_l.contains("-67034"),
+            };
         }
     }
     HandshakeResult::Failed
@@ -1069,5 +1250,85 @@ fn set_socket_timeouts(stream: &UnixStream, dur: Duration) {
             (&tv as *const libc::timeval) as *const libc::c_void,
             tv_len,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reconnect_backoff_escalates_to_60s_on_auth_reject_and_logs_once() {
+        let mut state = ReconnectBackoffState::default();
+        let mut backoff = INITIAL_BACKOFF;
+
+        // First two immediate EOF rejects stay capped at MAX_BACKOFF and do not spam stderr.
+        assert!(!state.on_failure(&mut backoff, Some(false)));
+        assert_eq!(backoff, Duration::from_millis(200));
+        assert!(!state.on_failure(&mut backoff, Some(false)));
+        assert_eq!(backoff, Duration::from_millis(400));
+
+        // 3rd consecutive reject escalates cap to 60s and emits the single-shot hint.
+        assert!(state.on_failure(&mut backoff, Some(false)));
+        assert_eq!(backoff, Duration::from_millis(800));
+
+        // Repeated rejects climb exponentially up to 60s without re-printing hint.
+        for _ in 0..10 {
+            assert!(!state.on_failure(&mut backoff, Some(false)));
+        }
+        assert_eq!(backoff, MAX_AUTH_REJECT_BACKOFF);
+
+        // Reconnect resets state cleanly.
+        state.on_connected(&mut backoff);
+        assert_eq!(backoff, INITIAL_BACKOFF);
+
+        // Explicit upgrade mismatch (-67034 / inode mismatch) emits hint immediately.
+        assert!(state.on_failure(&mut backoff, Some(true)));
+        for _ in 0..12 {
+            assert!(!state.on_failure(&mut backoff, Some(true)));
+        }
+        assert_eq!(backoff, MAX_AUTH_REJECT_BACKOFF);
+
+        // Ordinary broker-down failures stay capped at 2s.
+        state.on_connected(&mut backoff);
+        for _ in 0..10 {
+            assert!(!state.on_failure(&mut backoff, None));
+        }
+        assert_eq!(backoff, MAX_BACKOFF);
+    }
+
+    #[test]
+    fn test_poll_timeout_blocks_when_connected_idle_and_respects_deadlines() {
+        let now = Instant::now();
+        // Connected + idle -> infinite blocking poll (-1) (0 Hz wakeups).
+        assert_eq!(
+            compute_poll_timeout_ms(now, true, None, None, now, false, false),
+            -1
+        );
+        // Connected + stdin_eof -> bounded by DRAIN_AFTER_EOF_TIMEOUT.
+        let eof_timeout = compute_poll_timeout_ms(now, true, Some(now), None, now, false, true);
+        assert!((14_000..=15_000).contains(&eof_timeout));
+        // Disconnected with 60s auth-reject backoff and no queued calls -> sleeps full ~60s!
+        let long_wait = compute_poll_timeout_ms(
+            now,
+            false,
+            None,
+            Some(now),
+            now + Duration::from_secs(60),
+            false,
+            false,
+        );
+        assert!((59_000..=60_000).contains(&long_wait));
+        // Disconnected with queued calls -> wakes at OFFLINE_QUEUE_WINDOW (5s) to fail fast!
+        let queued_wait = compute_poll_timeout_ms(
+            now,
+            false,
+            None,
+            Some(now),
+            now + Duration::from_secs(60),
+            true,
+            true,
+        );
+        assert!((4_500..=5_000).contains(&queued_wait));
     }
 }

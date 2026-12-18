@@ -961,3 +961,88 @@ async fn test_auto_wrap_safe_mode_review_cas_pause_24h_reresolve_path_and_undo_a
     let _ = HmacKey::load_or_create(&paths.hmac_key_path).unwrap();
     daemon2.shutdown().await;
 }
+
+#[test]
+fn test_sleep_wake_tracker_throttles_db_writes_to_60s_while_detecting_wake_instantly() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let db = StateDb::open(&paths.state_db_path).unwrap();
+
+    let mut tracker = SleepWakeTracker::load(&db);
+    let boot = tracker.boot_uuid.clone();
+
+    // Initial observation persists immediately.
+    assert_eq!(
+        tracker.observe_pair_values(
+            &db,
+            boot.clone(),
+            1_000,
+            1_000,
+            1_700_000_000,
+            1_700_000_000_000
+        ),
+        None
+    );
+    let r1 = SleepWakeTracker::load(&db);
+    assert_eq!(r1.last_mono_secs, Some(1_000));
+    assert_eq!(r1.last_uptime_secs, Some(1_000));
+
+    // Normal ticks <60s later update in-memory state WITHOUT writing SQLite.
+    for delta in [2u64, 20, 58] {
+        assert_eq!(
+            tracker.observe_pair_values(
+                &db,
+                boot.clone(),
+                1_000 + delta,
+                1_000 + delta,
+                1_700_000_000 + delta as i64,
+                1_700_000_000_000 + delta * 1_000,
+            ),
+            None
+        );
+        assert_eq!(tracker.last_mono_secs, Some(1_000 + delta));
+        assert_eq!(tracker.last_uptime_secs, Some(1_000 + delta));
+        let persisted = SleepWakeTracker::load(&db);
+        assert_eq!(
+            persisted.last_mono_secs,
+            Some(1_000),
+            "DB must not be rewritten before 60s throttle elapses (delta={delta})"
+        );
+    }
+
+    // At >=60s elapsed, DB persists the fresh pair.
+    assert_eq!(
+        tracker.observe_pair_values(
+            &db,
+            boot.clone(),
+            1_060,
+            1_060,
+            1_700_000_060,
+            1_700_000_060_000
+        ),
+        None
+    );
+    let r2 = SleepWakeTracker::load(&db);
+    assert_eq!(r2.last_mono_secs, Some(1_060));
+    assert_eq!(r2.last_uptime_secs, Some(1_060));
+
+    // Sleep-wake clock jump (>30s gap) detected even when <60s mono elapsed since last DB persist:
+    // mono advances +50s (1060 -> 1110) while uptime advances +10s (1060 -> 1070) => 40s sleep gap!
+    let armed = tracker.observe_pair_values(
+        &db,
+        boot.clone(),
+        1_110,
+        1_070,
+        1_700_000_110,
+        1_700_000_110_000,
+    );
+    assert_eq!(armed, Some(1_070 + 120));
+    assert!(tracker.is_post_wake_grace_active());
+    let r3 = SleepWakeTracker::load(&db);
+    assert_eq!(
+        r3.last_mono_secs,
+        Some(1_110),
+        "sleep-wake jump must persist immediately despite <60s since last DB write"
+    );
+    assert_eq!(r3.last_uptime_secs, Some(1_070));
+}

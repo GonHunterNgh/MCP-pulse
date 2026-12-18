@@ -126,8 +126,17 @@ pub async fn authenticate_stub_connection(
     // 2. Verify LOCAL_PEERPID and LOCAL_PEERTOKEN (strict code-sign check in prod / release-codesign).
     let (stub_pid, initial_token) = read_peer_pid_and_token(fd)?;
     if let Err(err) = verify_peer_audit_token_strict(initial_token, "cli", effective_strict) {
+        let err_msg = err.to_string();
+        if err_msg.contains("-67034") {
+            let _ = send_control_error(
+                stream,
+                ErrorCode::ErrBrokerUnavailable,
+                "stale proxy stub binary detected after mcp-pulse upgrade (OSStatus -67034); reload MCP servers in your AI host",
+            )
+            .await;
+        }
         return Err(AuthFailure::Unauthorized(format!(
-            "peer audit_token_t rejected: {err}"
+            "peer audit_token_t rejected (pid={stub_pid}): {err_msg}"
         )));
     }
 
@@ -380,7 +389,7 @@ pub async fn authenticate_stub_connection(
     })
 }
 
-fn read_peer_pid_and_token(fd: libc::c_int) -> Result<(u32, PeerAuditToken), AuthFailure> {
+pub fn read_peer_pid_best_effort(fd: libc::c_int) -> Option<u32> {
     let mut peer_pid: libc::pid_t = 0;
     let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
     if unsafe {
@@ -391,12 +400,19 @@ fn read_peer_pid_and_token(fd: libc::c_int) -> Result<(u32, PeerAuditToken), Aut
             (&mut peer_pid as *mut libc::pid_t) as *mut libc::c_void,
             &mut pid_len,
         )
-    } != 0
-        || peer_pid <= 0
+    } == 0
+        && peer_pid > 0
     {
-        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERPID".into()));
+        Some(peer_pid as u32)
+    } else {
+        None
     }
-    let stub_pid = peer_pid as u32;
+}
+
+fn read_peer_pid_and_token(fd: libc::c_int) -> Result<(u32, PeerAuditToken), AuthFailure> {
+    let Some(stub_pid) = read_peer_pid_best_effort(fd) else {
+        return Err(AuthFailure::Unauthorized("missing LOCAL_PEERPID".into()));
+    };
 
     let mut token = PeerAuditToken([0u32; 8]);
     let mut tok_len = size_of::<PeerAuditToken>() as libc::socklen_t;
