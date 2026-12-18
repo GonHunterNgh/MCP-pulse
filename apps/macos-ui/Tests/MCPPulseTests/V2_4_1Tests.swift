@@ -196,26 +196,40 @@ final class V2_4_1Tests: XCTestCase {
         let listCountAfterOpen = await mock.listDevPortsRequests.count
         XCTAssertEqual(listCountAfterOpen, 1, "openPortsTab + onChange must not double-fetch list_dev_ports")
 
-        // Part B: Race guard via monotonic portsFetchGeneration:
-        // Hold the older includeAll=false fetch, start a newer includeAll=true fetch,
-        // let the newer one finish first, then release the older one -> newer result MUST win!
-        // Note: SocketClient serializes RPCs over a single rpcStream, so we verify that an older
-        // in-flight fetch paused on the server cannot overwrite a newer generation when the newer
-        // generation is bumped while the older response is still in flight.
-        await mock.armPauseNextListDevPorts(snapshotId: "snap-stale-false", groupCount: 1)
+        // Part B: Race guard via monotonic portsFetchGeneration with separate gates:
+        // Hold fetch #1 (includeAll=false) at gate `.first` and fetch #2 (includeAll=true) at gate `.second`.
+        // Releasing `.first` while `.second` is still held proves the stale first response neither replaces
+        // the snapshot/cached count nor clears `isLoadingDevPorts` before `.second` completes.
+        await mock.enqueueListDevPortsGate(.first, snapshotId: "snap-stale-false", groupCount: 2)
+        await mock.enqueueListDevPortsGate(.second, snapshotId: "snap-fresh-true", groupCount: 3)
+
         coord.portsShowAll = false
         coord.refreshDevPorts(refresh: true)
-        await mock.waitUntilListDevPortsPaused()
+        try await mock.waitUntilListDevPortsPaused(.first)
 
         // User toggles includeAll=true while older fetch is paused in-flight.
         coord.portsShowAll = true
-        await mock.queueListDevPortsOverride(snapshotId: "snap-fresh-true", groupCount: 3)
         coord.refreshDevPorts(refresh: true)
         XCTAssertTrue(coord.isLoadingDevPorts)
 
-        // Release older request: its response arrives first, MUST be dropped by portsFetchGeneration,
-        // and isLoadingDevPorts MUST remain true until the newer fetch completes!
-        await mock.resumeListDevPorts()
+        // Release older request and wait until the newer replacement request hits its own gate.
+        await mock.resumeListDevPorts(.first)
+        try await mock.waitUntilListDevPortsPaused(.second)
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        XCTAssertEqual(
+            coord.devPortsSnapshot?.snapshotId,
+            "snap-1",
+            "Stale first response must not replace snapshot while newer generation is in flight"
+        )
+        XCTAssertEqual(coord.cachedDevPortsCount, 1)
+        XCTAssertTrue(
+            coord.isLoadingDevPorts,
+            "Stale first response must not clear isLoadingDevPorts while newer generation is still loading"
+        )
+
+        // Release the newer replacement response -> snapshot & loading state update cleanly.
+        await mock.resumeListDevPorts(.second)
         try await waitUntil { coord.devPortsSnapshot?.snapshotId == "snap-fresh-true" && !coord.isLoadingDevPorts }
 
         XCTAssertEqual(coord.devPortsSnapshot?.snapshotId, "snap-fresh-true")
@@ -458,6 +472,9 @@ final class V2_4_1Tests: XCTestCase {
         timeoutSeconds: Double = 3.0,
         condition: @MainActor () async -> Bool
     ) async throws {
+        guard timeoutSeconds > 0 else {
+            throw V241MockWaitTimeoutError(label: "waitUntil", timeoutSeconds: timeoutSeconds)
+        }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if await condition() {
@@ -465,11 +482,25 @@ final class V2_4_1Tests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTFail("Timed out waiting for test condition")
+        throw V241MockWaitTimeoutError(label: "waitUntil", timeoutSeconds: timeoutSeconds)
     }
 }
 
 // MARK: - Minimal Self-Contained Mock Socket Server for V2_4_1Tests
+
+private enum V241ListPortsGateKind: String, Sendable, Hashable {
+    case first
+    case second
+}
+
+private struct V241MockWaitTimeoutError: Error, LocalizedError, Sendable {
+    let label: String
+    let timeoutSeconds: Double
+
+    var errorDescription: String? {
+        "Timed out after \(timeoutSeconds)s waiting for \(label)"
+    }
+}
 
 private final class AtomicCounterBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -503,13 +534,25 @@ private actor V241MockState {
     var activeEventStreamCount = 0
     var listDevPortsRequests: [RecordedListPortsReq] = []
 
-    var pauseNextListPorts = false
-    var pausedListPortsSnapshotId = "snap-paused"
-    var pausedListPortsGroupCount = 1
-    var isListPortsPaused = false
-    private var listPortsResumeCont: CheckedContinuation<Void, Never>?
-    private var listPortsPausedWaiters: [CheckedContinuation<Void, Never>] = []
-    private var queuedOverrides: [(snapshotId: String, groupCount: Int)] = []
+    private struct GateWaiter {
+        let token: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private struct GateState {
+        var isPaused = false
+        var waiter: GateWaiter?
+        var resumeContinuation: CheckedContinuation<Void, Never>?
+    }
+
+    private struct QueuedGateRequest {
+        let kind: V241ListPortsGateKind
+        let snapshotId: String
+        let groupCount: Int
+    }
+
+    private var gateQueue: [QueuedGateRequest] = []
+    private var gates: [V241ListPortsGateKind: GateState] = [:]
 
     func setNextWrapPartialFail(_ value: Bool) { nextWrapPartialFail = value }
     func setCompactStatus(ram: String, pressure: String, mcpOn: Int) {
@@ -526,49 +569,96 @@ private actor V241MockState {
         activeEventStreamCount = max(0, activeEventStreamCount - 1)
     }
 
-    func armPauseNextListDevPorts(snapshotId: String, groupCount: Int) {
-        pauseNextListPorts = true
-        pausedListPortsSnapshotId = snapshotId
-        pausedListPortsGroupCount = groupCount
-        isListPortsPaused = false
+    func enqueueListDevPortsGate(
+        _ kind: V241ListPortsGateKind,
+        snapshotId: String,
+        groupCount: Int
+    ) {
+        gateQueue.append(QueuedGateRequest(kind: kind, snapshotId: snapshotId, groupCount: groupCount))
+        gates[kind] = GateState()
     }
 
-    func queueListDevPortsOverride(snapshotId: String, groupCount: Int) {
-        queuedOverrides.append((snapshotId, groupCount))
-    }
-
-    func waitUntilListDevPortsPaused() async {
-        if isListPortsPaused { return }
-        await withCheckedContinuation { cont in
-            listPortsPausedWaiters.append(cont)
+    func waitUntilListDevPortsPaused(
+        _ kind: V241ListPortsGateKind,
+        timeoutSeconds: Double = 5.0
+    ) async throws {
+        if gates[kind]?.isPaused == true { return }
+        guard timeoutSeconds > 0 else {
+            throw V241MockWaitTimeoutError(label: "listDevPorts gate.\(kind.rawValue)", timeoutSeconds: timeoutSeconds)
+        }
+        let token = UUID()
+        let clampedSeconds = min(timeoutSeconds, 3600.0)
+        let timeoutNs = UInt64(clampedSeconds * 1_000_000_000)
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled else { return }
+            await self?.expireWaiter(kind: kind, token: token, timeoutSeconds: timeoutSeconds)
+        }
+        defer { timeoutTask.cancel() }
+        try await withCheckedThrowingContinuation { continuation in
+            if gates[kind]?.isPaused == true {
+                continuation.resume()
+                return
+            }
+            var gate = gates[kind] ?? GateState()
+            if let previous = gate.waiter {
+                previous.continuation.resume(throwing: CancellationError())
+            }
+            gate.waiter = GateWaiter(token: token, continuation: continuation)
+            gates[kind] = gate
         }
     }
 
-    func resumeListDevPorts() {
-        isListPortsPaused = false
-        if let cont = listPortsResumeCont {
-            listPortsResumeCont = nil
-            cont.resume()
+    private func expireWaiter(kind: V241ListPortsGateKind, token: UUID, timeoutSeconds: Double) {
+        guard var gate = gates[kind], let waiter = gate.waiter, waiter.token == token else {
+            return
         }
+        gate.waiter = nil
+        gates[kind] = gate
+        waiter.continuation.resume(
+            throwing: V241MockWaitTimeoutError(label: "listDevPorts gate.\(kind.rawValue)", timeoutSeconds: timeoutSeconds)
+        )
+    }
+
+    func resumeListDevPorts(_ kind: V241ListPortsGateKind) {
+        guard var gate = gates[kind] else { return }
+        gate.isPaused = false
+        let cont = gate.resumeContinuation
+        gate.resumeContinuation = nil
+        gates[kind] = gate
+        cont?.resume()
+    }
+
+    func resumeAllGates() {
+        for (kind, var gate) in gates {
+            gate.isPaused = false
+            let waiter = gate.waiter
+            gate.waiter = nil
+            let resumeCont = gate.resumeContinuation
+            gate.resumeContinuation = nil
+            gates[kind] = gate
+            waiter?.continuation.resume(throwing: CancellationError())
+            resumeCont?.resume()
+        }
+        gateQueue.removeAll()
     }
 
     func handleListDevPorts(refresh: Bool, includeAll: Bool) async -> (snapshotId: String, groupCount: Int) {
         listDevPortsRequests.append(RecordedListPortsReq(refresh: refresh, includeAll: includeAll))
-        if pauseNextListPorts {
-            pauseNextListPorts = false
-            let snapId = pausedListPortsSnapshotId
-            let count = pausedListPortsGroupCount
-            isListPortsPaused = true
-            let waiters = listPortsPausedWaiters
-            listPortsPausedWaiters.removeAll()
-            for w in waiters { w.resume() }
+        if !gateQueue.isEmpty {
+            let next = gateQueue.removeFirst()
+            var gate = gates[next.kind] ?? GateState()
+            gate.isPaused = true
+            let waiter = gate.waiter
+            gate.waiter = nil
+            gates[next.kind] = gate
+            waiter?.continuation.resume()
             await withCheckedContinuation { cont in
-                listPortsResumeCont = cont
+                var current = gates[next.kind] ?? GateState()
+                current.resumeContinuation = cont
+                gates[next.kind] = current
             }
-            return (snapId, count)
-        }
-        if !queuedOverrides.isEmpty {
-            return queuedOverrides.removeFirst()
+            return (next.snapshotId, next.groupCount)
         }
         return ("snap-\(listDevPortsRequests.count)", 1)
     }
@@ -590,17 +680,21 @@ private final class V241MockServer: @unchecked Sendable {
     func setCompactStatus(ram: String, pressure: String, mcpOn: Int) async {
         await state.setCompactStatus(ram: ram, pressure: pressure, mcpOn: mcpOn)
     }
-    func armPauseNextListDevPorts(snapshotId: String, groupCount: Int) async {
-        await state.armPauseNextListDevPorts(snapshotId: snapshotId, groupCount: groupCount)
+    func enqueueListDevPortsGate(
+        _ kind: V241ListPortsGateKind,
+        snapshotId: String,
+        groupCount: Int
+    ) async {
+        await state.enqueueListDevPortsGate(kind, snapshotId: snapshotId, groupCount: groupCount)
     }
-    func queueListDevPortsOverride(snapshotId: String, groupCount: Int) async {
-        await state.queueListDevPortsOverride(snapshotId: snapshotId, groupCount: groupCount)
+    func waitUntilListDevPortsPaused(
+        _ kind: V241ListPortsGateKind,
+        timeoutSeconds: Double = 5.0
+    ) async throws {
+        try await state.waitUntilListDevPortsPaused(kind, timeoutSeconds: timeoutSeconds)
     }
-    func waitUntilListDevPortsPaused() async {
-        await state.waitUntilListDevPortsPaused()
-    }
-    func resumeListDevPorts() async {
-        await state.resumeListDevPorts()
+    func resumeListDevPorts(_ kind: V241ListPortsGateKind) async {
+        await state.resumeListDevPorts(kind)
     }
 
     init(socketPath: String) throws {
@@ -727,7 +821,7 @@ private final class V241MockServer: @unchecked Sendable {
     func stop() {
         acceptTask?.cancel()
         let box = state
-        Task { await box.resumeListDevPorts() }
+        Task { await box.resumeAllGates() }
         if listenFd >= 0 {
             Darwin.close(listenFd)
             listenFd = -1

@@ -1883,3 +1883,109 @@ async fn test_sync_server_preflight_avoids_mutating_source_on_target_conflict_or
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_sync_server_preflight_rejects_dangling_symlink_target_before_wrapping_source() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    let ag_path = ClientId::Antigravity.default_config_path(home);
+    let windsurf_path = ClientId::Windsurf.default_config_path(home);
+    fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(windsurf_path.parent().unwrap()).unwrap();
+
+    let ag_original = r#"{"mcpServers":{"alpha":{"command":"/bin/echo","args":["alpha"]}}}"#;
+    fs::write(&ag_path, ag_original).unwrap();
+
+    // Target config path is a dangling symlink (`exists() == false`, `symlink_metadata().is_ok()`).
+    let missing_target = home.join("dotfiles/nonexistent_windsurf_mcp.json");
+    symlink(&missing_target, &windsurf_path).unwrap();
+    assert!(!windsurf_path.exists());
+    assert!(fs::symlink_metadata(&windsurf_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.enable_watcher = false;
+    cfg.enable_broker = false;
+    cfg.proxy_bin = Some(test_proxy_bin(home));
+    let daemon = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // 1. Dry-run must reject dangling symlink target cleanly.
+    let dry_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-dangling-dry"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "alpha".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: true,
+            },
+        )
+        .await,
+    );
+    assert!(
+        dry_err.message.contains("symlink"),
+        "dry-run error should report dangling symlink target: {:?}",
+        dry_err
+    );
+
+    // 2. Live sync must fail in preflight BEFORE auto-wrapping source and leave zero WAL lock.
+    let live_err = unwrap_err(
+        send_rpc(
+            &daemon.socket_path,
+            Some("sync-dangling-live"),
+            Command::SyncServerToClients {
+                source_client: "antigravity".into(),
+                source_server: "alpha".into(),
+                target_clients: vec!["windsurf".into()],
+                conflict_policy: "skip".into(),
+                allow_stateful_sync: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert!(
+        live_err.message.contains("symlink"),
+        "live preflight error should report dangling symlink target: {:?}",
+        live_err
+    );
+    assert_eq!(
+        fs::read_to_string(&ag_path).unwrap(),
+        ag_original,
+        "source config must remain untouched when target is a dangling symlink"
+    );
+    assert!(
+        fs::symlink_metadata(&windsurf_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "dangling symlink target must remain untouched"
+    );
+    assert!(!missing_target.exists());
+
+    // 3. Subsequent mutation succeeds (proving zero leftover WAL journal / no ErrTxInProgress).
+    let dis_ok = unwrap_ok(
+        send_rpc(
+            &daemon.socket_path,
+            Some("post-dangling-disable"),
+            Command::SetMcp {
+                client: "antigravity".into(),
+                server: "alpha".into(),
+                enabled: false,
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(dis_ok["enabled"], false);
+
+    daemon.shutdown().await;
+}

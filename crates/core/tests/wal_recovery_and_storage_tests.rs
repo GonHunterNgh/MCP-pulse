@@ -833,6 +833,130 @@ fn test_wal_preserves_dotfile_symlink_on_disable_and_enable() {
 }
 
 #[test]
+fn test_wal_rejects_mid_tx_symlink_retarget_and_recovers_canonical_target_only() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let dotfiles_dir = tmp.path().join("dotfiles");
+    let client_dir = tmp.path().join("client");
+    let stash_dir = tmp.path().join("stash");
+    let backups_dir = tmp.path().join("backups");
+    let audit_dir = tmp.path().join("audit");
+    for d in [
+        &dotfiles_dir,
+        &client_dir,
+        &stash_dir,
+        &backups_dir,
+        &audit_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let file_a = dotfiles_dir.join("a.json");
+    let file_b = dotfiles_dir.join("b.json");
+    let b_content = r#"{"mcpServers":{"b-only":{"command":"echo","args":["untouched"]}}}"#;
+    fs::write(&file_a, ANTIGRAVITY_SAMPLE).unwrap();
+    fs::write(&file_b, b_content).unwrap();
+
+    let link_cfg = client_dir.join("mcp_config.json");
+    symlink(&file_a, &link_cfg).unwrap();
+
+    let journal_path = tmp.path().join("journal.json");
+    let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+    let stash = Plaintext0600Stash::new(stash_dir, backups_dir);
+    let audit = AuditLog::new(audit_dir);
+    let wal = WalEngine::new(&journal_path, &stash, &db, &audit);
+
+    // 1. Mid-tx external symlink retarget (A -> B) before CAS/rename aborts with CasMismatch,
+    // leaves BOTH A and B untouched, removes orphan stash & journal, and does not block later txs.
+    let link_for_hook = link_cfg.clone();
+    let file_b_for_hook = file_b.clone();
+    let res = wal.execute_disable_with_hook(
+        "tx-symlink-retarget-pre",
+        ClientId::Antigravity,
+        "claude-mem",
+        &link_cfg,
+        "test",
+        1_700_000_600,
+        |point, _| {
+            if point == WalCrashPoint::BeforeTargetCas {
+                fs::remove_file(&link_for_hook).unwrap();
+                symlink(&file_b_for_hook, &link_for_hook).unwrap();
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(res, Err(CoreError::CasMismatch { .. })));
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), ANTIGRAVITY_SAMPLE);
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), b_content);
+    assert!(!journal_path.exists());
+    assert!(stash
+        .read_stash(ClientId::Antigravity, "claude-mem")
+        .unwrap()
+        .is_none());
+
+    // 2. Crash after TargetWritten + external symlink retarget A -> B before recovery:
+    // journal recorded canonical target A, so recovery commits cleanly and NEVER touches B.
+    fs::remove_file(&link_cfg).unwrap();
+    symlink(&file_a, &link_cfg).unwrap();
+    let crash_res = wal.execute_disable_with_hook(
+        "tx-symlink-crash-after-tw",
+        ClientId::Antigravity,
+        "claude-mem",
+        &link_cfg,
+        "test",
+        1_700_000_610,
+        |point, _| {
+            if point == WalCrashPoint::AfterTargetWritten {
+                Err(CoreError::InvalidState("simulated crash".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(crash_res.is_err());
+    fs::remove_file(&link_cfg).unwrap();
+    symlink(&file_b, &link_cfg).unwrap();
+
+    let rec = wal.recover_on_startup().unwrap();
+    assert_eq!(rec.outcome, RecoveryOutcome::CompletedCommit);
+    assert!(!journal_path.exists());
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), b_content);
+    assert!(!fs::read_to_string(&file_a).unwrap().contains("claude-mem"));
+
+    // 3. Post-rename cancel rollback when symlink is retargeted A -> B enters NeedsManualReview
+    // and NEVER overwrites B.
+    fs::remove_file(&link_cfg).unwrap();
+    symlink(&file_a, &link_cfg).unwrap();
+    let cancel = AtomicBool::new(false);
+    let link_for_post = link_cfg.clone();
+    let file_b_for_post = file_b.clone();
+    let cancel_res = wal.execute_enable_with_hook_and_cancel(
+        "tx-symlink-retarget-post",
+        ClientId::Antigravity,
+        "claude-mem",
+        &link_cfg,
+        "test",
+        1_700_000_620,
+        Some(&cancel),
+        |point, _| {
+            if point == WalCrashPoint::AfterTargetWritten {
+                fs::remove_file(&link_for_post).unwrap();
+                symlink(&file_b_for_post, &link_for_post).unwrap();
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        cancel_res,
+        Err(CoreError::NeedsManualReview { .. })
+    ));
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), b_content);
+}
+
+#[test]
 fn test_flag_verifier_hermes_exempt_from_stash_and_remove_escalation() {
     let hermes_raw = r#"# Hermes YAML config
 mcp_servers:

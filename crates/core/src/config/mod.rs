@@ -645,17 +645,28 @@ pub(crate) fn is_mcp_pulse_bin(cmd: &str) -> bool {
         .is_some_and(|base| base == "mcp-pulse")
 }
 
+fn extract_server_id_arg(args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--server-id" {
+            if let Some(val) = args.get(i + 1) {
+                return Some(val.clone());
+            }
+        } else if let Some(val) = arg.strip_prefix("--server-id=") {
+            return Some(val.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn detect_pulse_proxy_entry(command: Option<&str>, args: &[String]) -> Option<String> {
     let cmd = command?;
     if !is_mcp_pulse_bin(cmd) || !args.iter().any(|a| a == "proxy") {
         return None;
     }
-    Some(
-        args.windows(2)
-            .find(|w| w[0] == "--server-id")
-            .map(|w| w[1].clone())
-            .unwrap_or_default(),
-    )
+    Some(extract_server_id_arg(args).unwrap_or_default())
 }
 
 pub(crate) fn extract_pulse_proxy_server_id(
@@ -666,9 +677,122 @@ pub(crate) fn extract_pulse_proxy_server_id(
     if !is_mcp_pulse_bin(cmd) || !args.iter().any(|a| a == "proxy") {
         return None;
     }
-    args.windows(2)
-        .find(|w| w[0] == "--server-id")
-        .map(|w| w[1].clone())
+    extract_server_id_arg(args)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedProxyArgs<'a> {
+    server_id: Option<&'a str>,
+    client: Option<&'a str>,
+    has_extra_or_invalid: bool,
+}
+
+fn parse_proxy_stub_args(args: &[String]) -> Option<ParsedProxyArgs<'_>> {
+    if args.first().map(String::as_str) != Some("proxy") {
+        return None;
+    }
+    let mut parsed = ParsedProxyArgs::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--server-id" {
+            if let Some(val) = args.get(i + 1) {
+                if parsed.server_id.is_some() || val.is_empty() {
+                    parsed.has_extra_or_invalid = true;
+                } else {
+                    parsed.server_id = Some(val.as_str());
+                }
+                i += 2;
+            } else {
+                parsed.has_extra_or_invalid = true;
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--server-id=") {
+            if parsed.server_id.is_some() || val.is_empty() {
+                parsed.has_extra_or_invalid = true;
+            } else {
+                parsed.server_id = Some(val);
+            }
+            i += 1;
+        } else if arg == "--client" {
+            if let Some(val) = args.get(i + 1) {
+                if parsed.client.is_some() || val.is_empty() {
+                    parsed.has_extra_or_invalid = true;
+                } else {
+                    parsed.client = Some(val.as_str());
+                }
+                i += 2;
+            } else {
+                parsed.has_extra_or_invalid = true;
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--client=") {
+            if parsed.client.is_some() || val.is_empty() {
+                parsed.has_extra_or_invalid = true;
+            } else {
+                parsed.client = Some(val);
+            }
+            i += 1;
+        } else {
+            parsed.has_extra_or_invalid = true;
+            i += 1;
+        }
+    }
+    Some(parsed)
+}
+
+/// Recognizes equivalent `mcp-pulse proxy` invocations regardless of flag order or `--flag=value`
+/// syntax (e.g. `proxy --client vscode --server-id ID`, `proxy --client=vscode --server-id=ID`).
+pub(crate) fn matches_equivalent_proxy_stub(
+    command: Option<&str>,
+    args: &[String],
+    expected_proxy_bin: &str,
+    expected_source_server_id: &str,
+    expected_client_flag: &str,
+) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    if cmd != expected_proxy_bin && !is_canonical_installed_mcp_pulse_bin(cmd) {
+        return false;
+    }
+    let Some(parsed) = parse_proxy_stub_args(args) else {
+        return false;
+    };
+    !parsed.has_extra_or_invalid
+        && parsed.server_id == Some(expected_source_server_id)
+        && parsed.client == Some(expected_client_flag)
+}
+
+/// Returns true if the command still invokes `mcp-pulse` with a `proxy` subcommand targeting
+/// `expected_server_id` (in any flag position, including `--server-id=<id>` or customized flags).
+pub(crate) fn proxy_args_mention_server_id(
+    command: Option<&str>,
+    args: &[String],
+    expected_server_id: &str,
+) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    if !is_mcp_pulse_bin(cmd) || !args.iter().any(|a| a == "proxy") {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--server-id" {
+            if args.get(i + 1).map(String::as_str) == Some(expected_server_id) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if arg.strip_prefix("--server-id=") == Some(expected_server_id) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn matches_canonical_proxy_stub_exact(

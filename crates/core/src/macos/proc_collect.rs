@@ -234,7 +234,9 @@ pub fn collect_tree_rusage_totals(root_pid: u32, child_pids: &[u32]) -> TreeRusa
     totals
 }
 
-/// Recursively collects descendant PIDs of `root_pid` via `proc_listchildpids`.
+/// Recursively collects descendant PIDs of `root_pid` via macOS `proc_listchildpids`.
+/// Note: on macOS Darwin, `proc_listchildpids` returns the **count of `pid_t` entries**
+/// (unlike `proc_listpids`, which returns byte count), while `buffersize` is in bytes.
 pub fn collect_descendants_via_proc_listchildpids(root_pid: u32) -> Vec<u32> {
     extern "C" {
         fn proc_listchildpids(
@@ -251,6 +253,7 @@ pub fn collect_descendants_via_proc_listchildpids(root_pid: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut queue = std::collections::VecDeque::new();
+    let mut buf = vec![0 as libc::pid_t; 64];
     seen.insert(root_pid);
     queue.push_back(root_pid);
 
@@ -258,24 +261,28 @@ pub fn collect_descendants_via_proc_listchildpids(root_pid: u32) -> Vec<u32> {
         let Ok(iparent) = i32::try_from(cur) else {
             continue;
         };
-        let bytes_needed = unsafe { proc_listchildpids(iparent, ptr::null_mut(), 0) };
-        if bytes_needed <= 0 {
-            continue;
+        let mut count = 0usize;
+        while let Ok(buf_bytes) = libc::c_int::try_from(buf.len() * size_of::<libc::pid_t>()) {
+            let rc = unsafe {
+                proc_listchildpids(iparent, buf.as_mut_ptr() as *mut libc::c_void, buf_bytes)
+            };
+            if rc <= 0 {
+                count = 0;
+                break;
+            }
+            let n = rc as usize;
+            if n < buf.len() {
+                count = n;
+                break;
+            }
+            let next_len = buf.len().saturating_mul(2).min(65_536);
+            if next_len == buf.len() {
+                count = n.min(buf.len());
+                break;
+            }
+            buf.resize(next_len, 0);
         }
-        let cap = (bytes_needed as usize / size_of::<libc::pid_t>()).saturating_add(16);
-        let mut buf = vec![0 as libc::pid_t; cap];
-        let bytes = unsafe {
-            proc_listchildpids(
-                iparent,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                (buf.len() * size_of::<libc::pid_t>()) as libc::c_int,
-            )
-        };
-        if bytes <= 0 {
-            continue;
-        }
-        let actual = (bytes as usize) / size_of::<libc::pid_t>();
-        for &child in &buf[..actual] {
+        for &child in &buf[..count] {
             if child > 1 {
                 let c = child as u32;
                 if seen.insert(c) {
@@ -719,5 +726,102 @@ mod tests {
         assert_eq!(c_char_array_to_string(&nul_mid), "BBB");
         let nul_first = [0 as libc::c_char, b'C' as libc::c_char];
         assert_eq!(c_char_array_to_string(&nul_first), "");
+    }
+
+    #[test]
+    fn test_collect_descendants_via_proc_listchildpids_finds_one_two_and_grandchild() {
+        use std::io::{BufRead, BufReader};
+        use std::path::PathBuf;
+        use std::process::Child;
+
+        use super::{collect_descendants_via_proc_listchildpids, kill_pgid_and_descendants};
+        use crate::macos::spawn::{spawn_clean, CleanSpawnSpec, CleanStdio};
+
+        struct TreeGuard(Vec<Child>);
+        impl Drop for TreeGuard {
+            fn drop(&mut self) {
+                for child in &mut self.0 {
+                    kill_pgid_and_descendants(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let spawn_sh = |script: &str| -> Child {
+            let spec = CleanSpawnSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), script.into()],
+                clear_env: true,
+                path_env: Some("/usr/bin:/bin".into()),
+                stdin: CleanStdio::Null,
+                stdout: CleanStdio::Piped,
+                stderr: CleanStdio::Null,
+                new_process_group: true,
+                ..Default::default()
+            };
+            spawn_clean(&spec, &[]).expect("spawn_clean /bin/sh")
+        };
+
+        let mut guard = TreeGuard(Vec::new());
+
+        // 1. Exactly 1 direct child (previously dropped to 0 when dividing PID count by 4!).
+        let mut one_child_root = spawn_sh("sleep 30 & echo $!; wait");
+        let one_root_pid = one_child_root.id();
+        let mut r1 = BufReader::new(one_child_root.stdout.take().expect("stdout"));
+        let mut line1 = String::new();
+        r1.read_line(&mut line1).expect("read child pid");
+        let only_child_pid: u32 = line1.trim().parse().expect("parse single child pid");
+        guard.0.push(one_child_root);
+
+        let desc_one = collect_descendants_via_proc_listchildpids(one_root_pid);
+        assert!(
+            desc_one.contains(&only_child_pid),
+            "expected 1 direct child {only_child_pid} in {desc_one:?}"
+        );
+        // Leaf process with 0 children returns empty vec cleanly.
+        assert!(collect_descendants_via_proc_listchildpids(only_child_pid).is_empty());
+
+        // 2. Two direct children + 1 grandchild (3 total descendants).
+        let mut tree_root = spawn_sh(
+            "sleep 30 & c1=$!; /bin/sh -c 'sleep 30 & echo GC:$!; wait' & c2=$!; echo C1:$c1; echo C2:$c2; wait",
+        );
+        let tree_root_pid = tree_root.id();
+        let mut r2 = BufReader::new(tree_root.stdout.take().expect("stdout"));
+        let mut c1: Option<u32> = None;
+        let mut c2: Option<u32> = None;
+        let mut gc: Option<u32> = None;
+        let mut buf = String::new();
+        while c1.is_none() || c2.is_none() || gc.is_none() {
+            buf.clear();
+            let n = r2.read_line(&mut buf).expect("read tree pid line");
+            assert!(n > 0, "unexpected EOF waiting for child/grandchild PIDs");
+            let trimmed = buf.trim();
+            if let Some(v) = trimmed.strip_prefix("C1:") {
+                c1 = Some(v.parse().expect("parse C1"));
+            } else if let Some(v) = trimmed.strip_prefix("C2:") {
+                c2 = Some(v.parse().expect("parse C2"));
+            } else if let Some(v) = trimmed.strip_prefix("GC:") {
+                gc = Some(v.parse().expect("parse GC"));
+            }
+        }
+        guard.0.push(tree_root);
+
+        let c1 = c1.unwrap();
+        let c2 = c2.unwrap();
+        let gc = gc.unwrap();
+        let desc_tree = collect_descendants_via_proc_listchildpids(tree_root_pid);
+        assert!(
+            desc_tree.contains(&c1),
+            "expected direct child c1={c1} in {desc_tree:?}"
+        );
+        assert!(
+            desc_tree.contains(&c2),
+            "expected direct child c2={c2} in {desc_tree:?}"
+        );
+        assert!(
+            desc_tree.contains(&gc),
+            "expected grandchild gc={gc} in {desc_tree:?}"
+        );
     }
 }

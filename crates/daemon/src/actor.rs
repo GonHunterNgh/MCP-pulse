@@ -13,9 +13,9 @@ use mcp_pulse_core::config::manifest_cache::read_manifest_validated;
 use mcp_pulse_core::config::stash::{Plaintext0600Stash, StashCodec};
 use mcp_pulse_core::config::wal::{RecoveryOutcome, TxOutcome, WalEngine};
 use mcp_pulse_core::config::wrap::{
-    canonical_server_id, check_kill_switch_file, resolve_server_id_collision_free,
-    scan_dangling_proxy_entries, wrap_denylist_reason, SyncConflictInfo, SyncLinkOutcome,
-    UnsyncOutcome, UnwrapOutcome, WrapEngine, WrapOutcome,
+    check_kill_switch_file, resolve_server_id_collision_free, scan_dangling_proxy_entries,
+    wrap_denylist_reason, SyncConflictInfo, SyncLinkOutcome, UnsyncOutcome, UnwrapOutcome,
+    WrapEngine, WrapOutcome,
 };
 use mcp_pulse_core::config::{
     adapter_for, detect_project_level_configs, discover_client_configs,
@@ -79,8 +79,8 @@ use mcp_pulse_core::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
 use mcp_pulse_core::storage::hmac::HmacKey;
 use mcp_pulse_core::storage::state_db::{
     compute_canonical_logical_db_sha256, compute_manifest_row_hmac, AutoWrapDecisionRecord,
-    AutoWrapPolicyRecord, IdempotencyLookup, PendingUnwrapRestartRecord, ServerManifestRecord,
-    StateDb, SyncedLinkRecord, WrappedServerRecord,
+    AutoWrapPolicyRecord, IdempotencyLookup, OrphanObservationRecord, PendingUnwrapRestartRecord,
+    ServerManifestRecord, StateDb, SyncedLinkRecord, WrappedServerRecord,
 };
 use mcp_pulse_core::CoreError;
 use mcp_pulse_ipc::broker_protocol::{
@@ -127,6 +127,44 @@ struct PersistedOrphanState {
     last_seen_uptime_secs: u64,
     known_host_pid: u32,
     known_host_start_abstime: u64,
+}
+
+fn should_persist_orphan_observation(
+    prev: Option<PersistedOrphanState>,
+    rec: &OrphanObservationRecord,
+) -> bool {
+    match prev {
+        None => true,
+        Some(prev) => {
+            prev.known_host_pid != rec.known_host_pid
+                || prev.known_host_start_abstime != rec.known_host_start_abstime
+                || rec
+                    .last_seen_uptime_secs
+                    .saturating_sub(prev.last_seen_uptime_secs)
+                    >= ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_sync_target_path(target_path: &Path) -> Result<(), ApiError> {
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(target_path).map_err(|e| {
+                map_wrap_err(CoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to resolve symlink target for {}: {e}",
+                        target_path.display()
+                    ),
+                )))
+            })?;
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(map_wrap_err(CoreError::Io(e))),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4070,17 +4108,7 @@ impl ManagerState {
                             let wrapped_rec = match db
                                 .get_wrapped_server_by_client_server(client, &entry.server_name)
                             {
-                                Ok(Some(r)) => Some(r),
-                                Ok(None) => match db.get_wrapped_server(&canonical_server_id(
-                                    client,
-                                    &entry.server_name,
-                                )) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        final_res = Err(map_core_err(e));
-                                        break;
-                                    }
-                                },
+                                Ok(r) => r,
                                 Err(e) => {
                                     final_res = Err(map_core_err(e));
                                     break;
@@ -4089,7 +4117,7 @@ impl ManagerState {
                             let sid = wrapped_rec
                                 .as_ref()
                                 .map(|r| r.server_id.clone())
-                                .unwrap_or_else(|| canonical_server_id(client, &entry.server_name));
+                                .unwrap_or_default();
                             let is_stashed = stash
                                 .read_stash(client, &entry.server_name)
                                 .ok()
@@ -4952,8 +4980,8 @@ impl ManagerState {
                     let engine =
                         WrapEngine::new(&paths.journal_path, &stash, &db, &audit, proxy_bin);
 
-                    // Preflight target conflicts & config syntax BEFORE auto-wrapping source so a
-                    // target ErrConfigConflict or parse error never mutates the source config.
+                    // Preflight target conflicts, dangling symlinks, & config syntax BEFORE
+                    // auto-wrapping source so no target failure ever mutates the source config.
                     let target_count = plan.targets.len();
                     let mut preflight_syncable = 0usize;
                     let mut preflight_conflicts = Vec::new();
@@ -4962,6 +4990,10 @@ impl ManagerState {
                             return;
                         }
                         let t_path = t_client.default_config_path(&home);
+                        if let Err(err) = validate_sync_target_path(&t_path) {
+                            final_res = Err(err);
+                            break;
+                        }
                         match engine.sync_server_to_client_cancellable(
                             &format!("{tx_id_w}-preflight-{idx}"),
                             &effective_source_server_id,
@@ -5290,7 +5322,19 @@ impl ManagerState {
 
         let server_id = match self.db.get_wrapped_server_by_client_server(client, &server) {
             Ok(Some(r)) => r.server_id,
-            Ok(None) => canonical_server_id(client, &server),
+            Ok(None) => {
+                if let Some(tx) = ctrl.reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(
+                            ErrorCode::ErrNotWrapped,
+                            format!("server '{server}' in {} is not wrapped", client.slug()),
+                        ),
+                    )));
+                }
+                return;
+            }
             Err(e) => {
                 if let Some(tx) = ctrl.reply_tx {
                     let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
@@ -8716,17 +8760,10 @@ impl ManagerState {
             warnings.push(w);
         }
 
-        let wrapped_rec = match self
+        let wrapped_rec = self
             .db
             .get_wrapped_server_by_client_server(source_client, source_server)
-            .map_err(map_core_err)?
-        {
-            Some(r) => Some(r),
-            None => self
-                .db
-                .get_wrapped_server(&canonical_server_id(source_client, source_server))
-                .map_err(map_core_err)?,
-        };
+            .map_err(map_core_err)?;
         let (source_server_id, already_wrapped, safety_class) = if let Some(rec) = wrapped_rec {
             (rec.server_id, true, rec.safety_class)
         } else {
@@ -8879,6 +8916,9 @@ impl ManagerState {
 
         for t_client in &plan.targets {
             let t_path = t_client.default_config_path(&self.config.home);
+            if let Err(err) = validate_sync_target_path(&t_path) {
+                return ResponsePayload::Error(err);
+            }
             match engine.sync_server_to_client(
                 "dry-run",
                 &plan.source_server_id,
@@ -9046,7 +9086,12 @@ impl ManagerState {
         }
         let server_id = match self.db.get_wrapped_server_by_client_server(client, server) {
             Ok(Some(r)) => r.server_id,
-            Ok(None) => canonical_server_id(client, server),
+            Ok(None) => {
+                return ResponsePayload::Error(ApiError::new(
+                    ErrorCode::ErrNotWrapped,
+                    format!("server '{server}' in {} is not wrapped", client.slug()),
+                ));
+            }
             Err(e) => return ResponsePayload::Error(map_core_err(e)),
         };
         let links = self
@@ -10046,28 +10091,7 @@ impl ManagerState {
                     )
                     .cloned();
                 if let Some(ref obs_rec) = obs_opt {
-                    let need_persist = match self.persisted_orphan_uptimes.get(&key).copied() {
-                        None => true,
-                        Some(prev) => {
-                            prev.known_host_pid != obs_rec.known_host_pid
-                                || prev.known_host_start_abstime != obs_rec.known_host_start_abstime
-                                || obs_rec
-                                    .last_seen_uptime_secs
-                                    .saturating_sub(prev.last_seen_uptime_secs)
-                                    >= ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS
-                        }
-                    };
-                    if need_persist {
-                        self.persisted_orphan_uptimes.insert(
-                            key,
-                            PersistedOrphanState {
-                                last_seen_uptime_secs: obs_rec.last_seen_uptime_secs,
-                                known_host_pid: obs_rec.known_host_pid,
-                                known_host_start_abstime: obs_rec.known_host_start_abstime,
-                            },
-                        );
-                        dirty_orphan_upserts.push(obs_rec.clone());
-                    }
+                    self.maybe_record_orphan_persistence(key, obs_rec, &mut dirty_orphan_upserts);
                 }
                 let host_alive = obs_opt
                     .as_ref()
@@ -10211,6 +10235,28 @@ impl ManagerState {
             .event_tx
             .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
         wrapped_records_res
+    }
+
+    fn maybe_record_orphan_persistence(
+        &mut self,
+        key: (u32, u64),
+        obs_rec: &OrphanObservationRecord,
+        dirty_orphan_upserts: &mut Vec<OrphanObservationRecord>,
+    ) -> bool {
+        let prev = self.persisted_orphan_uptimes.get(&key).copied();
+        if !should_persist_orphan_observation(prev, obs_rec) {
+            return false;
+        }
+        self.persisted_orphan_uptimes.insert(
+            key,
+            PersistedOrphanState {
+                last_seen_uptime_secs: obs_rec.last_seen_uptime_secs,
+                known_host_pid: obs_rec.known_host_pid,
+                known_host_start_abstime: obs_rec.known_host_start_abstime,
+            },
+        );
+        dirty_orphan_upserts.push(obs_rec.clone());
+        true
     }
 
     fn reload_configured_servers(&mut self) {
@@ -10758,12 +10804,11 @@ impl ManagerState {
         };
         let mut wrapped_by_id: HashMap<&str, &WrappedServerRecord> =
             HashMap::with_capacity(wrapped_records.len());
-        let mut wrapped_id_by_client_server: HashMap<(ClientId, &str), &str> =
+        let mut wrapped_by_client_server: HashMap<(ClientId, &str), &WrappedServerRecord> =
             HashMap::with_capacity(wrapped_records.len());
         for r in wrapped_records {
             wrapped_by_id.insert(r.server_id.as_str(), r);
-            wrapped_id_by_client_server
-                .insert((r.client, r.server_name.as_str()), r.server_id.as_str());
+            wrapped_by_client_server.insert((r.client, r.server_name.as_str()), r);
         }
         let all_synced_links = self.db.list_synced_links().unwrap_or_default();
         let mut links_by_source: HashMap<String, Vec<SyncedLinkDto>> = HashMap::new();
@@ -10865,15 +10910,14 @@ impl ManagerState {
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(&effective_server_name));
 
-            let server_id = effective_client.map(|c| {
-                wrapped_id_by_client_server
+            let wrapped_rec = effective_client.and_then(|c| {
+                wrapped_by_client_server
                     .get(&(c, effective_server_name.as_str()))
-                    .map(|&s| s.to_string())
-                    .unwrap_or_else(|| canonical_server_id(c, &effective_server_name))
+                    .copied()
             });
-            let wrapped_rec = server_id
-                .as_deref()
-                .and_then(|sid| wrapped_by_id.get(sid).copied());
+            let server_id = wrapped_rec
+                .map(|w| w.server_id.clone())
+                .or_else(|| pool_match.map(|pe| pe.server_id.clone()));
             let proxy_state = if let Some(pe) = pool_match {
                 pe.state
             } else if let Some(sid) = server_id.as_deref() {
@@ -11135,14 +11179,13 @@ impl ManagerState {
                 cfg.command.as_deref().unwrap_or(""),
                 &cfg.args,
             );
-            let sid = wrapped_id_by_client_server
+            let wrapped_rec = wrapped_by_client_server
                 .get(&(cfg.client, cfg.server_name.as_str()))
-                .map(|&s| s.to_string())
-                .unwrap_or_else(|| canonical_server_id(cfg.client, &cfg.server_name));
-            let wrapped_rec = wrapped_by_id.get(sid.as_str()).copied();
-            let proxy_state = if wrapped_rec.is_some() {
+                .copied();
+            let sid = wrapped_rec.map(|w| w.server_id.clone());
+            let proxy_state = if let Some(sid_str) = sid.as_deref() {
                 pool_by_server_id
-                    .get(sid.as_str())
+                    .get(sid_str)
                     .map(|entries| aggregate_proxy_state(entries))
                     .unwrap_or(ProxyInstanceStateDto::Sleeping)
             } else {
@@ -11186,7 +11229,7 @@ impl ManagerState {
                 &self.paths,
                 &self.db,
                 &mut self.tools_count_cache,
-                Some(sid.as_str()),
+                sid.as_deref(),
             );
             let tools_cached =
                 tools_count.is_some() && proxy_state != ProxyInstanceStateDto::Active;
@@ -11205,17 +11248,16 @@ impl ManagerState {
                     .as_str()
                     .to_string()
                 });
-            let synced_links = if wrapped_rec.is_some() {
-                links_by_source
-                    .get(sid.as_str())
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let lock_owner = pool_by_server_id
-                .get(sid.as_str())
-                .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()));
+            let synced_links = sid
+                .as_deref()
+                .and_then(|s| links_by_source.get(s))
+                .cloned()
+                .unwrap_or_default();
+            let lock_owner = sid.as_deref().and_then(|s| {
+                pool_by_server_id
+                    .get(s)
+                    .and_then(|entries| entries.iter().find_map(|e| e.lock_owner.clone()))
+            });
             let pending_first_launch = wrapped_rec.is_some_and(|w| self.is_pending_first_launch(w));
             let env_pairs = Self::get_config_env_pairs_with_cache(
                 &self.config.home,
@@ -11242,24 +11284,27 @@ impl ManagerState {
                 wrapped_rec,
                 &self.cached_path_snapshot.entries,
             );
-            let active_stub_count: u32 = {
-                let from_pool: usize = pool_by_server_id
-                    .get(sid.as_str())
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .map(|e| e.attached_clients.len().max(usize::from(e.pid.is_some())))
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                let from_stubs = usize::from(
-                    self.latest_pool_stats
-                        .active_stub_config_versions
-                        .contains_key(sid.as_str())
-                        || self.connected_stubs.contains_key(sid.as_str()),
-                );
-                from_pool.max(from_stubs) as u32
-            };
+            let active_stub_count: u32 = sid
+                .as_deref()
+                .map(|s| {
+                    let from_pool: usize = pool_by_server_id
+                        .get(s)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .map(|e| e.attached_clients.len().max(usize::from(e.pid.is_some())))
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let from_stubs = usize::from(
+                        self.latest_pool_stats
+                            .active_stub_config_versions
+                            .contains_key(s)
+                            || self.connected_stubs.contains_key(s),
+                    );
+                    from_pool.max(from_stubs) as u32
+                })
+                .unwrap_or(0);
             let legacy_direct_pid = wrapped_rec.and_then(|w| w.legacy_direct_pid);
             let restart_state = wrapped_rec
                 .map(|w| {
@@ -11305,7 +11350,7 @@ impl ManagerState {
                 share_mode,
                 can_wrap: can_wrap && !is_remote,
                 wrap_blocked_reason,
-                server_id: Some(sid.clone()),
+                server_id: sid.clone(),
                 is_remote,
                 tools_count,
                 tools_cached,
@@ -11316,7 +11361,7 @@ impl ManagerState {
                 lock_owner,
                 pending_first_launch,
                 logical_id,
-                instance_id: Some(sid),
+                instance_id: sid,
                 cross_client_group,
                 correlation_status: "configured_stopped".to_string(),
                 can_lock: true,
@@ -12032,10 +12077,6 @@ fn resolve_wrapped_server_id(db: &StateDb, raw: &str) -> Result<String, ApiError
     if let Some((c_str, s_name)) = trimmed.split_once(':') {
         if let Some(client) = resolve_client_id(c_str) {
             if let Ok(Some(rec)) = db.get_wrapped_server_by_client_server(client, s_name) {
-                return Ok(rec.server_id);
-            }
-            let cand = canonical_server_id(client, s_name);
-            if let Ok(Some(rec)) = db.get_wrapped_server(&cand) {
                 return Ok(rec.server_id);
             }
         }
@@ -14855,37 +14896,32 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut state = make_test_state(tmp.path());
         let key = (7777u32, 99999u64);
+        let mut dirty = Vec::new();
 
-        // First observation persists immediately.
+        // First observation persists immediately via production helper.
         let rec1 = state
             .orphan_tracker
             .observe_process(key.0, key.1, Some((100, 500)), "boot-1", 100)
             .unwrap()
             .clone();
-        state.persisted_orphan_uptimes.insert(
-            key,
-            PersistedOrphanState {
-                last_seen_uptime_secs: rec1.last_seen_uptime_secs,
-                known_host_pid: rec1.known_host_pid,
-                known_host_start_abstime: rec1.known_host_start_abstime,
-            },
+        assert!(
+            state.maybe_record_orphan_persistence(key, &rec1, &mut dirty),
+            "first observation must persist immediately"
         );
+        assert_eq!(dirty.len(), 1);
         state.db.upsert_orphan_observation(&rec1).unwrap();
 
-        // Advance 20s (< 45s) with same host -> throttled (should NOT need persist).
+        // Advance 20s (< 45s) with same host -> throttled (no SQLite upsert).
         let rec2 = state
             .orphan_tracker
             .observe_process(key.0, key.1, Some((100, 500)), "boot-1", 120)
             .unwrap()
             .clone();
-        let prev = state.persisted_orphan_uptimes.get(&key).copied().unwrap();
-        let need_persist_20s = prev.known_host_pid != rec2.known_host_pid
-            || prev.known_host_start_abstime != rec2.known_host_start_abstime
-            || rec2
-                .last_seen_uptime_secs
-                .saturating_sub(prev.last_seen_uptime_secs)
-                >= ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS;
-        assert!(!need_persist_20s, "20s delta must be throttled below 45s");
+        assert!(
+            !state.maybe_record_orphan_persistence(key, &rec2, &mut dirty),
+            "20s delta must be throttled below 45s"
+        );
+        assert_eq!(dirty.len(), 1);
 
         // Advance 45s -> MUST persist.
         let rec3 = state
@@ -14893,29 +14929,206 @@ mod tests {
             .observe_process(key.0, key.1, Some((100, 500)), "boot-1", 145)
             .unwrap()
             .clone();
-        let need_persist_45s = prev.known_host_pid != rec3.known_host_pid
-            || prev.known_host_start_abstime != rec3.known_host_start_abstime
-            || rec3
-                .last_seen_uptime_secs
-                .saturating_sub(prev.last_seen_uptime_secs)
-                >= ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS;
-        assert!(need_persist_45s, "45s delta must trigger SQLite upsert");
+        assert!(
+            state.maybe_record_orphan_persistence(key, &rec3, &mut dirty),
+            "45s delta must trigger SQLite upsert"
+        );
+        assert_eq!(dirty.len(), 2);
 
         // Host PID change even after 2s -> MUST persist immediately.
         let rec4 = state
             .orphan_tracker
-            .observe_process(key.0, key.1, Some((200, 600)), "boot-1", 102)
+            .observe_process(key.0, key.1, Some((200, 600)), "boot-1", 147)
             .unwrap()
             .clone();
-        let need_persist_host_change = prev.known_host_pid != rec4.known_host_pid
-            || prev.known_host_start_abstime != rec4.known_host_start_abstime
-            || rec4
-                .last_seen_uptime_secs
-                .saturating_sub(prev.last_seen_uptime_secs)
-                >= ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS;
         assert!(
-            need_persist_host_change,
+            state.maybe_record_orphan_persistence(key, &rec4, &mut dirty),
             "host provenance change must persist immediately"
         );
+        assert_eq!(dirty.len(), 3);
+
+        // Subsequent +2s tick with the new host stays throttled again.
+        let rec5 = state
+            .orphan_tracker
+            .observe_process(key.0, key.1, Some((200, 600)), "boot-1", 149)
+            .unwrap()
+            .clone();
+        assert!(
+            !state.maybe_record_orphan_persistence(key, &rec5, &mut dirty),
+            "subsequent tick after host-change persist must throttle again"
+        );
+        assert_eq!(dirty.len(), 3);
+    }
+
+    #[test]
+    fn test_sanitized_id_collision_does_not_bind_unwrapped_server_to_wrapped_sibling() {
+        use mcp_pulse_core::config::wrap::canonical_server_id;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let cursor_dir = home.join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let cfg_path = cursor_dir.join("mcp.json");
+        // `"a b"` and `"a_20b"` sanitize to the EXACT same canonical server_id `"cursor__a_20b"`.
+        assert_eq!(
+            canonical_server_id(ClientId::Cursor, "a b"),
+            canonical_server_id(ClientId::Cursor, "a_20b")
+        );
+        fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"a b":{"command":"/usr/local/bin/mcp-pulse","args":["proxy","--server-id","cursor__a_20b","--client","cursor"]},"a_20b":{"command":"/bin/echo","args":["direct"]}}}"#,
+        )
+        .unwrap();
+
+        let mut state = make_test_state(home);
+        state
+            .db
+            .upsert_wrapped_server(&WrappedServerRecord {
+                server_id: "cursor__a_20b".to_string(),
+                client: ClientId::Cursor,
+                config_source: cfg_path.display().to_string(),
+                server_name: "a b".to_string(),
+                original_raw_node: secrecy::SecretString::from(
+                    r#"{"command":"/bin/echo","args":["wrapped-ab"]}"#.to_string(),
+                ),
+                original_command_json: "\"/bin/echo\"".to_string(),
+                original_args_json: "[\"wrapped-ab\"]".to_string(),
+                original_env_json: secrecy::SecretString::from("{}".to_string()),
+                wrapped_node_sha256: "sha-ab".to_string(),
+                config_version: 1,
+                share_mode: "LAZY_ONLY_NO_SHARE".to_string(),
+                idle_minutes: 10,
+                call_timeout_secs: 60,
+                wrapped_at: 1_700_000_000,
+                wrapped_at_ms: 1_700_000_000_000,
+                wrapped_config_version: 1,
+                host_was_running_at_wrap: false,
+                host_main_pid_at_wrap: None,
+                host_main_start_abstime_at_wrap: None,
+                restart_banner_dismissed: false,
+                safety_class: "stateless".to_string(),
+                resolved_command_path: None,
+                resolved_interpreter_path: None,
+                binary_dev: None,
+                binary_ino: None,
+                binary_size: None,
+                binary_mtime_ns: None,
+                binary_sha256: None,
+                approved_arg_hashes_json: None,
+                was_enabled_before_wrap: Some(true),
+                auto_sleep_eligible: Some(false),
+                shared_eligible: false,
+                config_hmac: None,
+                hmac_epoch: None,
+                restart_state: "none".to_string(),
+                unwrapping_tombstone: false,
+                legacy_direct_pid: None,
+                legacy_direct_start_abstime: None,
+                pending_since_boot_uuid: None,
+                pending_since_uptime_secs: None,
+                pending_since_wall_unix: None,
+                awaiting_since_boot_uuid: None,
+                awaiting_since_uptime_secs: None,
+                awaiting_since_wall_unix: None,
+                host_instances_json: None,
+            })
+            .unwrap();
+        state
+            .db
+            .insert_synced_link(&SyncedLinkRecord {
+                link_id: "lnk-ab-1".into(),
+                source_server_id: "cursor__a_20b".into(),
+                target_client: ClientId::Windsurf,
+                target_server_name: "a b".into(),
+                injected_node_sha256: "sha-link-ab".into(),
+                created_at: 1_700_000_000,
+                suspended_by_profile: false,
+                tombstoned_tx_id: None,
+            })
+            .unwrap();
+        state.reload_configured_servers();
+        state.rebuild_dto_snapshot();
+
+        // 1. Stopped DTOs: `"a_20b"` must remain Direct with server_id=None and 0 synced_links,
+        //    never binding to `"a b"`'s wrapped record `"cursor__a_20b"`.
+        let ab_dto = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .find(|m| m.client == "cursor" && m.name == "a b")
+            .expect("cursor:a b in snapshot");
+        assert_eq!(ab_dto.proxy_state, ProxyInstanceStateDto::Sleeping);
+        assert_eq!(ab_dto.server_id.as_deref(), Some("cursor__a_20b"));
+        assert_eq!(ab_dto.synced_links.len(), 1);
+
+        let direct_dto = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .find(|m| m.client == "cursor" && m.name == "a_20b")
+            .expect("cursor:a_20b in snapshot");
+        assert_eq!(direct_dto.proxy_state, ProxyInstanceStateDto::Direct);
+        assert_eq!(direct_dto.server_id, None);
+        assert!(direct_dto.synced_links.is_empty());
+        assert!(direct_dto.can_wrap);
+
+        // 2. Running DTO for direct `"a_20b"` must also stay Direct with server_id=None.
+        state
+            .latest_snapshot
+            .mcps
+            .push(mcp_pulse_core::model::McpGroup {
+                server_name: "a_20b".to_string(),
+                client: Some(ClientId::Cursor),
+                real_host: "Cursor".to_string(),
+                description_vi: describe_server("a_20b", "/bin/echo", &[]),
+                fingerprint: "fp-a20b".to_string(),
+                logical_fingerprint: "lfp-a20b".to_string(),
+                logical_duplicate_count: 1,
+                stale_cwd: false,
+                status: McpStatus::Active,
+                is_shared_daemon: false,
+                root_pid: 8820,
+                start_abstime: 88200,
+                self_phys_footprint_bytes: 16 * 1024 * 1024,
+                tree_upper_bound_bytes: 16 * 1024 * 1024,
+                children: Vec::new(),
+                cwd: None,
+                transport: McpTransport::Stdio,
+                orphan_verdict: OrphanVerdict::NotOrphan,
+            });
+        state.rebuild_dto_snapshot();
+        let running_direct = state
+            .latest_full_dto
+            .mcps
+            .iter()
+            .find(|m| m.pid == Some(8820))
+            .expect("running cursor:a_20b in snapshot");
+        assert_eq!(running_direct.proxy_state, ProxyInstanceStateDto::Direct);
+        assert_eq!(running_direct.server_id, None);
+        assert!(running_direct.synced_links.is_empty());
+        assert!(running_direct.can_wrap);
+
+        // 3. `prepare_sync_plan` for direct `"a_20b"` must NOT bind to `"a b"`'s wrapped record,
+        //    must report already_wrapped=false, and must allocate a distinct collision-free `_<hash8>` ID!
+        let sync_plan = state
+            .prepare_sync_plan("cursor", "a_20b", &["antigravity".into()], "skip", false)
+            .expect("prepare_sync_plan must succeed for unwrapped colliding server");
+        assert!(!sync_plan.already_wrapped);
+        assert_ne!(sync_plan.source_server_id, "cursor__a_20b");
+        assert!(
+            sync_plan.source_server_id.starts_with("cursor__a_20b_"),
+            "expected collision-free _<hash8> server_id, got {}",
+            sync_plan.source_server_id
+        );
+
+        // 4. `handle_unwrap_mcp_dry_run` and `resolve_wrapped_server_id` for direct `"a_20b"` must
+        //    return ErrNotWrapped (never touching `"a b"`'s record or synced links).
+        let dry_unwrap = state.handle_unwrap_mcp_dry_run("cursor", "a_20b", false);
+        assert!(matches!(
+            dry_unwrap,
+            ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrNotWrapped
+        ));
+        let resolved_err = resolve_wrapped_server_id(&state.db, "cursor:a_20b").unwrap_err();
+        assert_eq!(resolved_err.code, ErrorCode::ErrNotWrapped);
     }
 }
