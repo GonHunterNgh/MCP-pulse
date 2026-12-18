@@ -906,26 +906,50 @@ pub fn format_keychain_bind_human(
     env_key: &str,
     keychain_ref: &str,
     dry_run: bool,
+    replayed: bool,
     val: &serde_json::Value,
 ) -> String {
     if dry_run {
         return format!("Dry-run: would bind {client}/{server} env {env_key} -> {keychain_ref}");
     }
-    let mut out = format!("Bound {client}/{server} env {env_key} -> {keychain_ref}");
-    if val
+    let warning_msg = val
+        .get("warning")
+        .and_then(serde_json::Value::as_str)
+        .filter(|w| !w.trim().is_empty());
+    let broker_unconfirmed = val
         .get("broker_applied")
         .and_then(serde_json::Value::as_bool)
-        == Some(false)
-    {
-        if let Some(warn) = val
-            .get("warning")
-            .and_then(serde_json::Value::as_str)
-            .filter(|w| !w.trim().is_empty())
-        {
+        == Some(false);
+    let superseded = val.get("superseded").and_then(serde_json::Value::as_bool) == Some(true);
+
+    if replayed {
+        let mut out = format!(
+            "Replayed historical bind for {client}/{server} env {env_key} -> {keychain_ref} (replayed cached response — verify current config)"
+        );
+        if let Some(warn) = warning_msg {
+            out.push_str(&format!("\nHistorical warning: {warn}"));
+        } else if broker_unconfirmed {
+            out.push_str(
+                "\nHistorical warning: live broker config invalidation was not confirmed in the original response.",
+            );
+        }
+        return out;
+    }
+
+    let mut out = if superseded {
+        format!(
+            "Saved bind for {client}/{server} env {env_key} -> {keychain_ref}, but a newer configuration replaced the saved bind (superseded)"
+        )
+    } else {
+        format!("Bound {client}/{server} env {env_key} -> {keychain_ref}")
+    };
+
+    if broker_unconfirmed || (superseded && warning_msg.is_some()) {
+        if let Some(warn) = warning_msg {
             out.push_str(&format!("\nWarning: {warn}"));
         } else {
             out.push_str(
-                "\nWarning: saved in state DB, but live broker config invalidation was not confirmed; reload or restart the broker so warm upstreams pick up the updated Keychain reference.",
+                "\nWarning: saved in state DB, but live broker config invalidation was not confirmed; run `mcp-pulse proxy sleep-all` or restart the server so warm upstreams pick up the updated Keychain reference.",
             );
         }
     }
@@ -1365,6 +1389,7 @@ mod tests {
             "TOKEN",
             "keychain://tok",
             false,
+            false,
             &json!({ "ok": true, "broker_applied": true }),
         );
         assert_eq!(bind_ok, "Bound cursor/gh env TOKEN -> keychain://tok");
@@ -1375,9 +1400,40 @@ mod tests {
             "TOKEN",
             "keychain://tok",
             false,
+            false,
             &json!({ "ok": true, "broker_applied": false }),
         );
         assert!(bind_warn.contains("Bound cursor/gh env TOKEN -> keychain://tok"));
         assert!(bind_warn.contains("Warning:"));
+
+        let bind_replayed = format_keychain_bind_human(
+            "cursor",
+            "gh",
+            "TOKEN",
+            "keychain://tok_a",
+            false,
+            true,
+            &json!({
+                "ok": true,
+                "broker_applied": false,
+                "warning": "broker was offline during bind A"
+            }),
+        );
+        assert!(!bind_replayed.starts_with("Bound "));
+        assert!(bind_replayed.contains("Replayed historical bind"));
+        assert!(bind_replayed.contains("replayed cached response — verify current config"));
+        assert!(bind_replayed.contains("Historical warning: broker was offline during bind A"));
+
+        let bind_superseded = format_keychain_bind_human(
+            "cursor",
+            "gh",
+            "TOKEN",
+            "keychain://tok_a",
+            false,
+            false,
+            &json!({ "ok": true, "superseded": true }),
+        );
+        assert!(!bind_superseded.starts_with("Bound "));
+        assert!(bind_superseded.contains("newer configuration replaced the saved bind"));
     }
 }

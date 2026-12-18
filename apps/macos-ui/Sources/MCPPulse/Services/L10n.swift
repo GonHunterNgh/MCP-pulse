@@ -2781,6 +2781,12 @@ public struct L10n: Sendable {
     public func noticeToolPolicyUpdated(serverName: String) -> String {
         t("Updated tool filter policy for \(serverName)", "Đã cập nhật bộ lọc tool cho \(serverName)")
     }
+    public func noticeToolPolicySynced(serverName: String) -> String {
+        t("Synced tool filter policy with broker for \(serverName)", "Đã đồng bộ bộ lọc tool với broker cho \(serverName)")
+    }
+    public func noticeToolPinSynced(serverName: String) -> String {
+        t("Synced tool pin guard with broker for \(serverName)", "Đã đồng bộ cấu hình ghim tool với broker cho \(serverName)")
+    }
     public func noticeToolPolicyReset(serverName: String) -> String {
         t("Reset tool filter policy for \(serverName)", "Đã đặt lại bộ lọc tool về mặc định cho \(serverName)")
     }

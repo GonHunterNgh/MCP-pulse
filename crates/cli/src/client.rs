@@ -331,6 +331,16 @@ impl DaemonSession {
         command: Command,
         idempotency_key: Option<String>,
     ) -> Result<serde_json::Value, CliClientError> {
+        self.send_with_meta(command, idempotency_key)
+            .await
+            .map(|(val, _replayed)| val)
+    }
+
+    pub async fn send_with_meta(
+        &mut self,
+        command: Command,
+        idempotency_key: Option<String>,
+    ) -> Result<(serde_json::Value, bool), CliClientError> {
         let req = RequestEnvelope {
             request_id: Uuid::new_v4(),
             idempotency_key,
@@ -353,7 +363,7 @@ impl DaemonSession {
             serde_json::from_slice(&frame).map_err(|e| CliClientError::Transport(e.to_string()))?;
 
         match env.payload {
-            ResponsePayload::Ok(v) => Ok(v),
+            ResponsePayload::Ok(v) => Ok((v, env.replayed)),
             ResponsePayload::Error(api) => {
                 if api.code == ErrorCode::ErrDaemonDown {
                     Err(CliClientError::DaemonDown {

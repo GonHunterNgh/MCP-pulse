@@ -1079,11 +1079,17 @@ pub struct RollingStderrScrubber {
     max_pattern_len: usize,
     overlap_bytes: usize,
     pending: Vec<u8>,
+    /// Merged byte ranges `[start, end)` within `pending` that were already confirmed as secret
+    /// bytes before being retained (e.g., clamped overlapping spans or spans inside a held-back
+    /// strict-prefix tail). Every range lies within the valid-UTF-8 prefix of `pending`, so byte
+    /// offsets remain exact across subsequent `push_chunk` appends and `finish()`.
+    covered_spans: Vec<(usize, usize)>,
 }
 
 impl Drop for RollingStderrScrubber {
     fn drop(&mut self) {
         self.pending.zeroize();
+        self.covered_spans.clear();
     }
 }
 
@@ -1116,7 +1122,22 @@ impl RollingStderrScrubber {
             max_pattern_len,
             overlap_bytes,
             pending: Vec::with_capacity(overlap_bytes * 2),
+            covered_spans: Vec::new(),
         }
+    }
+
+    fn set_next_pending(
+        &mut self,
+        next_pending: Vec<u8>,
+        raw_start: usize,
+        retained_covered: Vec<(usize, usize)>,
+    ) {
+        self.pending.zeroize();
+        self.pending = next_pending;
+        self.covered_spans = retained_covered
+            .into_iter()
+            .map(|(s, e)| (raw_start.saturating_add(s), raw_start.saturating_add(e)))
+            .collect();
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
@@ -1133,12 +1154,14 @@ impl RollingStderrScrubber {
                 let window_text = Zeroizing::new(
                     String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
                 );
-                let (confirmed, unresolved_start) = consume_confirmed_literals_preserving_tail(
-                    &window_text,
-                    &self.expanded_secrets,
-                    &self.first_bytes,
-                    self.max_pattern_len,
-                );
+                let (confirmed, unresolved_start, retained_covered) =
+                    consume_confirmed_literals_preserving_tail(
+                        &window_text,
+                        &self.expanded_secrets,
+                        &self.first_bytes,
+                        self.max_pattern_len,
+                        &self.covered_spans,
+                    );
                 if let Some(last_nl) = confirmed.rfind('\n') {
                     let completed_scrubbed =
                         scrub_regex_only(&confirmed[..last_nl], &self.home_dir);
@@ -1153,8 +1176,7 @@ impl RollingStderrScrubber {
                     next_pending.extend_from_slice(rest_confirmed.as_bytes());
                     next_pending.extend_from_slice(retained_raw.as_bytes());
                     next_pending.extend_from_slice(&tail_raw);
-                    self.pending.zeroize();
-                    self.pending = next_pending;
+                    self.set_next_pending(next_pending, rest_confirmed.len(), retained_covered);
                     return emitted;
                 }
             }
@@ -1170,12 +1192,14 @@ impl RollingStderrScrubber {
                 let window_text = Zeroizing::new(
                     String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
                 );
-                let (confirmed, unresolved_start) = consume_confirmed_literals_preserving_tail(
-                    &window_text,
-                    &self.expanded_secrets,
-                    &self.first_bytes,
-                    self.max_pattern_len,
-                );
+                let (confirmed, unresolved_start, retained_covered) =
+                    consume_confirmed_literals_preserving_tail(
+                        &window_text,
+                        &self.expanded_secrets,
+                        &self.first_bytes,
+                        self.max_pattern_len,
+                        &self.covered_spans,
+                    );
                 let retained_raw = &window_text[unresolved_start..];
                 if confirmed.len() > self.overlap_bytes {
                     let scrubbed_confirmed =
@@ -1195,8 +1219,11 @@ impl RollingStderrScrubber {
                             next_pending.extend_from_slice(rest_scrubbed.as_bytes());
                             next_pending.extend_from_slice(retained_raw.as_bytes());
                             next_pending.extend_from_slice(&tail_raw);
-                            self.pending.zeroize();
-                            self.pending = next_pending;
+                            self.set_next_pending(
+                                next_pending,
+                                rest_scrubbed.len(),
+                                retained_covered,
+                            );
                         }
                     } else {
                         let mut next_pending = Vec::with_capacity(
@@ -1205,8 +1232,7 @@ impl RollingStderrScrubber {
                         next_pending.extend_from_slice(confirmed.as_bytes());
                         next_pending.extend_from_slice(retained_raw.as_bytes());
                         next_pending.extend_from_slice(&tail_raw);
-                        self.pending.zeroize();
-                        self.pending = next_pending;
+                        self.set_next_pending(next_pending, confirmed.len(), retained_covered);
                     }
                 } else {
                     // Literal replacement already compressed >= 2*overlap_bytes down to <= overlap_bytes:
@@ -1216,8 +1242,7 @@ impl RollingStderrScrubber {
                     next_pending.extend_from_slice(confirmed.as_bytes());
                     next_pending.extend_from_slice(retained_raw.as_bytes());
                     next_pending.extend_from_slice(&tail_raw);
-                    self.pending.zeroize();
-                    self.pending = next_pending;
+                    self.set_next_pending(next_pending, confirmed.len(), retained_covered);
                 }
             }
         }
@@ -1227,16 +1252,19 @@ impl RollingStderrScrubber {
 
     pub fn finish(&mut self) -> Vec<String> {
         if self.pending.is_empty() {
+            self.covered_spans.clear();
             return Vec::new();
         }
+        let pre_covered = std::mem::take(&mut self.covered_spans);
         let raw = Zeroizing::new(std::mem::take(&mut self.pending));
         let text = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
-        let (confirmed, _) = consume_confirmed_literals(
+        let (confirmed, _, _) = consume_confirmed_literals(
             &text,
             &self.expanded_secrets,
             &self.first_bytes,
             self.max_pattern_len,
             false,
+            &pre_covered,
         );
         let scrubbed = scrub_regex_only(&confirmed, &self.home_dir);
         let mut out = Vec::new();
@@ -1248,18 +1276,27 @@ impl RollingStderrScrubber {
 }
 
 /// Scans `text` for ALL confirmed literal secret matches, merges overlapping or adjacent match
-/// intervals `[start, end)` into union spans so an earlier shorter secret never exposes the
-/// trailing suffix of an overlapping longer secret (nor expands short diagnostics past 16 KiB),
-/// and replaces each merged span with a single `[REDACTED_ENV]` marker. When `preserve_tail` is
-/// true, retains any unresolved strict-prefix tail (holding back overlapping short trailing spans
-/// so chunk-boundary overlaps like `["xxab", "abcdef"]` across `"xxabc"` + `"def"` never leak).
+/// intervals `[start, end)` (including any pre-covered retained spans `pre_covered`) into union
+/// spans so an earlier shorter secret never exposes the trailing suffix of an overlapping longer
+/// secret (nor expands short diagnostics past 16 KiB), and replaces each merged span with a single
+/// `[REDACTED_ENV]` marker. When `preserve_tail` is true, returns
+/// `(confirmed, unresolved_start, retained_covered)` where `retained_covered` holds exact byte
+/// ranges relative to `unresolved_start` for already-confirmed bytes retained across reads.
 fn consume_confirmed_literals_preserving_tail(
     text: &str,
     patterns: &[SecretString],
     first_bytes: &[bool; 256],
     max_pattern_len: usize,
-) -> (Zeroizing<String>, usize) {
-    consume_confirmed_literals(text, patterns, first_bytes, max_pattern_len, true)
+    pre_covered: &[(usize, usize)],
+) -> (Zeroizing<String>, usize, Vec<(usize, usize)>) {
+    consume_confirmed_literals(
+        text,
+        patterns,
+        first_bytes,
+        max_pattern_len,
+        true,
+        pre_covered,
+    )
 }
 
 fn consume_confirmed_literals(
@@ -1268,16 +1305,33 @@ fn consume_confirmed_literals(
     first_bytes: &[bool; 256],
     max_pattern_len: usize,
     preserve_tail: bool,
-) -> (Zeroizing<String>, usize) {
-    if patterns.is_empty() || max_pattern_len == 0 {
-        return (Zeroizing::new(text.to_string()), text.len());
+    pre_covered: &[(usize, usize)],
+) -> (Zeroizing<String>, usize, Vec<(usize, usize)>) {
+    if (patterns.is_empty() || max_pattern_len == 0) && pre_covered.is_empty() {
+        return (Zeroizing::new(text.to_string()), text.len(), Vec::new());
     }
     let bytes = text.as_bytes();
     let len = bytes.len();
 
     // 1. Collect all confirmed literal match spans `[start, end)` across every starting byte
-    //    position and merge overlapping/adjacent intervals (`start <= prev_end`).
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    //    position, include any pre-covered retained spans, and merge overlapping/adjacent
+    //    intervals (`start <= prev_end`).
+    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+    for &(ps, pe) in pre_covered {
+        if ps < pe && ps < len {
+            let mut pre_start = ps.min(len);
+            while pre_start > 0 && !text.is_char_boundary(pre_start) {
+                pre_start -= 1;
+            }
+            let mut pre_end = pe.min(len);
+            while pre_end < len && !text.is_char_boundary(pre_end) {
+                pre_end += 1;
+            }
+            if pre_start < pre_end {
+                raw_spans.push((pre_start, pre_end));
+            }
+        }
+    }
     let mut i = 0usize;
     while i < len {
         let b = bytes[i];
@@ -1296,24 +1350,29 @@ fn consume_confirmed_literals(
             }
         }
         if longest_match > 0 {
-            let end = i + longest_match;
-            if let Some(last) = spans.last_mut() {
-                if i <= last.1 {
-                    last.1 = last.1.max(end);
-                } else {
-                    spans.push((i, end));
-                }
-            } else {
-                spans.push((i, end));
-            }
+            raw_spans.push((i, i + longest_match));
         }
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
+    }
+    raw_spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+    for (s, e) in raw_spans {
+        if let Some(last) = spans.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+            } else {
+                spans.push((s, e));
+            }
+        } else {
+            spans.push((s, e));
+        }
     }
 
     // 2. When streaming (`preserve_tail`), locate the earliest unresolved strict-prefix tail in
     //    the final `max_pattern_len - 1` bytes so a split pattern completes on the next chunk.
     let mut unresolved_start = len;
+    let mut retained_covered_abs: Vec<(usize, usize)> = Vec::new();
     if preserve_tail && max_pattern_len > 1 {
         let scan_start = len.saturating_sub(max_pattern_len - 1);
         for pos in scan_start..len {
@@ -1331,18 +1390,27 @@ fn consume_confirmed_literals(
             }
         }
 
-        // If a trailing merged span extends past `unresolved_start`, either hold the whole short
-        // span back (preventing cross-chunk leaks like `["xxab", "abcdef"]` on `"xxabc"|"def"`),
-        // or — for long repeated streams exceeding `2 * max_pattern_len` — clamp at
-        // `unresolved_start` so buffered memory remains strictly O(1).
+        // Handle any trailing merged spans extending past `unresolved_start`:
+        // - If `s >= unresolved_start`, keep `unresolved_start` untouched (never advance past an
+        //   earlier strict prefix) and record `[s, e)` in `retained_covered_abs`.
+        // - If a short span straddles `unresolved_start` (`len - s <= 2 * max_pattern_len`), hold
+        //   the whole span back (`unresolved_start = s`) while preserving its coverage.
+        // - For long repeated streams exceeding `2 * max_pattern_len`, clamp at `unresolved_start`
+        //   so buffered memory stays O(`max_pattern_len`), and record `[unresolved_start, e)` so
+        //   clamped secret bytes NEVER leak at EOF or on subsequent chunks.
         while let Some(&(s, e)) = spans.last() {
             if e <= unresolved_start {
                 break;
             }
-            if len.saturating_sub(s) <= max_pattern_len.saturating_mul(2) {
+            if s >= unresolved_start {
+                retained_covered_abs.push((s, e));
+                spans.pop();
+            } else if len.saturating_sub(s) <= max_pattern_len.saturating_mul(2) {
                 unresolved_start = s;
+                retained_covered_abs.push((s, e));
                 spans.pop();
             } else {
+                retained_covered_abs.push((unresolved_start, e));
                 if let Some(last) = spans.last_mut() {
                     last.1 = unresolved_start;
                 }
@@ -1350,6 +1418,11 @@ fn consume_confirmed_literals(
             }
         }
     }
+    retained_covered_abs.reverse();
+    let retained_covered: Vec<(usize, usize)> = retained_covered_abs
+        .into_iter()
+        .map(|(s, e)| (s - unresolved_start, e - unresolved_start))
+        .collect();
 
     // 3. Emit confirmed prefix `[0..unresolved_start)`, replacing each merged span with one
     //    `[REDACTED_ENV]` marker (and collapsing adjacent markers across chunk re-scans).
@@ -1372,7 +1445,7 @@ fn consume_confirmed_literals(
         confirmed.push_str(&text[cursor..unresolved_start]);
     }
 
-    (confirmed, unresolved_start)
+    (confirmed, unresolved_start, retained_covered)
 }
 
 fn scrub_regex_only(input: &str, home_dir: &str) -> String {
@@ -2203,5 +2276,105 @@ mod tests {
         out3.extend(s2_split.push_chunk(b"def post\n"));
         out3.extend(s2_split.finish());
         assert_eq!(out3, vec!["pre [REDACTED_ENV] post"]);
+    }
+
+    #[test]
+    fn test_clamped_overlapping_span_preserves_coverage_through_eof_and_next_chunk() {
+        // Reproduces exact PRRT_kwDOWMZQe87GIE1G scenario: long merged span (`"x".repeat(30) +
+        // "SECRET_TAIL"`) clamped before strict prefix `"SECRET_TAIL"` (prefix of `"SECRET_TAILz"`).
+        // `SECRET_TAIL` was already matched by `"xxxSECRET_TAIL"` and MUST remain redacted both at
+        // EOF (`finish()`) AND when a subsequent non-matching chunk arrives!
+        let explicit = [
+            SecretString::from("xxx".to_string()),
+            SecretString::from("xxxSECRET_TAIL".to_string()),
+            SecretString::from("SECRET_TAILz".to_string()),
+        ];
+
+        // Case 1: EOF immediately after clamped newline chunk.
+        let mut s_eof =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let payload = format!("lead\n{}SECRET_TAIL", "x".repeat(30));
+        let mut out_eof = s_eof.push_chunk(payload.as_bytes());
+        out_eof.extend(s_eof.finish());
+        assert_eq!(out_eof, vec!["lead", "[REDACTED_ENV]"]);
+        assert!(
+            !out_eof.join("\n").contains("SECRET_TAIL"),
+            "clamped covered suffix must never leak at EOF: {out_eof:?}"
+        );
+
+        // Case 2: Subsequent chunk does NOT complete `SECRET_TAILz`, yet `SECRET_TAIL` stays redacted.
+        let mut s_nonmatch =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let mut out_nm = s_nonmatch.push_chunk(payload.as_bytes());
+        out_nm.extend(s_nonmatch.push_chunk(b"_plain after\n"));
+        out_nm.extend(s_nonmatch.finish());
+        assert_eq!(out_nm, vec!["lead", "[REDACTED_ENV]_plain after"]);
+
+        // Case 3: Subsequent chunk DOES complete `SECRET_TAILz`, redacting the entire `SECRET_TAILz`.
+        let mut s_match =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let mut out_m = s_match.push_chunk(payload.as_bytes());
+        out_m.extend(s_match.push_chunk(b"z after\n"));
+        out_m.extend(s_match.finish());
+        assert_eq!(out_m, vec!["lead", "[REDACTED_ENV] after"]);
+
+        // Case 4: Long newline-free stream hits Branch 2 clamp while keeping `pending` strictly
+        // bounded and redacting `SECRET_TAIL` at EOF.
+        let mut s_nonl =
+            RollingStderrScrubber::new_with_explicit_secrets("/tmp/test-home", &[], &explicit);
+        let nonl_payload = format!("{}SECRET_TAIL", "x".repeat(20_000));
+        let mut out_nonl = s_nonl.push_chunk(nonl_payload.as_bytes());
+        assert!(
+            s_nonl.pending.len() <= s_nonl.overlap_bytes * 2,
+            "pending buffer must stay strictly bounded: {}",
+            s_nonl.pending.len()
+        );
+        out_nonl.extend(s_nonl.finish());
+        assert_eq!(out_nonl, vec!["[REDACTED_ENV]"]);
+
+        // Case 5: Short secret (`XY`) inside an earlier strict prefix (`AB_XY` of `AB_XY_ZZ`)
+        // must NOT advance `unresolved_start` past `AB_` nor leak `AB_` when `_ZZ` completes.
+        let nested_explicit = [
+            SecretString::from("AB_XY_ZZ".to_string()),
+            SecretString::from("XY".to_string()),
+        ];
+        let mut s_nested = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &nested_explicit,
+        );
+        let mut out_n = s_nested.push_chunk(b"lead\nAB_XY");
+        out_n.extend(s_nested.push_chunk(b"_ZZ\n"));
+        out_n.extend(s_nested.finish());
+        assert_eq!(out_n, vec!["lead", "[REDACTED_ENV]"]);
+
+        // Case 6: Long clamped span (`xxx...AB`) + plaintext gap (`_p_`) + trailing short secret
+        // (`XY`) inside strict prefix (`AB_p_XY` of `AB_p_XY_ZZ`) preserves exact per-span
+        // coverage without falsely redacting `_p_` at EOF or leaking `AB`/`XY`.
+        let gapped_explicit = [
+            SecretString::from("xxx".to_string()),
+            SecretString::from("xxxAB".to_string()),
+            SecretString::from("XY".to_string()),
+            SecretString::from("AB_p_XY_ZZ".to_string()),
+        ];
+        let gapped_payload = format!("lead\n{}AB_p_XY", "x".repeat(30));
+        let mut s_gap_eof = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &gapped_explicit,
+        );
+        let mut out_ge = s_gap_eof.push_chunk(gapped_payload.as_bytes());
+        out_ge.extend(s_gap_eof.finish());
+        assert_eq!(out_ge, vec!["lead", "[REDACTED_ENV]_p_[REDACTED_ENV]"]);
+
+        let mut s_gap_complete = RollingStderrScrubber::new_with_explicit_secrets(
+            "/tmp/test-home",
+            &[],
+            &gapped_explicit,
+        );
+        let mut out_gc = s_gap_complete.push_chunk(gapped_payload.as_bytes());
+        out_gc.extend(s_gap_complete.push_chunk(b"_ZZ\n"));
+        out_gc.extend(s_gap_complete.finish());
+        assert_eq!(out_gc, vec!["lead", "[REDACTED_ENV]"]);
     }
 }

@@ -913,6 +913,18 @@ final class V2_5Tests: XCTestCase {
             en.serverToolsBrokerOfflineSyncPendingWarning,
             vi.serverToolsBrokerOfflineSyncPendingWarning
         )
+        XCTAssertNotEqual(
+            en.noticeToolPolicySynced(serverName: "gh"),
+            vi.noticeToolPolicySynced(serverName: "gh")
+        )
+        XCTAssertNotEqual(
+            en.noticeToolPinSynced(serverName: "gh"),
+            vi.noticeToolPinSynced(serverName: "gh")
+        )
+        XCTAssertNotEqual(
+            en.noticeToolPinSynced(serverName: "gh"),
+            en.noticeToolPolicyUpdated(serverName: "gh")
+        )
     }
 
     // MARK: - 8. CodeRabbit Round 1 Regressions
@@ -1580,6 +1592,20 @@ final class V2_5Tests: XCTestCase {
             AppCoordinator.canonicalRemoteUrlForComparison("https://example.org/mcp"),
             "Path case must be preserved"
         )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://EXAMPLE.org:/mcp"),
+            "https://example.org:/mcp",
+            "Explicit empty port must preserve trailing colon"
+        )
+        XCTAssertNotEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://example.org:/mcp"),
+            AppCoordinator.canonicalRemoteUrlForComparison("https://example.org/mcp"),
+            "Empty port must remain distinct from omitted port in probe cache key"
+        )
+        XCTAssertEqual(
+            AppCoordinator.canonicalRemoteUrlForComparison("https://[::1]:/mcp"),
+            "https://[::1]:/mcp"
+        )
 
         let sockPath = "/tmp/mcppulse-v25-probe-\(getpid())-\(Int.random(in: 1...9999)).sock"
         Darwin.unlink(sockPath)
@@ -1737,17 +1763,29 @@ final class V2_5Tests: XCTestCase {
             }
             XCTAssertTrue(coord.isConnected)
 
-            // 1. Persisting pending broker-sync warnings on coordinator survives sheet close/reopen.
-            let savedWarning = PendingBrokerSync(
+            // 1. Persisting pending broker-sync warnings per channel on coordinator survives sheet close/reopen
+            //    AND clearing one channel NEVER erases a concurrent warning on the sibling channel!
+            let policyWarning = PendingBrokerSync(
+                channel: .toolPolicy,
+                warningMessage: "policy saved in state DB, broker offline"
+            )
+            let pinWarning = PendingBrokerSync(
                 channel: .toolPin,
                 warningMessage: "strict-block saved in state DB, broker offline"
             )
-            coord.setPendingBrokerSyncByChannel([.toolPin: savedWarning], for: "srv-1")
+            coord.setPendingBrokerSync(policyWarning, for: "srv-1", channel: .toolPolicy)
+            coord.setPendingBrokerSync(pinWarning, for: "srv-1", channel: .toolPin)
             let reopenedState = ServerToolsSheetState(
                 pendingBrokerSyncByChannel: coord.pendingBrokerSyncByChannel(for: "srv-1")
             )
-            XCTAssertEqual(reopenedState.pendingBrokerSyncByChannel[.toolPin], savedWarning)
+            XCTAssertEqual(reopenedState.pendingBrokerSyncByChannel[.toolPolicy], policyWarning)
+            XCTAssertEqual(reopenedState.pendingBrokerSyncByChannel[.toolPin], pinWarning)
             XCTAssertTrue(coord.pendingBrokerSyncByChannel(for: "srv-other").isEmpty)
+
+            // Clearing `.toolPin` leaves `.toolPolicy` intact (per-channel update, never whole-map overwrite).
+            coord.setPendingBrokerSync(nil, for: "srv-1", channel: .toolPin)
+            XCTAssertEqual(coord.pendingBrokerSyncByChannel(for: "srv-1")[.toolPolicy], policyWarning)
+            XCTAssertNil(coord.pendingBrokerSyncByChannel(for: "srv-1")[.toolPin])
 
             // 2. Replayed ACK (`replayed: true, broker_applied: true`) MUST NOT confirm broker sync!
             await mock.setGovernanceReply(brokerApplied: true, replayed: true)
@@ -1762,19 +1800,23 @@ final class V2_5Tests: XCTestCase {
             XCTAssertFalse(policyReplayed, "Replayed reload ACK must not clear broker-sync warning")
             XCTAssertFalse(pinReplayed, "Replayed pin reload ACK must not clear broker-sync warning")
 
-            // 3. Fresh non-replayed ACK (`replayed: false, broker_applied: true`) confirms sync
-            //    and sends DISTINCT fresh idempotency keys + `reload_only: true` for pin sync!
+            // 3. Fresh non-replayed ACK (`replayed: false, broker_applied: true`) confirms sync,
+            //    sets accurate sync banner copy (distinct from policy-edit copy), and sends
+            //    DISTINCT fresh idempotency keys + `reload_only: true` for pin sync!
             await mock.setGovernanceReply(brokerApplied: true, replayed: false)
             let policyFresh = try await coord.retryServerToolPolicyBrokerSync(
                 serverId: "srv-1",
                 serverName: "github"
             )
+            XCTAssertTrue(policyFresh)
+            XCTAssertEqual(coord.bannerNotice, L10n(.en).noticeToolPolicySynced(serverName: "github"))
+
             let pinFresh = try await coord.retryToolPinBrokerSync(
                 serverId: "srv-1",
                 serverName: "github"
             )
-            XCTAssertTrue(policyFresh)
             XCTAssertTrue(pinFresh)
+            XCTAssertEqual(coord.bannerNotice, L10n(.en).noticeToolPinSynced(serverName: "github"))
 
             let govCalls = await mock.recordedGovernanceCalls()
             XCTAssertEqual(govCalls.count, 4)
@@ -1782,14 +1824,18 @@ final class V2_5Tests: XCTestCase {
             let pinCalls = govCalls.filter { $0.command == "set_tool_pin_strict_block" }
             XCTAssertEqual(policyCalls.count, 2)
             XCTAssertEqual(pinCalls.count, 2)
+            let firstPolicyCall = try XCTUnwrap(policyCalls.first)
+            let secondPolicyCall = try XCTUnwrap(policyCalls.dropFirst().first)
+            let firstPinCall = try XCTUnwrap(pinCalls.first)
+            let secondPinCall = try XCTUnwrap(pinCalls.dropFirst().first)
             XCTAssertNotEqual(
-                policyCalls[0].idempotencyKey,
-                policyCalls[1].idempotencyKey,
+                firstPolicyCall.idempotencyKey,
+                secondPolicyCall.idempotencyKey,
                 "Each policy broker-sync retry must generate a fresh idempotency key"
             )
             XCTAssertNotEqual(
-                pinCalls[0].idempotencyKey,
-                pinCalls[1].idempotencyKey,
+                firstPinCall.idempotencyKey,
+                secondPinCall.idempotencyKey,
                 "Each pin broker-sync retry must generate a fresh idempotency key"
             )
             XCTAssertTrue(
@@ -1797,8 +1843,8 @@ final class V2_5Tests: XCTestCase {
                 "Pin broker-sync retry must always send reload_only: true"
             )
 
-            // Clearing coordinator storage removes entry cleanly.
-            coord.setPendingBrokerSyncByChannel([:], for: "srv-1")
+            // Clearing remaining channel removes server entry cleanly from coordinator map.
+            coord.setPendingBrokerSync(nil, for: "srv-1", channel: .toolPolicy)
             XCTAssertTrue(coord.pendingServerToolsBrokerSync.isEmpty)
 
             coord.stop()

@@ -1020,18 +1020,29 @@ fn collect_configured_vscode_roots(
     let mut visited = HashSet::new();
     let mut current: Option<&RawProcess> = Some(proc);
     let mut hops = 0usize;
+    let mut saw_vscode_host = false;
 
     while let Some(cur) = current {
         if hops >= 16 || !visited.insert(cur.pid) {
             break;
         }
+        let is_vscode_host = cur.pid != proc.pid && match_host_signature(cur) == Some("VS Code");
+        if saw_vscode_host && !is_vscode_host {
+            // Left the contiguous VS Code host process tree that established attribution.
+            break;
+        }
+        if is_vscode_host {
+            saw_vscode_host = true;
+        }
         let cwd = cur.cwd.as_deref();
-        for (k, v) in &cur.env_pairs_redacted_handle {
-            if k.eq_ignore_ascii_case("VSCODE_EXTENSIONS") {
-                push_configured_root(&mut roots.ext_roots, v.expose_secret(), cwd);
+        if cur.pid == proc.pid || is_vscode_host {
+            for (k, v) in &cur.env_pairs_redacted_handle {
+                if k.eq_ignore_ascii_case("VSCODE_EXTENSIONS") {
+                    push_configured_root(&mut roots.ext_roots, v.expose_secret(), cwd);
+                }
             }
         }
-        if cur.pid != proc.pid {
+        if is_vscode_host {
             for val in extract_vscode_flag_values(&cur.args, "--extensions-dir") {
                 push_configured_root(&mut roots.ext_roots, &val, cwd);
             }

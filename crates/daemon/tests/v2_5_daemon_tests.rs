@@ -5328,3 +5328,274 @@ async fn test_v2_5_r5_reload_only_strict_block_policy_serialization_superseded_b
     redirect_task.abort();
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_v2_5_r6_drift_rejection_recovery_superseded_hints_and_wrapped_bind_sleep_warning() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "r6srv": { "command": "/bin/echo", "args": ["hello"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+    let paths = handle.paths.clone();
+
+    let tools_v1 = vec![json!({
+        "name": "alpha",
+        "description": "alpha tool",
+        "inputSchema": { "type": "object", "properties": {} }
+    })];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let observed_h = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "r6srv");
+    }
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__r6srv".into(),
+            config_fingerprint: "fp-r6".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            resources_json: "[]".into(),
+            prompts_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__r6srv".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: observed_h.into(),
+            added_tools: vec!["suspicious".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_020,
+        })
+        .await;
+
+    let allow_broker = Arc::new(AtomicBool::new(false));
+    let allow_c = Arc::clone(&allow_broker);
+    let db_path_r6 = paths.state_db_path.clone();
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        if !allow_c.load(Ordering::SeqCst) {
+            return Ok(BrokerControlReply::Error(ApiError::new(
+                ErrorCode::ErrDaemonDown,
+                "simulated broker reload outage",
+            )));
+        }
+        match cmd {
+            BrokerControlCommand::ReloadToolPins { ref server_id } => {
+                let rev = StateDb::open(&db_path_r6)
+                    .ok()
+                    .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                    .map(|p| p.updated_at.max(0) as u64);
+                Ok(BrokerControlReply::Ack {
+                    config_version: rev,
+                })
+            }
+            BrokerControlCommand::InvalidateConfig { config_version, .. } => {
+                Ok(BrokerControlReply::Ack {
+                    config_version: Some(config_version),
+                })
+            }
+            _ => Ok(BrokerControlReply::Ack {
+                config_version: None,
+            }),
+        }
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(9997)).await;
+
+    // 1. Wrapped BindKeychainEnv unconfirmed warning must recommend `proxy sleep` / restart broker
+    //    and MUST NOT recommend `proxy refresh` (PRRT_kwDOWMZQe87GIE2B).
+    let wrap_bind_warn = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r6-wrap-bind-warn"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "r6srv".into(),
+                env_key: "PLAIN_KEY".into(),
+                keychain_ref: "keychain://r6_tok".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    let warn_str = wrap_bind_warn["warning"].as_str().unwrap_or_default();
+    assert!(
+        warn_str.contains("proxy sleep"),
+        "expected wrapped bind warning to recommend proxy sleep: {warn_str}"
+    );
+    assert!(
+        !warn_str.contains("proxy refresh"),
+        "wrapped bind warning must not recommend proxy refresh: {warn_str}"
+    );
+
+    // 2. Policy & strict-block confirmation failures direct callers to reload-only recovery
+    //    (PRRT_kwDOWMZQe87GIE2Q).
+    let pol_err = match send_rpc(
+        &handle.socket_path,
+        Some("r6-pol-hint"),
+        Command::SetServerToolPolicy {
+            server_id: "cursor__r6srv".into(),
+            mode: None,
+            set_tools: vec![ToolPolicyEntryDto {
+                tool_name: "alpha".into(),
+                enabled: false,
+            }],
+            reset: false,
+        },
+    )
+    .await
+    .payload
+    {
+        ResponsePayload::Error(e) => e,
+        other => panic!("expected ErrBrokerUnavailable, got {other:?}"),
+    };
+    assert_eq!(pol_err.code, ErrorCode::ErrBrokerUnavailable);
+    assert!(
+        pol_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("empty SetServerToolPolicy")),
+        "policy error hint should direct to empty SetServerToolPolicy reload: {:?}",
+        pol_err.hint
+    );
+
+    let sb_err = match send_rpc(
+        &handle.socket_path,
+        Some("r6-sb-hint"),
+        Command::SetToolPinStrictBlock {
+            server_id: "cursor__r6srv".into(),
+            strict_block: false,
+            reload_only: false,
+        },
+    )
+    .await
+    .payload
+    {
+        ResponsePayload::Error(e) => e,
+        other => panic!("expected ErrBrokerUnavailable, got {other:?}"),
+    };
+    assert_eq!(sb_err.code, ErrorCode::ErrBrokerUnavailable);
+    assert!(
+        sb_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("reload_only=true")),
+        "strict-block error hint should direct to reload_only=true: {:?}",
+        sb_err.hint
+    );
+
+    // 3. Drift rejection saves strict_block=true, fails broker reload -> another caller disables
+    //    strict_block=false (keeping the exact same observed_tools_sha256!) -> retrying the
+    //    rejection MUST report superseded=true and NEVER overwrite strict_block=false back to true
+    //    (PRRT_kwDOWMZQe87GIE2I).
+    let rej_err = match send_rpc(
+        &handle.socket_path,
+        Some("r6-drift-rej-1"),
+        Command::ResolveReviewItem {
+            instance_key: "drift:cursor__r6srv".into(),
+            approve: false,
+            expected_config_hmac: observed_h.into(),
+            idempotency_key: None,
+        },
+    )
+    .await
+    .payload
+    {
+        ResponsePayload::Error(e) => e,
+        other => panic!("expected ErrBrokerUnavailable on drift rejection, got {other:?}"),
+    };
+    assert_eq!(rej_err.code, ErrorCode::ErrBrokerUnavailable);
+    assert!(rej_err
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("reload_only=true")));
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__r6srv").unwrap().unwrap();
+        assert!(pin.strict_block);
+        assert_eq!(pin.drift_state, "blocked");
+        assert_eq!(pin.observed_tools_sha256.as_deref(), Some(observed_h));
+    }
+
+    // Broker recovers; another caller intentionally disables strict_block (keeping observed_h!).
+    allow_broker.store(true, Ordering::SeqCst);
+    let disable_sb = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r6-disable-sb-concurrent"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__r6srv".into(),
+                strict_block: false,
+                reload_only: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(disable_sb["strict_block"], false);
+    assert_eq!(disable_sb["drift_state"], "drifted");
+    assert_eq!(disable_sb["broker_applied"], true);
+
+    // Original caller retries the failed rejection -> must detect pin revision changed and report
+    // superseded=true WITHOUT overwriting strict_block=false back to true!
+    let rej_retry = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r6-drift-rej-1"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__r6srv".into(),
+                approve: false,
+                expected_config_hmac: observed_h.into(),
+                idempotency_key: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(rej_retry["resolved"], false);
+    assert_eq!(rej_retry["superseded"], true);
+    assert_eq!(rej_retry["strict_block"], false);
+    assert_eq!(rej_retry["drift_state"], "drifted");
+    assert_eq!(rej_retry["broker_applied"], false);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__r6srv").unwrap().unwrap();
+        assert!(
+            !pin.strict_block,
+            "retried drift rejection must NOT overwrite newer strict_block=false"
+        );
+        assert_eq!(pin.drift_state, "drifted");
+    }
+
+    handle.shutdown().await;
+}

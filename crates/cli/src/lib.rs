@@ -2464,8 +2464,8 @@ async fn handle_keychain_bind_cli(
     let key = (!dry_run).then(|| idempotency_key.unwrap_or_else(new_idem_key));
     let trimmed_ref = keychain_ref.trim().to_string();
     let trimmed_env = env_key.trim().to_string();
-    let val = match session
-        .send(
+    let (mut val, replayed) = match session
+        .send_with_meta(
             Command::BindKeychainEnv {
                 client: client.clone(),
                 server_name: server.clone(),
@@ -2477,10 +2477,15 @@ async fn handle_keychain_bind_cli(
         )
         .await
     {
-        Ok(v) => v,
+        Ok(res) => res,
         Err(err) => return emit_v25_client_error(json, &err),
     };
     if json {
+        if replayed {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("replayed".to_string(), serde_json::Value::Bool(true));
+            }
+        }
         println!("{val}");
     } else {
         println!(
@@ -2491,6 +2496,7 @@ async fn handle_keychain_bind_cli(
                 &trimmed_env,
                 &trimmed_ref,
                 dry_run,
+                replayed,
                 &val,
             )
         );

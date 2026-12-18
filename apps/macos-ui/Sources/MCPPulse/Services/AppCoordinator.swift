@@ -694,10 +694,25 @@ public final class AppCoordinator {
         pendingServerToolsBrokerSync[serverId] ?? [:]
     }
 
-    public func setPendingBrokerSyncByChannel(
-        _ map: [ServerToolsBrokerSyncChannel: PendingBrokerSync],
-        for serverId: String
+    public func pendingBrokerSyncs(for serverId: String) -> [PendingBrokerSync] {
+        let map = pendingServerToolsBrokerSync[serverId] ?? [:]
+        return ServerToolsBrokerSyncChannel.allCases.compactMap { map[$0] }
+    }
+
+    /// Updates or clears a single channel's pending broker-sync warning for `serverId`
+    /// without overwriting sibling channels (prevents stale sheet instances from erasing
+    /// warnings recorded concurrently on another channel).
+    public func setPendingBrokerSync(
+        _ pending: PendingBrokerSync?,
+        for serverId: String,
+        channel: ServerToolsBrokerSyncChannel
     ) {
+        var map = pendingServerToolsBrokerSync[serverId] ?? [:]
+        if let pending {
+            map[channel] = pending
+        } else {
+            map.removeValue(forKey: channel)
+        }
         if map.isEmpty {
             pendingServerToolsBrokerSync.removeValue(forKey: serverId)
         } else {
@@ -2620,7 +2635,7 @@ public final class AppCoordinator {
         let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
         lastErrorMessage = nil
         if brokerConfirmed {
-            bannerNotice = l10n.noticeToolPolicyUpdated(serverName: serverName)
+            bannerNotice = l10n.noticeToolPolicySynced(serverName: serverName)
         }
         refreshSnapshot()
         refreshAudit()
@@ -2647,7 +2662,7 @@ public final class AppCoordinator {
         let brokerConfirmed = (reply.value["broker_applied"]?.boolValue == true) && !reply.replayed
         lastErrorMessage = nil
         if brokerConfirmed {
-            bannerNotice = l10n.noticeToolPolicyUpdated(serverName: serverName)
+            bannerNotice = l10n.noticeToolPinSynced(serverName: serverName)
         }
         refreshSnapshot()
         refreshAudit()
@@ -2729,7 +2744,8 @@ public final class AppCoordinator {
 
         guard let portStr else { return String(hostPart) }
         if portStr.isEmpty {
-            return String(hostPart)
+            // Preserve explicit empty port (`example.org:`) distinct from omitted port (`example.org`).
+            return "\(hostPart):"
         }
         guard portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
               let portNum = UInt16(portStr)

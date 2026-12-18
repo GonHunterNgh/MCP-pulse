@@ -787,7 +787,7 @@ fn classify_remote_subtype(
         }
     }
     match select_first_nonblank_url_with_field(url, server_url, http_url) {
-        Some((UrlFieldKind::HttpUrl | UrlFieldKind::ServerUrl, winning_url)) => {
+        Some((UrlFieldKind::HttpUrl, winning_url)) => {
             let lower = winning_url.to_ascii_lowercase();
             if lower.starts_with("ws://") || lower.starts_with("wss://") {
                 RemoteTransportSubtype::WebSocket

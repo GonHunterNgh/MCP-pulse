@@ -1770,21 +1770,51 @@ fn test_r3_url_path_sse_inference_codex_sse_readback_guard_and_opencode_dual_env
         );
     }
     for client in [ClientId::Antigravity, ClientId::Windsurf] {
-        let (written, _) = adapter_for(client)
-            .patch_inject_remote_server("{}\n", "streamable_on_sse", &streamable_at_sse_path)
-            .unwrap();
-        let readback = adapter_for(client).list_servers(&written).unwrap();
-        let srv = readback
-            .iter()
-            .find(|s| s.name == "streamable_on_sse")
-            .unwrap();
-        assert_eq!(
-            srv.remote_transport,
-            Some(RemoteTransportSubtype::StreamableHttp),
-            "client {} must read back serverUrl at /sse as StreamableHttp",
+        // Antigravity and Windsurf persist only `serverUrl` without an explicit transport field,
+        // so injecting `StreamableHttp` at `/sse` MUST be rejected rather than degrading to SSE.
+        assert!(
+            matches!(
+                adapter_for(client).patch_inject_remote_server(
+                    "{}\n",
+                    "streamable_on_sse",
+                    &streamable_at_sse_path
+                ),
+                Err(CoreError::UnsupportedOperation { .. })
+            ),
+            "client {} must reject StreamableHttp at /sse when only serverUrl is persisted",
             client.slug()
         );
     }
+    // Legacy Windsurf `serverUrl` at `/sse` without explicit transport preserves `SseDeprecated`,
+    // and syncing it into Gemini CLI writes `"url"` (NOT `"httpUrl"`).
+    let windsurf_sse = r#"{"mcpServers":{"legacy_ws":{"serverUrl":"https://example.test/sse"}}}"#;
+    let ws_listed = adapter_for(ClientId::Windsurf)
+        .list_servers(windsurf_sse)
+        .unwrap();
+    assert_eq!(
+        ws_listed[0].remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+    let ws_spec = adapter_for(ClientId::Windsurf)
+        .extract_remote_server_spec(windsurf_sse, "legacy_ws")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ws_spec.transport_subtype,
+        RemoteTransportSubtype::SseDeprecated
+    );
+    let (gem_from_ws, _) = adapter_for(ClientId::GeminiCli)
+        .patch_inject_remote_server("{}\n", "legacy_ws", &ws_spec)
+        .unwrap();
+    let gem_from_ws_v: serde_json::Value = serde_json::from_str(&gem_from_ws).unwrap();
+    assert_eq!(
+        gem_from_ws_v["mcpServers"]["legacy_ws"]["url"],
+        "https://example.test/sse"
+    );
+    assert!(gem_from_ws_v["mcpServers"]["legacy_ws"]
+        .get("httpUrl")
+        .is_none());
+
     let ws_server_url = r#"{"mcpServers":{"ws_srv":{"serverUrl":"wss://example.com/ws"}}}"#;
     let ag_ws = adapter_for(ClientId::Antigravity)
         .list_servers(ws_server_url)

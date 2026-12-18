@@ -417,7 +417,7 @@ struct ServerToolsSheet: View {
 
             controlsSection
 
-            ForEach(sheetState.pendingBrokerSyncs) { pending in
+            ForEach(coordinator.pendingBrokerSyncs(for: serverId)) { pending in
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -780,16 +780,32 @@ struct ServerToolsSheet: View {
         }
     }
 
-    private func applySheetState(_ next: ServerToolsSheetState) {
-        sheetState = next
-        coordinator.setPendingBrokerSyncByChannel(next.pendingBrokerSyncByChannel, for: serverId)
+    private func liveSheetState() -> ServerToolsSheetState {
+        var current = sheetState
+        current.pendingBrokerSyncByChannel = coordinator.pendingBrokerSyncByChannel(for: serverId)
+        return current
+    }
+
+    private func applyChannelSheetState(
+        _ next: ServerToolsSheetState,
+        channel: ServerToolsBrokerSyncChannel
+    ) {
+        coordinator.setPendingBrokerSync(
+            next.pendingBrokerSyncByChannel[channel],
+            for: serverId,
+            channel: channel
+        )
+        var synced = next
+        synced.pendingBrokerSyncByChannel = coordinator.pendingBrokerSyncByChannel(for: serverId)
+        sheetState = synced
     }
 
     private func executeIntent(_ intent: ServerToolsWriteIntent) async {
+        let channel = intent.brokerSyncChannel
         await ServerToolsSheetState.performWriteAndReload(
             intent: intent,
-            getState: { self.sheetState },
-            setState: { self.applySheetState($0) },
+            getState: { self.liveSheetState() },
+            setState: { self.applyChannelSheetState($0, channel: channel) },
             l10n: l10n,
             write: {
                 switch intent {
@@ -832,8 +848,8 @@ struct ServerToolsSheet: View {
     private func retryBrokerSync(channel: ServerToolsBrokerSyncChannel) async {
         await ServerToolsSheetState.performBrokerSyncRetry(
             channel: channel,
-            getState: { self.sheetState },
-            setState: { self.applySheetState($0) },
+            getState: { self.liveSheetState() },
+            setState: { self.applyChannelSheetState($0, channel: channel) },
             l10n: l10n,
             syncBroker: {
                 switch channel {

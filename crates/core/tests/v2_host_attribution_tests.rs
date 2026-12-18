@@ -1290,6 +1290,37 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
         vec![],
         200_000_000,
     );
+    // Round 6: An unrelated intermediate wrapper process passing its own `--extensions-dir` MUST
+    // NOT be treated as the VS Code host's configured extension root!
+    let unrelated_wrapper = make_proc(
+        3650,
+        3500,
+        3650,
+        "my-wrapper",
+        "/usr/local/bin/my-wrapper",
+        &[
+            "/usr/local/bin/my-wrapper",
+            "--extensions-dir=/home/dev/wrapper-ext",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        10_000_000,
+    );
+    let child_under_wrapper = make_proc(
+        3651,
+        3650,
+        3651,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/wrapper-ext/saoudrizwan.claude-dev-3.8.0/dist",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
     let mut lineage3 = LineageTracker::new();
     let snap3 = classify_snapshot_with_options(
         &[
@@ -1299,6 +1330,8 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
             cline_under_userdata_root,
             workspace_still_native,
             cline_under_env_root,
+            unrelated_wrapper,
+            child_under_wrapper,
         ],
         &configured,
         &mut lineage3,
@@ -1313,4 +1346,9 @@ fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attributi
     assert_eq!(find3(3602).client, Some(ClientId::Cline));
     assert_eq!(find3(3603).client, Some(ClientId::VsCode));
     assert_eq!(find3(3604).client, Some(ClientId::Cline));
+    assert_eq!(
+        find3(3651).client,
+        Some(ClientId::VsCode),
+        "unrelated wrapper's --extensions-dir must NOT attribute child to Cline"
+    );
 }

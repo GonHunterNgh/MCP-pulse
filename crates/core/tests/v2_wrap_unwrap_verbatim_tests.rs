@@ -2731,12 +2731,96 @@ fn test_v2_5_round5_wal_staged_proof_and_audit_tail_repair() {
     assert_eq!(entries_after3.len(), 3);
     assert_eq!(entries_after3[2].tx_id, "tx-audit-r5-3");
 
-    //    (c) Irreparable binary garbage tail MUST fail without truncating or marking processed!
+    //    (c) Round 6: Watchdog `TxTimeout` sharing the same `tx_id` MUST NOT suppress the
+    //        eventual commit audit, while `CrossAppSync` (`SYNCED` vs recovery `COMMITTED`)
+    //        MUST deduplicate cleanly!
+    let timeout_entry = AuditEntry {
+        tx_id: "tx-timeout-then-commit".into(),
+        action: AuditAction::TxTimeout,
+        outcome: "TIMEOUT".into(),
+        ..entry1.clone()
+    };
+    let commit_after_timeout = AuditEntry {
+        tx_id: "tx-timeout-then-commit".into(),
+        action: AuditAction::ProfileApply,
+        outcome: "COMMITTED".into(),
+        ..entry1.clone()
+    };
+    h.audit.append_redacted(&timeout_entry).unwrap();
+    assert!(
+        h.audit
+            .append_idempotent(&h.db, &commit_after_timeout)
+            .unwrap(),
+        "TxTimeout with same tx_id must NOT suppress the commit audit"
+    );
+    let all_after_timeout = h.audit.read_entries_for_date(&date).unwrap();
+    assert!(all_after_timeout
+        .iter()
+        .any(|e| e.tx_id == "tx-timeout-then-commit" && e.action == AuditAction::TxTimeout));
+    assert!(all_after_timeout
+        .iter()
+        .any(|e| e.tx_id == "tx-timeout-then-commit" && e.action == AuditAction::ProfileApply));
+
+    let synced_normal = AuditEntry {
+        tx_id: "tx-sync-dedup-r6".into(),
+        action: AuditAction::CrossAppSync,
+        outcome: "SYNCED".into(),
+        ..entry1.clone()
+    };
+    let synced_recovery = AuditEntry {
+        tx_id: "tx-sync-dedup-r6".into(),
+        action: AuditAction::CrossAppSync,
+        outcome: "COMMITTED".into(),
+        ..entry1.clone()
+    };
+    h.audit.append_redacted(&synced_normal).unwrap();
+    assert!(
+        !h.audit.append_idempotent(&h.db, &synced_recovery).unwrap(),
+        "recovery COMMITTED must deduplicate against already-written CrossAppSync SYNCED"
+    );
+    assert!(h.db.is_tx_processed("tx-sync-dedup-r6").unwrap());
+    let sync_r6_count = h
+        .audit
+        .read_entries_for_date(&date)
+        .unwrap()
+        .iter()
+        .filter(|e| e.tx_id == "tx-sync-dedup-r6")
+        .count();
+    assert_eq!(sync_r6_count, 1);
+
+    //    (d) Round 6: Complete JSON object with unknown `action` and no trailing newline MUST
+    //        NOT be truncated — preserve it intact and return a diagnostic error!
+    let valid_snapshot = fs::read(&audit_file).unwrap();
+    let entry_future_blocked = AuditEntry {
+        tx_id: "tx-audit-r6-future-blocked".into(),
+        ..entry1.clone()
+    };
+    let mut raw_schema_invalid = valid_snapshot.clone();
+    raw_schema_invalid
+        .extend_from_slice(br#"{"tx_id":"tx-future","action":"unknown_future_action_v3"}"#);
+    fs::write(&audit_file, &raw_schema_invalid).unwrap();
+    let schema_err = h
+        .audit
+        .append_idempotent(&h.db, &entry_future_blocked)
+        .unwrap_err();
+    assert!(
+        schema_err.to_string().contains("incompatible"),
+        "expected schema-incompatibility diagnostic, got: {schema_err}"
+    );
+    assert_eq!(
+        fs::read(&audit_file).unwrap(),
+        raw_schema_invalid,
+        "complete schema-invalid JSON object MUST NOT be truncated"
+    );
+    assert!(!h.db.is_tx_processed(&entry_future_blocked.tx_id).unwrap());
+
+    //    (e) Irreparable binary garbage tail MUST fail without truncating or marking processed!
+    fs::write(&audit_file, &valid_snapshot).unwrap();
     let entry4 = AuditEntry {
         tx_id: "tx-audit-r5-4".into(),
         ..entry1.clone()
     };
-    let mut raw_corrupt = fs::read(&audit_file).unwrap();
+    let mut raw_corrupt = valid_snapshot;
     raw_corrupt.extend_from_slice(b"\x00\x01corrupt-tail");
     fs::write(&audit_file, &raw_corrupt).unwrap();
     assert!(
@@ -2749,4 +2833,24 @@ fn test_v2_5_round5_wal_staged_proof_and_audit_tail_repair() {
         raw_corrupt,
         "unsafe tail must remain untouched on disk"
     );
+
+    // 3. Round 6: `DbCleanupOnly` with `staged_path` retained removes the staged file durably
+    //    before clearing the journal (recoverable if interrupted after rollback decision).
+    let staged_cleanup_file = dst.with_file_name(".mcp.json.tmp.88888.0");
+    fs::write(&staged_cleanup_file, after).unwrap();
+    let j_db_cleanup = WalJournal {
+        tx_id: "tx-db-cleanup-staged".into(),
+        state: WalState::DbCleanupOnly,
+        staged_path: Some(staged_cleanup_file.clone()),
+        ..j
+    };
+    fs::write(
+        &h.paths.journal_path,
+        serde_json::to_vec(&j_db_cleanup).unwrap(),
+    )
+    .unwrap();
+    let rec_cleanup = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_cleanup.outcome, RecoveryOutcome::RolledBack);
+    assert!(!staged_cleanup_file.exists());
+    assert!(!h.paths.journal_path.exists());
 }

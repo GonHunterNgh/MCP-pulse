@@ -1632,11 +1632,7 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                if wal.unlink_journal().is_ok() {
-                    if let Some(ref sp) = journal.staged_path {
-                        let _ = fs::remove_file(sp);
-                    }
-                }
+                let _ = wal.cleanup_pre_rename_staged_failure(&mut journal, true, || Ok(()));
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
@@ -2112,24 +2108,11 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
-                    if wal.unlink_journal().is_ok() {
-                        if let Some(ref sp) = journal.staged_path {
-                            let _ = fs::remove_file(sp);
-                        }
-                    }
-                } else if intent_may_be_visible {
-                    let prev_staged = journal.staged_path.take();
-                    journal.state = WalState::DbCleanupOnly;
-                    journal.staged_dev = None;
-                    journal.staged_ino = None;
-                    wal.write_journal_atomic(&journal)?;
-                    if let Some(sp) = prev_staged {
-                        let _ = fs::remove_file(sp);
-                    }
-                } else if let Some(ref sp) = journal.staged_path {
-                    let _ = fs::remove_file(sp);
-                }
+                let _ = wal.cleanup_pre_rename_staged_failure(
+                    &mut journal,
+                    intent_may_be_visible,
+                    || self.db.untombstone_synced_links_for_tx(tx_id).map(|_| ()),
+                );
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
@@ -2586,11 +2569,7 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                if wal.unlink_journal().is_ok() {
-                    if let Some(ref sp) = journal.staged_path {
-                        let _ = fs::remove_file(sp);
-                    }
-                }
+                let _ = wal.cleanup_pre_rename_staged_failure(&mut journal, true, || Ok(()));
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),
@@ -3074,28 +3053,15 @@ impl<'a> WrapEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                if self
-                    .db
-                    .untombstone_remote_synced_links_for_tx(tx_id)
-                    .is_ok()
-                {
-                    if wal.unlink_journal().is_ok() {
-                        if let Some(ref sp) = journal.staged_path {
-                            let _ = fs::remove_file(sp);
-                        }
-                    }
-                } else if intent_may_be_visible {
-                    let prev_staged = journal.staged_path.take();
-                    journal.state = WalState::DbCleanupOnly;
-                    journal.staged_dev = None;
-                    journal.staged_ino = None;
-                    wal.write_journal_atomic(&journal)?;
-                    if let Some(sp) = prev_staged {
-                        let _ = fs::remove_file(sp);
-                    }
-                } else if let Some(ref sp) = journal.staged_path {
-                    let _ = fs::remove_file(sp);
-                }
+                let _ = wal.cleanup_pre_rename_staged_failure(
+                    &mut journal,
+                    intent_may_be_visible,
+                    || {
+                        self.db
+                            .untombstone_remote_synced_links_for_tx(tx_id)
+                            .map(|_| ())
+                    },
+                );
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => return Err(err),

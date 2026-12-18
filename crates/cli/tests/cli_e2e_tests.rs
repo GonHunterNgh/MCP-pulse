@@ -2555,6 +2555,98 @@ async fn test_v2_5_keychain_cli_local_guards_and_bind_ipc() {
 }
 
 #[tokio::test]
+async fn test_v2_5_keychain_bind_surfaces_replayed_envelope_flag() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = socket_path_for_home(tmp.path());
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                while let Ok(frame) = read_frame(&mut stream).await {
+                    let Ok(req) = serde_json::from_slice::<RequestEnvelope>(&frame) else {
+                        break;
+                    };
+                    let resp = ResponseEnvelope::ok(
+                        req.request_id,
+                        true,
+                        json!({
+                            "ok": true,
+                            "client": "cursor",
+                            "server_name": "github",
+                            "env_key": "GITHUB_TOKEN",
+                            "keychain_ref": "keychain://dev.mcppulse.secrets/old_tok",
+                            "broker_applied": false,
+                            "warning": "original bind broker offline"
+                        }),
+                    )
+                    .unwrap();
+                    let _ = write_frame(&mut stream, &serde_json::to_vec(&resp).unwrap()).await;
+                }
+            });
+        }
+    });
+
+    let human_out = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "bind",
+            "cursor",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://old_tok",
+            "--idempotency-key",
+            "bind-replay-key-1",
+        ],
+    )
+    .await;
+    assert_eq!(human_out.status.code(), Some(0));
+    let human_str = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        !human_str.trim_start().starts_with("Bound "),
+        "replayed bind must not look like current binding: {human_str}"
+    );
+    assert!(
+        human_str.contains("Replayed historical bind"),
+        "stdout={human_str}"
+    );
+    assert!(
+        human_str.contains("Historical warning: original bind broker offline"),
+        "stdout={human_str}"
+    );
+
+    let json_out = run_cli(
+        tmp.path(),
+        &[
+            "keychain",
+            "bind",
+            "cursor",
+            "github",
+            "GITHUB_TOKEN",
+            "keychain://old_tok",
+            "--idempotency-key",
+            "bind-replay-key-1",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(json_out.status.code(), Some(0));
+    let jval: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(jval["replayed"], true);
+
+    server_task.abort();
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
 async fn test_v2_5_proxy_stats_sleep_all_and_mcp_probe() {
     let tmp = TempDir::new().unwrap();
     let (sock, task, seen) = spawn_mock_v24_server(tmp.path(), |req| match &req.command {

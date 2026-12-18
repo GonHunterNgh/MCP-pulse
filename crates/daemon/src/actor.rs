@@ -138,6 +138,21 @@ pub const CONTROL_CHANNEL_CAP: usize = 256;
 pub const HEARTBEAT_CHANNEL_CAP: usize = 16;
 pub const KILL_CONCURRENCY_LIMIT: usize = 8;
 const ORPHAN_OBSERVATION_PERSIST_INTERVAL_SECS: u64 = 45;
+const KILL_SWITCH_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const KILL_SWITCH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_DRIFT_REVIEW_RECOVERY_KEYS: usize = 512;
+
+#[derive(Debug, Clone)]
+struct PendingDriftReviewDecision {
+    instance_key: String,
+    expected_rowid: i64,
+    server_id: String,
+    approve: bool,
+    expected_config_hmac: String,
+    saved_pin_updated_at: Option<u64>,
+    client_slug: String,
+    server_name: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PersistedOrphanState {
@@ -819,6 +834,8 @@ struct ManagerState {
     pending_committed_journal_reconcile: bool,
     in_flight_tool_pin_reloads: HashSet<String>,
     in_flight_tool_policy_reloads: HashSet<String>,
+    pending_drift_review_decisions: HashMap<String, PendingDriftReviewDecision>,
+    drift_review_recovery_by_key: HashMap<String, PendingDriftReviewDecision>,
     in_flight_idempotency: HashMap<String, broadcast::Sender<ResponsePayload>>,
     in_flight_kills: HashSet<(u32, u64)>,
     jobs: HashMap<Uuid, KillJobResult>,
@@ -869,6 +886,8 @@ struct ManagerState {
     lazy_idle_minutes: u32,
     v2_kill_switch_active: bool,
     pending_kill_switch_unwrap: bool,
+    kill_switch_retry_at: Option<Instant>,
+    kill_switch_retry_backoff: Duration,
     opencode_sleep_guard: OpenCodeSleepGuard,
     opencode_sleep_in_flight: bool,
     opencode_last_dry_run_note: Option<String>,
@@ -1027,6 +1046,8 @@ pub fn spawn_actor(
         pending_committed_journal_reconcile: false,
         in_flight_tool_pin_reloads: HashSet::new(),
         in_flight_tool_policy_reloads: HashSet::new(),
+        pending_drift_review_decisions: HashMap::new(),
+        drift_review_recovery_by_key: HashMap::new(),
         in_flight_idempotency: HashMap::new(),
         in_flight_kills: HashSet::new(),
         jobs: HashMap::new(),
@@ -1112,6 +1133,8 @@ pub fn spawn_actor(
         lazy_idle_minutes,
         v2_kill_switch_active: kill_switch_active,
         pending_kill_switch_unwrap: false,
+        kill_switch_retry_at: None,
+        kill_switch_retry_backoff: KILL_SWITCH_RETRY_INITIAL_BACKOFF,
         opencode_sleep_guard: OpenCodeSleepGuard::new(opencode_sleep_cfg),
         opencode_sleep_in_flight: false,
         opencode_last_dry_run_note: None,
@@ -1195,6 +1218,8 @@ pub fn spawn_actor(
         tx_watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut auto_wrap_tick = tokio::time::interval(Duration::from_millis(100));
         auto_wrap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut kill_switch_retry_tick = tokio::time::interval(KILL_SWITCH_RETRY_INITIAL_BACKOFF);
+        kill_switch_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut activity_flush_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + ACTIVITY_FLUSH_INTERVAL,
             ACTIVITY_FLUSH_INTERVAL,
@@ -1243,6 +1268,9 @@ pub fn spawn_actor(
                 }
                 _ = auto_wrap_tick.tick(), if !state.pending_auto_wrap.is_empty() => {
                     state.process_due_auto_wrap_batches();
+                }
+                _ = kill_switch_retry_tick.tick(), if state.kill_switch_retry_at.is_some() => {
+                    state.process_due_kill_switch_unwrap_retry();
                 }
                 _ = activity_flush_tick.tick(), if !state.pending_activity_flush.is_empty() => {
                     state.flush_pending_activity_from_timer();
@@ -1817,6 +1845,7 @@ impl ManagerState {
                 client,
                 server_name,
                 env_key,
+                keychain_ref,
                 config_path,
                 outcome,
                 ..
@@ -1864,6 +1893,31 @@ impl ManagerState {
                                 Some(("wal".into(), api_err.message.clone()));
                         } else if api_err_requires_committed_journal_reconcile(&api_err) {
                             self.pending_committed_journal_reconcile = true;
+                            if let Some(ref key) = active.idempotency_key {
+                                let uncertain_tx_id = api_err
+                                    .reconcile_summary
+                                    .as_ref()
+                                    .and_then(|s| s.get("tx_id"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(active.tx_id.as_str());
+                                let resolved_path = fs::canonicalize(&config_path)
+                                    .unwrap_or_else(|_| config_path.clone());
+                                let summary = json!({
+                                    "outcome": "commit_durability_uncertain",
+                                    "reconcile_required": true,
+                                    "tx_id": uncertain_tx_id,
+                                    "command": "bind_keychain_env",
+                                    "client": client.slug(),
+                                    "server_name": server_name,
+                                    "env_key": env_key,
+                                    "keychain_ref": keychain_ref,
+                                    "config_path": config_path.display().to_string(),
+                                    "resolved_path": resolved_path.display().to_string(),
+                                });
+                                self.preserve_durability_uncertain_idempotency(
+                                    key, &summary, now_secs,
+                                );
+                            }
                         }
                         let outcome_label = if api_err.message.contains("rolled back")
                             || api_err.message.contains("cancelled before")
@@ -2049,7 +2103,7 @@ impl ManagerState {
             && self.active_tx.is_none()
             && self.needs_manual_review.is_none()
         {
-            self.pending_kill_switch_unwrap = false;
+            self.kill_switch_retry_at = None;
             self.start_async_kill_switch_unwrap();
         }
         rec_outcome
@@ -2274,6 +2328,7 @@ impl ManagerState {
                 } = active;
 
                 let now_secs = now_epoch_secs();
+                let mut durability_uncertain_summary: Option<serde_json::Value> = None;
                 let payload = match result {
                     WalWorkResult::SetMcp {
                         client,
@@ -3164,18 +3219,54 @@ impl ManagerState {
                             if api_err.code == ErrorCode::ErrNeedsManualReview {
                                 self.needs_manual_review =
                                     Some(("wal".into(), api_err.message.clone()));
+                            } else if api_err_requires_committed_journal_reconcile(&api_err) {
+                                let uncertain_tx_id = api_err
+                                    .reconcile_summary
+                                    .as_ref()
+                                    .and_then(|s| s.get("tx_id"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(tx_id.as_str());
+                                let resolved_path = fs::canonicalize(&config_path)
+                                    .unwrap_or_else(|_| config_path.clone());
+                                durability_uncertain_summary = Some(json!({
+                                    "outcome": "commit_durability_uncertain",
+                                    "reconcile_required": true,
+                                    "tx_id": uncertain_tx_id,
+                                    "command": "bind_keychain_env",
+                                    "client": client.slug(),
+                                    "server_name": server_name,
+                                    "env_key": env_key,
+                                    "keychain_ref": keychain_ref,
+                                    "config_path": config_path.display().to_string(),
+                                    "resolved_path": resolved_path.display().to_string(),
+                                }));
                             }
                             ResponsePayload::Error(api_err)
                         }
                     },
                 };
 
-                if matches!(
-                    &payload,
-                    ResponsePayload::Error(api_err)
-                        if api_err_requires_committed_journal_reconcile(api_err)
-                ) {
-                    self.pending_committed_journal_reconcile = true;
+                if let ResponsePayload::Error(ref api_err) = payload {
+                    if api_err_requires_committed_journal_reconcile(api_err) {
+                        self.pending_committed_journal_reconcile = true;
+                        if durability_uncertain_summary.is_none() {
+                            let uncertain_tx_id = api_err
+                                .reconcile_summary
+                                .as_ref()
+                                .and_then(|s| s.get("tx_id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(tx_id.as_str());
+                            durability_uncertain_summary = Some(json!({
+                                "outcome": "commit_durability_uncertain",
+                                "reconcile_required": true,
+                                "tx_id": uncertain_tx_id,
+                                "command": idem_binding
+                                    .as_ref()
+                                    .map(|b| b.command_name.as_str())
+                                    .unwrap_or("wal"),
+                            }));
+                        }
+                    }
                 }
 
                 self.reload_configured_servers();
@@ -3187,7 +3278,20 @@ impl ManagerState {
                     .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
 
                 if let Some(ref key) = idempotency_key {
-                    self.finalize_v5_idempotency(key, idem_binding.as_ref(), &payload, now_secs);
+                    if let Some(ref uncertain_summary) = durability_uncertain_summary {
+                        self.preserve_durability_uncertain_idempotency(
+                            key,
+                            uncertain_summary,
+                            now_secs,
+                        );
+                    } else {
+                        self.finalize_v5_idempotency(
+                            key,
+                            idem_binding.as_ref(),
+                            &payload,
+                            now_secs,
+                        );
+                    }
                     self.in_flight_idempotency.remove(key);
                 }
 
@@ -3206,7 +3310,7 @@ impl ManagerState {
                     && self.active_tx.is_none()
                     && self.needs_manual_review.is_none()
                 {
-                    self.pending_kill_switch_unwrap = false;
+                    self.kill_switch_retry_at = None;
                     self.start_async_kill_switch_unwrap();
                 }
             }
@@ -3325,7 +3429,7 @@ impl ManagerState {
                                             ),
                                         )
                                         .with_hint(
-                                            "Refresh tool pin state and retry to confirm live broker enforcement.",
+                                            "Strict-block setting is saved in state.db; retry confirmation with SetToolPinStrictBlock (reload_only=true) without overwriting newer edits.",
                                         ),
                                     ),
                                 }
@@ -3338,7 +3442,7 @@ impl ManagerState {
                                         ),
                                     )
                                     .with_hint(
-                                        "Change is saved in state.db; retry this command to confirm live broker enforcement.",
+                                        "Strict-block setting is saved in state.db; retry confirmation with SetToolPinStrictBlock (reload_only=true) without overwriting newer edits.",
                                     ),
                                 )
                             }
@@ -3353,8 +3457,13 @@ impl ManagerState {
                             client_slug,
                             server_name,
                         } => match expected_pin_updated_at {
-                            Some(expected_rev) if ack_version == Some(expected_rev) => self
-                                .finalize_tool_drift_review_queue_delete(
+                            Some(expected_rev) if ack_version == Some(expected_rev) => {
+                                self.clear_pending_drift_review_decision(
+                                    &instance_key,
+                                    expected_rowid,
+                                    idempotency_key.as_deref(),
+                                );
+                                self.finalize_tool_drift_review_queue_delete(
                                     &instance_key,
                                     &server_id,
                                     approve,
@@ -3363,22 +3472,31 @@ impl ManagerState {
                                     &client_slug,
                                     &server_name,
                                     true,
-                                ),
-                            None => self.finalize_tool_drift_review_queue_delete(
-                                &instance_key,
-                                &server_id,
-                                approve,
-                                &expected_config_hmac,
-                                expected_rowid,
-                                &client_slug,
-                                &server_name,
-                                true,
-                            ),
+                                )
+                            }
+                            None => {
+                                self.clear_pending_drift_review_decision(
+                                    &instance_key,
+                                    expected_rowid,
+                                    idempotency_key.as_deref(),
+                                );
+                                self.finalize_tool_drift_review_queue_delete(
+                                    &instance_key,
+                                    &server_id,
+                                    approve,
+                                    &expected_config_hmac,
+                                    expected_rowid,
+                                    &client_slug,
+                                    &server_name,
+                                    true,
+                                )
+                            }
                             Some(expected_rev) => {
                                 // Broker ACK did not confirm this exact pin revision.
-                                // If a newer drift superseded this review row while reload was in
-                                // flight, report superseded without deleting the newer row;
-                                // otherwise return a retryable error without deleting the row.
+                                // If a newer drift or newer pin update (e.g. SetToolPinStrictBlock)
+                                // superseded this decision while reload was in flight, report
+                                // superseded without deleting the newer row or rewriting the pin;
+                                // otherwise keep the saved pin revision for reload recovery.
                                 let row_superseded =
                                     match self.db.get_review_queue_item_with_rowid(&instance_key) {
                                         Ok(Some((cur, cur_rowid))) => {
@@ -3389,22 +3507,34 @@ impl ManagerState {
                                         Ok(None) => true,
                                         Err(_) => false,
                                     };
-                                if ack_version.is_some_and(|v| v > expected_rev) && row_superseded {
+                                let current_pin = self.db.get_tool_pin(&server_id).ok().flatten();
+                                let pin_superseded = current_pin
+                                    .as_ref()
+                                    .is_none_or(|p| p.updated_at.max(0) as u64 != expected_rev);
+                                if ack_version.is_some_and(|v| v > expected_rev)
+                                    && (row_superseded || pin_superseded)
+                                {
+                                    self.clear_pending_drift_review_decision(
+                                        &instance_key,
+                                        expected_rowid,
+                                        idempotency_key.as_deref(),
+                                    );
                                     self.manifest_metrics_cache.clear();
                                     self.seq = self.seq.saturating_add(1);
                                     self.rebuild_dto_snapshot();
                                     let _ = self
                                         .event_tx
                                         .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                                    let current_drift_state = self
-                                        .db
-                                        .get_tool_pin(&server_id)
-                                        .ok()
-                                        .flatten()
-                                        .map(|p| p.drift_state)
+                                    let current_drift_state = current_pin
+                                        .as_ref()
+                                        .map(|p| p.drift_state.clone())
                                         .unwrap_or_else(|| {
                                             if approve { "clean" } else { "blocked" }.to_string()
                                         });
+                                    let current_strict_block = current_pin
+                                        .as_ref()
+                                        .map(|p| p.strict_block)
+                                        .unwrap_or(!approve);
                                     ResponsePayload::Ok(json!({
                                         "resolved": false,
                                         "approved": approve,
@@ -3412,8 +3542,10 @@ impl ManagerState {
                                         "instance_key": instance_key,
                                         "server_id": server_id,
                                         "reviewed_sha256": expected_config_hmac,
-                                        "superseded_by_newer_drift": true,
+                                        "superseded": true,
+                                        "superseded_by_newer_drift": row_superseded,
                                         "drift_state": current_drift_state,
+                                        "strict_block": current_strict_block,
                                         "broker_applied": false,
                                         "client": client_slug,
                                         "server": server_name,
@@ -3432,7 +3564,7 @@ impl ManagerState {
                                             ),
                                         )
                                         .with_hint(
-                                            "Review item remains pending; refresh status and retry ResolveReviewItem to confirm live broker enforcement.",
+                                            "Review item remains pending; confirm live broker enforcement with SetToolPinStrictBlock (reload_only=true) or retry ResolveReviewItem (which verifies saved pin rev before finalizing without rewriting newer edits).",
                                         ),
                                     )
                                 }
@@ -3474,7 +3606,7 @@ impl ManagerState {
                                     obj.insert(
                                         "warning".to_string(),
                                         json!(format!(
-                                            "keychain env reference saved in state DB (config_version {saved_config_version}), but broker acknowledged older config_version ({ack_version:?}); run `mcp-pulse proxy refresh` or restart the broker so warm instances pick up the new reference"
+                                            "keychain env reference saved in state DB (config_version {saved_config_version}), but broker acknowledged older config_version ({ack_version:?}); run `mcp-pulse proxy sleep {server_id}` or restart the broker so warm instances respawn with the new reference"
                                         )),
                                     );
                                 }
@@ -3495,8 +3627,8 @@ impl ManagerState {
                         // SQLite already committed the wrapped Keychain binding; return Ok with
                         // `committed: true, broker_applied: false` so idempotency records the
                         // committed write and callers do NOT retry BindKeychainEnv with a stale ref
-                        // (which could overwrite a newer bind). Callers use ProxyRefresh or broker
-                        // restart to invalidate warm instances without re-mutating state DB.
+                        // (which could overwrite a newer bind). Callers sleep the server or restart
+                        // the broker to respawn warm instances with the updated env without re-mutating state DB.
                         GovernanceReloadKind::WrappedKeychainBind {
                             server_id,
                             saved_config_version,
@@ -3525,25 +3657,35 @@ impl ManagerState {
                                 "broker_applied": false,
                                 "superseded": superseded,
                                 "warning": format!(
-                                    "keychain env reference saved in state DB for wrapped server, but connected broker did not confirm InvalidateConfig ({reason}); run `mcp-pulse proxy refresh` or restart the broker so warm instances pick up the new reference"
+                                    "keychain env reference saved in state DB for wrapped server, but connected broker did not confirm InvalidateConfig ({reason}); run `mcp-pulse proxy sleep {server_id}` or restart the broker so warm instances respawn with the new reference"
                                 ),
                                 "config_path": config_path,
                             }))
                         }
                         other_kind => {
-                            let (op_label, reload_label) = match &other_kind {
-                                GovernanceReloadKind::ToolPolicy { .. } => {
-                                    ("tool policy", "ReloadToolPolicies")
-                                }
-                                GovernanceReloadKind::ToolPinStrictBlock { .. } => {
-                                    ("strict-block setting", "ReloadToolPins")
-                                }
-                                GovernanceReloadKind::ToolDriftReview { approve: true, .. } => {
-                                    ("tool drift approval", "ReloadToolPins")
-                                }
+                            let (op_label, reload_label, recovery_hint) = match &other_kind {
+                                GovernanceReloadKind::ToolPolicy { .. } => (
+                                    "tool policy",
+                                    "ReloadToolPolicies",
+                                    "Tool policy change is saved in state.db; confirm live broker enforcement without overwriting newer edits by sending an empty SetServerToolPolicy request (mode=null, set_tools=[], reset=false).",
+                                ),
+                                GovernanceReloadKind::ToolPinStrictBlock { .. } => (
+                                    "strict-block setting",
+                                    "ReloadToolPins",
+                                    "Strict-block setting is saved in state.db; confirm live broker enforcement without overwriting newer edits by sending SetToolPinStrictBlock with reload_only=true.",
+                                ),
+                                GovernanceReloadKind::ToolDriftReview { approve: true, .. } => (
+                                    "tool drift approval",
+                                    "ReloadToolPins",
+                                    "Tool drift approval is saved in state.db; confirm live broker enforcement without overwriting newer edits by running SetToolPinStrictBlock (reload_only=true) or retrying ResolveReviewItem (which verifies the saved pin revision before finalizing).",
+                                ),
                                 GovernanceReloadKind::ToolDriftReview {
                                     approve: false, ..
-                                } => ("tool drift rejection", "ReloadToolPins"),
+                                } => (
+                                    "tool drift rejection",
+                                    "ReloadToolPins",
+                                    "Tool drift rejection is saved in state.db; confirm live broker enforcement without overwriting newer edits by running SetToolPinStrictBlock (reload_only=true) or retrying ResolveReviewItem (which verifies the saved pin revision before finalizing).",
+                                ),
                                 GovernanceReloadKind::WrappedKeychainBind { .. } => unreachable!(),
                             };
                             ResponsePayload::Error(
@@ -3553,9 +3695,7 @@ impl ManagerState {
                                         "{op_label} saved in state DB, but connected broker did not confirm {reload_label}: {reason}"
                                     ),
                                 )
-                                .with_hint(
-                                    "Change is saved in state.db; retry this command to confirm live broker enforcement.",
-                                ),
+                                .with_hint(recovery_hint),
                             )
                         }
                     },
@@ -3649,6 +3789,9 @@ impl ManagerState {
             }
             InternalMsg::DisableV2Cleared => {
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+                if !self.v2_kill_switch_active {
+                    self.clear_kill_switch_unwrap_retry();
+                }
                 self.rebuild_dto_snapshot();
                 self.sync_live_port_policy_state();
             }
@@ -3827,6 +3970,276 @@ impl ManagerState {
             "DELETE FROM idempotency_cache WHERE key = ?1 AND status = 'in_progress'",
             [key],
         );
+    }
+
+    fn preserve_durability_uncertain_idempotency(
+        &self,
+        key: &str,
+        summary: &serde_json::Value,
+        now_secs: i64,
+    ) {
+        if let Ok(summary_json) = serde_json::to_string(summary) {
+            let expires_at = now_secs.saturating_add(86_400);
+            let _ = self.db.conn().execute(
+                "UPDATE idempotency_cache
+                 SET redacted_summary_json = ?2,
+                     expires_at = MAX(expires_at, ?3)
+                 WHERE key = ?1 AND status IN ('in_progress', 'expired_in_progress')",
+                (key, &summary_json, expires_at),
+            );
+        }
+    }
+
+    fn lookup_durability_uncertain_summary(&self, key: &str) -> Option<serde_json::Value> {
+        let raw: Option<String> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT redacted_summary_json FROM idempotency_cache WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        let val = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())?;
+        if val.get("outcome").and_then(|v| v.as_str()) == Some("commit_durability_uncertain")
+            && val
+                .get("tx_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| !t.is_empty())
+        {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_durability_uncertain_idempotency_retry(
+        &mut self,
+        key: &str,
+        caller_identity: &str,
+        cmd_name: &str,
+        payload_sha256: &str,
+        summary: &serde_json::Value,
+        req_id: Uuid,
+        reply_tx: Option<oneshot::Sender<ActorReply>>,
+        now_secs: i64,
+    ) {
+        let tx_id = summary
+            .get("tx_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if self.active_tx.is_some() {
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrTxInProgress,
+                        format!(
+                            "another WAL transaction is active; retry key '{key}' once it settles to reconcile tx '{tx_id}'"
+                        ),
+                    )
+                    .with_reconcile_summary(summary.clone()),
+                )));
+            }
+            return;
+        }
+        if let Some((ref m_tx, ref detail)) = self.needs_manual_review {
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id,
+                    false,
+                    ApiError::new(
+                        ErrorCode::ErrNeedsManualReview,
+                        format!("WAL requires manual review for {m_tx}: {detail}"),
+                    )
+                    .with_reconcile_summary(summary.clone()),
+                )));
+            }
+            return;
+        }
+
+        // If a journal is still present on disk, reconcile it first without re-patching the config.
+        if self.paths.journal_path.exists() {
+            self.pending_committed_journal_reconcile = true;
+        }
+        if let Err(err) = self.try_reconcile_pending_committed_journal() {
+            let api_err = if err.code == ErrorCode::ErrNeedsManualReview {
+                err.with_reconcile_summary(summary.clone())
+            } else {
+                ApiError::new(
+                    ErrorCode::ErrBusy,
+                    format!(
+                        "WAL commit durability for tx '{tx_id}' is still unresolved: {}",
+                        err.message
+                    ),
+                )
+                .with_hint(
+                    "The original transaction reservation is preserved; retry once filesystem sync recovers so the transaction settles without re-patching config.",
+                )
+                .with_reconcile_summary(summary.clone())
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                    req_id, false, api_err,
+                )));
+            }
+            return;
+        }
+
+        match self.db.is_tx_processed(&tx_id) {
+            Ok(true) => {
+                // Original transaction is proven durably committed & reconciled — settle the
+                // idempotency key WITHOUT re-running the config patch (preserving any newer bind).
+                let ok_val = if summary.get("command").and_then(|v| v.as_str())
+                    == Some("bind_keychain_env")
+                {
+                    let cfg_path = summary
+                        .get("config_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let res_path = summary
+                        .get("resolved_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(cfg_path);
+                    json!({
+                        "ok": true,
+                        "committed": true,
+                        "dry_run": false,
+                        "reconciled": true,
+                        "client": summary.get("client").and_then(|v| v.as_str()).unwrap_or_default(),
+                        "server_name": summary.get("server_name").and_then(|v| v.as_str()).unwrap_or_default(),
+                        "env_key": summary.get("env_key").and_then(|v| v.as_str()).unwrap_or_default(),
+                        "keychain_ref": summary.get("keychain_ref").and_then(|v| v.as_str()).unwrap_or_default(),
+                        "wrapped": false,
+                        "config_path": cfg_path,
+                        "resolved_path": res_path,
+                        "tx_id": tx_id,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "committed": true,
+                        "reconciled": true,
+                        "tx_id": tx_id,
+                    })
+                };
+                let payload = ResponsePayload::Ok(ok_val);
+                let raw_summary = serde_json::to_string(summary).ok();
+                if let Ok(json_str) = serde_json::to_string(&payload) {
+                    let _ = self.db.complete_idempotency_v5(
+                        key,
+                        caller_identity,
+                        cmd_name,
+                        payload_sha256,
+                        &json_str,
+                        raw_summary.as_deref(),
+                        now_secs,
+                    );
+                }
+                self.invalidate_snapshot_caches();
+                self.reload_configured_servers();
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope {
+                        request_id: req_id,
+                        replayed: false,
+                        payload,
+                    }));
+                }
+            }
+            Ok(false) => {
+                // Journal is absent and tx_id was never recorded in tx_processed (e.g. rolled back
+                // before durable commit on power loss). Never silently re-patch over a newer bind;
+                // require explicit reconciliation and a fresh idempotency key.
+                let mut detail = summary.clone();
+                if let Some(obj) = detail.as_object_mut() {
+                    obj.insert("outcome".to_string(), json!("tx_not_confirmed_committed"));
+                }
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        ApiError::new(
+                            ErrorCode::ErrTxReconcileRequired,
+                            format!(
+                                "durability-uncertain tx '{tx_id}' for key '{key}' was not confirmed committed after recovery; inspect current config and reconcile key before submitting a new request"
+                            ),
+                        )
+                        .with_reconcile_summary(detail),
+                    )));
+                }
+            }
+            Err(e) => {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
+                        req_id,
+                        false,
+                        map_core_err(e),
+                    )));
+                }
+            }
+        }
+    }
+
+    fn clear_pending_drift_review_decision(
+        &mut self,
+        instance_key: &str,
+        expected_rowid: i64,
+        idem_key: Option<&str>,
+    ) {
+        if self
+            .pending_drift_review_decisions
+            .get(instance_key)
+            .is_some_and(|d| d.expected_rowid == expected_rowid)
+        {
+            self.pending_drift_review_decisions.remove(instance_key);
+        }
+        if let Some(k) = idem_key {
+            self.drift_review_recovery_by_key.remove(k);
+        }
+        self.drift_review_recovery_by_key
+            .retain(|_, d| !(d.instance_key == instance_key && d.expected_rowid == expected_rowid));
+    }
+
+    fn schedule_kill_switch_unwrap_retry(&mut self) {
+        self.pending_kill_switch_unwrap = true;
+        let delay = self.kill_switch_retry_backoff.clamp(
+            KILL_SWITCH_RETRY_INITIAL_BACKOFF,
+            KILL_SWITCH_RETRY_MAX_BACKOFF,
+        );
+        self.kill_switch_retry_at = Some(Instant::now() + delay);
+        self.kill_switch_retry_backoff = delay.saturating_mul(2).min(KILL_SWITCH_RETRY_MAX_BACKOFF);
+    }
+
+    fn clear_kill_switch_unwrap_retry(&mut self) {
+        self.pending_kill_switch_unwrap = false;
+        self.kill_switch_retry_at = None;
+        self.kill_switch_retry_backoff = KILL_SWITCH_RETRY_INITIAL_BACKOFF;
+    }
+
+    fn process_due_kill_switch_unwrap_retry(&mut self) {
+        let Some(due) = self.kill_switch_retry_at else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        self.kill_switch_retry_at = None;
+        if !self.pending_kill_switch_unwrap {
+            self.kill_switch_retry_backoff = KILL_SWITCH_RETRY_INITIAL_BACKOFF;
+            return;
+        }
+        self.start_async_kill_switch_unwrap();
     }
 
     fn finalize_v5_idempotency(
@@ -4329,6 +4742,25 @@ impl ManagerState {
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                         .unwrap_or_else(|| json!({ "key": key }));
+                    if summary_val.get("outcome").and_then(|v| v.as_str())
+                        == Some("commit_durability_uncertain")
+                        && summary_val
+                            .get("tx_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| !t.is_empty())
+                    {
+                        self.reconcile_durability_uncertain_idempotency_retry(
+                            key,
+                            &caller_identity,
+                            &cmd_name,
+                            &payload_sha256,
+                            &summary_val,
+                            req_id,
+                            ctrl.reply_tx,
+                            now_secs,
+                        );
+                        return;
+                    }
                     let err = ApiError::new(
                         ErrorCode::ErrTxReconcileRequired,
                         format!(
@@ -4380,6 +4812,19 @@ impl ManagerState {
                                 rx,
                             });
                         }
+                        return;
+                    }
+                    if let Some(summary_val) = self.lookup_durability_uncertain_summary(key) {
+                        self.reconcile_durability_uncertain_idempotency_retry(
+                            key,
+                            &caller_identity,
+                            &cmd_name,
+                            &payload_sha256,
+                            &summary_val,
+                            req_id,
+                            ctrl.reply_tx,
+                            now_secs,
+                        );
                         return;
                     }
                     let err = ApiError::new(
@@ -7637,7 +8082,12 @@ impl ManagerState {
             return;
         }
         if let Err(err) = self.try_reconcile_pending_committed_journal() {
-            self.pending_kill_switch_unwrap = true;
+            if self.needs_manual_review.is_some() {
+                self.pending_kill_switch_unwrap = true;
+                self.kill_switch_retry_at = None;
+            } else {
+                self.schedule_kill_switch_unwrap_retry();
+            }
             if let Some(ref key) = idem_key {
                 self.clear_in_progress_idempotency(key);
                 self.in_flight_idempotency.remove(key);
@@ -7664,6 +8114,7 @@ impl ManagerState {
         if let Some(ref mut active) = self.active_tx {
             if active.request_id == req_id {
                 active.idem_binding = idem_binding;
+                self.clear_kill_switch_unwrap_retry();
             } else {
                 self.pending_kill_switch_unwrap = true;
                 if let Some(ref key) = idem_key {
@@ -7672,7 +8123,7 @@ impl ManagerState {
                 }
             }
         } else {
-            self.pending_kill_switch_unwrap = true;
+            self.schedule_kill_switch_unwrap_retry();
             if let Some(ref key) = idem_key {
                 self.clear_in_progress_idempotency(key);
                 self.in_flight_idempotency.remove(key);
@@ -7681,6 +8132,12 @@ impl ManagerState {
     }
 
     fn start_async_kill_switch_unwrap(&mut self) {
+        self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+        if !self.v2_kill_switch_active {
+            self.clear_kill_switch_unwrap_retry();
+            self.sync_live_port_policy_state();
+            return;
+        }
         let has_wrapped = self
             .db
             .list_wrapped_servers()
@@ -7692,6 +8149,7 @@ impl ManagerState {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
         if !has_wrapped && !has_links {
+            self.clear_kill_switch_unwrap_retry();
             if self.broker_alive {
                 if let Some(sup) = self.broker_supervisor.clone() {
                     tokio::spawn(async move {
@@ -7709,10 +8167,16 @@ impl ManagerState {
         }
         if self.needs_manual_review.is_some() || self.active_tx.is_some() {
             self.pending_kill_switch_unwrap = true;
+            self.kill_switch_retry_at = None;
             return;
         }
         if self.try_reconcile_pending_committed_journal().is_err() {
-            self.pending_kill_switch_unwrap = true;
+            if self.needs_manual_review.is_some() {
+                self.pending_kill_switch_unwrap = true;
+                self.kill_switch_retry_at = None;
+            } else {
+                self.schedule_kill_switch_unwrap_retry();
+            }
             return;
         }
         let dummy_ctrl = ControlEnvelope {
@@ -7732,8 +8196,13 @@ impl ManagerState {
             reply_tx: None,
         };
         self.start_async_unwrap_all(dummy_ctrl, true, true);
-        if self.active_tx.is_none() {
+        if self.active_tx.is_some() {
+            self.clear_kill_switch_unwrap_retry();
+        } else if self.needs_manual_review.is_some() {
             self.pending_kill_switch_unwrap = true;
+            self.kill_switch_retry_at = None;
+        } else {
+            self.schedule_kill_switch_unwrap_retry();
         }
     }
 
@@ -9802,6 +10271,9 @@ impl ManagerState {
                     let _ = fs::remove_file(self.paths.disable_v2_path());
                 }
                 self.v2_kill_switch_active = check_kill_switch_file(&self.paths);
+                if !self.v2_kill_switch_active {
+                    self.clear_kill_switch_unwrap_retry();
+                }
                 self.sync_live_port_policy_state();
                 if let Err(e) = save_settings(
                     &self.paths.settings_path,
@@ -10866,9 +11338,57 @@ impl ManagerState {
         let idem_key = ctrl.request.idempotency_key.clone();
         let reply_tx = ctrl.reply_tx;
 
+        let key_recovery = idem_key
+            .as_deref()
+            .and_then(|k| self.drift_review_recovery_by_key.get(k))
+            .filter(|d| {
+                d.instance_key == instance_key
+                    && d.approve == approve
+                    && d.expected_config_hmac == expected_config_hmac
+            })
+            .cloned();
+
         let (item, expected_rowid) = match self.db.get_review_queue_item_with_rowid(&instance_key) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
+                if let Some(saved) = key_recovery {
+                    self.clear_pending_drift_review_decision(
+                        &saved.instance_key,
+                        saved.expected_rowid,
+                        idem_key.as_deref(),
+                    );
+                    let current_pin = self.db.get_tool_pin(&saved.server_id).ok().flatten();
+                    let current_drift_state = current_pin
+                        .as_ref()
+                        .map(|p| p.drift_state.clone())
+                        .unwrap_or_else(|| if approve { "clean" } else { "blocked" }.to_string());
+                    let current_strict_block = current_pin
+                        .as_ref()
+                        .map(|p| p.strict_block)
+                        .unwrap_or(!approve);
+                    self.finish_sync_mutation_reply(
+                        req_id,
+                        &idem_key,
+                        idem_binding.as_ref(),
+                        reply_tx,
+                        ResponsePayload::Ok(json!({
+                            "resolved": false,
+                            "approved": approve,
+                            "kind": "tool_drift",
+                            "instance_key": saved.instance_key,
+                            "server_id": saved.server_id,
+                            "reviewed_sha256": expected_config_hmac,
+                            "superseded": true,
+                            "superseded_by_newer_drift": true,
+                            "drift_state": current_drift_state,
+                            "strict_block": current_strict_block,
+                            "broker_applied": false,
+                            "client": saved.client_slug,
+                            "server": saved.server_name,
+                        })),
+                    );
+                    return;
+                }
                 self.finish_sync_mutation_reply(
                     req_id,
                     &idem_key,
@@ -10961,6 +11481,124 @@ impl ManagerState {
                 return;
             }
         };
+
+        // Recovery path for a previously-saved drift decision whose broker ReloadToolPins failed:
+        // verify the retained pin revision BEFORE mutating anything. If another caller changed the
+        // pin (e.g. disabled strict_block while observed_tools_sha256 stayed identical) or a newer
+        // review row replaced it, report superseded WITHOUT rewriting the old pin.
+        let pending_recovery = key_recovery.or_else(|| {
+            self.pending_drift_review_decisions
+                .get(&instance_key)
+                .filter(|d| {
+                    d.expected_rowid == expected_rowid
+                        && d.approve == approve
+                        && d.expected_config_hmac == expected_config_hmac
+                })
+                .cloned()
+        });
+        if let Some(saved) = pending_recovery {
+            let row_superseded =
+                item.config_hmac != expected_config_hmac || expected_rowid != saved.expected_rowid;
+            let pin_superseded = saved.saved_pin_updated_at.is_some_and(|saved_rev| {
+                existing_pin
+                    .as_ref()
+                    .is_none_or(|p| p.updated_at.max(0) as u64 != saved_rev)
+            });
+            if row_superseded || pin_superseded {
+                self.clear_pending_drift_review_decision(
+                    &saved.instance_key,
+                    saved.expected_rowid,
+                    idem_key.as_deref(),
+                );
+                let current_drift_state = existing_pin
+                    .as_ref()
+                    .map(|p| p.drift_state.clone())
+                    .unwrap_or_else(|| if approve { "clean" } else { "blocked" }.to_string());
+                let current_strict_block = existing_pin
+                    .as_ref()
+                    .map(|p| p.strict_block)
+                    .unwrap_or(!approve);
+                self.finish_sync_mutation_reply(
+                    req_id,
+                    &idem_key,
+                    idem_binding.as_ref(),
+                    reply_tx,
+                    ResponsePayload::Ok(json!({
+                        "resolved": false,
+                        "approved": approve,
+                        "kind": "tool_drift",
+                        "instance_key": instance_key,
+                        "server_id": server_id,
+                        "reviewed_sha256": expected_config_hmac,
+                        "superseded": true,
+                        "superseded_by_newer_drift": row_superseded,
+                        "drift_state": current_drift_state,
+                        "strict_block": current_strict_block,
+                        "broker_applied": false,
+                        "client": item.client.slug(),
+                        "server": item.server_name,
+                    })),
+                );
+                return;
+            }
+
+            // Retained pin revision is still current: confirm broker reload and finalize WITHOUT
+            // rewriting `tool_pins`.
+            if self.broker_alive {
+                if let Some(sup) = self.broker_supervisor.clone() {
+                    self.in_flight_tool_pin_reloads.insert(server_id.clone());
+                    self.dispatch_governance_broker_reload(
+                        req_id,
+                        idem_key,
+                        idem_binding,
+                        reply_tx,
+                        sup,
+                        BrokerControlCommand::ReloadToolPins {
+                            server_id: server_id.clone(),
+                        },
+                        GovernanceReloadKind::ToolDriftReview {
+                            instance_key,
+                            server_id,
+                            approve,
+                            expected_config_hmac,
+                            expected_rowid,
+                            expected_pin_updated_at: saved.saved_pin_updated_at,
+                            client_slug: item.client.slug().to_string(),
+                            server_name: item.server_name,
+                        },
+                    );
+                    return;
+                }
+            }
+
+            self.clear_pending_drift_review_decision(
+                &saved.instance_key,
+                saved.expected_rowid,
+                idem_key.as_deref(),
+            );
+            let payload = self.finalize_tool_drift_review_queue_delete(
+                &instance_key,
+                &server_id,
+                approve,
+                &expected_config_hmac,
+                expected_rowid,
+                item.client.slug(),
+                &item.server_name,
+                false,
+            );
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                payload,
+            );
+            return;
+        }
+
+        // Different decision on the same review row replaces any prior unconfirmed decision entry.
+        self.pending_drift_review_decisions.remove(&instance_key);
+
         // Allow retry when a prior approval saved the pin as clean for the same hash
         // but connected-broker ReloadToolPins did not yet acknowledge.
         let pin_matches = existing_pin.as_ref().is_none_or(|p| {
@@ -11082,6 +11720,25 @@ impl ManagerState {
         self.manifest_metrics_cache.clear();
         if self.broker_alive {
             if let Some(sup) = self.broker_supervisor.clone() {
+                let pending_rec = PendingDriftReviewDecision {
+                    instance_key: instance_key.clone(),
+                    expected_rowid,
+                    server_id: server_id.clone(),
+                    approve,
+                    expected_config_hmac: expected_config_hmac.clone(),
+                    saved_pin_updated_at: expected_pin_updated_at,
+                    client_slug: item.client.slug().to_string(),
+                    server_name: item.server_name.clone(),
+                };
+                self.pending_drift_review_decisions
+                    .insert(instance_key.clone(), pending_rec.clone());
+                if let Some(ref key) = idem_key {
+                    if self.drift_review_recovery_by_key.len() >= MAX_DRIFT_REVIEW_RECOVERY_KEYS {
+                        self.drift_review_recovery_by_key.clear();
+                    }
+                    self.drift_review_recovery_by_key
+                        .insert(key.clone(), pending_rec);
+                }
                 self.in_flight_tool_pin_reloads.insert(server_id.clone());
                 self.seq = self.seq.saturating_add(1);
                 self.rebuild_dto_snapshot();
@@ -17938,6 +18595,8 @@ mod tests {
             pending_committed_journal_reconcile: false,
             in_flight_tool_pin_reloads: HashSet::new(),
             in_flight_tool_policy_reloads: HashSet::new(),
+            pending_drift_review_decisions: HashMap::new(),
+            drift_review_recovery_by_key: HashMap::new(),
             in_flight_idempotency: HashMap::new(),
             in_flight_kills: HashSet::new(),
             jobs: HashMap::new(),
@@ -18017,6 +18676,8 @@ mod tests {
             lazy_idle_minutes: 10,
             v2_kill_switch_active: false,
             pending_kill_switch_unwrap: false,
+            kill_switch_retry_at: None,
+            kill_switch_retry_backoff: KILL_SWITCH_RETRY_INITIAL_BACKOFF,
             opencode_sleep_guard: OpenCodeSleepGuard::new(OpenCodeSleepConfig::default()),
             opencode_sleep_in_flight: false,
             opencode_last_dry_run_note: None,
@@ -20740,14 +21401,17 @@ mod tests {
             })
             .unwrap();
 
+        // Create disable-v2 file so kill-switch is active.
+        fs::write(state.paths.disable_v2_path(), b"1").unwrap();
+
         // Simulate a pending Committed journal whose directory/file is unreadable so
         // `try_reconcile_pending_committed_journal()` returns Err(ErrTxReconcileRequired).
         fs::create_dir_all(&state.paths.journal_path).unwrap();
         state.pending_committed_journal_reconcile = true;
         state.pending_kill_switch_unwrap = false;
 
-        // Caller clears `pending_kill_switch_unwrap` before invoking `start_async_kill_switch_unwrap`;
-        // reconciliation failure must restore `pending_kill_switch_unwrap = true` instead of losing it.
+        // Reconciliation failure must keep `pending_kill_switch_unwrap = true` AND schedule a
+        // bounded-backoff retry timer instead of dropping the file-triggered unwrap.
         state.start_async_kill_switch_unwrap();
         assert!(
             state.active_tx.is_none(),
@@ -20755,11 +21419,42 @@ mod tests {
         );
         assert!(
             state.pending_kill_switch_unwrap,
-            "pending_kill_switch_unwrap must be restored when journal reconciliation fails"
+            "pending_kill_switch_unwrap must stay set when journal reconciliation fails"
+        );
+        assert!(
+            state.kill_switch_retry_at.is_some(),
+            "bounded-backoff retry must be scheduled after WAL cleanup failure"
         );
         assert!(state.needs_manual_review.is_none());
 
+        // If disable-v2 is removed before the retry fires, processing the due retry clears pending
+        // state without starting unwrap.
+        fs::remove_file(state.paths.disable_v2_path()).unwrap();
+        state.kill_switch_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        state.process_due_kill_switch_unwrap_retry();
+        assert!(!state.pending_kill_switch_unwrap);
+        assert!(state.kill_switch_retry_at.is_none());
+        assert!(state.active_tx.is_none());
+
+        // Re-create disable-v2, fail once to schedule retry, then remove the journal blocker so
+        // the scheduled retry succeeds and launches unwrap.
+        fs::write(state.paths.disable_v2_path(), b"1").unwrap();
+        state.start_async_kill_switch_unwrap();
+        assert!(state.pending_kill_switch_unwrap);
+        assert!(state.kill_switch_retry_at.is_some());
+
         fs::remove_dir_all(&state.paths.journal_path).unwrap();
+        state.kill_switch_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        state.process_due_kill_switch_unwrap_retry();
+        assert!(
+            state.active_tx.is_some(),
+            "scheduled retry must start unwrap once WAL recovery succeeds"
+        );
+        assert!(!state.pending_kill_switch_unwrap);
+        assert!(state.kill_switch_retry_at.is_none());
+        if let Some(active) = state.active_tx.take() {
+            active.handle.abort();
+        }
     }
 
     #[tokio::test]
@@ -20836,5 +21531,212 @@ mod tests {
             state.needs_manual_review.is_none(),
             "CommitDurabilityUncertain must NOT escalate to needs_manual_review"
         );
+    }
+
+    #[tokio::test]
+    async fn test_r6_durability_uncertain_bind_retry_reconciles_tx_without_overwriting_newer_bind()
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_test_state(tmp.path());
+        let cfg_path = ClientId::Cursor.default_config_path(tmp.path());
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            json!({
+                "mcpServers": {
+                    "srv": {
+                        "command": "/bin/echo",
+                        "args": ["ok"],
+                        "env": { "TOKEN": "keychain://dev.mcppulse.secrets/tok_a" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let bind_a_cmd = Command::BindKeychainEnv {
+            client: "cursor".into(),
+            server_name: "srv".into(),
+            env_key: "TOKEN".into(),
+            keychain_ref: "keychain://tok_a".into(),
+            dry_run: false,
+        };
+        let (cmd_name, payload_sha) = command_name_and_payload_hash(&bind_a_cmd);
+        let boot_uuid = if state.sleep_wake.boot_uuid.is_empty() {
+            read_boot_session_uuid().unwrap_or_default()
+        } else {
+            state.sleep_wake.boot_uuid.clone()
+        };
+        let now_secs = now_epoch_secs();
+        state
+            .db
+            .acquire_idempotency_lease(
+                "idem-dur-bind-a",
+                "cli",
+                &cmd_name,
+                &payload_sha,
+                &boot_uuid,
+                clock_uptime_raw_secs().saturating_add(120),
+                None,
+                now_secs,
+            )
+            .unwrap();
+
+        let api_err = map_core_err(CoreError::CommitDurabilityUncertain {
+            tx_id: "tx-keychain-dur-a".into(),
+            detail: "journal dir fsync failed".into(),
+        });
+        let (tx_reply, rx_reply) = oneshot::channel();
+        let now = Instant::now();
+        state.active_tx = Some(ActiveTx {
+            tx_id: "tx-keychain-dur-a".into(),
+            started_at: now,
+            deadline: now + Duration::from_secs(30),
+            handle: tokio::spawn(async {}),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            blocking_in_flight: Arc::new(AtomicBool::new(false)),
+            timed_out_waiting_for_worker: false,
+            late_outcome_recorded: false,
+            progress: None,
+            idempotency_key: Some("idem-dur-bind-a".into()),
+            idem_binding: Some(IdemBinding {
+                caller_identity: "cli".into(),
+                caller_kind: "cli".into(),
+                command_name: cmd_name.clone(),
+                payload_sha256: payload_sha.clone(),
+                summary_json: "{}".into(),
+            }),
+            request_id: Uuid::new_v4(),
+            reply_tx: Some(tx_reply),
+            coalesce_tx: None,
+        });
+
+        // Step 1-2: Bind A finishes with CommitDurabilityUncertain -> ErrBusy, but idempotency
+        // reservation is RETAINED with original tx_id instead of cleared.
+        state.handle_internal(InternalMsg::WalFinished {
+            tx_id: "tx-keychain-dur-a".into(),
+            result: WalWorkResult::BindKeychainEnv {
+                client: ClientId::Cursor,
+                server_name: "srv".into(),
+                env_key: "TOKEN".into(),
+                keychain_ref: "keychain://dev.mcppulse.secrets/tok_a".into(),
+                config_path: cfg_path.clone(),
+                caller_pid: std::process::id(),
+                outcome: Err(api_err),
+            },
+        });
+        let ActorReply::Immediate(first_resp) = rx_reply.await.unwrap() else {
+            panic!("expected immediate reply");
+        };
+        assert!(matches!(
+            first_resp.payload,
+            ResponsePayload::Error(ref e) if e.code == ErrorCode::ErrBusy
+        ));
+        assert!(
+            state
+                .lookup_durability_uncertain_summary("idem-dur-bind-a")
+                .is_some(),
+            "idempotency reservation must retain commit_durability_uncertain summary"
+        );
+
+        // Step 3: FS recovers; Bind B clears the retained journal (marking tx-keychain-dur-a
+        // processed) and writes a newer binding `tok_b` to the config file.
+        state
+            .db
+            .mark_tx_processed("tx-keychain-dur-a", now_secs)
+            .unwrap();
+        state.pending_committed_journal_reconcile = false;
+        fs::write(
+            &cfg_path,
+            json!({
+                "mcpServers": {
+                    "srv": {
+                        "command": "/bin/echo",
+                        "args": ["ok"],
+                        "env": { "TOKEN": "keychain://dev.mcppulse.secrets/tok_b" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Step 4: Same-key retry of Bind A must settle tx-keychain-dur-a WITHOUT re-patching
+        // config (Bind B `tok_b` must remain intact on disk!).
+        let (retry_tx, retry_rx) = oneshot::channel();
+        state.handle_control(ControlEnvelope {
+            request: RequestEnvelope {
+                request_id: Uuid::new_v4(),
+                idempotency_key: Some("idem-dur-bind-a".into()),
+                command: bind_a_cmd.clone(),
+            },
+            peer: PeerContext::with_test_defaults(
+                CallerKind::CliOrAgent {
+                    peer_pid: std::process::id(),
+                    peer_exe: Some("/usr/local/bin/mcp-pulse".into()),
+                },
+                std::process::id(),
+                Some("mcp-pulse".into()),
+                false,
+                "cli",
+            ),
+            reap_reason: None,
+            reply_tx: Some(retry_tx),
+        });
+        assert!(
+            state.active_tx.is_none(),
+            "reconciling prior durability-uncertain bind must NOT spawn a new WAL patch worker"
+        );
+        let ActorReply::Immediate(retry_resp) = retry_rx.await.unwrap() else {
+            panic!("expected immediate settled reply");
+        };
+        assert!(!retry_resp.replayed);
+        let ResponsePayload::Ok(settled_val) = retry_resp.payload else {
+            panic!("expected settled Ok payload, got {:?}", retry_resp.payload);
+        };
+        assert_eq!(settled_val["committed"], true);
+        assert_eq!(settled_val["reconciled"], true);
+        assert_eq!(settled_val["tx_id"], "tx-keychain-dur-a");
+        assert_eq!(
+            settled_val["keychain_ref"],
+            "keychain://dev.mcppulse.secrets/tok_a"
+        );
+
+        let on_disk = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            on_disk.contains("keychain://dev.mcppulse.secrets/tok_b"),
+            "Bind B must remain intact on disk after Bind A retry settles: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("tok_a"),
+            "Bind A retry must NOT overwrite Bind B on disk: {on_disk}"
+        );
+
+        // Subsequent retry replays the completed settled response from cache.
+        let (replay_tx, replay_rx) = oneshot::channel();
+        state.handle_control(ControlEnvelope {
+            request: RequestEnvelope {
+                request_id: Uuid::new_v4(),
+                idempotency_key: Some("idem-dur-bind-a".into()),
+                command: bind_a_cmd,
+            },
+            peer: PeerContext::with_test_defaults(
+                CallerKind::CliOrAgent {
+                    peer_pid: std::process::id(),
+                    peer_exe: Some("/usr/local/bin/mcp-pulse".into()),
+                },
+                std::process::id(),
+                Some("mcp-pulse".into()),
+                false,
+                "cli",
+            ),
+            reap_reason: None,
+            reply_tx: Some(replay_tx),
+        });
+        let ActorReply::Immediate(replay_resp) = replay_rx.await.unwrap() else {
+            panic!("expected immediate replay");
+        };
+        assert!(replay_resp.replayed);
     }
 }

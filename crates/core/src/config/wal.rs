@@ -835,11 +835,7 @@ impl<'a> WalEngine<'a> {
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
-                if self.unlink_journal().is_ok() {
-                    if let Some(ref sp) = journal.staged_path {
-                        let _ = fs::remove_file(sp);
-                    }
-                }
+                let _ = self.cleanup_pre_rename_staged_failure(&mut journal, true, || Ok(()));
                 return Err(err);
             }
             Err(AtomicWriteError::RenameOrPost(err)) => {
@@ -989,6 +985,9 @@ impl<'a> WalEngine<'a> {
         }
 
         if journal.state == WalState::DbCleanupOnly {
+            if let Some(ref sp) = journal.staged_path {
+                remove_staged_file_durable(sp)?;
+            }
             cleanup_leftover_tmp_files(&journal.target_path);
             self.cleanup_partial_db_rows(&journal)?;
             self.unlink_journal()?;
@@ -1016,12 +1015,19 @@ impl<'a> WalEngine<'a> {
                 == Some(journal.sha256_before.as_str())
                 || (current_hash_opt.is_none() && journal.sha256_before == EMPTY_NEW_FILE_SHA);
             if matches_before {
-                self.cleanup_partial_db_rows(&journal)?;
-                self.unlink_journal()?;
-                if let Some(ref sp) = journal.staged_path {
-                    let _ = fs::remove_file(sp);
+                // Ensure any prior rollback (restore or unlink of a newly created target) is
+                // durable in the target's parent directory BEFORE clearing DB rows or the journal.
+                sync_parent_dir(&rec_target.resolved_path)?;
+                if journal.staged_path.is_some() {
+                    journal.state = WalState::DbCleanupOnly;
+                    self.write_journal_atomic(&journal)?;
+                    if let Some(ref sp) = journal.staged_path {
+                        remove_staged_file_durable(sp)?;
+                    }
                 }
                 cleanup_leftover_tmp_files(&rec_target.resolved_path);
+                self.cleanup_partial_db_rows(&journal)?;
+                self.unlink_journal()?;
                 return Ok(RecoveryReport {
                     tx_id: Some(tx_id),
                     outcome: RecoveryOutcome::RolledBack,
@@ -1042,15 +1048,18 @@ impl<'a> WalEngine<'a> {
                 });
             if staged_still_uninstalled {
                 // Proven that `rename(2)` never installed the staged file onto `target_path`:
-                // clean up partial/tombstoned DB rows and unlink the journal FIRST (retaining
-                // `staged_path` as proof on disk until journal removal is durable), then remove
-                // `staged_path` without touching `target_path` (preserving any external edit).
-                self.cleanup_partial_db_rows(&journal)?;
-                self.unlink_journal()?;
+                // persist `DbCleanupOnly` (retaining `staged_path`) so recovery no longer relies
+                // on `staged_path` as proof, durably remove `staged_path`, clean up partial DB
+                // rows, and unlink the journal ONLY AFTER cleanup succeeds (never touching
+                // `target_path`, preserving any concurrent external edit).
+                journal.state = WalState::DbCleanupOnly;
+                self.write_journal_atomic(&journal)?;
                 if let Some(ref sp) = journal.staged_path {
-                    let _ = fs::remove_file(sp);
+                    remove_staged_file_durable(sp)?;
                 }
                 cleanup_leftover_tmp_files(&rec_target.resolved_path);
+                self.cleanup_partial_db_rows(&journal)?;
+                self.unlink_journal()?;
                 return Ok(RecoveryReport {
                     tx_id: Some(tx_id),
                     outcome: RecoveryOutcome::RolledBack,
@@ -1137,6 +1146,16 @@ impl<'a> WalEngine<'a> {
                     && journal.sha256_before == EMPTY_NEW_FILE_SHA
                     && journal.backup_path.is_none());
             if already_before {
+                // Ensure any prior rollback (restore or unlink of a newly created target) is
+                // durable in the target's parent directory BEFORE clearing DB rows or the journal.
+                sync_parent_dir(&rec_target.resolved_path)?;
+                if journal.staged_path.is_some() {
+                    journal.state = WalState::DbCleanupOnly;
+                    self.write_journal_atomic(&journal)?;
+                    if let Some(ref sp) = journal.staged_path {
+                        remove_staged_file_durable(sp)?;
+                    }
+                }
                 cleanup_leftover_tmp_files(&rec_target.resolved_path);
                 self.cleanup_partial_db_rows(&journal)?;
                 self.unlink_journal()?;
@@ -1512,6 +1531,30 @@ impl<'a> WalEngine<'a> {
         self.journal_path.exists()
     }
 
+    /// Cleans up a confirmed pre-rename failure where `journal.staged_path` may exist on disk:
+    /// transitions to `DbCleanupOnly` (retaining `staged_path`) before removing the staged file
+    /// durably, running `cleanup_db`, and unlinking the journal only after cleanup succeeds.
+    pub(crate) fn cleanup_pre_rename_staged_failure<F>(
+        &self,
+        journal: &mut WalJournal,
+        journal_may_hold_intent: bool,
+        cleanup_db: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if journal.staged_path.is_some() && journal_may_hold_intent {
+            journal.state = WalState::DbCleanupOnly;
+            self.write_journal_atomic(journal)?;
+        }
+        if let Some(ref sp) = journal.staged_path {
+            remove_staged_file_durable(sp)?;
+        }
+        cleanup_db()?;
+        self.unlink_journal()?;
+        Ok(())
+    }
+
     pub(crate) fn finish_post_unlink_dir_sync(
         &self,
         tx_id: &str,
@@ -1644,6 +1687,32 @@ fn audit_action_for_op(op: WalOpKind) -> AuditAction {
         }
         WalOpKind::SyncLink => AuditAction::CrossAppSync,
         WalOpKind::UnsyncLink => AuditAction::CrossAppUnsync,
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    full_fsync_dir(parent)?;
+    Ok(())
+}
+
+fn remove_staged_file_durable(staged_path: &Path) -> Result<()> {
+    match fs::remove_file(staged_path) {
+        Ok(()) => sync_parent_dir(staged_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = staged_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if parent.exists() {
+                full_fsync_dir(parent)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

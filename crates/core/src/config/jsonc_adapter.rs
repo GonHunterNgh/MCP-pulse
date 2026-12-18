@@ -1022,6 +1022,20 @@ impl ConfigAdapter for JsoncAdapter {
                 fields.push(("enabled".to_string(), CstInputValue::Bool(spec.enabled)));
             }
             ClientId::Antigravity | ClientId::Windsurf => {
+                let readback_subtype =
+                    crate::config::infer_remote_subtype_from_url(Some(trimmed_url));
+                if spec.transport_subtype == RemoteTransportSubtype::StreamableHttp
+                    && readback_subtype != RemoteTransportSubtype::HttpGeneric
+                {
+                    return Err(CoreError::UnsupportedOperation {
+                        client: self.client.slug().to_string(),
+                        detail: format!(
+                            "{} remote entries only persist 'serverUrl' without an explicit transport field and cannot preserve 'streamable_http' transport when readback infers '{}'",
+                            self.client.slug(),
+                            readback_subtype.as_str()
+                        ),
+                    });
+                }
                 fields.push((
                     "serverUrl".to_string(),
                     CstInputValue::String(trimmed_url.to_string()),
