@@ -912,30 +912,24 @@ fn detect_vscode_extension_hint(proc: &RawProcess) -> Option<ClientId> {
     let mut saw_cline = false;
     let mut saw_roo = false;
 
-    let mut check_text = |text: &str| {
+    // Only recognize explicit VS Code extension IDs / storage paths — NEVER ordinary workspace
+    // directory names like `~/cline/project` or `~/roo-code/project`!
+    let mut check_extension_marker = |text: &str| {
         let lower = text.to_ascii_lowercase();
-        if lower.contains("saoudrizwan.claude-dev")
-            || lower.contains("/.cline/")
-            || lower.contains("/cline/")
-            || lower.contains("cline-mcp")
-        {
+        if lower.contains("saoudrizwan.claude-dev") {
             saw_cline = true;
         }
-        if lower.contains("rooveterinaryinc.roo-cline")
-            || lower.contains("/roo-cline/")
-            || lower.contains("/roo-code/")
-            || lower.contains("/.roo/")
-        {
+        if lower.contains("rooveterinaryinc.roo-cline") {
             saw_roo = true;
         }
     };
 
-    check_text(&proc.exe_path);
+    check_extension_marker(&proc.exe_path);
     for arg in &proc.args {
-        check_text(arg);
+        check_extension_marker(arg);
     }
     if let Some(ref cwd) = proc.cwd {
-        check_text(cwd);
+        check_extension_marker(cwd);
     }
     for (k, _) in &proc.env_pairs_redacted_handle {
         let kl = k.to_ascii_lowercase();

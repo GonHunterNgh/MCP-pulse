@@ -201,7 +201,7 @@ printf '%s' "$TOKEN" | mcp-pulse keychain set github_token --stdin
 mcp-pulse keychain set github_token --env GITHUB_TOKEN
 mcp-pulse keychain list                      # Chỉ liệt kê tên tài khoản (0 dữ liệu secret; --service, --json)
 mcp-pulse keychain delete github_token --yes
-mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Cần bọc bằng `mcp-pulse proxy wrap` để broker giải mã lúc spawn
+mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Bọc bằng `mcp-pulse proxy wrap` TRƯỚC (chỉ broker giải mã keychain:// lúc spawn)
 
 # Điều khiển Config 13 Client qua WAL & Thăm dò Remote Theo Yêu cầu
 mcp-pulse mcp list

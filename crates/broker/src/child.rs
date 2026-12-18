@@ -852,10 +852,10 @@ pub fn spawn_upstream_child_with_resolver(
         );
         drop(inferred_secrets);
         drop(resolved_keychain_secrets);
-        let mut buf = [0u8; STDERR_ROLLING_OVERLAP_BYTES];
+        let mut buf = Zeroizing::new([0u8; STDERR_ROLLING_OVERLAP_BYTES]);
 
         loop {
-            match stderr.read(&mut buf).await {
+            match stderr.read(&mut *buf).await {
                 Ok(0) | Err(_) => {
                     for line in scrubber.finish() {
                         record_scrubbed_stderr_chunk(
@@ -879,7 +879,6 @@ pub fn spawn_upstream_child_with_resolver(
                 }
             }
         }
-        buf.zeroize();
     });
 
     Ok(UpstreamChildHandle {
@@ -1074,6 +1073,8 @@ pub fn collect_literal_env_secrets(env_map: &HashMap<String, SecretString>) -> V
 pub struct RollingStderrScrubber {
     home_dir: String,
     expanded_secrets: Vec<SecretString>,
+    first_bytes: [bool; 256],
+    max_pattern_len: usize,
     overlap_bytes: usize,
     pending: Vec<u8>,
 }
@@ -1096,15 +1097,21 @@ impl RollingStderrScrubber {
     ) -> Self {
         let expanded_secrets =
             expand_secret_variants_with_explicit(inferred_secrets, explicit_secrets);
-        let max_secret_len = expanded_secrets
-            .iter()
-            .map(|s| s.expose_secret().len())
-            .max()
-            .unwrap_or(0);
-        let overlap_bytes = STDERR_ROLLING_OVERLAP_BYTES.max(max_secret_len.saturating_add(128));
+        let mut first_bytes = [false; 256];
+        let mut max_pattern_len = 0usize;
+        for secret in &expanded_secrets {
+            let bytes = secret.expose_secret().as_bytes();
+            if let Some(&b0) = bytes.first() {
+                first_bytes[b0 as usize] = true;
+                max_pattern_len = max_pattern_len.max(bytes.len());
+            }
+        }
+        let overlap_bytes = STDERR_ROLLING_OVERLAP_BYTES.max(max_pattern_len.saturating_add(128));
         Self {
             home_dir: home_dir.to_string(),
             expanded_secrets,
+            first_bytes,
+            max_pattern_len,
             overlap_bytes,
             pending: Vec::with_capacity(overlap_bytes * 2),
         }
@@ -1114,9 +1121,9 @@ impl RollingStderrScrubber {
         self.pending.extend_from_slice(chunk);
         let mut emitted = Vec::new();
 
-        // 1. Emit complete newline-delimited lines ONLY strictly before any possible prefix of a
-        //    secret (including multiline Keychain secrets containing internal `\n`), keeping raw
-        //    pending tail bytes intact until subsequent chunks complete or disambiguate them.
+        // 1. Emit complete newline-delimited lines from left-to-right confirmed literal-scrubbed
+        //    output, retaining ONLY the unresolved suffix (< max_pattern_len bytes) across reads
+        //    even across internal newlines or overlapping repeated matches.
         if self.pending.contains(&b'\n') {
             let valid_len = utf8_complete_prefix_len(&self.pending);
             if valid_len > 0 {
@@ -1124,37 +1131,36 @@ impl RollingStderrScrubber {
                 let window_text = Zeroizing::new(
                     String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
                 );
-                let safe_limit = safe_scrub_prefix_limit(&window_text, &self.expanded_secrets);
-                if safe_limit > 0 {
-                    let scrubbed_prefix = Zeroizing::new(scrub_expanded_text(
-                        &window_text[..safe_limit],
-                        &self.home_dir,
-                        &self.expanded_secrets,
-                    ));
-                    if let Some(last_nl) = scrubbed_prefix.rfind('\n') {
-                        let completed = &scrubbed_prefix[..last_nl];
-                        for line in completed.split('\n') {
-                            push_bounded_emitted_lines(line, &mut emitted);
-                        }
-                        let rest_scrubbed = &scrubbed_prefix[last_nl + 1..];
-                        let retained_raw = &window_text[safe_limit..];
-                        let mut next_pending = Vec::with_capacity(
-                            rest_scrubbed.len() + retained_raw.len() + tail_raw.len(),
-                        );
-                        next_pending.extend_from_slice(rest_scrubbed.as_bytes());
-                        next_pending.extend_from_slice(retained_raw.as_bytes());
-                        next_pending.extend_from_slice(&tail_raw);
-                        self.pending.zeroize();
-                        self.pending = next_pending;
-                        return emitted;
+                let (confirmed, unresolved_start) = consume_confirmed_literals_preserving_tail(
+                    &window_text,
+                    &self.expanded_secrets,
+                    &self.first_bytes,
+                    self.max_pattern_len,
+                );
+                if let Some(last_nl) = confirmed.rfind('\n') {
+                    let completed_scrubbed =
+                        scrub_regex_only(&confirmed[..last_nl], &self.home_dir);
+                    for line in completed_scrubbed.split('\n') {
+                        push_bounded_emitted_lines(line, &mut emitted);
                     }
+                    let rest_confirmed = &confirmed[last_nl + 1..];
+                    let retained_raw = &window_text[unresolved_start..];
+                    let mut next_pending = Vec::with_capacity(
+                        rest_confirmed.len() + retained_raw.len() + tail_raw.len(),
+                    );
+                    next_pending.extend_from_slice(rest_confirmed.as_bytes());
+                    next_pending.extend_from_slice(retained_raw.as_bytes());
+                    next_pending.extend_from_slice(&tail_raw);
+                    self.pending.zeroize();
+                    self.pending = next_pending;
+                    return emitted;
                 }
             }
         }
 
-        // 2. When buffered output reaches 2 * overlap_bytes without an emittable newline, scrub
-        //    only the prefix safely before any pending secret prefix and retain at least
-        //    `overlap_bytes` tail in `self.pending`.
+        // 2. When buffered output reaches 2 * overlap_bytes without an emittable newline, consume
+        //    confirmed literal matches left-to-right (bounding unresolved tail strictly below
+        //    `max_pattern_len`), emit excess beyond `overlap_bytes`, and retain bounded tail.
         if self.pending.len() >= self.overlap_bytes.saturating_mul(2) {
             let valid_len = utf8_complete_prefix_len(&self.pending);
             if valid_len > self.overlap_bytes {
@@ -1162,20 +1168,25 @@ impl RollingStderrScrubber {
                 let window_text = Zeroizing::new(
                     String::from_utf8_lossy(&self.pending[..valid_len]).into_owned(),
                 );
-                let safe_limit = safe_scrub_prefix_limit(&window_text, &self.expanded_secrets);
-                if safe_limit > self.overlap_bytes {
-                    let scrubbed_prefix = Zeroizing::new(scrub_expanded_text(
-                        &window_text[..safe_limit],
-                        &self.home_dir,
-                        &self.expanded_secrets,
-                    ));
-                    if scrubbed_prefix.len() > self.overlap_bytes {
-                        let target_split = scrubbed_prefix.len() - self.overlap_bytes;
-                        let emit_end = safe_scrubbed_split_index(&scrubbed_prefix, target_split);
+                let (confirmed, unresolved_start) = consume_confirmed_literals_preserving_tail(
+                    &window_text,
+                    &self.expanded_secrets,
+                    &self.first_bytes,
+                    self.max_pattern_len,
+                );
+                let retained_raw = &window_text[unresolved_start..];
+                if confirmed.len() > self.overlap_bytes {
+                    let scrubbed_confirmed =
+                        Zeroizing::new(scrub_regex_only(&confirmed, &self.home_dir));
+                    if scrubbed_confirmed.len() > self.overlap_bytes {
+                        let target_split = scrubbed_confirmed.len() - self.overlap_bytes;
+                        let emit_end = safe_scrubbed_split_index(&scrubbed_confirmed, target_split);
                         if emit_end > 0 {
-                            push_bounded_emitted_lines(&scrubbed_prefix[..emit_end], &mut emitted);
-                            let rest_scrubbed = &scrubbed_prefix[emit_end..];
-                            let retained_raw = &window_text[safe_limit..];
+                            push_bounded_emitted_lines(
+                                &scrubbed_confirmed[..emit_end],
+                                &mut emitted,
+                            );
+                            let rest_scrubbed = &scrubbed_confirmed[emit_end..];
                             let mut next_pending = Vec::with_capacity(
                                 rest_scrubbed.len() + retained_raw.len() + tail_raw.len(),
                             );
@@ -1185,7 +1196,26 @@ impl RollingStderrScrubber {
                             self.pending.zeroize();
                             self.pending = next_pending;
                         }
+                    } else {
+                        let mut next_pending = Vec::with_capacity(
+                            confirmed.len() + retained_raw.len() + tail_raw.len(),
+                        );
+                        next_pending.extend_from_slice(confirmed.as_bytes());
+                        next_pending.extend_from_slice(retained_raw.as_bytes());
+                        next_pending.extend_from_slice(&tail_raw);
+                        self.pending.zeroize();
+                        self.pending = next_pending;
                     }
+                } else {
+                    // Literal replacement already compressed >= 2*overlap_bytes down to <= overlap_bytes:
+                    // store the compressed literal-scrubbed buffer so memory stays strictly bounded.
+                    let mut next_pending =
+                        Vec::with_capacity(confirmed.len() + retained_raw.len() + tail_raw.len());
+                    next_pending.extend_from_slice(confirmed.as_bytes());
+                    next_pending.extend_from_slice(retained_raw.as_bytes());
+                    next_pending.extend_from_slice(&tail_raw);
+                    self.pending.zeroize();
+                    self.pending = next_pending;
                 }
             }
         }
@@ -1208,76 +1238,73 @@ impl RollingStderrScrubber {
     }
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+/// Scans `text` left-to-right, greedily replacing confirmed literal secret matches (longest first)
+/// with `[REDACTED_ENV]` and stopping ONLY when the remaining tail (`len - i < max_pattern_len`)
+/// is a strict prefix of at least one pattern. Guarantees unresolved retained tail is ALWAYS
+/// strictly `< max_pattern_len` bytes, even for overlapping repeated matches like `"xxx"` on `"xxxx..."`.
+fn consume_confirmed_literals_preserving_tail(
+    text: &str,
+    patterns: &[SecretString],
+    first_bytes: &[bool; 256],
+    max_pattern_len: usize,
+) -> (Zeroizing<String>, usize) {
+    if patterns.is_empty() || max_pattern_len == 0 {
+        return (Zeroizing::new(text.to_string()), text.len());
     }
-    idx
-}
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut confirmed = Zeroizing::new(String::with_capacity(len));
+    let mut i = 0usize;
 
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
-
-fn earliest_strict_prefix_start(text: &str, patterns: &[SecretString]) -> usize {
-    let t = text.as_bytes();
-    let mut earliest = t.len();
-    for secret in patterns {
-        let p = secret.expose_secret().as_bytes();
-        if p.len() < 2 {
+    while i < len {
+        let b = bytes[i];
+        if !first_bytes[b as usize] {
+            let start = i;
+            i += 1;
+            while i < len && !first_bytes[bytes[i] as usize] {
+                i += 1;
+            }
+            // Note: every valid UTF-8 pattern starts with a leading UTF-8 byte (never a
+            // continuation byte 0x80..=0xBF), so `i` is always on a UTF-8 char boundary.
+            confirmed.push_str(&text[start..i]);
             continue;
         }
-        let max_suffix = (p.len() - 1).min(t.len());
-        let scan_from = t.len() - max_suffix;
-        let scan_to = earliest.min(t.len());
-        for start in scan_from..scan_to {
-            if t[start] == p[0] && p.starts_with(&t[start..]) {
-                earliest = start;
+
+        let rem = &bytes[i..];
+        if rem.len() < max_pattern_len {
+            let is_strict_prefix = patterns.iter().any(|s| {
+                let p = s.expose_secret().as_bytes();
+                p.len() > rem.len() && p.starts_with(rem)
+            });
+            if is_strict_prefix {
+                return (confirmed, i);
+            }
+        }
+
+        let mut matched_len = None;
+        for secret in patterns {
+            let p = secret.expose_secret().as_bytes();
+            if !p.is_empty() && rem.starts_with(p) {
+                matched_len = Some(p.len());
                 break;
             }
         }
+        if let Some(mlen) = matched_len {
+            confirmed.push_str("[REDACTED_ENV]");
+            i += mlen;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            confirmed.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
     }
-    earliest
+
+    (confirmed, len)
 }
 
-fn safe_scrub_prefix_limit(text: &str, patterns: &[SecretString]) -> usize {
-    let mut limit = earliest_strict_prefix_start(text, patterns);
-    if limit == 0 || limit == text.len() {
-        return limit;
-    }
-    loop {
-        let mut pulled = limit;
-        for secret in patterns {
-            let p = secret.expose_secret();
-            if p.len() < 2 {
-                continue;
-            }
-            let search_from = floor_char_boundary(text, pulled.saturating_sub(p.len() - 1));
-            let search_to = ceil_char_boundary(text, (pulled + p.len()).min(text.len()));
-            if search_from < search_to {
-                if let Some(rel) = text[search_from..search_to].find(p) {
-                    let start = search_from + rel;
-                    let end = start + p.len();
-                    if start < pulled && end > pulled {
-                        pulled = start;
-                    }
-                }
-            }
-        }
-        if pulled == limit {
-            break;
-        }
-        limit = pulled;
-        if limit == 0 {
-            break;
-        }
-    }
-    limit
+fn scrub_regex_only(input: &str, home_dir: &str) -> String {
+    let url_scrubbed = Zeroizing::new(redact_url_userinfo(input));
+    redact_log_line(&url_scrubbed, home_dir)
 }
 
 fn push_bounded_emitted_lines(line: &str, out: &mut Vec<String>) {
@@ -1796,6 +1823,44 @@ mod tests {
             "encoded short explicit Keychain secret MUST be redacted: {joined}"
         );
         assert!(joined.contains("[REDACTED_ENV]"));
+    }
+
+    #[test]
+    fn test_rolling_stderr_scrubber_bounds_buffering_on_overlapping_short_secret() {
+        let explicit = vec![SecretString::from("xxx".to_string())];
+        let mut scrubber =
+            RollingStderrScrubber::new_with_explicit_secrets("/Users/example", &[], &explicit);
+
+        // Stream 32 KiB of repeated `'x'` characters without newlines: scrubber MUST emit
+        // incrementally and keep `pending` strictly bounded instead of growing unboundedly!
+        let chunk = vec![b'x'; 4096];
+        let mut emitted_count = 0usize;
+        for _ in 0..8 {
+            let out = scrubber.push_chunk(&chunk);
+            emitted_count += out.len();
+            assert!(
+                scrubber.pending.len() <= scrubber.overlap_bytes.saturating_mul(2) + 256,
+                "pending buffer grew unboundedly on overlapping matches: {}",
+                scrubber.pending.len()
+            );
+            for line in &out {
+                assert!(
+                    !line.contains("xxx"),
+                    "overlapping short secret leaked during rolling emission: {line}"
+                );
+            }
+        }
+        assert!(
+            emitted_count > 0,
+            "overlapping short secret stream MUST make streaming progress before EOF"
+        );
+        let tail = scrubber.finish();
+        for line in &tail {
+            assert!(
+                !line.contains("xxx"),
+                "overlapping short secret leaked at EOF: {line}"
+            );
+        }
     }
 
     #[test]

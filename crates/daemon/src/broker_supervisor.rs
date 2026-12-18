@@ -144,11 +144,26 @@ impl BrokerSupervisorHandle {
         F: Fn(BrokerControlCommand) -> Result<BrokerControlReply, Box<ApiError>> + Send + 'static,
     {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SupervisorCmd>();
+        let handler = std::sync::Arc::new(std::sync::Mutex::new(handler));
         tokio::spawn(async move {
             while let Some(msg) = cmd_rx.recv().await {
                 match msg {
                     SupervisorCmd::SendControl { cmd, reply_tx } => {
-                        let _ = reply_tx.send(handler(cmd).map_err(|e| *e));
+                        let handler = std::sync::Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let guard = handler.lock().expect("mock handler mutex poisoned");
+                                (guard)(cmd)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(Box::new(ApiError::new(
+                                    ErrorCode::ErrInternal,
+                                    format!("mock broker handler panicked: {e}"),
+                                )))
+                            });
+                            let _ = reply_tx.send(res.map_err(|e| *e));
+                        });
                     }
                     SupervisorCmd::Shutdown(done) => {
                         let _ = done.send(());
@@ -1001,9 +1016,23 @@ async fn supervisor_loop(
                                     let _ = c.wait();
                                 }
                             }
-                            if let Some(prev) = active_conn.take() {
+                            if let Some(mut prev) = active_conn.take() {
+                                drop(prev.tx);
                                 prev.writer_task.abort();
-                                prev.reader_task.abort();
+                                let _ = prev.writer_task.await;
+                                // Join the broker report reader so any ToolCallBatch frames
+                                // already read from the exiting broker are forwarded to the actor
+                                // before actor shutdown drains and flushes pending activity.
+                                if tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    &mut prev.reader_task,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    prev.reader_task.abort();
+                                    let _ = prev.reader_task.await;
+                                }
                             }
                             let _ = fs::remove_file(&paths.broker_ctl_socket_path);
                             let _ = done.send(());

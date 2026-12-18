@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import XCTest
@@ -845,6 +846,18 @@ final class V2_5Tests: XCTestCase {
             en.serverToolsReloadRequiredError(detail: "socket timeout"),
             vi.serverToolsReloadRequiredError(detail: "socket timeout")
         )
+        XCTAssertTrue(
+            en.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof")
+                .contains("broker down")
+        )
+        XCTAssertTrue(
+            en.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof")
+                .contains("eof")
+        )
+        XCTAssertNotEqual(
+            en.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof"),
+            vi.serverToolsWriteErrorReloadFailed(writeWarning: "broker down", reloadDetail: "eof")
+        )
     }
 
     // MARK: - 8. CodeRabbit Round 1 Regressions
@@ -945,11 +958,103 @@ final class V2_5Tests: XCTestCase {
         let projectRemote = makeEntry(name: "proj-linear", client: "cursor", isRemote: true, projectScoped: true)
         let hermesGlobalRemote = makeEntry(name: "hermes-remote", client: "hermes", isRemote: true, projectScoped: false)
         let localStdio = makeEntry(name: "filesystem", client: "cursor", isRemote: false, projectScoped: false)
+        let wrappedWithSid = makeEntry(name: "gh", client: "cursor", proxyState: .active, serverId: "srv-1")
+        let wrappedNoSid = makeEntry(name: "gh-nosid", client: "cursor", proxyState: .active, serverId: nil)
 
-        XCTAssertTrue(McpCardHelper.canProbeRemote(globalRemote))
-        XCTAssertFalse(McpCardHelper.canProbeRemote(projectRemote), "Project-scoped remotes are not probeable via global daemon config")
-        XCTAssertTrue(McpCardHelper.canProbeRemote(hermesGlobalRemote))
-        XCTAssertFalse(McpCardHelper.canProbeRemote(localStdio))
+        // IPC 2.5 daemon
+        XCTAssertTrue(McpCardHelper.canProbeRemote(globalRemote, supportsV25: true))
+        XCTAssertFalse(
+            McpCardHelper.canProbeRemote(projectRemote, supportsV25: true),
+            "Project-scoped remotes are not probeable via global daemon config"
+        )
+        XCTAssertTrue(McpCardHelper.canProbeRemote(hermesGlobalRemote, supportsV25: true))
+        XCTAssertFalse(McpCardHelper.canProbeRemote(localStdio, supportsV25: true))
+        XCTAssertTrue(McpCardHelper.canInspectTools(wrappedWithSid, supportsV25: true))
+        XCTAssertFalse(McpCardHelper.canInspectTools(wrappedNoSid, supportsV25: true))
+        XCTAssertTrue(McpCardHelper.canSleepAll(supportsV25: true))
+        XCTAssertTrue(McpCardHelper.canShareToApps(globalRemote, supportsV25: true))
+
+        // IPC 2.4 daemon: all v2.5-only actions MUST be gated off while v2.4 stdio sync stays enabled.
+        XCTAssertFalse(McpCardHelper.canProbeRemote(globalRemote, supportsV25: false))
+        XCTAssertFalse(McpCardHelper.canProbeRemote(hermesGlobalRemote, supportsV25: false))
+        XCTAssertFalse(McpCardHelper.canInspectTools(wrappedWithSid, supportsV25: false))
+        XCTAssertFalse(McpCardHelper.canSleepAll(supportsV25: false))
+        XCTAssertFalse(McpCardHelper.canShareToApps(globalRemote, supportsV25: false))
+        XCTAssertTrue(McpCardHelper.canShareToApps(wrappedWithSid, supportsV25: false))
+    }
+
+    @MainActor
+    func testV25CoordinatorGatesProbeAndSleepAllOnIPC24Daemon() async throws {
+        // 1. Connected to IPC 2.4 daemon -> supportsDevPorts == true, supportsV25 == false,
+        //    and probeRemoteMcp / proxySleepAll must NOT dispatch unsupported RPCs.
+        let sock24 = "/tmp/mcppulse-v25-gate24-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sock24)
+        defer { Darwin.unlink(sock24) }
+        let mock24 = try V25HandshakeMockServer(socketPath: sock24, daemonMinor: 4, daemonVersion: "2.4.1")
+        defer { mock24.stop() }
+
+        let suite24 = "dev.mcppulse.tests.v25.gate24.\(UUID().uuidString)"
+        let defaults24 = try XCTUnwrap(UserDefaults(suiteName: suite24))
+        defer { defaults24.removePersistentDomain(forName: suite24) }
+
+        let coord24 = AppCoordinator(
+            socketPath: sock24,
+            userDefaults: defaults24,
+            initialLanguage: .en,
+            peerVerifier: { _ in }
+        )
+        coord24.openDashboard()
+        coord24.start()
+        defer {
+            coord24.closeDashboard()
+            coord24.stop()
+        }
+
+        for _ in 0..<60 {
+            if coord24.isConnected && coord24.handshakeReply != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord24.isConnected)
+        XCTAssertTrue(coord24.supportsDevPorts)
+        XCTAssertFalse(coord24.supportsV25)
+
+        coord24.probeRemoteMcp(client: "cursor", serverName: "linear")
+        coord24.proxySleepAll()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let cmds24 = await mock24.recordedV25Commands()
+        XCTAssertTrue(cmds24.isEmpty, "v2.5 commands must not be sent to an IPC 2.4 daemon, saw: \(cmds24)")
+        XCTAssertTrue(
+            coord24.dashboardViewModel?.remoteProbeResults.isEmpty == true,
+            "IPC 2.4 guard must not store a bogus unreachable probe result"
+        )
+
+        // 2. Connected to IPC 2.5 daemon -> supportsV25 == true.
+        let sock25 = "/tmp/mcppulse-v25-gate25-\(getpid())-\(Int.random(in: 1...9999)).sock"
+        Darwin.unlink(sock25)
+        defer { Darwin.unlink(sock25) }
+        let mock25 = try V25HandshakeMockServer(socketPath: sock25, daemonMinor: 5, daemonVersion: "2.5.0")
+        defer { mock25.stop() }
+
+        let suite25 = "dev.mcppulse.tests.v25.gate25.\(UUID().uuidString)"
+        let defaults25 = try XCTUnwrap(UserDefaults(suiteName: suite25))
+        defer { defaults25.removePersistentDomain(forName: suite25) }
+
+        let coord25 = AppCoordinator(
+            socketPath: sock25,
+            userDefaults: defaults25,
+            initialLanguage: .en,
+            peerVerifier: { _ in }
+        )
+        coord25.start()
+        defer { coord25.stop() }
+
+        for _ in 0..<60 {
+            if coord25.isConnected && coord25.supportsV25 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(coord25.isConnected)
+        XCTAssertTrue(coord25.supportsV25)
     }
 
     func testServerToolsSheetStateLocksControlsAfterPostWriteReloadFailure() {
@@ -980,9 +1085,9 @@ final class V2_5Tests: XCTestCase {
         XCTAssertFalse(state.controlsDisabled(isConnected: true))
         XCTAssertTrue(state.controlsDisabled(isConnected: false))
 
-        // Direct write failure keeps existing state interactive (not stale).
-        state.applyWriteFailed(message: "daemon busy")
-        XCTAssertEqual(state.errorMessage, "daemon busy")
+        // Direct pre-persistence write failure keeps existing state interactive (not stale).
+        state.applyWriteFailed(message: "invalid argument", mayFollowPersistence: false)
+        XCTAssertEqual(state.errorMessage, "invalid argument")
         XCTAssertFalse(state.isStaleAfterWrite)
         XCTAssertFalse(state.controlsDisabled(isConnected: true))
 
@@ -999,6 +1104,126 @@ final class V2_5Tests: XCTestCase {
         XCTAssertNil(state.errorMessage)
         XCTAssertEqual(state.response, updated)
         XCTAssertFalse(state.controlsDisabled(isConnected: true))
+    }
+
+    @MainActor
+    func testServerToolsSheetPerformWriteAndReloadHandlesPostPersistenceAndUncertainErrors() async {
+        let l10n = L10n(.en)
+        let initial = ServerToolsResponseDto(
+            serverId: "srv-1",
+            mode: "denylist",
+            strictBlock: false,
+            driftState: "clean",
+            rawTokens: 2_000,
+            enabledTokens: 2_000,
+            savedTokens: 0,
+            tokenGrade: "A",
+            tools: [ServerToolInfoDto(name: "read_file", estimatedTokens: 500, enabled: true)]
+        )
+        let persistedAfterBrokerErr = ServerToolsResponseDto(
+            serverId: "srv-1",
+            mode: "denylist",
+            strictBlock: false,
+            driftState: "clean",
+            rawTokens: 2_000,
+            enabledTokens: 1_500,
+            savedTokens: 500,
+            tokenGrade: "A",
+            tools: [ServerToolInfoDto(name: "read_file", estimatedTokens: 500, enabled: false)]
+        )
+        let brokerErr = ApiError(
+            code: .errBrokerUnavailable,
+            message: "tool policy saved in state DB, but connected broker did not confirm ReloadToolPolicies: timeout",
+            hint: "Change is saved in state.db; retry this command to confirm live broker enforcement."
+        )
+
+        // Classification check
+        XCTAssertTrue(ServerToolsSheetState.writeErrorMayFollowPersistence(brokerErr))
+        XCTAssertTrue(ServerToolsSheetState.writeErrorMayFollowPersistence(FrameError.unexpectedEOF))
+        XCTAssertFalse(
+            ServerToolsSheetState.writeErrorMayFollowPersistence(
+                ApiError(code: .errInvalidArgument, message: "bad mode")
+            )
+        )
+        XCTAssertFalse(
+            ServerToolsSheetState.writeErrorMayFollowPersistence(SocketClientError.missingIdempotencyKey)
+        )
+
+        // Case 1: ERR_BROKER_UNAVAILABLE (saved in state.db) + reload succeeds ->
+        // refreshes controls to persisted state AND preserves the broker-enforcement warning!
+        var state1 = ServerToolsSheetState(response: initial, isLoading: false)
+        var reloadCount1 = 0
+        await ServerToolsSheetState.performWriteAndReload(
+            getState: { state1 },
+            setState: { state1 = $0 },
+            l10n: l10n,
+            write: { throw brokerErr },
+            reload: {
+                reloadCount1 += 1
+                return persistedAfterBrokerErr
+            }
+        )
+        XCTAssertEqual(reloadCount1, 1)
+        XCTAssertFalse(state1.isMutating)
+        XCTAssertFalse(state1.isStaleAfterWrite)
+        XCTAssertFalse(state1.controlsDisabled(isConnected: true))
+        XCTAssertEqual(state1.response, persistedAfterBrokerErr, "Toggle must reflect saved state.db policy")
+        XCTAssertTrue(
+            state1.errorMessage?.contains("saved in state DB") == true,
+            "Broker-enforcement warning must be preserved, got: \(String(describing: state1.errorMessage))"
+        )
+        XCTAssertTrue(
+            state1.errorMessage?.contains("retry this command to confirm live broker enforcement") == true
+        )
+
+        // Case 2: ERR_BROKER_UNAVAILABLE + follow-up reload ALSO fails ->
+        // locks controls (isStaleAfterWrite = true) AND preserves both broker warning + reload detail!
+        var state2 = ServerToolsSheetState(response: initial, isLoading: false)
+        await ServerToolsSheetState.performWriteAndReload(
+            getState: { state2 },
+            setState: { state2 = $0 },
+            l10n: l10n,
+            write: { throw brokerErr },
+            reload: { throw FrameError.unexpectedEOF }
+        )
+        XCTAssertFalse(state2.isMutating)
+        XCTAssertTrue(state2.isStaleAfterWrite)
+        XCTAssertTrue(state2.controlsDisabled(isConnected: true), "Old response must NOT remain editable")
+        XCTAssertEqual(state2.response, initial)
+        XCTAssertTrue(state2.errorMessage?.contains("saved in state DB") == true)
+        XCTAssertTrue(state2.errorMessage?.contains("Reloading current tool state also failed") == true)
+
+        // Case 3: Uncertain transport EOF during write + reload fails -> locks controls.
+        var state3 = ServerToolsSheetState(response: initial, isLoading: false)
+        await ServerToolsSheetState.performWriteAndReload(
+            getState: { state3 },
+            setState: { state3 = $0 },
+            l10n: l10n,
+            write: { throw FrameError.unexpectedEOF },
+            reload: { throw FrameError.unexpectedEOF }
+        )
+        XCTAssertTrue(state3.isStaleAfterWrite)
+        XCTAssertTrue(state3.controlsDisabled(isConnected: true))
+
+        // Case 4: Definite pre-persistence terminal error (ERR_INVALID_ARGUMENT) ->
+        // skips reload and keeps unchanged controls unlocked.
+        var state4 = ServerToolsSheetState(response: initial, isLoading: false)
+        var reloadCount4 = 0
+        await ServerToolsSheetState.performWriteAndReload(
+            getState: { state4 },
+            setState: { state4 = $0 },
+            l10n: l10n,
+            write: { throw ApiError(code: .errInvalidArgument, message: "unknown mode") },
+            reload: {
+                reloadCount4 += 1
+                return persistedAfterBrokerErr
+            }
+        )
+        XCTAssertEqual(reloadCount4, 0)
+        XCTAssertFalse(state4.isStaleAfterWrite)
+        XCTAssertFalse(state4.controlsDisabled(isConnected: true))
+        XCTAssertEqual(state4.response, initial)
+        XCTAssertTrue(state4.errorMessage?.contains("unknown mode") == true)
     }
 
     // MARK: - Helpers
@@ -1061,5 +1286,128 @@ final class V2_5Tests: XCTestCase {
             foregroundStateUnknown: false,
             reviewQueue: reviewQueue
         )
+    }
+}
+
+private actor V25MockRecorder {
+    var v25Commands: [String] = []
+    func record(_ name: String) {
+        v25Commands.append(name)
+    }
+}
+
+private final class V25HandshakeMockServer: @unchecked Sendable {
+    private var listenFd: Int32 = -1
+    private var acceptTask: Task<Void, Never>?
+    private let recorder = V25MockRecorder()
+
+    func recordedV25Commands() async -> [String] {
+        await recorder.v25Commands
+    }
+
+    init(socketPath: String, daemonMinor: Int, daemonVersion: String) throws {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw SocketClientError.connectionFailed(errno, "socket failed")
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (idx, b) in pathBytes.enumerated() { raw[idx] = b }
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0, Darwin.listen(fd, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw SocketClientError.connectionFailed(err, "bind/listen failed")
+        }
+        self.listenFd = fd
+        let rec = self.recorder
+
+        self.acceptTask = Task.detached {
+            for _ in 0..<32 {
+                let connFd = Darwin.accept(fd, nil, nil)
+                if connFd < 0 { break }
+                Task.detached {
+                    var noSigPipe: Int32 = 1
+                    _ = Darwin.setsockopt(connFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    defer { Darwin.close(connFd) }
+
+                    while true {
+                        var header = [UInt8](repeating: 0, count: 5)
+                        var got = 0
+                        while got < 5 {
+                            let n = header.withUnsafeMutableBytes { buf in
+                                Darwin.recv(connFd, buf.baseAddress!.advanced(by: got), 5 - got, 0)
+                            }
+                            if n <= 0 { return }
+                            got += n
+                        }
+                        let len = Int(header[1..<5].reduce(0 as UInt32) { ($0 << 8) | UInt32($1) })
+                        var payload = [UInt8](repeating: 0, count: len)
+                        var pGot = 0
+                        while pGot < len {
+                            let n = payload.withUnsafeMutableBytes { buf in
+                                Darwin.recv(connFd, buf.baseAddress!.advanced(by: pGot), len - pGot, 0)
+                            }
+                            if n <= 0 { return }
+                            pGot += n
+                        }
+                        guard let req = try? JSONDecoder().decode(RequestEnvelope.self, from: Data(payload)) else {
+                            return
+                        }
+                        let reqId = req.requestId.uuidString.lowercased()
+                        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+                        let respJson: String
+
+                        switch req.command {
+                        case .handshake:
+                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":{"daemon_major":2,"daemon_minor":\#(daemonMinor),"daemon_version":"\#(daemonVersion)","capabilities":[]}}}"#
+                        case .getSnapshot:
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"seq":1,"timestamp_unix_ms":\(nowMs),"system_memory":{"total_bytes":17179869184,"used_bytes":8589934592,"wired_bytes":0,"compressed_bytes":0,"active_bytes":0,"inactive_bytes":0,"free_bytes":8589934592,"swap_total_bytes":0,"swap_used_bytes":0,"pressure":"normal"},"mcps":[],"apps":[],"profiles":[],"auto_reap_settings":{"auto_clean_orphans":false,"auto_idle_enabled":false,"idle_minutes":15,"protected_apps":[]},"daemon_pid":42,"daemon_self_mb":10,"foreground_state_unknown":false,"daemon_version":"\(daemonVersion)"}}}
+                            """
+                        case .status:
+                            respJson = """
+                            {"request_id":"\(reqId)","replayed":false,"payload":{"ok":{"ram":"8.0/16GB","pressure":"green","mcp_on":0,"dup":0,"dup_mb":0,"orphan":0,"can_free_mb":0,"seq":2,"summary":"ok","sleeping":0,"saved_mb":0,"broker_alive":true}}}
+                            """
+                        case .getAudit:
+                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":[]}}"#
+                        case .probeRemoteMcp:
+                            await rec.record("probe_remote_mcp")
+                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
+                        case .proxySleepAll:
+                            await rec.record("proxy_sleep_all")
+                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"error":{"code":"ERR_UNSUPPORTED_COMMAND","message":"unsupported"}}}"#
+                        case .subscribeEvents:
+                            var probe: UInt8 = 0
+                            while Darwin.recv(connFd, &probe, 1, 0) > 0 {}
+                            return
+                        default:
+                            respJson = #"{"request_id":"\#(reqId)","replayed":false,"payload":{"ok":{"ok":true}}}"#
+                        }
+
+                        if let frame = try? IPCFrameCodec.encodeFrame(Data(respJson.utf8)) {
+                            _ = frame.withUnsafeBytes { Darwin.send(connFd, $0.baseAddress, frame.count, 0) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func stop() {
+        acceptTask?.cancel()
+        if listenFd >= 0 {
+            Darwin.close(listenFd)
+            listenFd = -1
+        }
     }
 }

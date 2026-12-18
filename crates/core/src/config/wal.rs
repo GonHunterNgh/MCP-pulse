@@ -43,6 +43,7 @@ pub enum WalState {
     StashRemoved,
     IntentWritten,
     TargetRenamed,
+    DbCleanupOnly,
     Committed,
     NeedsManualReview,
 }
@@ -77,6 +78,16 @@ pub struct WalJournal {
     pub sync_link_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_remote_links: Vec<RemoteSyncedLinkRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_ino: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPatchHookPoint {
+    BeforeRename,
+    AfterRenameBeforeCommit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +310,8 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
@@ -540,6 +553,8 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         self.write_journal_atomic(&journal)?;
         hook(WalCrashPoint::AfterPreparing, &journal)?;
@@ -615,8 +630,9 @@ impl<'a> WalEngine<'a> {
     }
 
     /// Executes an in-place config patch (e.g., unwrapped `BindKeychainEnv`) under the full
-    /// crash-recoverable WAL protocol (`IntentWritten` -> CAS + identity check -> symlink-preserving
-    /// `atomic_write_target_bound` -> `Committed` -> idempotent audit -> unlink journal).
+    /// crash-recoverable WAL protocol (`IntentWritten` -> staged `(dev, ino)` -> CAS + identity
+    /// check -> symlink-preserving `atomic_write_target_bound_staged` -> `TargetRenamed` ->
+    /// `Committed` -> idempotent audit -> unlink journal).
     ///
     /// Resolves `target_path` once (preserving symlink targets by writing atomically to the
     /// resolved file), verifies `server_name` exists, validates syntax via `adapter_for(client)`,
@@ -635,6 +651,72 @@ impl<'a> WalEngine<'a> {
     ) -> Result<ConfigPatchOutcome>
     where
         F: FnOnce(&str) -> Result<String>,
+    {
+        self.execute_config_patch_cancellable(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_epoch_secs,
+            None,
+            patch_fn,
+        )
+    }
+
+    /// Cancellable variant of [`Self::execute_config_patch`]: honors `cancel_flag` before
+    /// starting WAL mutations, before `rename(2)`, and after `rename(2)` before `Committed`
+    /// (rolling back cleanly to `raw_before_bytes` or escalating to `NeedsManualReview` on
+    /// concurrent external modification).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_config_patch_cancellable<F>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        patch_fn: F,
+    ) -> Result<ConfigPatchOutcome>
+    where
+        F: FnOnce(&str) -> Result<String>,
+    {
+        self.execute_config_patch_with_hooks(
+            tx_id,
+            client,
+            server_name,
+            target_path,
+            dry_run,
+            caller_exe,
+            now_epoch_secs,
+            cancel_flag,
+            patch_fn,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn execute_config_patch_with_hooks<F, H>(
+        &self,
+        tx_id: &str,
+        client: ClientId,
+        server_name: &str,
+        target_path: &Path,
+        dry_run: bool,
+        caller_exe: &str,
+        now_epoch_secs: i64,
+        cancel_flag: Option<&AtomicBool>,
+        patch_fn: F,
+        mut hook: H,
+    ) -> Result<ConfigPatchOutcome>
+    where
+        F: FnOnce(&str) -> Result<String>,
+        H: FnMut(ConfigPatchHookPoint) -> Result<()>,
     {
         let adapter = adapter_for(client);
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, false)?;
@@ -675,6 +757,12 @@ impl<'a> WalEngine<'a> {
             });
         }
 
+        if is_cancelled(cancel_flag) {
+            return Err(CoreError::InvalidState(
+                "config patch cancelled before WAL start".into(),
+            ));
+        }
+
         self.ensure_no_active_tx()?;
         let backup_path =
             self.stash
@@ -699,20 +787,36 @@ impl<'a> WalEngine<'a> {
             wrap_server_id: None,
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         self.write_journal_atomic(&journal)?;
+
+        hook(ConfigPatchHookPoint::BeforeRename)?;
+
+        if is_cancelled(cancel_flag) {
+            let _ = self.unlink_journal();
+            return Err(CoreError::InvalidState(
+                "config patch cancelled before target rename".into(),
+            ));
+        }
 
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             let _ = self.unlink_journal();
             return Err(err);
         }
 
-        match atomic_write_target_bound(
+        let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
+            |dev, ino| {
+                journal.staged_dev = Some(dev);
+                journal.staged_ino = Some(ino);
+                self.write_journal_atomic(&journal)
+            },
         ) {
-            Ok(_) => {}
+            Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
                 let _ = self.unlink_journal();
                 return Err(err);
@@ -721,6 +825,23 @@ impl<'a> WalEngine<'a> {
                 // Leave journal intact so startup recovery reconciles the post-rename state.
                 return Err(err);
             }
+        };
+        let after_target = resolved_target.with_identity(Some((dev_after, ino_after)));
+        journal.state = WalState::TargetRenamed;
+        self.write_journal_atomic(&journal)?;
+
+        hook(ConfigPatchHookPoint::AfterRenameBeforeCommit)?;
+
+        if is_cancelled(cancel_flag) {
+            self.rollback_post_rename_or_manual_review(
+                &mut journal,
+                &after_target,
+                &raw_before_bytes,
+            )?;
+            self.unlink_journal()?;
+            return Err(CoreError::InvalidState(
+                "config patch cancelled before commit; target rolled back".into(),
+            ));
         }
 
         journal.state = WalState::Committed;
@@ -782,6 +903,16 @@ impl<'a> WalEngine<'a> {
             });
         }
 
+        if journal.state == WalState::DbCleanupOnly {
+            cleanup_leftover_tmp_files(&journal.target_path);
+            self.cleanup_partial_db_rows(&journal)?;
+            self.unlink_journal()?;
+            return Ok(RecoveryReport {
+                tx_id: Some(tx_id),
+                outcome: RecoveryOutcome::RolledBack,
+            });
+        }
+
         if journal.state == WalState::IntentWritten {
             let (rec_target, current_hash_opt) =
                 match read_resolved_target(&journal.target_path, true) {
@@ -810,11 +941,24 @@ impl<'a> WalEngine<'a> {
             }
 
             if current_hash_opt.as_deref() == Some(journal.sha256_after.as_str()) {
-                return self.rollback_uncommitted_after_image(
-                    &mut journal,
-                    &rec_target,
-                    "IntentWritten",
+                let staged_matches = journal
+                    .staged_dev
+                    .zip(journal.staged_ino)
+                    .is_some_and(|staged| rec_target.identity == Some(staged));
+                if staged_matches {
+                    return self.rollback_uncommitted_after_image(
+                        &mut journal,
+                        &rec_target,
+                        "IntentWritten",
+                    );
+                }
+                let detail = format!(
+                    "external modification matching sha256_after detected on {} during IntentWritten without matching staged inode identity (expected {:?}, live {:?})",
+                    journal.target_path.display(),
+                    journal.staged_dev.zip(journal.staged_ino),
+                    rec_target.identity,
                 );
+                return self.enter_manual_review(&mut journal, detail);
             }
 
             let live_desc = current_hash_opt.unwrap_or_else(|| "<missing>".to_string());
@@ -1001,6 +1145,17 @@ impl<'a> WalEngine<'a> {
                 return self.enter_manual_review(journal, detail);
             }
             let bak_bytes = fs::read(bak_path)?;
+            let actual_bak_sha = sha256_hex(&bak_bytes);
+            if actual_bak_sha != journal.sha256_before {
+                let detail = format!(
+                    "backup integrity check failed at {} while rolling back {state_label} for {} (expected sha256 {}, actual {})",
+                    bak_path.display(),
+                    journal.target_path.display(),
+                    journal.sha256_before,
+                    actual_bak_sha,
+                );
+                return self.enter_manual_review(journal, detail);
+            }
             atomic_write_target_bound(rec_target, &bak_bytes, None)
                 .map_err(AtomicWriteError::into_core_error)?;
         } else if journal.sha256_before == EMPTY_NEW_FILE_SHA {
@@ -1022,7 +1177,11 @@ impl<'a> WalEngine<'a> {
         }
 
         cleanup_leftover_tmp_files(&rec_target.resolved_path);
-        self.cleanup_partial_db_rows(journal)?;
+        if let Err(db_err) = self.cleanup_partial_db_rows(journal) {
+            journal.state = WalState::DbCleanupOnly;
+            let _ = self.write_journal_atomic(journal);
+            return Err(db_err);
+        }
         self.unlink_journal()?;
         Ok(RecoveryReport {
             tx_id: Some(tx_id),
@@ -1538,6 +1697,20 @@ pub(crate) fn atomic_write_target_bound(
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
 ) -> std::result::Result<(u64, u64), AtomicWriteError> {
+    atomic_write_target_bound_staged(target, bytes, adapter, |_, _| Ok(()))
+}
+
+/// Same as [`atomic_write_target_bound`], invoking `on_staged(dev, ino)` after the staged temp
+/// file is `F_FULLFSYNC`'d and validated, immediately before `rename(2)`.
+pub(crate) fn atomic_write_target_bound_staged<F>(
+    target: &ResolvedTarget,
+    bytes: &[u8],
+    adapter: Option<&dyn ConfigAdapter>,
+    on_staged: F,
+) -> std::result::Result<(u64, u64), AtomicWriteError>
+where
+    F: FnOnce(u64, u64) -> Result<()>,
+{
     let effective_target = target.resolved_path.as_path();
     let parent = effective_target
         .parent()
@@ -1574,8 +1747,11 @@ pub(crate) fn atomic_write_target_bound(
             ad.validate_syntax(&verify_raw)?;
         }
 
-        // Re-validate symlink and `(dev, ino)` identity immediately prior to `rename(2)` so
-        // an external symlink retarget (`A -> B`) or inode replacement cannot overwrite `B`.
+        // Re-validate symlink and `(dev, ino)` identity before persisting staged identity
+        // and once more immediately prior to `rename(2)` so an external symlink retarget
+        // (`A -> B`) or inode replacement cannot overwrite `B`.
+        verify_target_identity_unchanged(target)?;
+        on_staged(new_id.0, new_id.1)?;
         verify_target_identity_unchanged(target)?;
 
         fs::rename(&tmp_path, effective_target)?;

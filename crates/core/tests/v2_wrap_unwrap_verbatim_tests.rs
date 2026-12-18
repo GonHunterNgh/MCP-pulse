@@ -1541,7 +1541,9 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
     };
     h.db.upsert_remote_synced_link(&new_link).unwrap();
 
-    // 1. IntentWritten + live SHA == sha256_after: MUST roll back file, delete new link, restore prior link!
+    // 1. IntentWritten + live SHA == sha256_after + matching staged (dev, ino):
+    //    MUST roll back file, delete new link, restore prior link!
+    let gem_meta = fs::metadata(&gem_path).unwrap();
     let j = WalJournal {
         schema_version: JOURNAL_SCHEMA_VERSION,
         tx_id: "tx-intent-after".into(),
@@ -1561,6 +1563,8 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
         wrap_server_id: None,
         sync_link_id: Some("rlink-uncommitted".into()),
         previous_remote_links: vec![prior_link.clone()],
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&gem_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&gem_meta)),
     };
     fs::write(&h.paths.journal_path, serde_json::to_vec(&j).unwrap()).unwrap();
 
@@ -1586,10 +1590,12 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
     assert_eq!(fs::read_to_string(&gem_path).unwrap(), before_str);
     assert_eq!(h.db.list_remote_synced_links().unwrap(), vec![prior_link]);
 
-    // 2. IntentWritten on brand-new file (EMPTY_NEW_FILE_SHA) + live SHA == sha256_after -> removes new file.
+    // 2. IntentWritten on brand-new file (EMPTY_NEW_FILE_SHA) + live SHA == sha256_after
+    //    + matching staged (dev, ino) -> removes new file.
     let new_cfg = ClientId::Cline.default_config_path(h._tmp.path());
     fs::create_dir_all(new_cfg.parent().unwrap()).unwrap();
     fs::write(&new_cfg, after_str).unwrap();
+    let new_cfg_meta = fs::metadata(&new_cfg).unwrap();
     let j_new = WalJournal {
         schema_version: JOURNAL_SCHEMA_VERSION,
         tx_id: "tx-intent-new-after".into(),
@@ -1609,6 +1615,8 @@ fn test_r1_wal_intent_written_after_image_recovery_and_retain_on_sqlite_failure(
         wrap_server_id: None,
         sync_link_id: None,
         previous_remote_links: Vec::new(),
+        staged_dev: Some(std::os::unix::fs::MetadataExt::dev(&new_cfg_meta)),
+        staged_ino: Some(std::os::unix::fs::MetadataExt::ino(&new_cfg_meta)),
     };
     fs::write(&h.paths.journal_path, serde_json::to_vec(&j_new).unwrap()).unwrap();
     let rep_new = wal.recover_on_startup().unwrap();
@@ -2038,4 +2046,306 @@ fn test_r1_unwrap_keychain_warning_and_execute_config_patch_symlink_preservation
         .unwrap()
         .contains("keychain://dev.mcppulse.secrets/gh"));
     assert!(!h.paths.journal_path.exists());
+}
+
+#[test]
+fn test_r2_wal_backup_integrity_staged_inode_guard_cancellable_patch_and_db_cleanup_only() {
+    use mcp_pulse_core::config::wal::{
+        ConfigPatchHookPoint, RecoveryOutcome, WalEngine, WalJournal, WalOpKind, WalState,
+        JOURNAL_SCHEMA_VERSION,
+    };
+    use mcp_pulse_core::config::wrap::WrapMutationHookPoint;
+    use mcp_pulse_core::storage::state_db::RemoteSyncedLinkRecord;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let h = WrapHarness::new();
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+
+    // 1. IntentWritten with matching `sha256_after` but DIFFERENT `(staged_dev, staged_ino)`
+    //    (e.g. independent external edit) MUST enter `NeedsManualReview` without overwriting!
+    let cur_path = ClientId::Cursor.default_config_path(h._tmp.path());
+    fs::create_dir_all(cur_path.parent().unwrap()).unwrap();
+    let before_str = "{\n  \"mcpServers\": {}\n}\n";
+    let after_str = "{\n  \"mcpServers\": {\n    \"linear\": { \"type\": \"http\", \"url\": \"https://mcp.linear.app/mcp\" }\n  }\n}\n";
+    let bak_path = h
+        .stash
+        .create_backup(ClientId::Cursor, &cur_path, before_str.as_bytes())
+        .unwrap();
+    fs::write(&cur_path, after_str).unwrap();
+    let j_unmatched_inode = WalJournal {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        tx_id: "tx-intent-external-same-hash".into(),
+        op: WalOpKind::SyncLink,
+        state: WalState::IntentWritten,
+        client: ClientId::Cursor,
+        server_name: "linear".into(),
+        target_path: cur_path.clone(),
+        backup_path: Some(bak_path.clone()),
+        stash_path: None,
+        sha256_before: hex::encode(Sha256::digest(before_str.as_bytes())),
+        sha256_after: hex::encode(Sha256::digest(after_str.as_bytes())),
+        expected_server_exists_after: true,
+        expected_enabled_after: None,
+        caller_exe: "test".into(),
+        created_at_epoch_secs: 1_700_004_001,
+        wrap_server_id: None,
+        sync_link_id: None,
+        previous_remote_links: Vec::new(),
+        staged_dev: None,
+        staged_ino: None,
+    };
+    fs::write(
+        &h.paths.journal_path,
+        serde_json::to_vec(&j_unmatched_inode).unwrap(),
+    )
+    .unwrap();
+    let rep_ext = wal.recover_on_startup().unwrap();
+    assert!(matches!(
+        rep_ext.outcome,
+        RecoveryOutcome::NeedsManualReview { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&cur_path).unwrap(),
+        after_str,
+        "independent external edit matching sha256_after MUST NOT be overwritten"
+    );
+    fs::remove_file(&h.paths.journal_path).unwrap();
+
+    // 2. Corrupted/truncated backup file during TargetRenamed rollback MUST fail SHA-256 check
+    //    and enter NeedsManualReview WITHOUT overwriting live config!
+    fs::write(&bak_path, b"{truncated").unwrap();
+    let j_corrupt_bak = WalJournal {
+        tx_id: "tx-corrupt-backup".into(),
+        state: WalState::TargetRenamed,
+        ..j_unmatched_inode.clone()
+    };
+    fs::write(
+        &h.paths.journal_path,
+        serde_json::to_vec(&j_corrupt_bak).unwrap(),
+    )
+    .unwrap();
+    let rep_bak = wal.recover_on_startup().unwrap();
+    assert!(matches!(
+        rep_bak.outcome,
+        RecoveryOutcome::NeedsManualReview { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&cur_path).unwrap(),
+        after_str,
+        "corrupted backup MUST NOT overwrite live config"
+    );
+    fs::remove_file(&h.paths.journal_path).unwrap();
+
+    // 3. `execute_config_patch_cancellable` / `_with_hooks`: pre-rename cancel AND post-rename cancel roll back cleanly!
+    let patch_orig = "{\n  \"mcpServers\": {\n    \"gh\": { \"command\": \"npx\", \"args\": [\"-y\", \"srv\"] }\n  }\n}\n";
+    fs::write(&cur_path, patch_orig).unwrap();
+
+    let cancel_pre = AtomicBool::new(true);
+    let pre_err = wal
+        .execute_config_patch_cancellable(
+            "tx-patch-cancel-pre",
+            ClientId::Cursor,
+            "gh",
+            &cur_path,
+            false,
+            "test",
+            1_700_004_010,
+            Some(&cancel_pre),
+            |raw| Ok(raw.replace("\"srv\"", "\"srv-changed\"")),
+        )
+        .unwrap_err();
+    assert!(matches!(pre_err, CoreError::InvalidState(_)));
+    assert_eq!(fs::read_to_string(&cur_path).unwrap(), patch_orig);
+    assert!(!h.paths.journal_path.exists());
+
+    let cancel_post = AtomicBool::new(false);
+    let post_err = wal
+        .execute_config_patch_with_hooks(
+            "tx-patch-cancel-post",
+            ClientId::Cursor,
+            "gh",
+            &cur_path,
+            false,
+            "test",
+            1_700_004_011,
+            Some(&cancel_post),
+            |raw| Ok(raw.replace("\"srv\"", "\"srv-changed\"")),
+            |pt| {
+                if pt == ConfigPatchHookPoint::AfterRenameBeforeCommit {
+                    cancel_post.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(post_err, CoreError::InvalidState(_)));
+    assert_eq!(
+        fs::read_to_string(&cur_path).unwrap(),
+        patch_orig,
+        "post-rename cancelled config patch MUST restore original bytes"
+    );
+    assert!(!h.paths.journal_path.exists());
+
+    // 4. Post-rename cancel during sync on `{}` restores EXACT `{}` (no synthesized `mcpServers: {}`).
+    let engine = h.engine();
+    let src_path = ClientId::Cline.default_config_path(h._tmp.path());
+    let dst_path = ClientId::GeminiCli.default_config_path(h._tmp.path());
+    fs::create_dir_all(src_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
+    fs::write(
+        &src_path,
+        "{\n  \"mcpServers\": {\n    \"linear\": { \"type\": \"http\", \"url\": \"https://mcp.linear.app/mcp\" }\n  }\n}\n",
+    )
+    .unwrap();
+    let minimal_dst = "{}\n";
+    fs::write(&dst_path, minimal_dst).unwrap();
+
+    let cancel_sync = AtomicBool::new(false);
+    let sync_res = engine.sync_remote_server_to_client_with_hooks(
+        "tx-sync-exact-rollback",
+        ClientId::Cline,
+        "linear",
+        &src_path,
+        ClientId::GeminiCli,
+        &dst_path,
+        "skip",
+        false,
+        "test",
+        1_700_004_020,
+        Some(&cancel_sync),
+        |pt| {
+            if pt == WrapMutationHookPoint::AfterRenameBeforeCommit {
+                cancel_sync.store(true, Ordering::Release);
+            }
+            Ok(())
+        },
+    );
+    assert!(sync_res.is_err());
+    assert_eq!(
+        fs::read_to_string(&dst_path).unwrap(),
+        minimal_dst,
+        "post-rename cancelled sync MUST restore exact pre-sync bytes without leftover mcpServers"
+    );
+    assert!(!h.paths.journal_path.exists());
+
+    // 5. Remote unsync pre-rename CAS failure + SQLite untombstone failure persists `DbCleanupOnly`:
+    //    startup recovery untombstones the link WITHOUT touching the externally modified file!
+    let synced = engine
+        .sync_remote_server_to_client(
+            "tx-sync-for-unsync-cas",
+            ClientId::Cline,
+            "linear",
+            &src_path,
+            ClientId::GeminiCli,
+            &dst_path,
+            "skip",
+            false,
+            "test",
+            1_700_004_030,
+        )
+        .unwrap()
+        .unwrap();
+    let external_edit = "{\n  \"mcpServers\": {\n    \"linear\": { \"httpUrl\": \"https://mcp.linear.app/mcp\" },\n    \"user_added\": { \"command\": \"node\" }\n  }\n}\n";
+    let cas_err = engine
+        .unsync_remote_server_with_hooks(
+            "tx-unsync-cas-db-fail",
+            ClientId::Cline,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &dst_path,
+            false,
+            "test",
+            1_700_004_031,
+            None,
+            |pt| {
+                if pt == WrapMutationHookPoint::BeforeRename {
+                    fs::write(&dst_path, external_edit).unwrap();
+                    h.db.conn()
+                        .execute_batch(
+                            "CREATE TRIGGER fail_rsl_upd BEFORE UPDATE ON remote_synced_links
+                             BEGIN SELECT RAISE(ABORT, 'simulated untombstone error'); END;",
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(cas_err, CoreError::CasMismatch { .. }));
+    assert!(h.paths.journal_path.exists());
+    let persisted_j: WalJournal =
+        serde_json::from_str(&fs::read_to_string(&h.paths.journal_path).unwrap()).unwrap();
+    assert_eq!(persisted_j.state, WalState::DbCleanupOnly);
+
+    // Drop trigger & run recovery: link MUST be untombstoned and external file edit preserved!
+    h.db.conn()
+        .execute_batch("DROP TRIGGER fail_rsl_upd;")
+        .unwrap();
+    let rec_rep = wal.recover_on_startup().unwrap();
+    assert_eq!(rec_rep.outcome, RecoveryOutcome::RolledBack);
+    assert!(!h.paths.journal_path.exists());
+    assert_eq!(fs::read_to_string(&dst_path).unwrap(), external_edit);
+    assert_eq!(
+        h.db.list_remote_synced_links().unwrap(),
+        vec![synced.link.clone()]
+    );
+
+    // 6. Remote unsync with `cancel_flag = true` on skip branches (UserModifiedSkipped / NotFound / Superseded)
+    //    MUST NOT delete `remote_synced_links`!
+    let cancel_skip = AtomicBool::new(true);
+    let skip_err = engine
+        .unsync_remote_server_cancellable(
+            "tx-unsync-skip-cancelled",
+            ClientId::Cline,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &dst_path,
+            false,
+            "test",
+            1_700_004_040,
+            Some(&cancel_skip),
+        )
+        .unwrap_err();
+    assert!(matches!(skip_err, CoreError::InvalidState(_)));
+    assert_eq!(
+        h.db.list_remote_synced_links().unwrap().len(),
+        1,
+        "cancelled remote unsync MUST NOT delete link metadata on skip branch"
+    );
+
+    // Superseded skip branch with `cancel_flag = true` also preserves link metadata!
+    let newer_owner = RemoteSyncedLinkRecord {
+        link_id: "rlink-zzz-newer".into(),
+        source_client: ClientId::Cursor,
+        source_server_name: "linear".into(),
+        target_client: ClientId::GeminiCli,
+        target_server_name: "linear".into(),
+        injected_node_sha256: synced.link.injected_node_sha256.clone(),
+        created_at: synced.link.created_at + 10,
+        tombstoned_tx_id: None,
+    };
+    h.db.upsert_remote_synced_link(&newer_owner).unwrap();
+    let sup_err = engine
+        .unsync_remote_server_cancellable(
+            "tx-unsync-superseded-cancelled",
+            ClientId::Cline,
+            "linear",
+            ClientId::GeminiCli,
+            "linear",
+            &dst_path,
+            false,
+            "test",
+            1_700_004_041,
+            Some(&cancel_skip),
+        )
+        .unwrap_err();
+    assert!(matches!(sup_err, CoreError::InvalidState(_)));
+    assert_eq!(
+        h.db.list_remote_synced_links().unwrap().len(),
+        2,
+        "cancelled remote unsync MUST NOT delete superseded link metadata"
+    );
 }

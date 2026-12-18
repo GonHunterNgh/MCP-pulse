@@ -265,11 +265,70 @@ impl ReportQueue {
                 .position(|r| !is_critical_non_droppable_report(r))
             {
                 guard.remove(pos);
+            } else if !is_critical_non_droppable_report(&report) {
+                // Queue is full of critical `ManifestCaptured`/`ToolDriftDetected` reports:
+                // never evict a critical report for a lower-priority diagnostic.
+                tracing::warn!(
+                    "ReportQueue full of critical reports; dropping lower-priority diagnostic"
+                );
+                return;
             } else {
-                guard.pop_front();
+                // Critical-only overflow: coalesce any older ManifestCaptured for the same
+                // server_id first, otherwise allow bounded critical overflow up to
+                // 2 * REPORT_QUEUE_CAP so ToolDriftDetected reports are not silently dropped.
+                if let BrokerReport::ManifestCaptured { server_id, .. } = &report {
+                    if let Some(pos) = guard.iter().position(|r| {
+                        matches!(
+                            r,
+                            BrokerReport::ManifestCaptured { server_id: sid, .. } if sid == server_id
+                        )
+                    }) {
+                        guard.remove(pos);
+                    }
+                }
+                if guard.len() >= REPORT_QUEUE_CAP.saturating_mul(2) {
+                    tracing::error!(
+                        "ReportQueue reached hard critical overflow cap; dropping oldest critical report"
+                    );
+                    guard.pop_front();
+                }
             }
         }
         guard.push_back(report);
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    /// Re-queues an unsent report at the front (e.g. after a control-stream disconnect) so
+    /// pending `ToolCallBatch`, `ManifestCaptured`, and `ToolDriftDetected` reports survive
+    /// daemon reconnects without losing order.
+    pub fn push_front(&self, report: BrokerReport) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.len() >= REPORT_QUEUE_CAP {
+            if let Some(pos) = guard
+                .iter()
+                .rposition(|r| matches!(r, BrokerReport::PoolMetricsSnapshot(_)))
+            {
+                guard.remove(pos);
+            } else if !is_critical_non_droppable_report(&report) {
+                if let Some(pos) = guard.iter().rposition(is_droppable_report) {
+                    guard.remove(pos);
+                } else {
+                    return;
+                }
+            } else if let Some(pos) = guard
+                .iter()
+                .rposition(|r| !is_critical_non_droppable_report(r))
+            {
+                guard.remove(pos);
+            } else if guard.len() >= REPORT_QUEUE_CAP.saturating_mul(2) {
+                return;
+            }
+        }
+        guard.push_front(report);
         drop(guard);
         self.notify.notify_one();
     }
@@ -647,7 +706,7 @@ impl PoolInstance {
             0
         };
         let idle_seconds_remaining =
-            if self.state == ProxyInstanceStateDto::Active && self.in_flight.is_empty() {
+            if self.state == ProxyInstanceStateDto::Active && !self.has_pending_work() {
                 let elapsed = now.duration_since(self.last_rpc_activity);
                 Some(self.idle_timeout.saturating_sub(elapsed).as_secs())
             } else {

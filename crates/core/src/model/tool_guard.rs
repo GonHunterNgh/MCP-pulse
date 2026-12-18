@@ -143,8 +143,11 @@ pub fn sanitize_tool_description_display(raw: &str, max_chars: usize) -> String 
 
     // Apply central secret redactor (Authorization, Bearer, sk-..., sensitive key=value).
     let step1 = redact_log_line(trimmed, "");
+    // Display-specific pass: redact unquoted colon-separated credentials (`Password: <val>`,
+    // `Token: <val>`, `Secret: <val>`, `Api-Key: <val>`, etc.) that the generic log redactor skips.
+    let step2 = redact_unquoted_colon_credentials(&step1);
     // Scrub inline credential-bearing URLs and additional token prefixes word-by-word.
-    let scrubbed = scrub_tokens_and_urls_in_text(&step1);
+    let scrubbed = scrub_tokens_and_urls_in_text(&step2);
 
     let char_count = scrubbed.chars().count();
     if char_count <= max_chars {
@@ -160,6 +163,171 @@ pub fn sanitize_tool_description_display(raw: &str, max_chars: usize) -> String 
         .map(|(i, _)| i)
         .unwrap_or(scrubbed.len());
     format!("{}…", scrubbed[..cut].trim_end())
+}
+
+fn is_explicit_colon_credential_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "token"
+            | "secret"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "credential"
+            | "credentials"
+            | "access_token"
+            | "access-token"
+            | "auth_token"
+            | "auth-token"
+            | "bearer_token"
+            | "bearer-token"
+            | "refresh_token"
+            | "refresh-token"
+            | "client_secret"
+            | "client-secret"
+            | "api_secret"
+            | "api-secret"
+            | "private_key"
+            | "private-key"
+            | "access_key"
+            | "access-key"
+            | "secret_key"
+            | "secret-key"
+    ) {
+        return true;
+    }
+    [
+        "_password",
+        "-password",
+        "_passwd",
+        "-passwd",
+        "_token",
+        "-token",
+        "_secret",
+        "-secret",
+        "_apikey",
+        "-apikey",
+        "_credential",
+        "-credential",
+    ]
+    .iter()
+    .any(|suf| lower.ends_with(suf))
+}
+
+fn is_two_word_colon_credential_label(prev_word: &str, last_word: &str) -> bool {
+    let p = prev_word.to_ascii_lowercase();
+    let l = last_word.to_ascii_lowercase();
+    matches!(
+        (p.as_str(), l.as_str()),
+        ("api", "key")
+            | ("secret", "key")
+            | ("private", "key")
+            | ("access", "key")
+            | ("signing", "key")
+            | ("encryption", "key")
+            | ("access", "token")
+            | ("auth", "token")
+            | ("bearer", "token")
+            | ("refresh", "token")
+            | ("api", "token")
+            | ("client", "secret")
+            | ("api", "secret")
+    )
+}
+
+fn redact_unquoted_colon_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            // Never redact URL schemes like `https://` or `keychain://`.
+            if i + 2 < bytes.len() && &bytes[i + 1..i + 3] == b"//" {
+                i += 3;
+                continue;
+            }
+            let mut key_end = i;
+            while key_end > last_copied && matches!(bytes[key_end - 1], b' ' | b'\t') {
+                key_end -= 1;
+            }
+            let mut key_start = key_end;
+            while key_start > last_copied
+                && (bytes[key_start - 1].is_ascii_alphanumeric()
+                    || bytes[key_start - 1] == b'_'
+                    || bytes[key_start - 1] == b'-')
+            {
+                key_start -= 1;
+            }
+            let label = &input[key_start..key_end];
+            let valid_boundary = key_start == last_copied
+                || !(bytes[key_start - 1].is_ascii_alphanumeric()
+                    || bytes[key_start - 1] == b'_'
+                    || bytes[key_start - 1] == b'-');
+
+            let mut matched_label =
+                !label.is_empty() && valid_boundary && is_explicit_colon_credential_label(label);
+            if !matched_label && !label.is_empty() && valid_boundary {
+                // Check two-word explicit labels like `API Key: <val>` or `Access Token: <val>`.
+                let mut prev_end = key_start;
+                while prev_end > last_copied && matches!(bytes[prev_end - 1], b' ' | b'\t') {
+                    prev_end -= 1;
+                }
+                let mut prev_start = prev_end;
+                while prev_start > last_copied && bytes[prev_start - 1].is_ascii_alphabetic() {
+                    prev_start -= 1;
+                }
+                let prev_word = &input[prev_start..prev_end];
+                if !prev_word.is_empty()
+                    && (prev_start == last_copied || !bytes[prev_start - 1].is_ascii_alphanumeric())
+                    && is_two_word_colon_credential_label(prev_word, label)
+                {
+                    matched_label = true;
+                }
+            }
+
+            if matched_label {
+                let mut val_start = i + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                if val_start < bytes.len()
+                    && !matches!(bytes[val_start], b'"' | b'\'')
+                    && !input[val_start..].starts_with("[REDACTED]")
+                {
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !matches!(
+                            bytes[val_end],
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}'
+                        )
+                    {
+                        val_end += 1;
+                    }
+                    // Strip trailing sentence period so `"Password: secret."` keeps `.`
+                    while val_end > val_start && bytes[val_end - 1] == b'.' {
+                        val_end -= 1;
+                    }
+                    if val_end > val_start {
+                        out.push_str(&input[last_copied..val_start]);
+                        out.push_str("[REDACTED]");
+                        last_copied = val_end;
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[last_copied..]);
+    out
 }
 
 fn scrub_tokens_and_urls_in_text(input: &str) -> String {
@@ -1037,16 +1205,25 @@ mod tests {
 
     #[test]
     fn test_sanitize_tool_description_display_redacts_secrets_and_bounds_length() {
-        let dirty = "Calls https://user:pw@api.example.com/token/secret123/mcp?api_key=abc \n\twith Authorization: Bearer my_jwt_secret and sk-proj-1234567890 and ghp_1234567890abcdef1234567890abcdef1234 and api_key=rawval";
-        let clean = sanitize_tool_description_display(dirty, 240);
+        let dirty = "Calls https://user:pw@api.example.com/token/secret123/mcp?api_key=abc \n\twith Authorization: Bearer my_jwt_secret and sk-proj-1234567890 and ghp_1234567890abcdef1234567890abcdef1234 and api_key=rawval and Password: opaque_pw_value, Token: plain-tok-99, API Key: colon_api_secret.";
+        let clean = sanitize_tool_description_display(dirty, 300);
         assert!(!clean.contains("pw@"));
         assert!(!clean.contains("secret123"));
         assert!(!clean.contains("my_jwt_secret"));
         assert!(!clean.contains("sk-proj-1234567890"));
         assert!(!clean.contains("ghp_1234567890"));
         assert!(!clean.contains("rawval"));
+        assert!(!clean.contains("opaque_pw_value"));
+        assert!(!clean.contains("plain-tok-99"));
+        assert!(!clean.contains("colon_api_secret"));
         assert!(!clean.contains('\n'));
         assert!(clean.contains("https://api.example.com/token/<redacted>/mcp"));
+
+        // Ordinary non-credential colon prose stays intact.
+        assert_eq!(
+            sanitize_tool_description_display("Format: json, Primary key: user_id", 240),
+            "Format: json, Primary key: user_id"
+        );
 
         let long_desc = "x".repeat(500);
         let bounded = sanitize_tool_description_display(&long_desc, 240);

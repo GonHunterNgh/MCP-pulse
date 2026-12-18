@@ -30,7 +30,7 @@ use mcp_pulse_ipc::framing_v2::{
     read_chunked_message, write_chunked_message, GlobalByteBudget, DEFAULT_MAX_MESSAGE_SIZE,
     FLAG_CONTROL, FLAG_JSONRPC, GLOBAL_BROKER_BUDGET_BYTES,
 };
-use mcp_pulse_ipc::protocol::ToolCallMetaDto;
+use mcp_pulse_ipc::protocol::{canonical_activity_tool_key, ToolCallMetaDto};
 use secrecy::SecretString;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -286,14 +286,72 @@ async fn read_next_jsonrpc(stream: &mut UnixStream, budget: &GlobalByteBudget) -
     serde_json::from_slice(&msg.payload).unwrap()
 }
 
+/// Owns a persistent background frame reader for a broker control socket so observation
+/// deadlines (`tokio::time::timeout`) only cancel channel `recv()`, never cancelling
+/// `read_chunked_message` mid-frame and desynchronizing subsequent reads on the reused stream.
+struct TestCtlConn {
+    writer: tokio::net::unix::OwnedWriteHalf,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<u8>, String>>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestCtlConn {
+    async fn accept(listener: &UnixListener, budget: &GlobalByteBudget) -> Self {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        Self::from_stream(stream, budget)
+    }
+
+    fn from_stream(stream: UnixStream, budget: &GlobalByteBudget) -> Self {
+        let (mut reader, writer) = stream.into_split();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let budget_c = budget.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_chunked_message(
+                    &mut reader,
+                    &budget_c,
+                    DEFAULT_MAX_MESSAGE_SIZE,
+                    Duration::from_secs(60),
+                )
+                .await
+                {
+                    Ok(msg) => {
+                        if tx.send(Ok(msg.payload)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            writer,
+            rx,
+            reader_task,
+        }
+    }
+}
+
+impl Drop for TestCtlConn {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
 async fn send_ctl_and_wait_reply(
-    ctl_stream: &mut UnixStream,
-    budget: &GlobalByteBudget,
+    ctl: &mut TestCtlConn,
+    _budget: &GlobalByteBudget,
     stream_id: u32,
     cmd: &BrokerControlCommand,
 ) -> (BrokerControlReply, Vec<BrokerReport>) {
     write_chunked_message(
-        ctl_stream,
+        &mut ctl.writer,
         stream_id,
         FLAG_CONTROL,
         &serde_json::to_vec(cmd).unwrap(),
@@ -307,20 +365,16 @@ async fn send_ctl_and_wait_reply(
         if rem.is_zero() {
             break;
         }
-        let msg = match tokio::time::timeout(
-            rem,
-            read_chunked_message(ctl_stream, budget, DEFAULT_MAX_MESSAGE_SIZE, rem),
-        )
-        .await
-        {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => panic!("control socket error waiting for BrokerControlReply: {e}"),
+        let payload = match tokio::time::timeout(rem, ctl.rx.recv()).await {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(Some(Err(e))) => panic!("control socket error waiting for BrokerControlReply: {e}"),
+            Ok(None) => panic!("control socket closed waiting for BrokerControlReply"),
             Err(_) => break,
         };
-        if let Ok(reply) = serde_json::from_slice::<BrokerControlReply>(&msg.payload) {
+        if let Ok(reply) = serde_json::from_slice::<BrokerControlReply>(&payload) {
             return (reply, reports);
         }
-        if let Ok(rep) = serde_json::from_slice::<BrokerReport>(&msg.payload) {
+        if let Ok(rep) = serde_json::from_slice::<BrokerReport>(&payload) {
             reports.push(rep);
         }
     }
@@ -328,8 +382,8 @@ async fn send_ctl_and_wait_reply(
 }
 
 async fn collect_ctl_reports_with_raw_until<F>(
-    ctl_stream: &mut UnixStream,
-    budget: &GlobalByteBudget,
+    ctl: &mut TestCtlConn,
+    _budget: &GlobalByteBudget,
     timeout: Duration,
     mut pred: F,
 ) -> Vec<(Vec<u8>, BrokerReport)>
@@ -343,31 +397,26 @@ where
         if rem.is_zero() {
             break;
         }
-        match tokio::time::timeout(
-            rem,
-            read_chunked_message(ctl_stream, budget, DEFAULT_MAX_MESSAGE_SIZE, rem),
-        )
-        .await
-        {
-            Ok(Ok(msg)) => {
-                if let Ok(rep) = serde_json::from_slice::<BrokerReport>(&msg.payload) {
-                    out.push((msg.payload, rep));
+        match tokio::time::timeout(rem, ctl.rx.recv()).await {
+            Ok(Some(Ok(payload))) => {
+                if let Ok(rep) = serde_json::from_slice::<BrokerReport>(&payload) {
+                    out.push((payload, rep));
                     if pred(&out) {
                         break;
                     }
                 }
             }
-            Ok(Err(e)) => {
+            Ok(Some(Err(e))) => {
                 panic!("control socket error while collecting broker reports: {e}");
             }
-            Err(_) => break,
+            Ok(None) | Err(_) => break,
         }
     }
     out
 }
 
 async fn collect_ctl_reports_until<F>(
-    ctl_stream: &mut UnixStream,
+    ctl: &mut TestCtlConn,
     budget: &GlobalByteBudget,
     timeout: Duration,
     mut pred: F,
@@ -376,7 +425,7 @@ where
     F: FnMut(&[BrokerReport]) -> bool,
 {
     let mut reports = Vec::new();
-    let raw_pairs = collect_ctl_reports_with_raw_until(ctl_stream, budget, timeout, |pairs| {
+    let raw_pairs = collect_ctl_reports_with_raw_until(ctl, budget, timeout, |pairs| {
         if let Some((_, last)) = pairs.last() {
             reports.push(last.clone());
         }
@@ -544,10 +593,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Cold `server/discover` WITHOUT prior `initialize`!
     let (mut s1, _) =
@@ -807,10 +853,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Cold `server/discover` wakes once, probes, receives -32601, caches `Some(false)` + fallback manifest.
     let (mut s1, _) =
@@ -960,10 +1003,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Initial discovery warms once and caches ALL 3 raw tools.
     let (mut s, _) =
@@ -1273,10 +1313,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Clean v1 initialize + tools/call succeeds with ZERO drift reports.
     let (mut s, _) =
@@ -1742,10 +1779,7 @@ for line in sys.stdin:
     cfg.keychain_resolver = Some(KeychainResolverHook(resolver));
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Wake once via `tools/call` -> Keychain resolver called ONCE, child receives resolved secret!
     let (mut s, _) =
@@ -2026,10 +2060,7 @@ for line in sys.stdin:
     cfg.metrics_push_interval = Duration::from_millis(120);
     let broker = spawn_broker_for_test(cfg).await.unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     let (mut s, _) =
         connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "cursor").await;
@@ -2285,10 +2316,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // Wake both Server A and Server B cleanly.
     let (mut sa, _) =
@@ -2432,10 +2460,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Prime broker governance cache: empty allowlist rejects `ping`.
     let (mut s1, _) =
@@ -2576,10 +2601,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     let (mut s, _) =
         connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "cursor").await;
@@ -2720,10 +2742,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Wake the server with `initialize` (so `supports_server_discover` is still `None`).
     let (mut s, _) =
@@ -2823,10 +2842,14 @@ async fn test_v2_5_r1_list_changed_invalidates_sqlite_and_discover_context_and_r
 
     // Server A: sends `notifications/tools/list_changed` when `trigger_change` is called,
     // switching its tool list from `old_tool` -> `new_tool`!
+    let boot_log_a = tmp.path().join("boot_r1_list_changed.log");
     let script_a = write_mock_mcp_script(
         tmp.path(),
         "mcp_r1_list_changed.py",
-        r#"import sys, json
+        &format!(
+            r#"import sys, json
+with open({boot_log:?}, "a") as f:
+    f.write("boot\n")
 changed = False
 for line in sys.stdin:
     line = line.strip()
@@ -2836,18 +2859,20 @@ for line in sys.stdin:
     rid = req.get("id")
     m = req.get("method")
     if m == "initialize":
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{"listChanged":True}},"serverInfo":{"name":"lc","version":"1.0"}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"lc","version":"1.0"}}}}}}), flush=True)
     elif m == "tools/list":
-        tools = [{"name": "new_tool", "inputSchema": {}}] if changed else [{"name": "old_tool", "inputSchema": {}}, {"name": "trigger_change", "inputSchema": {}}]
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools": tools}}), flush=True)
+        tools = [{{"name": "new_tool", "inputSchema": {{}}}}] if changed else [{{"name": "old_tool", "inputSchema": {{}}}}, {{"name": "trigger_change", "inputSchema": {{}}}}]
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools": tools}}}}), flush=True)
     elif m == "server/discover":
-        tools = [{"name": "new_tool", "inputSchema": {}}] if changed else [{"name": "old_tool", "inputSchema": {}}, {"name": "trigger_change", "inputSchema": {}}]
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{"listChanged":True}},"serverInfo":{"name":"lc","version":"1.0"},"tools": tools}}), flush=True)
+        tools = [{{"name": "new_tool", "inputSchema": {{}}}}] if changed else [{{"name": "old_tool", "inputSchema": {{}}}}, {{"name": "trigger_change", "inputSchema": {{}}}}]
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"lc","version":"1.0"}},"tools": tools}}}}), flush=True)
     elif m == "tools/call":
         changed = True
-        print(json.dumps({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}), flush=True)
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":"flipped"}]}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"flipped"}}]}}}}), flush=True)
 "#,
+            boot_log = boot_log_a.to_string_lossy(),
+        ),
     );
 
     // Server B: legacy 2025-03-26 server returning -32601 on `server/discover` (for Thread #13).
@@ -3016,15 +3041,55 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
-    // Thread #9: Wake Server A via `tools/call` which emits `notifications/tools/list_changed`
-    // and flips its tools to `["new_tool"]`. Note: SQLite still holds the old `["old_tool"]` row!
+    // Thread #9: Establish session protocol `"2026-07-28"` matching the seeded SQLite row, prove
+    // that `tools/list` BEFORE `notifications/tools/list_changed` genuinely hits the seeded SQLite
+    // `["old_tool"]` row with zero wake, then trigger `notifications/tools/list_changed` and prove
+    // the exact same `tools/list` returns `["new_tool"]` instead of the stale SQLite row!
     let (mut sa, _) =
         connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+    let init_a = send_jsonrpc_and_read_next(
+        &mut sa,
+        &budget,
+        100,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-pulse-broker", "version": env!("CARGO_PKG_VERSION")}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_a["result"]["protocolVersion"], "2026-07-28");
+    let pre_list = send_jsonrpc_and_read_next(
+        &mut sa,
+        &budget,
+        101,
+        &json!({"jsonrpc":"2.0","id":101,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let pre_names: Vec<&str> = pre_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        pre_names,
+        vec!["old_tool"],
+        "pre-invalidation tools/list must genuinely hit the seeded 2026-07-28 SQLite row"
+    );
+    assert_eq!(
+        read_boot_count(&boot_log_a),
+        0,
+        "pre-invalidation tools/list must be served cold from SQLite without waking upstream"
+    );
+
     send_jsonrpc_only(
         &mut sa,
         1,
@@ -3208,10 +3273,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // 1. Prime cached restrictive policy on `sid_cached`.
     let (mut s_cached, _) =
@@ -3320,7 +3382,8 @@ async fn test_v2_5_r1_prewarm_proto_config_drift_discover_and_late_discover_wait
         tmp.path(),
         "mcp_r1_prewarm.py",
         &format!(
-            r#"import sys, json
+            r#"import sys, os, json
+INIT_LOG = {init_log:?}
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -3329,8 +3392,11 @@ for line in sys.stdin:
     rid = req.get("id")
     m = req.get("method")
     if m == "initialize":
-        with open({init_log:?}, "w") as f:
+        tmp_path = INIT_LOG + ".tmp"
+        with open(tmp_path, "w") as f:
             json.dump(req.get("params", {{}}), f)
+            f.flush()
+        os.replace(tmp_path, INIT_LOG)
         pv = req.get("params", {{}}).get("protocolVersion", "2025-03-26")
         print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":pv,"capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"pw","version":"1.0"}}}}}}), flush=True)
     elif m == "tools/list":
@@ -3476,10 +3542,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
-    let (mut ctl, _) = tokio::time::timeout(Duration::from_secs(3), ctl_listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
 
     // Thread #3: Prewarm Server A with no attached sessions -> upstream initialize MUST get `2026-07-28`!
     let (wake_reply, _) = send_ctl_and_wait_reply(
@@ -3494,15 +3557,18 @@ for line in sys.stdin:
     .await;
     assert!(matches!(wake_reply, BrokerControlReply::Ack { .. }));
     let init_deadline = Instant::now() + Duration::from_secs(3);
-    while !init_log_a.is_file() {
+    let seen_prewarm_init: Value = loop {
+        if let Ok(raw) = fs::read_to_string(&init_log_a) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                break parsed;
+            }
+        }
         assert!(
             Instant::now() < init_deadline,
             "timed out waiting for prewarm initialize"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let seen_prewarm_init: Value =
-        serde_json::from_str(&fs::read_to_string(&init_log_a).unwrap()).unwrap();
+    };
     assert_eq!(
         seen_prewarm_init["protocolVersion"], "2026-07-28",
         "prewarm WakeServer must pass manifest preferred protocolVersion to upstream initialize"
@@ -3558,8 +3624,29 @@ for line in sys.stdin:
         &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
     )
     .await;
-    // Give broker reader a brief moment to enqueue `sc2`'s waiter before releasing `tools/list`.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Deterministically wait until `sc2`'s late `server/discover` waiter is queued inside
+    // `inst.warming_waiters` before releasing `tools/list`.
+    let queue_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let queued = {
+            let pool = broker.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.instances.values().any(|inst| {
+                inst.server_id == sid_c
+                    && inst
+                        .warming_waiters
+                        .iter()
+                        .any(|w| w.method == "server/discover")
+            })
+        };
+        if queued {
+            break;
+        }
+        assert!(
+            Instant::now() < queue_deadline,
+            "timed out waiting for late server/discover waiter to enter warming_waiters"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     fs::write(&list_release_c, "go\n").unwrap();
 
     let list_res = read_next_jsonrpc(&mut sc1, &budget).await;
@@ -3571,6 +3658,921 @@ for line in sys.stdin:
         "late-arriving server/discover waiter during warm-up MUST receive valid discover result (not -32001): {late_disc_res}"
     );
     assert_eq!(late_disc_res["result"]["tools"][0]["name"], "late_tool");
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_report_queue_critical_preservation_and_ctl_disconnect_requeue() {
+    // 1. `ReportQueue` full of critical `ToolDriftDetected` / `ManifestCaptured` reports MUST
+    //    reject lower-priority diagnostics (`ServerUnhealthy`) instead of evicting critical reports,
+    //    and coalesce duplicate `ManifestCaptured` for the same server before bounded overflow.
+    let q = ReportQueue::new();
+    for i in 0..REPORT_QUEUE_CAP {
+        q.push(BrokerReport::ToolDriftDetected {
+            server_id: format!("srv-{i}"),
+            prev_sha256: String::new(),
+            observed_sha256: format!("hash-{i}"),
+            added_tools: vec![format!("t-{i}")],
+            modified_tools: vec![],
+            removed_tools: vec![],
+            risk_flags: vec!["prompt_injection".into()],
+            detected_at: i as u64,
+        });
+    }
+
+    // Lower-priority diagnostic MUST NOT evict any critical drift report!
+    q.push(BrokerReport::ServerUnhealthy {
+        server_id: "noisy-srv".into(),
+        crash_count: 3,
+        retry_after_secs: 60,
+    });
+
+    // Pushing one more critical report allows bounded overflow (up to 2 * REPORT_QUEUE_CAP)
+    // without losing existing critical reports.
+    q.push(BrokerReport::ManifestCaptured {
+        server_id: "srv-cap".into(),
+        config_fingerprint: "fp1".into(),
+        protocol_version: "2026-07-28".into(),
+        capabilities_json: "{}".into(),
+        tools_json: "[]".into(),
+        prompts_json: "[]".into(),
+        resources_json: "[]".into(),
+        captured_at: 1,
+        cache_key_hmac: "k1".into(),
+        hmac_epoch: 1,
+        share_profile: "shared_global".into(),
+        binary_sha256: "b".into(),
+        client_caps_hash: String::new(),
+        cwd_hash: String::new(),
+        roots_hash: String::new(),
+        client_info_hash: String::new(),
+        server_info_json: None,
+        instructions: None,
+        supports_server_discover: Some(true),
+        list_meta_json: None,
+    });
+    // Coalescing duplicate `ManifestCaptured` for `srv-cap` replaces the older entry cleanly.
+    q.push(BrokerReport::ManifestCaptured {
+        server_id: "srv-cap".into(),
+        config_fingerprint: "fp2".into(),
+        protocol_version: "2026-07-28".into(),
+        capabilities_json: "{}".into(),
+        tools_json: "[]".into(),
+        prompts_json: "[]".into(),
+        resources_json: "[]".into(),
+        captured_at: 2,
+        cache_key_hmac: "k2".into(),
+        hmac_epoch: 1,
+        share_profile: "shared_global".into(),
+        binary_sha256: "b".into(),
+        client_caps_hash: String::new(),
+        cwd_hash: String::new(),
+        roots_hash: String::new(),
+        client_info_hash: String::new(),
+        server_info_json: None,
+        instructions: None,
+        supports_server_discover: Some(true),
+        list_meta_json: None,
+    });
+
+    let mut drained = Vec::new();
+    while let Some(rep) = q.pop_front() {
+        drained.push(rep);
+    }
+    assert_eq!(drained.len(), REPORT_QUEUE_CAP + 1);
+    assert!(
+        !drained
+            .iter()
+            .any(|r| matches!(r, BrokerReport::ServerUnhealthy { .. })),
+        "lower-priority ServerUnhealthy must be dropped when queue is full of critical reports"
+    );
+    let drift_count = drained
+        .iter()
+        .filter(|r| matches!(r, BrokerReport::ToolDriftDetected { .. }))
+        .count();
+    assert_eq!(drift_count, REPORT_QUEUE_CAP);
+    let latest_cap = drained.iter().find_map(|r| match r {
+        BrokerReport::ManifestCaptured {
+            server_id,
+            config_fingerprint,
+            ..
+        } if server_id == "srv-cap" => Some(config_fingerprint.as_str()),
+        _ => None,
+    });
+    assert_eq!(latest_cap, Some("fp2"));
+
+    // 2. `push_front` preserves unsent critical/activity reports at the front across reconnects.
+    let q2 = ReportQueue::new();
+    q2.push(BrokerReport::ToolCallBatch(vec![ToolCallMetaDto {
+        ts_unix_ms: 2,
+        client: "cursor".into(),
+        server_id: "s".into(),
+        tool_name: "second".into(),
+        duration_ms: 5,
+        outcome: "ok".into(),
+    }]));
+    q2.push_front(BrokerReport::ToolCallBatch(vec![ToolCallMetaDto {
+        ts_unix_ms: 1,
+        client: "cursor".into(),
+        server_id: "s".into(),
+        tool_name: "first_requeued".into(),
+        duration_ms: 4,
+        outcome: "ok".into(),
+    }]));
+    let first = q2.pop_front().unwrap();
+    match first {
+        BrokerReport::ToolCallBatch(v) => assert_eq!(v[0].tool_name, "first_requeued"),
+        other => panic!("expected first_requeued ToolCallBatch at front, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_activity_key_collision_freedom_and_governance_db_fail_closed() {
+    // 1. Canonical activity key MUST prevent any collision between >128-char tools and a short
+    //    tool literally named like the hashed output (prefix `~` is reserved & re-hashed).
+    let long_tool = format!("{}_tail_alpha", "a".repeat(140));
+    let long_key = activity_tool_label(&long_tool);
+    assert_eq!(long_key, canonical_activity_tool_key(&long_tool));
+    assert!(long_key.starts_with('~'));
+    assert!(long_key.chars().count() <= 128);
+    // A literal short tool whose name equals `long_key` MUST map to a distinct key!
+    let colliding_short_key = activity_tool_label(&long_key);
+    assert_ne!(
+        long_key, colliding_short_key,
+        "short tool literally matching generated hashed label must not collide with long tool"
+    );
+
+    // 2. Transient DB failure on new stub connection MUST retain cached restrictive policy
+    //    (not evict it!), and an evicted governance cache MUST fail closed when DB is unreadable.
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    let call_log = tmp.path().join("r2_gov_calls.log");
+    let script = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_gov.py",
+        &format!(
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"gov","version":"1.0"}}}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"alpha","inputSchema":{{}}}},{{"name":"beta","inputSchema":{{}}}}]}}}}), flush=True)
+    elif m == "tools/call":
+        name = req.get("params", {{}}).get("name", "")
+        with open({call_log:?}, "a") as f:
+            f.write(name + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ran:" + name}}]}}}}), flush=True)
+"#,
+            call_log = call_log.to_string_lossy(),
+        ),
+    );
+    let sid = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_gov_srv",
+            script: &script,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        db.set_tool_policy_mode(&sid, "denylist", 1_700_000_000)
+            .unwrap();
+        db.upsert_tool_policy(&sid, "alpha", false, 1_700_000_000)
+            .unwrap();
+    }
+
+    let broker = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let _ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    let (mut s1, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "cursor").await;
+    // Warm upstream via allowed `beta` and populate governance cache.
+    let ok_beta = send_jsonrpc_and_read_next(
+        &mut s1,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"beta","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(ok_beta["result"]["content"][0]["text"], "ran:beta");
+    let blocked_alpha = send_jsonrpc_and_read_next(
+        &mut s1,
+        &budget,
+        2,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"alpha","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(blocked_alpha["error"]["code"], -32602);
+    assert_eq!(blocked_alpha["error"]["data"]["code"], "ERR_TOOL_DISABLED");
+
+    // Make `state.db` temporarily unreadable (chmod 0o000) to simulate transient DB failure.
+    let orig_perms = fs::metadata(&paths.state_db_path).unwrap().permissions();
+    fs::set_permissions(&paths.state_db_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Connecting a NEW stub session while `state.db` is unreadable MUST NOT evict the cached
+    // restrictive policy for `sid`!
+    let (mut s2, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "claude").await;
+    let still_blocked = send_jsonrpc_and_read_next(
+        &mut s2,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"alpha","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(
+        still_blocked["error"]["code"], -32602,
+        "transient DB failure on new stub connect must NOT evict cached denylist: {still_blocked}"
+    );
+    assert_eq!(still_blocked["error"]["data"]["code"], "ERR_TOOL_DISABLED");
+
+    // Now explicitly evict the governance cache while DB is still unreadable: broker MUST fail
+    // closed (-32000) rather than executing `alpha` without verifying policy!
+    broker.core.invalidate_governance_for_server(&sid);
+    let fail_closed = send_jsonrpc_and_read_next(
+        &mut s2,
+        &budget,
+        2,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"alpha","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(
+        fail_closed["error"]["code"], -32000,
+        "evicted governance cache with unreadable state.db must fail closed: {fail_closed}"
+    );
+
+    // Restore DB permissions before cleanup and verify `alpha` was NEVER forwarded to upstream!
+    fs::set_permissions(&paths.state_db_path, orig_perms).unwrap();
+    let logged = fs::read_to_string(&call_log).unwrap_or_default();
+    assert!(
+        !logged.lines().any(|l| l == "alpha"),
+        "blocked tool `alpha` must never reach upstream; call log: {logged:?}"
+    );
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_isolated_disk_manifest_no_cross_cwd_discover_and_negative_discover_on_fallback_fail(
+) {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    // Server A (ISOLATE_PER_CWD, legacy disk fallback flag true): live upstream serves `live_cwd_tool`.
+    let boot_log_a = tmp.path().join("boot_r2_iso.log");
+    let script_a = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_iso_discover.py",
+        &format!(
+            r#"import sys, json
+with open({boot_log:?}, "a") as f:
+    f.write("boot\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"iso","version":"1.0"}}}}}}), flush=True)
+    elif m == "server/discover":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"iso","version":"1.0"}},"tools":[{{"name":"live_cwd_tool","inputSchema":{{}}}}]}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"live_cwd_tool","inputSchema":{{}}}}]}}}}), flush=True)
+"#,
+            boot_log = boot_log_a.to_string_lossy(),
+        ),
+    );
+
+    // Server B: returns `-32601` on `server/discover`, AND fails fallback `tools/list` with `-32000`!
+    let boot_log_b = tmp.path().join("boot_r2_neg_fb.log");
+    let script_b = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_neg_fallback_fail.py",
+        &format!(
+            r#"import sys, json
+with open({boot_log:?}, "a") as f:
+    f.write("boot\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"negfb","version":"1.0"}}}}}}), flush=True)
+    elif m == "server/discover":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"Method not found"}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32000,"message":"temporary tools/list failure"}}}}), flush=True)
+"#,
+            boot_log = boot_log_b.to_string_lossy(),
+        ),
+    );
+
+    let sid_a = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_iso_srv",
+            script: &script_a,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "ISOLATE_PER_CWD",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+    let sid_b = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_neg_fb_srv",
+            script: &script_b,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+
+    // Seed an unkeyed per-server legacy `DiskManifest` for ISOLATE_PER_CWD `sid_a` containing
+    // `dir_a_secret_tool` (simulating a disk file written from another CWD before restart).
+    let dm_a = DiskManifest {
+        schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+        server_id: sid_a.clone(),
+        config_fingerprint: "fp".into(),
+        protocol_version: "2026-07-28".into(),
+        captured_at: 1_700_000_000,
+        capabilities: json!({"tools": {}}),
+        tools: json!([{"name": "dir_a_secret_tool", "inputSchema": {}}]),
+        prompts: json!([]),
+        resources: json!([]),
+        server_info: Some(json!({"name": "dir-a", "version": "1.0"})),
+        instructions: None,
+        supports_server_discover: Some(true),
+        list_meta: None,
+    };
+    write_manifest_atomic(&paths.manifest_cache_path(&sid_a).unwrap(), &dm_a).unwrap();
+
+    let broker = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // 1. ISOLATE_PER_CWD `server/discover` MUST NOT serve the unkeyed `DiskManifest` (`dir_a_secret_tool`);
+    //    it must wake upstream and return `live_cwd_tool`.
+    let (mut sa, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+    let disc_a = send_jsonrpc_and_read_next(
+        &mut sa,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+    )
+    .await;
+    assert_eq!(
+        disc_a["result"]["tools"][0]["name"], "live_cwd_tool",
+        "ISOLATE_PER_CWD server/discover must not serve unkeyed legacy DiskManifest: {disc_a}"
+    );
+    assert_eq!(read_boot_count(&boot_log_a), 1);
+
+    // 2. Server B returns `-32601` for `server/discover` AND fails fallback `tools/list`:
+    //    negative `server/discover` MUST still be remembered after sleeping (0 extra wake!).
+    let (mut sb, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "cursor").await;
+    let disc_b1 = send_jsonrpc_and_read_next(
+        &mut sb,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+    )
+    .await;
+    assert_eq!(disc_b1["error"]["code"], -32601);
+    assert_eq!(read_boot_count(&boot_log_b), 1);
+
+    let (sleep_ack, _) =
+        send_ctl_and_wait_reply(&mut ctl, &budget, 10, &BrokerControlCommand::SleepAllActive).await;
+    assert!(matches!(sleep_ack, BrokerControlReply::Ack { .. }));
+
+    let disc_b2 = send_jsonrpc_and_read_next(
+        &mut sb,
+        &budget,
+        2,
+        &json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}),
+    )
+    .await;
+    assert_eq!(
+        disc_b2["error"]["code"], -32601,
+        "second server/discover must return cached -32601 even when prior fallback tools/list failed: {disc_b2}"
+    );
+    assert_eq!(
+        read_boot_count(&boot_log_b),
+        1,
+        "cached negative server/discover must NOT wake upstream a second time"
+    );
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_discover_settled_on_drain_cancel_and_pool_dto_idle() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    // Server A: `tools/list` waits on barrier (so `s2` queues a late `server/discover` during warm-up),
+    // and `server/discover` waits until cancelled or released, logging any upstream `notifications/cancelled`.
+    let list_started_a = tmp.path().join("r2_late_list_started.flag");
+    let list_release_a = tmp.path().join("r2_late_list_release.flag");
+    let disc_started_a = tmp.path().join("r2_late_disc_started.flag");
+    let cancel_log_a = tmp.path().join("r2_late_cancel.log");
+    let script_a = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_late_cancel.py",
+        &format!(
+            r#"import sys, os, json, time, threading
+LIST_STARTED = {list_started:?}
+LIST_RELEASE = {list_release:?}
+DISC_STARTED = {disc_started:?}
+CANCEL_LOG = {cancel_log:?}
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        print(json.dumps(obj), flush=True)
+def handle_list(rid):
+    with open(LIST_STARTED, "w") as f:
+        f.write("1\n")
+    while not os.path.exists(LIST_RELEASE):
+        time.sleep(0.005)
+    send({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"t1","inputSchema":{{}}}}]}}}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"latec","version":"1.0"}}}}}})
+    elif m == "tools/list":
+        threading.Thread(target=handle_list, args=(rid,), daemon=True).start()
+    elif m == "server/discover":
+        with open(DISC_STARTED, "w") as f:
+            f.write("1\n")
+        # Intentionally hold response open so we can inspect PoolStats & cancel!
+    elif m == "notifications/cancelled":
+        with open(CANCEL_LOG, "a") as f:
+            f.write(json.dumps(req.get("params", {{}})) + "\n")
+"#,
+            list_started = list_started_a.to_string_lossy(),
+            list_release = list_release_a.to_string_lossy(),
+            disc_started = disc_started_a.to_string_lossy(),
+            cancel_log = cancel_log_a.to_string_lossy(),
+        ),
+    );
+
+    // Server B: holds `server/discover` open so `InvalidateConfig` dirty-drain expiry settles it!
+    let disc_started_b = tmp.path().join("r2_drain_disc_started.flag");
+    let script_b = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_drain_disc.py",
+        &format!(
+            r#"import sys, json
+DISC_STARTED = {disc_started:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"drn","version":"1.0"}}}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"ping_tool","inputSchema":{{}}}}]}}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}), flush=True)
+    elif m == "server/discover":
+        with open(DISC_STARTED, "w") as f:
+            f.write("1\n")
+        # Hold open until broker drain timeout expires.
+"#,
+            disc_started = disc_started_b.to_string_lossy(),
+        ),
+    );
+
+    let sid_a = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_late_cancel_srv",
+            script: &script_a,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+    let sid_b = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_drain_disc_srv",
+            script: &script_b,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+
+    let mut cfg = test_broker_config(tmp.path());
+    cfg.dirty_drain_normal_timeout = Duration::from_millis(200);
+    let broker = spawn_broker_for_test(cfg).await.unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    // 1. Late `server/discover` waiter cancellation + `to_shared_pool_dto` suppresses idle countdown.
+    let (mut sa1, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "cursor").await;
+    let (mut sa2, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_a, "claude").await;
+    send_jsonrpc_only(
+        &mut sa1,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !list_started_a.is_file() {
+        assert!(
+            Instant::now() < d1,
+            "timed out waiting for tools/list start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    send_jsonrpc_only(
+        &mut sa2,
+        1,
+        &json!({"jsonrpc":"2.0","id":77,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let d2 = Instant::now() + Duration::from_secs(3);
+    loop {
+        let queued = {
+            let pool = broker.core.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.instances.values().any(|i| {
+                i.server_id == sid_a
+                    && i.warming_waiters
+                        .iter()
+                        .any(|w| w.method == "server/discover")
+            })
+        };
+        if queued {
+            break;
+        }
+        assert!(
+            Instant::now() < d2,
+            "timed out waiting for late discover queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fs::write(&list_release_a, "go\n").unwrap();
+    let list_ok = read_next_jsonrpc(&mut sa1, &budget).await;
+    assert_eq!(list_ok["result"]["tools"][0]["name"], "t1");
+
+    // Wait until the late `server/discover` probe actually reaches upstream.
+    let d3 = Instant::now() + Duration::from_secs(3);
+    while !disc_started_a.is_file() {
+        assert!(
+            Instant::now() < d3,
+            "timed out waiting for late discover probe"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While `active_discover_requests` is non-empty (and `in_flight == 0`), `GetPoolStats` MUST
+    // suppress `idle_seconds_remaining` (`None`)!
+    let (stats_reply, _) =
+        send_ctl_and_wait_reply(&mut ctl, &budget, 2, &BrokerControlCommand::GetPoolStats).await;
+    if let BrokerControlReply::PoolStats(stats) = stats_reply {
+        let inst_dto = stats
+            .instances
+            .iter()
+            .find(|i| i.server_id == sid_a)
+            .expect("sid_a instance present in pool stats");
+        assert_eq!(inst_dto.in_flight_calls, 0);
+        assert_eq!(
+            inst_dto.idle_seconds_remaining, None,
+            "idle_seconds_remaining must be None while an active server/discover probe is pending"
+        );
+    } else {
+        panic!("expected PoolStats reply, got {stats_reply:?}");
+    }
+
+    // Cancel the late `server/discover` waiter: client MUST receive -32800 AND upstream MUST
+    // receive `notifications/cancelled`!
+    send_jsonrpc_only(
+        &mut sa2,
+        1,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77,"reason":"user_cancelled"}}),
+    )
+    .await;
+    let cancel_resp = read_next_jsonrpc(&mut sa2, &budget).await;
+    assert_eq!(
+        cancel_resp["error"]["code"], -32800,
+        "late discover waiter must be cancellable with -32800: {cancel_resp}"
+    );
+    let d4 = Instant::now() + Duration::from_secs(3);
+    while !cancel_log_a.is_file() {
+        assert!(
+            Instant::now() < d4,
+            "expected upstream notifications/cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Active `server/discover` on dirty-draining instance MUST settle with `-32000` when
+    //    `InvalidateConfig` triggers dirty-drain expiry (no hanging client!).
+    let (mut sb, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid_b, "cursor").await;
+    // Wake Server B cleanly first via `tools/call`.
+    let wake_b = send_jsonrpc_and_read_next(
+        &mut sb,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping_tool","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(wake_b["result"]["content"][0]["text"], "ok");
+
+    // Start blocked active `server/discover`.
+    send_jsonrpc_only(
+        &mut sb,
+        1,
+        &json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}),
+    )
+    .await;
+    let d5 = Instant::now() + Duration::from_secs(3);
+    while !disc_started_b.is_file() {
+        assert!(
+            Instant::now() < d5,
+            "timed out waiting for server B discover"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Trigger `InvalidateConfig`: instance enters `pool.draining` with the live discover probe;
+    // when `dirty_drain_normal_timeout` (200ms) expires, `drain_dirty_instance` MUST settle it!
+    let (inv_ack, _) = send_ctl_and_wait_reply(
+        &mut ctl,
+        &budget,
+        3,
+        &BrokerControlCommand::InvalidateConfig {
+            server_id: sid_b.clone(),
+            config_version: 2,
+        },
+    )
+    .await;
+    assert!(matches!(inv_ack, BrokerControlReply::Ack { .. }));
+
+    let settled = read_next_jsonrpc(&mut sb, &budget).await;
+    assert_eq!(
+        settled["error"]["code"], -32000,
+        "dirty-drain expiry must settle active server/discover with -32000 instead of hanging: {settled}"
+    );
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_stale_manifest_capture_rejected_after_list_changed() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::resolve_with_home(tmp.path()).unwrap();
+    let ctl_listener = UnixListener::bind(&paths.broker_ctl_socket_path).unwrap();
+
+    // First `tools/list` (triggered by `RefreshManifest`) blocks on `list1_release` and then
+    // returns `["stale_before_change"]`. Meanwhile, `tools/call("trigger_change")` emits
+    // `notifications/tools/list_changed` and switches subsequent `tools/list` responses to
+    // `["fresh_after_change"]`.
+    let list1_started = tmp.path().join("r2_stale_list1_started.flag");
+    let list1_release = tmp.path().join("r2_stale_list1_release.flag");
+    let script = write_mock_mcp_script(
+        tmp.path(),
+        "mcp_r2_stale_capture.py",
+        &format!(
+            r#"import sys, os, json, time, threading
+LIST1_STARTED = {started:?}
+LIST1_RELEASE = {release:?}
+lock = threading.Lock()
+changed = False
+list_calls = 0
+def send(obj):
+    with lock:
+        print(json.dumps(obj), flush=True)
+def delayed_stale_list(rid):
+    with open(LIST1_STARTED, "w") as f:
+        f.write("1\n")
+    while not os.path.exists(LIST1_RELEASE):
+        time.sleep(0.005)
+    send({{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"stale_before_change","inputSchema":{{}}}}]}}}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2026-07-28","capabilities":{{"tools":{{"listChanged":True}}}},"serverInfo":{{"name":"gen","version":"1.0"}}}}}})
+    elif m == "tools/list":
+        list_calls += 1
+        if list_calls == 1:
+            threading.Thread(target=delayed_stale_list, args=(rid,), daemon=True).start()
+        else:
+            tools = [{{"name":"fresh_after_change","inputSchema":{{}}}}] if changed else [{{"name":"initial_tool","inputSchema":{{}}}}]
+            send({{"jsonrpc":"2.0","id":rid,"result":{{"tools": tools}}}})
+    elif m == "tools/call":
+        name = req.get("params", {{}}).get("name", "")
+        if name == "trigger_change":
+            changed = True
+            send({{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}})
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":"ok:" + name}}]}}}})
+"#,
+            started = list1_started.to_string_lossy(),
+            release = list1_release.to_string_lossy(),
+        ),
+    );
+
+    let sid = register_server(
+        &paths,
+        ServerFixtureOpts {
+            client: ClientId::Cursor,
+            server_name: "r2_stale_cap_srv",
+            script: &script,
+            extra_args: &[],
+            env_pairs: &[],
+            share_mode: "SHARED_GLOBAL",
+            safety_class: "stateless",
+            with_v5_pinning: false,
+        },
+    );
+
+    // Pre-write an initial `DiskManifest` matching the default session protocol (`2025-03-26`)
+    // so `tools/call("noop")` wakes the server and spawns background `refresh_manifest_on_wake`
+    // (which hits `list_calls == 1` and pauses on `list1_release`) without blocking `noop`.
+    let init_dm = DiskManifest {
+        schema_version: MANIFEST_CACHE_SCHEMA_VERSION,
+        server_id: sid.clone(),
+        config_fingerprint: "fp".into(),
+        protocol_version: "2025-03-26".into(),
+        captured_at: 1_700_000_000,
+        capabilities: json!({"tools": {"listChanged": true}}),
+        tools: json!([
+            {"name": "noop", "inputSchema": {}},
+            {"name": "trigger_change", "inputSchema": {}}
+        ]),
+        prompts: json!([]),
+        resources: json!([]),
+        server_info: Some(json!({"name": "gen", "version": "1.0"})),
+        instructions: None,
+        supports_server_discover: None,
+        list_meta: None,
+    };
+    write_manifest_atomic(&paths.manifest_cache_path(&sid).unwrap(), &init_dm).unwrap();
+
+    let broker = spawn_broker_for_test(test_broker_config(tmp.path()))
+        .await
+        .unwrap();
+    let budget = GlobalByteBudget::new(GLOBAL_BROKER_BUDGET_BYTES);
+    let mut ctl = TestCtlConn::accept(&ctl_listener, &budget).await;
+
+    let (mut s, _) =
+        connect_and_handshake(&broker.broker_socket_path, &budget, &sid, "cursor").await;
+
+    // Wake server via `tools/call("noop")`; `refresh_manifest_on_wake` spawns in background and
+    // hits `list_calls == 1`, pausing on `list1_release` with pre-invalidation `capture_gen`!
+    let noop_res = send_jsonrpc_and_read_next(
+        &mut s,
+        &budget,
+        1,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"noop","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(noop_res["result"]["content"][0]["text"], "ok:noop");
+
+    let d1 = Instant::now() + Duration::from_secs(3);
+    while !list1_started.is_file() {
+        assert!(
+            Instant::now() < d1,
+            "timed out waiting for refresh_manifest_on_wake tools/list #1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let gen_before = broker.core.manifest_generation(&sid);
+
+    // Now trigger `notifications/tools/list_changed` while `tools/list #1` is STILL in-flight!
+    send_jsonrpc_only(
+        &mut s,
+        1,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"trigger_change","arguments":{}}}),
+    )
+    .await;
+    let mut got_resp = false;
+    let mut got_lc = false;
+    let d2 = Instant::now() + Duration::from_secs(3);
+    while (!got_resp || !got_lc) && Instant::now() < d2 {
+        let msg = read_next_jsonrpc(&mut s, &budget).await;
+        if msg.get("id") == Some(&json!(2)) {
+            got_resp = true;
+        } else if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+            got_lc = true;
+        }
+    }
+    assert!(got_resp && got_lc);
+    assert!(
+        broker.core.manifest_generation(&sid) > gen_before,
+        "notifications/tools/list_changed must bump manifest_invalidation_gen"
+    );
+
+    // Release the pre-invalidation `tools/list #1` so it returns `stale_before_change`.
+    fs::write(&list1_release, "go\n").unwrap();
+    // Wait briefly for `refresh_manifest_on_wake` to finish and discard the stale capture, then
+    // verify NO `ManifestCaptured` with `stale_before_change` was emitted and disk cache was NOT
+    // repopulated with stale tools!
+    let stale_reps =
+        collect_ctl_reports_until(&mut ctl, &budget, Duration::from_millis(250), |rs| {
+            rs.iter().any(|r| {
+                matches!(
+                    r,
+                    BrokerReport::ManifestCaptured {
+                        server_id,
+                        tools_json,
+                        ..
+                    } if server_id == &sid && tools_json.contains("stale_before_change")
+                )
+            })
+        })
+        .await;
+    assert!(
+        !stale_reps.iter().any(|r| matches!(
+            r,
+            BrokerReport::ManifestCaptured {
+                server_id,
+                tools_json,
+                ..
+            } if server_id == &sid && tools_json.contains("stale_before_change")
+        )),
+        "stale pre-invalidation refresh_manifest_on_wake MUST NOT publish ManifestCaptured"
+    );
+    let disk_after_stale =
+        read_manifest_validated(&paths.manifest_cache_path(&sid).unwrap(), None, None).unwrap();
+    assert!(
+        disk_after_stale.is_none(),
+        "stale pre-invalidation capture MUST NOT rewrite DiskManifest after invalidation"
+    );
+
+    // Subsequent `tools/list` MUST fetch fresh `["fresh_after_change"]`!
+    let fresh = send_jsonrpc_and_read_next(
+        &mut s,
+        &budget,
+        3,
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let names: Vec<&str> = fresh["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["fresh_after_change"]);
 
     broker.shutdown().await;
 }

@@ -400,6 +400,26 @@ pub fn sanitize_remote_url_display(url: &str) -> String {
     }
 }
 
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn sanitize_url_path_segments(path: &str) -> String {
     if path.is_empty() || path == "/" {
         return path.to_string();
@@ -414,12 +434,17 @@ fn sanitize_url_path_segments(path: &str) -> String {
             prev_is_secret_marker = false;
             continue;
         }
-        if prev_is_secret_marker || is_credential_bearing_path_segment(seg) {
+        let decoded = percent_decode_ascii_lossy(seg);
+        if prev_is_secret_marker
+            || is_credential_bearing_path_segment(seg)
+            || (decoded != seg && is_credential_bearing_path_segment(&decoded))
+        {
             out.push_str("<redacted>");
             prev_is_secret_marker = false;
         } else {
             out.push_str(seg);
-            prev_is_secret_marker = is_secret_path_marker(seg);
+            prev_is_secret_marker =
+                is_secret_path_marker(seg) || (decoded != seg && is_secret_path_marker(&decoded));
         }
     }
     out
@@ -610,6 +635,31 @@ fn is_credential_bearing_path_segment(seg: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UrlFieldKind {
+    Url,
+    ServerUrl,
+    HttpUrl,
+}
+
+pub(crate) fn select_first_nonblank_url_with_field(
+    url: Option<&str>,
+    server_url: Option<&str>,
+    http_url: Option<&str>,
+) -> Option<(UrlFieldKind, String)> {
+    [
+        (UrlFieldKind::Url, url),
+        (UrlFieldKind::ServerUrl, server_url),
+        (UrlFieldKind::HttpUrl, http_url),
+    ]
+    .into_iter()
+    .find_map(|(kind, opt)| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| (kind, s.to_string()))
+    })
+}
+
 pub(crate) fn select_first_nonblank_url(candidates: &[Option<&str>]) -> Option<String> {
     candidates
         .iter()
@@ -718,15 +768,11 @@ fn classify_remote_subtype(
             _ => {}
         }
     }
-    if http_url.is_some_and(|u| !u.trim().is_empty()) {
-        return RemoteTransportSubtype::StreamableHttp;
+    match select_first_nonblank_url_with_field(url, server_url, http_url) {
+        Some((UrlFieldKind::HttpUrl, _)) => RemoteTransportSubtype::StreamableHttp,
+        Some((_, winning_url)) => infer_remote_subtype_from_url(Some(&winning_url)),
+        None => RemoteTransportSubtype::HttpGeneric,
     }
-    let effective_url = url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| server_url.map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| http_url.map(str::trim).filter(|s| !s.is_empty()));
-    infer_remote_subtype_from_url(effective_url)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2694,6 +2694,12 @@ public struct L10n: Sendable {
             "Thay đổi bộ lọc đã được lưu, nhưng tải lại trạng thái tool thất bại (\(detail)). Các nút chỉnh tạm khóa cho tới khi tải lại."
         )
     }
+    public func serverToolsWriteErrorReloadFailed(writeWarning: String, reloadDetail: String) -> String {
+        t(
+            "\(writeWarning) Reloading current tool state also failed (\(reloadDetail)). Controls are locked until you reload.",
+            "\(writeWarning) Tải lại trạng thái tool cũng thất bại (\(reloadDetail)). Các nút chỉnh tạm khóa cho tới khi tải lại."
+        )
+    }
     public var serverToolsLoading: String { t("Loading server tools...", "Đang tải danh sách tool...") }
     public var serverToolsEmpty: String {
         t("No cached tools available for this server yet. Wake or refresh the server first.", "Chưa có danh sách tool lưu đệm cho server này. Hãy đánh thức hoặc làm mới server trước.")

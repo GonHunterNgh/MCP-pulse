@@ -9,7 +9,9 @@ use chrono::NaiveDate;
 use mcp_pulse_core::config::flag_verifier::{
     current_mach_abstime, FlagVerifier, LiveMcpObservation,
 };
-use mcp_pulse_core::config::jsonc_adapter::patch_jsonc_raw_server_node_env_key;
+use mcp_pulse_core::config::jsonc_adapter::{
+    patch_jsonc_file_server_env_key_preserving_comments, patch_jsonc_raw_server_node_env_key,
+};
 use mcp_pulse_core::config::manifest_cache::read_manifest_validated;
 use mcp_pulse_core::config::stash::{Plaintext0600Stash, StashCodec};
 use mcp_pulse_core::config::wal::{ConfigPatchOutcome, RecoveryOutcome, TxOutcome, WalEngine};
@@ -99,17 +101,17 @@ use mcp_pulse_ipc::broker_protocol::{
 };
 use mcp_pulse_ipc::errors::{ApiError, ConflictDetail, ErrorCode};
 use mcp_pulse_ipc::protocol::{
-    is_valid_tool_call_outcome, AppChildProcDto, AppGroupDto, ApplyProfileResult, AuditRecordDto,
-    AutoReapConfigDto, CleanPlanDto, ClientTokenTaxDto, Command, CompactAppItem, CompactMcpItem,
-    CompactStatus, DaemonEvent, FullSnapshotDto, HandshakeReply, KillJobAccepted, KillJobResult,
-    KillJobState, McpEntryDto, McpStatusDto, MemoryPressureDto, OpenCodeAutoSleepConfigDto,
-    PathSnapshotDto, PendingClientRestartDto, PendingUnwrapRestartDto, PortOwnerRef, ProfileDto,
-    RequestEnvelope, ResponseEnvelope, ResponsePayload, ServerCallSummaryDto, ServerToolInfoDto,
-    ServerToolsResponseDto, SyncServerResult, SyncedLinkDto, SystemMemoryDto, ToolCallMetaDto,
-    ToolCallStatsResponseDto, ToolDriftDetailDto, ToolPolicyEntryDto, UiConfirmNonceDto,
-    WrapAllSafeCandidateDto, WrapAllSafeFailureDto, WrapAllSafeResult, IPC_PROTOCOL_MAJOR,
-    IPC_PROTOCOL_MINOR, MAX_SERVER_TOOLS_IPC_ITEMS, MAX_TOOL_DESCRIPTION_CHARS,
-    TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR,
+    canonical_activity_tool_key, is_valid_tool_call_outcome, AppChildProcDto, AppGroupDto,
+    ApplyProfileResult, AuditRecordDto, AutoReapConfigDto, CleanPlanDto, ClientTokenTaxDto,
+    Command, CompactAppItem, CompactMcpItem, CompactStatus, DaemonEvent, FullSnapshotDto,
+    HandshakeReply, KillJobAccepted, KillJobResult, KillJobState, McpEntryDto, McpStatusDto,
+    MemoryPressureDto, OpenCodeAutoSleepConfigDto, PathSnapshotDto, PendingClientRestartDto,
+    PendingUnwrapRestartDto, PortOwnerRef, ProfileDto, RequestEnvelope, ResponseEnvelope,
+    ResponsePayload, ServerCallSummaryDto, ServerToolInfoDto, ServerToolsResponseDto,
+    SyncServerResult, SyncedLinkDto, SystemMemoryDto, ToolCallMetaDto, ToolCallStatsResponseDto,
+    ToolDriftDetailDto, ToolPolicyEntryDto, UiConfirmNonceDto, WrapAllSafeCandidateDto,
+    WrapAllSafeFailureDto, WrapAllSafeResult, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    MAX_TOOL_DESCRIPTION_CHARS, TOOL_DRIFT_APPROVAL_MIN_IPC_MINOR,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -198,6 +200,8 @@ pub struct DaemonConfig {
     #[doc(hidden)]
     pub test_disable_native_foreground: bool,
     #[doc(hidden)]
+    pub test_disable_telemetry: bool,
+    #[doc(hidden)]
     pub test_native_foreground_override: Option<ForegroundResult>,
     #[doc(hidden)]
     pub test_auto_wrap_debounce: Duration,
@@ -223,6 +227,7 @@ impl DaemonConfig {
             test_tx_delay: None,
             test_tx_ignore_cancel: false,
             test_disable_native_foreground: false,
+            test_disable_telemetry: false,
             test_native_foreground_override: None,
             test_auto_wrap_debounce: Duration::from_secs(10),
             port_kill_test_hooks: None,
@@ -560,6 +565,7 @@ pub enum GovernanceReloadKind {
         instance_key: String,
         server_id: String,
         approve: bool,
+        expected_config_hmac: String,
         client_slug: String,
         server_name: String,
     },
@@ -1210,7 +1216,7 @@ pub fn spawn_actor(
                 _ = activity_flush_tick.tick(), if !state.pending_activity_flush.is_empty() => {
                     state.flush_pending_activity();
                 }
-                _ = &mut telemetry_sleep => {
+                _ = &mut telemetry_sleep, if !config.test_disable_telemetry => {
                     state.trigger_telemetry_poll();
                     let next_delay = if config.telemetry_interval >= Duration::from_secs(2)
                         && state.ui_event_connected_count == 0
@@ -2666,10 +2672,7 @@ impl ManagerState {
                     Ok(()) => match kind {
                         GovernanceReloadKind::ToolPolicy { server_id } => {
                             self.manifest_metrics_cache.clear();
-                            let updated = self.build_server_tools_response(&server_id);
-                            ResponsePayload::Ok(
-                                serde_json::to_value(updated).unwrap_or(serde_json::Value::Null),
-                            )
+                            self.build_server_tools_policy_reply(&server_id)
                         }
                         GovernanceReloadKind::ToolPinStrictBlock {
                             server_id,
@@ -2686,45 +2689,18 @@ impl ManagerState {
                             instance_key,
                             server_id,
                             approve,
+                            expected_config_hmac,
                             client_slug,
                             server_name,
-                        } => {
-                            let _ = self
-                                .db
-                                .delete_review_queue_item_by_kind(&instance_key, "tool_drift");
-                            self.manifest_metrics_cache.clear();
-                            self.seq = self.seq.saturating_add(1);
-                            self.rebuild_dto_snapshot();
-                            let _ = self
-                                .event_tx
-                                .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                            if approve {
-                                ResponsePayload::Ok(json!({
-                                    "resolved": true,
-                                    "approved": true,
-                                    "kind": "tool_drift",
-                                    "instance_key": instance_key,
-                                    "server_id": server_id,
-                                    "drift_state": "clean",
-                                    "broker_applied": true,
-                                    "client": client_slug,
-                                    "server": server_name,
-                                }))
-                            } else {
-                                ResponsePayload::Ok(json!({
-                                    "resolved": true,
-                                    "approved": false,
-                                    "kind": "tool_drift",
-                                    "instance_key": instance_key,
-                                    "server_id": server_id,
-                                    "drift_state": "blocked",
-                                    "strict_block": true,
-                                    "broker_applied": true,
-                                    "client": client_slug,
-                                    "server": server_name,
-                                }))
-                            }
-                        }
+                        } => self.finalize_tool_drift_review_queue_delete(
+                            &instance_key,
+                            &server_id,
+                            approve,
+                            &expected_config_hmac,
+                            &client_slug,
+                            &server_name,
+                            true,
+                        ),
                     },
                     Err(reason) => {
                         let (op_label, reload_label) = match &kind {
@@ -7687,7 +7663,7 @@ impl ManagerState {
                 ts_unix_ms: raw_item.ts_unix_ms,
                 client: clamp_str_chars(&raw_item.client, 64),
                 server_id: clamp_str_chars(&raw_item.server_id, 128),
-                tool_name: activity_tool_label(&raw_item.tool_name),
+                tool_name: canonical_activity_tool_key(&raw_item.tool_name),
                 duration_ms: raw_item.duration_ms,
                 outcome: raw_item.outcome,
             };
@@ -9384,7 +9360,10 @@ impl ManagerState {
         }
     }
 
-    fn build_server_tools_response(&self, server_id: &str) -> ServerToolsResponseDto {
+    fn build_server_tools_response_checked(
+        &self,
+        server_id: &str,
+    ) -> Result<ServerToolsResponseDto, Box<(ServerToolsResponseDto, usize)>> {
         let parts = load_raw_manifest_parts(&self.paths, &self.db, server_id);
         let mode = self
             .db
@@ -9435,7 +9414,7 @@ impl ManagerState {
         }
 
         let Some(parts) = parts else {
-            return ServerToolsResponseDto {
+            return Ok(ServerToolsResponseDto {
                 server_id: server_id.to_string(),
                 mode,
                 strict_block,
@@ -9445,7 +9424,7 @@ impl ManagerState {
                 saved_tokens: 0,
                 token_grade: "A".to_string(),
                 tools: Vec::new(),
-            };
+            });
         };
 
         let enabled_mask = compute_tool_enabled_mask(&parts.tools, &mode, &policies);
@@ -9459,9 +9438,11 @@ impl ManagerState {
         let poison_map = scan_tools_poisoning(&parts.tools);
 
         const SERVER_TOOLS_MAX_SERIALIZED_BYTES: usize = 768 * 1024;
-        let emit_cap = parts.tools.len().min(MAX_SERVER_TOOLS_IPC_ITEMS);
-        let mut tools = Vec::with_capacity(emit_cap);
-        for (idx, tool) in parts.tools.iter().enumerate().take(emit_cap) {
+        // Include ALL tools that fit in the 768 KiB IPC frame budget (never silently dropping
+        // tools at an arbitrary 512-item cliff). Progressively shorten/omit descriptions first
+        // so the full catalog stays selectable in CLI and macOS policy sheets.
+        let mut tools = Vec::with_capacity(parts.tools.len());
+        for (idx, tool) in parts.tools.iter().enumerate() {
             let name = tool
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -9492,7 +9473,7 @@ impl ManagerState {
                 "clean".to_string()
             };
             let risk_flags = poison_map.get(&name).cloned().unwrap_or_default();
-            let activity_key = activity_tool_label(&name);
+            let activity_key = canonical_activity_tool_key(&name);
             let (calls_24h, last_called_unix_ms) = per_tool_calls
                 .get(&activity_key)
                 .copied()
@@ -9521,28 +9502,54 @@ impl ManagerState {
             tools,
         };
 
-        // Guarantee serialized reply stays comfortably under MAX_FRAME_SIZE (1 MiB)
-        // even for pathological upstream catalogs with huge tool names or risk arrays.
-        if serde_json::to_vec(&dto)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX)
-            > SERVER_TOOLS_MAX_SERIALIZED_BYTES
-        {
+        let exceeds_budget = |candidate: &ServerToolsResponseDto| {
+            serde_json::to_vec(candidate)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX)
+                > SERVER_TOOLS_MAX_SERIALIZED_BYTES
+        };
+
+        if exceeds_budget(&dto) {
+            for t in &mut dto.tools {
+                if t.description.chars().count() > 80 {
+                    t.description = sanitize_tool_description_display(&t.description, 80);
+                }
+            }
+        }
+        if exceeds_budget(&dto) {
             for t in &mut dto.tools {
                 t.description.clear();
             }
-            while !dto.tools.is_empty()
-                && serde_json::to_vec(&dto)
-                    .map(|b| b.len())
-                    .unwrap_or(usize::MAX)
-                    > SERVER_TOOLS_MAX_SERIALIZED_BYTES
-            {
-                let next_len = (dto.tools.len() * 3) / 4;
-                dto.tools.truncate(next_len);
-            }
+        }
+        if exceeds_budget(&dto) {
+            return Err(Box::new((dto, parts.tools.len())));
         }
 
-        dto
+        Ok(dto)
+    }
+
+    fn build_server_tools_policy_reply(&self, server_id: &str) -> ResponsePayload {
+        match self.build_server_tools_response_checked(server_id) {
+            Ok(dto) => {
+                ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+            }
+            Err(overflow) => {
+                let (summary, total_tools) = *overflow;
+                ResponsePayload::Ok(json!({
+                    "server_id": summary.server_id,
+                    "mode": summary.mode,
+                    "strict_block": summary.strict_block,
+                    "drift_state": summary.drift_state,
+                    "raw_tokens": summary.raw_tokens,
+                    "enabled_tokens": summary.enabled_tokens,
+                    "saved_tokens": summary.saved_tokens,
+                    "token_grade": summary.token_grade,
+                    "total_tools": total_tools,
+                    "tools_omitted": true,
+                    "tools": [],
+                }))
+            }
+        }
     }
 
     fn handle_list_server_tools(&self, raw_server_id: &str) -> ResponsePayload {
@@ -9559,8 +9566,125 @@ impl ManagerState {
                 }
             }
         };
-        let dto = self.build_server_tools_response(&resolved_id);
-        ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+        match self.build_server_tools_response_checked(&resolved_id) {
+            Ok(dto) => {
+                ResponsePayload::Ok(serde_json::to_value(dto).unwrap_or(serde_json::Value::Null))
+            }
+            Err(overflow) => {
+                let (_, total_tools) = *overflow;
+                ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrFrameTooLarge,
+                        format!(
+                            "server '{resolved_id}' exposes {total_tools} tools, exceeding the 1 MiB IPC frame budget even after omitting descriptions"
+                        ),
+                    )
+                    .with_hint(
+                        "Configure allowlist/denylist rules directly via `mcp-pulse tools mode` or `mcp-pulse tools disable`.",
+                    ),
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_tool_drift_review_queue_delete(
+        &mut self,
+        instance_key: &str,
+        server_id: &str,
+        approve: bool,
+        expected_config_hmac: &str,
+        client_slug: &str,
+        server_name: &str,
+        broker_applied: bool,
+    ) -> ResponsePayload {
+        let deleted = match self.db.delete_review_queue_item_by_kind_and_hmac(
+            instance_key,
+            "tool_drift",
+            expected_config_hmac,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                self.manifest_metrics_cache.clear();
+                self.seq = self.seq.saturating_add(1);
+                self.rebuild_dto_snapshot();
+                let _ = self
+                    .event_tx
+                    .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                return ResponsePayload::Error(
+                    ApiError::new(
+                        ErrorCode::ErrBusy,
+                        format!(
+                            "tool drift decision saved in tool_pins (broker_applied={broker_applied}), but failed clearing review_queue item '{instance_key}': {e}"
+                        ),
+                    )
+                    .with_hint(
+                        "Tool pin state was persisted; retry ResolveReviewItem to finalize review queue cleanup.",
+                    ),
+                );
+            }
+        };
+
+        self.manifest_metrics_cache.clear();
+        self.seq = self.seq.saturating_add(1);
+        self.rebuild_dto_snapshot();
+        let _ = self
+            .event_tx
+            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+
+        if !deleted {
+            let current_drift_state = self
+                .db
+                .get_tool_pin(server_id)
+                .ok()
+                .flatten()
+                .map(|p| p.drift_state)
+                .unwrap_or_else(|| if approve { "clean" } else { "blocked" }.to_string());
+            return ResponsePayload::Ok(json!({
+                "resolved": false,
+                "approved": approve,
+                "kind": "tool_drift",
+                "instance_key": instance_key,
+                "server_id": server_id,
+                "reviewed_sha256": expected_config_hmac,
+                "superseded_by_newer_drift": true,
+                "drift_state": current_drift_state,
+                "broker_applied": broker_applied,
+                "client": client_slug,
+                "server": server_name,
+            }));
+        }
+
+        if approve {
+            ResponsePayload::Ok(json!({
+                "resolved": true,
+                "approved": true,
+                "kind": "tool_drift",
+                "instance_key": instance_key,
+                "server_id": server_id,
+                "reviewed_sha256": expected_config_hmac,
+                "superseded_by_newer_drift": false,
+                "drift_state": "clean",
+                "broker_applied": broker_applied,
+                "client": client_slug,
+                "server": server_name,
+            }))
+        } else {
+            ResponsePayload::Ok(json!({
+                "resolved": true,
+                "approved": false,
+                "kind": "tool_drift",
+                "instance_key": instance_key,
+                "server_id": server_id,
+                "reviewed_sha256": expected_config_hmac,
+                "superseded_by_newer_drift": false,
+                "drift_state": "blocked",
+                "strict_block": true,
+                "broker_applied": broker_applied,
+                "client": client_slug,
+                "server": server_name,
+            }))
+        }
     }
 
     fn finish_sync_mutation_reply(
@@ -9838,6 +9962,7 @@ impl ManagerState {
                         instance_key,
                         server_id,
                         approve,
+                        expected_config_hmac,
                         client_slug: item.client.slug().to_string(),
                         server_name: item.server_name,
                     },
@@ -9846,40 +9971,15 @@ impl ManagerState {
             }
         }
 
-        let _ = self
-            .db
-            .delete_review_queue_item_by_kind(&instance_key, "tool_drift");
-        self.seq = self.seq.saturating_add(1);
-        self.rebuild_dto_snapshot();
-        let _ = self
-            .event_tx
-            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-        let payload = if approve {
-            ResponsePayload::Ok(json!({
-                "resolved": true,
-                "approved": true,
-                "kind": "tool_drift",
-                "instance_key": instance_key,
-                "server_id": server_id,
-                "drift_state": "clean",
-                "broker_applied": false,
-                "client": item.client.slug(),
-                "server": item.server_name,
-            }))
-        } else {
-            ResponsePayload::Ok(json!({
-                "resolved": true,
-                "approved": false,
-                "kind": "tool_drift",
-                "instance_key": instance_key,
-                "server_id": server_id,
-                "drift_state": "blocked",
-                "strict_block": true,
-                "broker_applied": false,
-                "client": item.client.slug(),
-                "server": item.server_name,
-            }))
-        };
+        let payload = self.finalize_tool_drift_review_queue_delete(
+            &instance_key,
+            &server_id,
+            approve,
+            &expected_config_hmac,
+            item.client.slug(),
+            &item.server_name,
+            false,
+        );
         self.finish_sync_mutation_reply(
             req_id,
             &idem_key,
@@ -9950,46 +10050,25 @@ impl ManagerState {
         }
 
         let now_secs = now_epoch_secs();
-        if reset {
-            if let Err(e) = self.db.reset_tool_policies(&resolved_id) {
-                self.finish_sync_mutation_reply(
-                    req_id,
-                    &idem_key,
-                    idem_binding.as_ref(),
-                    reply_tx,
-                    ResponsePayload::Error(map_core_err(e)),
-                );
-                return;
-            }
-        }
-        if let Some(ref m) = mode {
-            if let Err(e) = self.db.set_tool_policy_mode(&resolved_id, m, now_secs) {
-                self.finish_sync_mutation_reply(
-                    req_id,
-                    &idem_key,
-                    idem_binding.as_ref(),
-                    reply_tx,
-                    ResponsePayload::Error(map_core_err(e)),
-                );
-                return;
-            }
-        }
-        for entry in &set_tools {
-            if let Err(e) = self.db.upsert_tool_policy(
-                &resolved_id,
-                entry.tool_name.trim(),
-                entry.enabled,
-                now_secs,
-            ) {
-                self.finish_sync_mutation_reply(
-                    req_id,
-                    &idem_key,
-                    idem_binding.as_ref(),
-                    reply_tx,
-                    ResponsePayload::Error(map_core_err(e)),
-                );
-                return;
-            }
+        let trimmed_entries: Vec<(String, bool)> = set_tools
+            .iter()
+            .map(|e| (e.tool_name.trim().to_string(), e.enabled))
+            .collect();
+        if let Err(e) = self.db.apply_tool_policy_update_atomic(
+            &resolved_id,
+            reset,
+            mode.as_deref(),
+            &trimmed_entries,
+            now_secs,
+        ) {
+            self.finish_sync_mutation_reply(
+                req_id,
+                &idem_key,
+                idem_binding.as_ref(),
+                reply_tx,
+                ResponsePayload::Error(map_core_err(e)),
+            );
+            return;
         }
 
         self.manifest_metrics_cache.clear();
@@ -10018,9 +10097,7 @@ impl ManagerState {
             }
         }
 
-        let updated = self.build_server_tools_response(&resolved_id);
-        let payload =
-            ResponsePayload::Ok(serde_json::to_value(updated).unwrap_or(serde_json::Value::Null));
+        let payload = self.build_server_tools_policy_reply(&resolved_id);
         self.finish_sync_mutation_reply(
             req_id,
             &idem_key,
@@ -10508,7 +10585,9 @@ impl ManagerState {
                 if cid == ClientId::Codex {
                     patch_toml_env_key_core(raw, &srv_c, &key_c, &uri_c)
                 } else {
-                    patch_jsonc_env_key_core(cid, raw, &srv_c, &key_c, &uri_c)
+                    patch_jsonc_file_server_env_key_preserving_comments(
+                        cid, raw, &srv_c, &key_c, &uri_c,
+                    )
                 }
             },
         ) {
@@ -10711,7 +10790,7 @@ impl ManagerState {
                     let key_c = trimmed_key.clone();
                     let uri_c = canonical_uri.clone();
                     let srv_c = server_name.clone();
-                    match wal.execute_config_patch(
+                    match wal.execute_config_patch_cancellable(
                         &tx_id_w,
                         cid,
                         &server_name,
@@ -10719,11 +10798,14 @@ impl ManagerState {
                         false,
                         &caller_exe,
                         now_secs,
+                        Some(&cancel_w),
                         move |raw| {
                             if cid == ClientId::Codex {
                                 patch_toml_env_key_core(raw, &srv_c, &key_c, &uri_c)
                             } else {
-                                patch_jsonc_env_key_core(cid, raw, &srv_c, &key_c, &uri_c)
+                                patch_jsonc_file_server_env_key_preserving_comments(
+                                    cid, raw, &srv_c, &key_c, &uri_c,
+                                )
                             }
                         },
                     ) {
@@ -15703,68 +15785,6 @@ fn extract_keychain_env_keys_from_raw(
     }
     keys.sort();
     keys
-}
-
-/// Mirrors `mcp_pulse_broker::router::activity_tool_label`:
-/// preserves `<= 128` Unicode chars verbatim, and maps `> 128` chars to
-/// `format!("{}#{}", prefix_111_chars, &sha256_hex[..16])` (exact 128 chars,
-/// deterministic, collision-free across shared prefixes).
-fn activity_tool_label(raw: &str) -> String {
-    if raw.chars().count() <= 128 {
-        return raw.to_string();
-    }
-    let prefix: String = raw.chars().take(111).collect();
-    let digest = hex::encode(Sha256::digest(raw.as_bytes()));
-    format!("{prefix}#{}", &digest[..16])
-}
-
-fn patch_jsonc_env_key_core(
-    client: ClientId,
-    raw: &str,
-    server_name: &str,
-    env_key: &str,
-    keychain_uri: &str,
-) -> mcp_pulse_core::Result<String> {
-    let adapter = adapter_for(client);
-    let (_, block) = adapter.patch_remove_for_stash(raw, server_name)?;
-    let mut payload: serde_json::Value = serde_json::from_str(block.payload.expose_secret())
-        .map_err(|e| CoreError::ConfigParse {
-            client: client.slug().to_string(),
-            detail: format!("failed parsing server entry '{server_name}': {e}"),
-        })?;
-    let Some(server_obj) = payload.get_mut("value").and_then(|v| v.as_object_mut()) else {
-        return Err(CoreError::ConfigParse {
-            client: client.slug().to_string(),
-            detail: format!("server entry '{server_name}' is not a JSON object"),
-        });
-    };
-
-    let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
-        && (server_obj.contains_key("environment") || !server_obj.contains_key("env"))
-    {
-        "environment"
-    } else {
-        "env"
-    };
-    let env_entry = server_obj
-        .entry(env_field.to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !env_entry.is_object() {
-        *env_entry = serde_json::Value::Object(serde_json::Map::new());
-    }
-    if let Some(env_map) = env_entry.as_object_mut() {
-        env_map.insert(
-            env_key.to_string(),
-            serde_json::Value::String(keychain_uri.to_string()),
-        );
-    }
-
-    let updated_node_json =
-        serde_json::to_string_pretty(&payload["value"]).map_err(|e| CoreError::ConfigParse {
-            client: client.slug().to_string(),
-            detail: format!("failed serializing updated server node: {e}"),
-        })?;
-    adapter.patch_restore_raw_node(raw, server_name, &SecretString::from(updated_node_json))
 }
 
 fn patch_toml_env_key_core(

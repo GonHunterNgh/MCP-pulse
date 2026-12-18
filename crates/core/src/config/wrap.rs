@@ -13,9 +13,9 @@ use crate::config::jsonc_adapter::{
 use crate::config::stash::{sanitize_server_filename, Plaintext0600Stash, StashCodec};
 use crate::config::toml_adapter::toml_node_has_keychain_env_ref;
 use crate::config::wal::{
-    atomic_write_target_bound, is_cancelled, read_resolved_target, sha256_hex,
-    verify_target_cas_and_identity, AtomicWriteError, WalEngine, WalJournal, WalOpKind, WalState,
-    EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
+    atomic_write_target_bound, atomic_write_target_bound_staged, is_cancelled,
+    read_resolved_target, sha256_hex, verify_target_cas_and_identity, AtomicWriteError, WalEngine,
+    WalJournal, WalOpKind, WalState, EMPTY_NEW_FILE_SHA, JOURNAL_SCHEMA_VERSION,
 };
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, detect_wrap_block_reason,
@@ -23,11 +23,13 @@ use crate::config::{
     matches_equivalent_proxy_stub, proxy_args_mention_server_id, wrap_block_reason_message,
     ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome, TransportKind,
 };
+use crate::fs_sync::full_fsync_dir;
 use crate::model::classifier::classify_safety_class;
 use crate::paths::{validate_server_id, AppPaths, MAX_SERVER_ID_LEN};
 use crate::storage::audit_log::{AuditAction, AuditEntry, AuditLog};
 use crate::storage::state_db::{
-    RemoteSyncedLinkRecord, StateDb, SyncedLinkRecord, WrappedServerRecord,
+    authoritative_remote_link_owner, RemoteSyncedLinkRecord, StateDb, SyncedLinkRecord,
+    WrappedServerRecord,
 };
 use crate::{CoreError, Result};
 
@@ -566,6 +568,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: Some(server_id.clone()),
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1125,6 +1129,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: Some(server_id.clone()),
             sync_link_id: None,
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1569,6 +1575,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: None,
             sync_link_id: Some(link_id.clone()),
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -1593,10 +1601,15 @@ impl<'a> WrapEngine<'a> {
             return Err(err);
         }
 
-        let (dev_after, ino_after) = match atomic_write_target_bound(
+        let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
+            |dev, ino| {
+                journal.staged_dev = Some(dev);
+                journal.staged_ino = Some(ino);
+                wal.write_journal_atomic(&journal)
+            },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
@@ -1616,51 +1629,39 @@ impl<'a> WrapEngine<'a> {
         // Post-rename kill-switch / cancel_flag race guard (`G0-C3`, `NEW-H5`).
         if is_cancelled(cancel_flag) || self.is_kill_switch_active() {
             let ks = self.is_kill_switch_active();
-            let live_bytes = match verify_target_cas_and_identity(&after_target, &sha256_after) {
-                Ok(b) => b,
-                Err(err) => {
-                    let detail = format!(
-                        "external modification detected during post-rename sync rollback on {}: {err}",
-                        after_target.resolved_path.display(),
-                    );
-                    let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
-                    return Err(CoreError::NeedsManualReview {
-                        tx_id: tx_id.to_string(),
-                        detail,
-                    });
-                }
-            };
+            if let Err(err) = verify_target_cas_and_identity(&after_target, &sha256_after) {
+                let detail = format!(
+                    "external modification detected during post-rename sync rollback on {}: {err}",
+                    after_target.resolved_path.display(),
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
             if !target_existed {
                 if after_target.resolved_path.exists() {
                     fs::remove_file(&after_target.resolved_path)?;
+                    let parent = after_target
+                        .resolved_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    full_fsync_dir(parent)?;
                 }
             } else {
-                let live_str =
-                    String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
-                        client: target_client.slug().to_string(),
-                        detail: e.to_string(),
-                    })?;
-                if let StubRemovalOutcome::Removed {
-                    patched_text: rolled_back,
-                } = adapter.patch_remove_proxy_stub_if_canonical_for(
-                    &live_str,
-                    &target_server_name,
-                    source_server_id,
-                    &proxy_bin_str,
-                    client_flag,
-                )? {
-                    atomic_write_target_bound(
-                        &after_target,
-                        rolled_back.as_bytes(),
-                        Some(adapter.as_ref()),
-                    )
+                // Restore the exact pre-sync bytes captured before the transaction so newly
+                // synthesized containers (e.g. empty `mcpServers: {}`) or formatting diffs are
+                // completely reverted.
+                atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                     .map_err(AtomicWriteError::into_core_error)?;
-                } else {
-                    atomic_write_target_bound(&after_target, &raw_before_bytes, None)
-                        .map_err(AtomicWriteError::into_core_error)?;
-                }
             }
-            self.db.delete_synced_link_by_id(&link_id)?;
+            if let Err(db_err) = self.db.delete_synced_link_by_id(&link_id) {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
+            }
             wal.unlink_journal()?;
             return Err(if ks {
                 CoreError::UnsupportedOperation {
@@ -1840,6 +1841,11 @@ impl<'a> WrapEngine<'a> {
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
         let Some(raw_before_bytes) = raw_before_opt else {
             if !dry_run {
+                if is_cancelled(cancel_flag) {
+                    return Err(CoreError::InvalidState(
+                        "unsync cancelled before deleting link metadata".into(),
+                    ));
+                }
                 self.db
                     .delete_synced_link(source_server_id, target_client, target_server_name)?;
             }
@@ -1879,6 +1885,11 @@ impl<'a> WrapEngine<'a> {
         {
             StubRemovalOutcome::NotFound => {
                 if !dry_run {
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "unsync cancelled before deleting link metadata".into(),
+                        ));
+                    }
                     self.db.delete_synced_link(
                         source_server_id,
                         target_client,
@@ -1904,6 +1915,11 @@ impl<'a> WrapEngine<'a> {
             }
             StubRemovalOutcome::UserModifiedSkipped { detail } => {
                 if !dry_run {
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "unsync cancelled before deleting link metadata".into(),
+                        ));
+                    }
                     self.db.delete_synced_link(
                         source_server_id,
                         target_client,
@@ -1997,6 +2013,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: None,
             sync_link_id: sync_link_id.clone(),
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -2009,7 +2027,11 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            self.db.untombstone_synced_links_for_tx(tx_id)?;
+            if let Err(db_err) = self.db.untombstone_synced_links_for_tx(tx_id) {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
+            }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unsync cancelled before target rename".into(),
@@ -2019,19 +2041,32 @@ impl<'a> WrapEngine<'a> {
         if let Err(err) = verify_target_cas_and_identity(&resolved_target, &sha256_before) {
             if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
                 let _ = wal.unlink_journal();
+            } else {
+                // Target file was never renamed (and may have changed externally): switch to
+                // `DbCleanupOnly` so recovery untombstones SQLite without touching the file.
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
             }
             return Err(err);
         }
 
-        let (dev_after, ino_after) = match atomic_write_target_bound(
+        let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
+            |dev, ino| {
+                journal.staged_dev = Some(dev);
+                journal.staged_ino = Some(ino);
+                wal.write_journal_atomic(&journal)
+            },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
                 if self.db.untombstone_synced_links_for_tx(tx_id).is_ok() {
                     let _ = wal.unlink_journal();
+                } else {
+                    journal.state = WalState::DbCleanupOnly;
+                    let _ = wal.write_journal_atomic(&journal);
                 }
                 return Err(err);
             }
@@ -2057,7 +2092,11 @@ impl<'a> WrapEngine<'a> {
             }
             atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                 .map_err(AtomicWriteError::into_core_error)?;
-            self.db.untombstone_synced_links_for_tx(tx_id)?;
+            if let Err(db_err) = self.db.untombstone_synced_links_for_tx(tx_id) {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
+            }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "unsync cancelled post-rename before commit; rolled back cleanly".into(),
@@ -2260,18 +2299,15 @@ impl<'a> WrapEngine<'a> {
 
         let existing_remote_links = self.db.list_remote_synced_links()?;
         let is_authoritative_owner_at_target = |cand_link: &RemoteSyncedLinkRecord| -> bool {
-            existing_remote_links
-                .iter()
-                .rfind(|l| {
-                    l.target_client == cand_link.target_client
-                        && l.target_server_name == cand_link.target_server_name
-                })
-                .is_some_and(|owner| owner.link_id == cand_link.link_id)
+            authoritative_remote_link_owner(
+                &existing_remote_links,
+                cand_link.target_client,
+                &cand_link.target_server_name,
+            )
+            .is_some_and(|owner| owner.link_id == cand_link.link_id)
         };
         let find_other_owner_at_target = |name: &str| -> Option<RemoteSyncedLinkRecord> {
-            existing_remote_links
-                .iter()
-                .rfind(|l| l.target_client == target_client && l.target_server_name == name)
+            authoritative_remote_link_owner(&existing_remote_links, target_client, name)
                 .filter(|l| {
                     !(l.source_client == source_client
                         && l.source_server_name == source_server_name)
@@ -2452,6 +2488,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: None,
             sync_link_id: Some(link_id.clone()),
             previous_remote_links,
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -2469,10 +2507,15 @@ impl<'a> WrapEngine<'a> {
             return Err(err);
         }
 
-        let (dev_after, ino_after) = match atomic_write_target_bound(
+        let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             patched_text.as_bytes(),
             Some(target_adapter.as_ref()),
+            |dev, ino| {
+                journal.staged_dev = Some(dev);
+                journal.staged_ino = Some(ino);
+                wal.write_journal_atomic(&journal)
+            },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
@@ -2488,52 +2531,47 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::AfterRenameBeforeCommit)?;
 
         if is_cancelled(cancel_flag) {
-            let live_bytes = match verify_target_cas_and_identity(&after_target, &sha256_after) {
-                Ok(b) => b,
-                Err(err) => {
-                    let detail = format!(
-                        "external modification detected during post-rename remote sync rollback on {}: {err}",
-                        after_target.resolved_path.display(),
-                    );
-                    let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
-                    return Err(CoreError::NeedsManualReview {
-                        tx_id: tx_id.to_string(),
-                        detail,
-                    });
-                }
-            };
+            if let Err(err) = verify_target_cas_and_identity(&after_target, &sha256_after) {
+                let detail = format!(
+                    "external modification detected during post-rename remote sync rollback on {}: {err}",
+                    after_target.resolved_path.display(),
+                );
+                let _ = wal.enter_manual_review(&mut journal, detail.clone())?;
+                return Err(CoreError::NeedsManualReview {
+                    tx_id: tx_id.to_string(),
+                    detail,
+                });
+            }
             if !target_existed {
                 if after_target.resolved_path.exists() {
                     fs::remove_file(&after_target.resolved_path)?;
+                    let parent = after_target
+                        .resolved_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    full_fsync_dir(parent)?;
                 }
             } else {
-                let live_str =
-                    String::from_utf8(live_bytes).map_err(|e| CoreError::ConfigParse {
-                        client: target_client.slug().to_string(),
-                        detail: e.to_string(),
-                    })?;
-                if let StubRemovalOutcome::Removed {
-                    patched_text: rolled_back,
-                } = target_adapter.patch_remove_node_if_sha256(
-                    &live_str,
-                    &target_server_name,
-                    &injected_node_sha256,
-                )? {
-                    atomic_write_target_bound(
-                        &after_target,
-                        rolled_back.as_bytes(),
-                        Some(target_adapter.as_ref()),
-                    )
+                // Restore the exact pre-sync bytes captured before the transaction so newly
+                // synthesized containers (e.g. empty `mcpServers: {}`) or formatting diffs are
+                // completely reverted.
+                atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                     .map_err(AtomicWriteError::into_core_error)?;
-                } else {
-                    atomic_write_target_bound(&after_target, &raw_before_bytes, None)
-                        .map_err(AtomicWriteError::into_core_error)?;
-                }
             }
-            // Propagate any SQLite cleanup error BEFORE unlinking WAL so recovery can retry.
-            self.db.delete_remote_synced_link(&link_id)?;
-            for prior in &journal.previous_remote_links {
-                self.db.upsert_remote_synced_link(prior)?;
+            // Propagate any SQLite cleanup error BEFORE unlinking WAL, marking `DbCleanupOnly`
+            // so recovery retries DB restoration without touching the already-rolled-back file.
+            let db_cleanup_res = (|| -> Result<()> {
+                self.db.delete_remote_synced_link(&link_id)?;
+                for prior in &journal.previous_remote_links {
+                    self.db.upsert_remote_synced_link(prior)?;
+                }
+                Ok(())
+            })();
+            if let Err(db_err) = db_cleanup_res {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
             }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
@@ -2671,7 +2709,7 @@ impl<'a> WrapEngine<'a> {
             .list_remote_synced_links_for_target(target_client, target_server_name)?;
         let Some(link) = target_links
             .iter()
-            .find(|l| {
+            .rfind(|l| {
                 l.source_client == source_client && l.source_server_name == source_server_name
             })
             .cloned()
@@ -2694,9 +2732,16 @@ impl<'a> WrapEngine<'a> {
 
         // Verify authoritative target ownership before touching the config file so a stale link
         // from an earlier owner cannot match hashes and delete a newer owner's synced node.
-        if let Some(current_owner) = target_links.last() {
+        if let Some(current_owner) =
+            authoritative_remote_link_owner(&target_links, target_client, target_server_name)
+        {
             if current_owner.link_id != link.link_id {
                 if !dry_run {
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "remote unsync cancelled before deleting link metadata".into(),
+                        ));
+                    }
                     self.db.delete_remote_synced_link(&link.link_id)?;
                 }
                 return Ok(RemoteUnsyncOutcome {
@@ -2724,6 +2769,11 @@ impl<'a> WrapEngine<'a> {
         let (resolved_target, raw_before_opt) = read_resolved_target(target_path, true)?;
         let Some(raw_before_bytes) = raw_before_opt else {
             if !dry_run {
+                if is_cancelled(cancel_flag) {
+                    return Err(CoreError::InvalidState(
+                        "remote unsync cancelled before deleting link metadata".into(),
+                    ));
+                }
                 self.db.delete_remote_synced_link(&link.link_id)?;
             }
             return Ok(RemoteUnsyncOutcome {
@@ -2760,6 +2810,11 @@ impl<'a> WrapEngine<'a> {
         {
             StubRemovalOutcome::NotFound => {
                 if !dry_run {
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "remote unsync cancelled before deleting link metadata".into(),
+                        ));
+                    }
                     self.db.delete_remote_synced_link(&link.link_id)?;
                 }
                 return Ok(RemoteUnsyncOutcome {
@@ -2782,6 +2837,11 @@ impl<'a> WrapEngine<'a> {
             }
             StubRemovalOutcome::UserModifiedSkipped { detail } => {
                 if !dry_run {
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "remote unsync cancelled before deleting link metadata".into(),
+                        ));
+                    }
                     self.db.delete_remote_synced_link(&link.link_id)?;
                     self.audit.append_idempotent(
                         self.db,
@@ -2868,6 +2928,8 @@ impl<'a> WrapEngine<'a> {
             wrap_server_id: None,
             sync_link_id: Some(link.link_id.clone()),
             previous_remote_links: Vec::new(),
+            staged_dev: None,
+            staged_ino: None,
         };
         wal.write_journal_atomic(&journal)?;
 
@@ -2876,7 +2938,11 @@ impl<'a> WrapEngine<'a> {
         hook(WrapMutationHookPoint::BeforeRename)?;
 
         if is_cancelled(cancel_flag) {
-            self.db.untombstone_remote_synced_links_for_tx(tx_id)?;
+            if let Err(db_err) = self.db.untombstone_remote_synced_links_for_tx(tx_id) {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
+            }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote unsync cancelled before target rename".into(),
@@ -2890,14 +2956,24 @@ impl<'a> WrapEngine<'a> {
                 .is_ok()
             {
                 let _ = wal.unlink_journal();
+            } else {
+                // Target file was never renamed (and may have changed externally): switch to
+                // `DbCleanupOnly` so recovery untombstones SQLite without touching the file.
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
             }
             return Err(err);
         }
 
-        let (dev_after, ino_after) = match atomic_write_target_bound(
+        let (dev_after, ino_after) = match atomic_write_target_bound_staged(
             &resolved_target,
             patched_text.as_bytes(),
             Some(adapter.as_ref()),
+            |dev, ino| {
+                journal.staged_dev = Some(dev);
+                journal.staged_ino = Some(ino);
+                wal.write_journal_atomic(&journal)
+            },
         ) {
             Ok(id) => id,
             Err(AtomicWriteError::PreRename(err)) => {
@@ -2907,6 +2983,9 @@ impl<'a> WrapEngine<'a> {
                     .is_ok()
                 {
                     let _ = wal.unlink_journal();
+                } else {
+                    journal.state = WalState::DbCleanupOnly;
+                    let _ = wal.write_journal_atomic(&journal);
                 }
                 return Err(err);
             }
@@ -2932,8 +3011,13 @@ impl<'a> WrapEngine<'a> {
             }
             atomic_write_target_bound(&after_target, &raw_before_bytes, None)
                 .map_err(AtomicWriteError::into_core_error)?;
-            // Propagate SQLite untombstone failure BEFORE unlinking WAL so recovery can retry.
-            self.db.untombstone_remote_synced_links_for_tx(tx_id)?;
+            // Propagate SQLite untombstone failure BEFORE unlinking WAL, marking `DbCleanupOnly`
+            // so recovery retries untombstone without touching the already-rolled-back file.
+            if let Err(db_err) = self.db.untombstone_remote_synced_links_for_tx(tx_id) {
+                journal.state = WalState::DbCleanupOnly;
+                let _ = wal.write_journal_atomic(&journal);
+                return Err(db_err);
+            }
             wal.unlink_journal()?;
             return Err(CoreError::InvalidState(
                 "remote unsync cancelled post-rename before commit; rolled back cleanly".into(),

@@ -589,3 +589,37 @@ fn v2_5_broker_control_commands_and_reports_round_trip_and_compat() {
         assert_eq!(dec, rep);
     }
 }
+
+#[test]
+fn canonical_activity_tool_key_bounds_length_and_avoids_collisions() {
+    use mcp_pulse_ipc::protocol::{canonical_activity_tool_key, MAX_ACTIVITY_TOOL_KEY_CHARS};
+    // Normal short names pass through untouched.
+    assert_eq!(canonical_activity_tool_key("query-docs"), "query-docs");
+    let exact_128 = "a".repeat(MAX_ACTIVITY_TOOL_KEY_CHARS);
+    assert_eq!(canonical_activity_tool_key(&exact_128), exact_128);
+
+    // Long tool names sharing the same 128-char prefix produce distinct <=128-char canonical keys.
+    let long_a = format!("{}alpha", "x".repeat(140));
+    let long_b = format!("{}beta", "x".repeat(140));
+    let key_a = canonical_activity_tool_key(&long_a);
+    let key_b = canonical_activity_tool_key(&long_b);
+    assert_ne!(key_a, key_b);
+    assert!(key_a.starts_with('~'));
+    assert!(key_b.starts_with('~'));
+    assert!(key_a.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS);
+    assert!(key_b.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS);
+
+    // Forging a short tool name equal to `key_a` MUST NOT collide with `long_a` (escaping `~`).
+    let forged = canonical_activity_tool_key(&key_a);
+    assert_ne!(forged, key_a);
+    assert!(forged.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS);
+
+    // Multibyte UTF-8 long tool names respect char count and char boundaries.
+    let utf8_long_a = format!("{}α", "đ".repeat(150));
+    let utf8_long_b = format!("{}β", "đ".repeat(150));
+    let utf8_key_a = canonical_activity_tool_key(&utf8_long_a);
+    let utf8_key_b = canonical_activity_tool_key(&utf8_long_b);
+    assert_ne!(utf8_key_a, utf8_key_b);
+    assert!(utf8_key_a.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS);
+    assert!(utf8_key_b.chars().count() <= MAX_ACTIVITY_TOOL_KEY_CHARS);
+}

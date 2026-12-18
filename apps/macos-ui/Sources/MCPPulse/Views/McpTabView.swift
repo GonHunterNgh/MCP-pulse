@@ -184,17 +184,27 @@ public enum WrapAllSafeHelper: Sendable {
 }
 
 public enum McpCardHelper: Sendable {
-    public static func canShareToApps(_ entry: McpEntryDto) -> Bool {
+    public static func canShareToApps(_ entry: McpEntryDto, supportsV25: Bool = true) -> Bool {
         guard !entry.projectScoped else { return false }
         guard SyncClientTarget.canonicalSlug(entry.client) != "hermes" else { return false }
         if entry.isRemote {
-            return true
+            return supportsV25
         }
         return entry.proxyState != .direct || entry.canWrap
     }
 
-    public static func canProbeRemote(_ entry: McpEntryDto) -> Bool {
-        entry.isRemote && !entry.projectScoped
+    public static func canProbeRemote(_ entry: McpEntryDto, supportsV25: Bool) -> Bool {
+        supportsV25 && entry.isRemote && !entry.projectScoped
+    }
+
+    public static func canInspectTools(_ entry: McpEntryDto, supportsV25: Bool) -> Bool {
+        guard supportsV25 else { return false }
+        guard let sid = entry.serverId, !sid.isEmpty else { return false }
+        return true
+    }
+
+    public static func canSleepAll(supportsV25: Bool) -> Bool {
+        supportsV25
     }
 
     public static func activeWrappedServerCount(in mcps: [McpEntryDto]) -> Int {
@@ -468,16 +478,18 @@ struct McpTabView: View {
 
             Spacer()
 
-            Button {
-                coordinator.proxySleepAll()
-            } label: {
-                Label(
-                    l10n.mcpSleepAllActiveButton(count: activeWrappedCount),
-                    systemImage: "moon.zzz.fill"
-                )
+            if McpCardHelper.canSleepAll(supportsV25: coordinator.supportsV25) {
+                Button {
+                    coordinator.proxySleepAll()
+                } label: {
+                    Label(
+                        l10n.mcpSleepAllActiveButton(count: activeWrappedCount),
+                        systemImage: "moon.zzz.fill"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .disabled(!coordinator.isConnected || activeWrappedCount == 0 || coordinator.isBusyAction)
             }
-            .buttonStyle(.bordered)
-            .disabled(!coordinator.isConnected || activeWrappedCount == 0 || coordinator.isBusyAction)
 
             Button {
                 coordinator.showWrapAllSafeSheet = true
@@ -1098,7 +1110,7 @@ private struct McpCardRow: View {
     }
 
     private var canShareToApps: Bool {
-        McpCardHelper.canShareToApps(entry)
+        McpCardHelper.canShareToApps(entry, supportsV25: coordinator.supportsV25)
     }
 
     private var revealConfigPath: String? {
@@ -1309,7 +1321,7 @@ private struct McpCardRow: View {
                             let pillColor: Color = entry.tokenGrade != nil
                                 ? ServerToolsFilterHelper.gradeColor(entry.tokenGrade)
                                 : .teal
-                            if let sid = entry.serverId, !sid.isEmpty {
+                            if McpCardHelper.canInspectTools(entry, supportsV25: coordinator.supportsV25) {
                                 Button {
                                     onInspectTools()
                                 } label: {
@@ -1341,7 +1353,7 @@ private struct McpCardRow: View {
                             )
                         }
 
-                        if isWrapped && !entry.isRemote {
+                        if isWrapped && !entry.isRemote && coordinator.supportsV25 {
                             Text(
                                 l10n.toolCallActivityCaption(
                                     calls24h: entry.toolCalls24h,
@@ -1499,7 +1511,7 @@ private struct McpCardRow: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if entry.isRemote {
-                    if McpCardHelper.canProbeRemote(entry) {
+                    if McpCardHelper.canProbeRemote(entry, supportsV25: coordinator.supportsV25) {
                         Button {
                             coordinator.probeRemoteMcp(client: entry.client, serverName: entry.name)
                         } label: {

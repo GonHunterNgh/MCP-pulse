@@ -487,6 +487,21 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
     let mut metrics_tick = tokio::time::interval(core.config.metrics_push_interval);
     let mut report_stream_seq: u32 = 0x8000_0001;
 
+    struct UnsentReportGuard<'a> {
+        reports: &'a crate::pool::ReportQueue,
+        report: Option<BrokerReport>,
+    }
+
+    impl Drop for UnsentReportGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(rep) = self.report.take() {
+                if !matches!(rep, BrokerReport::PoolMetricsSnapshot(_)) {
+                    self.reports.push_front(rep);
+                }
+            }
+        }
+    }
+
     let writer_task = tokio::spawn(async move {
         let mut shutdown_rx_w = core_writer.shutdown_tx.subscribe();
         loop {
@@ -494,12 +509,17 @@ async fn handle_control_stream(core: Arc<BrokerCore>, stream: UnixStream) -> boo
                 if let Ok(bytes) = serde_json::to_vec(&rep) {
                     let sid = report_stream_seq;
                     report_stream_seq = report_stream_seq.wrapping_add(1).max(0x8000_0001);
+                    let mut unsent_guard = UnsentReportGuard {
+                        reports: &core_writer.reports,
+                        report: Some(rep),
+                    };
                     if write_chunked_message(&mut writer, sid, FLAG_JSONRPC, &bytes)
                         .await
                         .is_err()
                     {
                         return;
                     }
+                    unsent_guard.report = None;
                 }
             }
 

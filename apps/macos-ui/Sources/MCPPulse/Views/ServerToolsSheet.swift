@@ -90,10 +90,29 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         isMutating || isLoading || isStaleAfterWrite || !isConnected
     }
 
+    /// Returns true when a failed policy/strict-block write may have already persisted
+    /// to `state.db` (e.g., `ERR_BROKER_UNAVAILABLE` after DB commit, timeouts, disconnects,
+    /// or other non-terminal/uncertain errors).
+    public static func writeErrorMayFollowPersistence(_ error: Error) -> Bool {
+        if let sockErr = error as? SocketClientError, case .missingIdempotencyKey = sockErr {
+            return false
+        }
+        return !IntentIdempotencyTracker.isTerminalError(error)
+    }
+
     public mutating func applyReloadSucceeded(_ fresh: ServerToolsResponseDto) {
         response = fresh
         isStaleAfterWrite = false
         errorMessage = nil
+    }
+
+    public mutating func applyReloadAfterWriteErrorSucceeded(
+        _ fresh: ServerToolsResponseDto,
+        preservingWarning warning: String
+    ) {
+        response = fresh
+        isStaleAfterWrite = false
+        errorMessage = warning
     }
 
     public mutating func applyReloadFailed(message: String, afterWrite: Bool) {
@@ -103,8 +122,81 @@ public struct ServerToolsSheetState: Equatable, Sendable {
         errorMessage = message
     }
 
-    public mutating func applyWriteFailed(message: String) {
+    public mutating func applyWriteFailed(message: String, mayFollowPersistence: Bool = false) {
+        if mayFollowPersistence {
+            isStaleAfterWrite = true
+        }
         errorMessage = message
+    }
+
+    @MainActor
+    public static func performWriteAndReload(
+        getState: () -> ServerToolsSheetState,
+        setState: (ServerToolsSheetState) -> Void,
+        l10n: L10n,
+        write: () async throws -> Void,
+        reload: () async throws -> ServerToolsResponseDto
+    ) async {
+        var state = getState()
+        state.isMutating = true
+        state.errorMessage = nil
+        setState(state)
+        defer {
+            var finished = getState()
+            finished.isMutating = false
+            setState(finished)
+        }
+
+        do {
+            try await write()
+        } catch {
+            let writeMessage = l10n.friendlyError(error)
+            if writeErrorMayFollowPersistence(error) {
+                var stale = getState()
+                stale.applyWriteFailed(message: writeMessage, mayFollowPersistence: true)
+                setState(stale)
+
+                do {
+                    let fresh = try await reload()
+                    var refreshed = getState()
+                    refreshed.applyReloadAfterWriteErrorSucceeded(
+                        fresh,
+                        preservingWarning: writeMessage
+                    )
+                    setState(refreshed)
+                } catch {
+                    let reloadDetail = l10n.friendlyError(error)
+                    var failed = getState()
+                    failed.applyReloadFailed(
+                        message: l10n.serverToolsWriteErrorReloadFailed(
+                            writeWarning: writeMessage,
+                            reloadDetail: reloadDetail
+                        ),
+                        afterWrite: true
+                    )
+                    setState(failed)
+                }
+            } else {
+                var failed = getState()
+                failed.applyWriteFailed(message: writeMessage, mayFollowPersistence: false)
+                setState(failed)
+            }
+            return
+        }
+
+        do {
+            let fresh = try await reload()
+            var updated = getState()
+            updated.applyReloadSucceeded(fresh)
+            setState(updated)
+        } catch {
+            var failed = getState()
+            failed.applyReloadFailed(
+                message: l10n.serverToolsReloadRequiredError(detail: l10n.friendlyError(error)),
+                afterWrite: true
+            )
+            setState(failed)
+        }
     }
 }
 
@@ -124,7 +216,9 @@ struct ServerToolsSheet: View {
     private var isMutating: Bool { sheetState.isMutating }
     private var isStaleAfterWrite: Bool { sheetState.isStaleAfterWrite }
     private var errorMessage: String? { sheetState.errorMessage }
-    private var controlsDisabled: Bool { sheetState.controlsDisabled(isConnected: coordinator.isConnected) }
+    private var controlsDisabled: Bool {
+        sheetState.controlsDisabled(isConnected: coordinator.isConnected && coordinator.supportsV25)
+    }
 
     private var referenceUnixMs: UInt64 {
         coordinator.snapshot?.timestampUnixMs
@@ -168,7 +262,7 @@ struct ServerToolsSheet: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
                         .controlSize(.small)
-                        .disabled(isLoading || isMutating || !coordinator.isConnected)
+                        .disabled(isLoading || isMutating || !coordinator.isConnected || !coordinator.supportsV25)
                     }
                 }
                 .padding(8)
@@ -241,7 +335,7 @@ struct ServerToolsSheet: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isLoading || isMutating || !coordinator.isConnected)
+            .disabled(isLoading || isMutating || !coordinator.isConnected || !coordinator.supportsV25)
         }
     }
 
@@ -488,26 +582,13 @@ struct ServerToolsSheet: View {
     }
 
     private func applyWriteAndReload(_ write: () async throws -> Void) async {
-        sheetState.isMutating = true
-        sheetState.errorMessage = nil
-        defer { sheetState.isMutating = false }
-
-        do {
-            try await write()
-        } catch {
-            sheetState.applyWriteFailed(message: l10n.friendlyError(error))
-            return
-        }
-
-        do {
-            let fresh = try await coordinator.listServerTools(serverId: serverId)
-            sheetState.applyReloadSucceeded(fresh)
-        } catch {
-            sheetState.applyReloadFailed(
-                message: l10n.serverToolsReloadRequiredError(detail: l10n.friendlyError(error)),
-                afterWrite: true
-            )
-        }
+        await ServerToolsSheetState.performWriteAndReload(
+            getState: { self.sheetState },
+            setState: { self.sheetState = $0 },
+            l10n: l10n,
+            write: write,
+            reload: { try await coordinator.listServerTools(serverId: serverId) }
+        )
     }
 
     private func toggleTool(_ tool: ServerToolInfoDto, enabled: Bool) async {

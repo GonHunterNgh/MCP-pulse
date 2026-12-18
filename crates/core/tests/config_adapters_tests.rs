@@ -1378,3 +1378,194 @@ env_http_headers = { "X-Api-Key" = "API_KEY_ENV" }
     )
     .is_err());
 }
+
+#[test]
+fn test_r2_percent_encoded_url_scrub_winning_alias_opencode_type_server_codex_sse_and_comment_patch(
+) {
+    use mcp_pulse_core::config::jsonc_adapter::patch_jsonc_file_server_env_key_preserving_comments;
+    use mcp_pulse_core::config::{
+        adapter_for, list_claude_code_project_servers, sanitize_remote_url_display, ClientId,
+        RemoteServerSpec, RemoteTransportSubtype, StubRemovalOutcome,
+    };
+    use mcp_pulse_core::CoreError;
+
+    // 1. Percent-encoded secret path markers and kv segments are redacted while benign segments survive.
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/%74oken/shortval/mcp"),
+        "https://mcp.example.com/%74oken/<redacted>/mcp"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/v1/%61pi_key=shortval/mcp"),
+        "https://mcp.example.com/v1/<redacted>/mcp"
+    );
+    assert_eq!(
+        sanitize_remote_url_display("https://mcp.example.com/my%20org/mcp"),
+        "https://mcp.example.com/my%20org/mcp"
+    );
+
+    // 2. Winning URL field governs subtype inference (`url` wins over `httpUrl` when nonblank).
+    let raw_url_wins = r#"{
+        "mcpServers": {
+            "sse_wins": {
+                "url": "https://example.com/sse",
+                "httpUrl": "https://example.com/mcp"
+            },
+            "http_fallback": {
+                "url": "   ",
+                "httpUrl": "https://example.com/mcp"
+            }
+        }
+    }"#;
+    let cursor_list = adapter_for(ClientId::Cursor)
+        .list_servers(raw_url_wins)
+        .unwrap();
+    let sse_wins = cursor_list.iter().find(|s| s.name == "sse_wins").unwrap();
+    assert_eq!(sse_wins.url.as_deref(), Some("https://example.com/sse"));
+    assert_eq!(
+        sse_wins.remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+    let http_fallback = cursor_list
+        .iter()
+        .find(|s| s.name == "http_fallback")
+        .unwrap();
+    assert_eq!(
+        http_fallback.url.as_deref(),
+        Some("https://example.com/mcp")
+    );
+    assert_eq!(
+        http_fallback.remote_transport,
+        Some(RemoteTransportSubtype::StreamableHttp)
+    );
+
+    // Same winning-alias rule holds in `list_claude_code_project_servers`.
+    let claude_proj = r#"{
+        "projects": {
+            "/home/dev/proj": {
+                "mcpServers": {
+                    "sse_wins": {
+                        "url": "https://example.com/sse",
+                        "httpUrl": "https://example.com/mcp"
+                    }
+                }
+            }
+        }
+    }"#;
+    let proj_list = list_claude_code_project_servers(claude_proj).unwrap();
+    assert_eq!(
+        proj_list[0].to_parsed_server().remote_transport,
+        Some(RemoteTransportSubtype::SseDeprecated)
+    );
+
+    // 3. OpenCode legacy `mcp.servers` subcontainer remains discoverable after inserting a server
+    //    named `"type"` (while a direct server named `"servers"` with scalar `"type": "local"` still works).
+    let oc = adapter_for(ClientId::OpenCodeJsonc);
+    let legacy_oc = r#"{
+  // top comment
+  "mcp": {
+    "servers": {
+      "alpha": {
+        "type": "remote",
+        "url": "https://alpha.example.com/mcp"
+      }
+    }
+  }
+}
+"#;
+    let type_spec = RemoteServerSpec {
+        url: "https://type.example.com/mcp".into(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: None,
+        enabled: true,
+    };
+    let (patched_oc, type_sha) = oc
+        .patch_inject_remote_server(legacy_oc, "type", &type_spec)
+        .unwrap();
+    let oc_servers = oc.list_servers(&patched_oc).unwrap();
+    assert_eq!(oc_servers.len(), 2);
+    assert!(oc_servers.iter().any(|s| s.name == "alpha"));
+    assert!(oc_servers.iter().any(|s| s.name == "type"));
+    assert_eq!(
+        oc.extract_server_node_sha256(&patched_oc, "type")
+            .unwrap()
+            .as_deref(),
+        Some(type_sha.as_str())
+    );
+    let removed = oc
+        .patch_remove_node_if_sha256(&patched_oc, "type", &type_sha)
+        .unwrap();
+    match removed {
+        StubRemovalOutcome::Removed { patched_text } => {
+            let after_rm = oc.list_servers(&patched_text).unwrap();
+            assert_eq!(after_rm.len(), 1);
+            assert_eq!(after_rm[0].name, "alpha");
+        }
+        other => panic!("expected Removed for server named 'type', got {other:?}"),
+    }
+
+    // Direct OpenCode server literally named `"servers"` with scalar `"type": "local"` is NOT a container.
+    let direct_servers_entry = r#"{
+  "mcp": {
+    "servers": {
+      "type": "local",
+      "command": ["node", "srv.js"]
+    }
+  }
+}"#;
+    let direct_list = oc.list_servers(direct_servers_entry).unwrap();
+    assert_eq!(direct_list.len(), 1);
+    assert_eq!(direct_list[0].name, "servers");
+
+    // 4. Codex TOML rejects explicit `SseDeprecated` / `WebSocket` remote injection instead of degrading to generic `url`.
+    let sse_spec = RemoteServerSpec {
+        url: "https://mcp.example.com/sse".into(),
+        transport_subtype: RemoteTransportSubtype::SseDeprecated,
+        headers_json: None,
+        enabled: true,
+    };
+    assert!(matches!(
+        adapter_for(ClientId::Codex).patch_inject_remote_server("", "legacy_sse", &sse_spec),
+        Err(CoreError::UnsupportedOperation { .. })
+    ));
+    let http_spec = RemoteServerSpec {
+        url: "https://mcp.example.com/mcp".into(),
+        transport_subtype: RemoteTransportSubtype::StreamableHttp,
+        headers_json: None,
+        enabled: true,
+    };
+    assert!(adapter_for(ClientId::Codex)
+        .patch_inject_remote_server("", "modern_http", &http_spec)
+        .is_ok());
+
+    // 5. Full-file comment-preserving JSONC env key patcher preserves comments across Cursor & OpenCode.
+    let commented_cursor = r#"{
+  // file header comment
+  "mcpServers": {
+    // server comment
+    "gh": {
+      "command": "npx",
+      "args": ["-y", "srv"],
+      "env": {
+        // existing env comment
+        "OTHER": "ok"
+      }
+    }
+  }
+}
+"#;
+    let patched_cursor = patch_jsonc_file_server_env_key_preserving_comments(
+        ClientId::Cursor,
+        commented_cursor,
+        "gh",
+        "GH_TOKEN",
+        "keychain://dev.mcppulse.secrets/gh",
+    )
+    .unwrap();
+    assert!(patched_cursor.contains("// file header comment"));
+    assert!(patched_cursor.contains("// server comment"));
+    assert!(patched_cursor.contains("// existing env comment"));
+    assert!(patched_cursor.contains("keychain://dev.mcppulse.secrets/gh"));
+    adapter_for(ClientId::Cursor)
+        .validate_syntax(&patched_cursor)
+        .unwrap();
+}

@@ -4723,6 +4723,19 @@ fn map_supervisor_tier(t: SupervisorTier) -> SupervisorTierDto {
     }
 }
 
+fn ensure_compact_cwd_snippet(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('/') {
+        // Defense-in-depth per SECURITY.md:64: never expose a raw absolute OS path in Dev Ports IPC.
+        mcp_pulse_core::macos::port_probe::sanitize_cwd_snippet(s, None)
+    } else {
+        Some(s.to_string())
+    }
+}
+
 fn evaluated_socket_to_dto(
     s: &mcp_pulse_core::policy::port_policy::EvaluatedDevPortSocket,
 ) -> DevPortSocketDto {
@@ -4752,7 +4765,7 @@ fn evaluated_socket_to_dto(
                 collateral_ports_count: o.collateral_ports_count,
                 other_listening_ports: o.other_listening_ports.clone(),
                 other_listening_ports_truncated: o.other_listening_ports_truncated,
-                cwd_snippet: o.cwd_snippet.clone(),
+                cwd_snippet: ensure_compact_cwd_snippet(o.cwd_snippet.as_deref()),
             })
             .collect(),
     }
@@ -4871,7 +4884,7 @@ mod tests {
                         collateral_ports_count: 0,
                         other_listening_ports: Vec::new(),
                         other_listening_ports_truncated: false,
-                        cwd_snippet: Some(".../projects/demo-web".to_string()),
+                        cwd_snippet: Some("…/projects/demo-web".to_string()),
                     },
                     EvaluatedDevPortOwner {
                         pid: 4243,
@@ -4892,11 +4905,53 @@ mod tests {
                         collateral_ports_count: 0,
                         other_listening_ports: Vec::new(),
                         other_listening_ports_truncated: false,
+                        cwd_snippet: Some("/opt/app".to_string()),
+                    },
+                    EvaluatedDevPortOwner {
+                        pid: 4244,
+                        start_abstime: 99_003,
+                        ppid: 4242,
+                        parent_in_same_port_group: Some(4242),
+                        exe_basename: "node".to_string(),
+                        bundle_id: None,
+                        host_app_name: None,
+                        rss_mb: 8,
+                        uptime_secs: 118,
+                        runtime_hint: RuntimeHint::Node,
+                        protection: ProtectionTier::Unprotected,
+                        protection_reason_code: None,
+                        protection_completeness: ProtectionCompleteness::Complete,
+                        supervisor_tier: SupervisorTier::Normal,
+                        supervisor_hint_code: None,
+                        collateral_ports_count: 0,
+                        other_listening_ports: Vec::new(),
+                        other_listening_ports_truncated: false,
+                        cwd_snippet: Some("/".to_string()),
+                    },
+                    EvaluatedDevPortOwner {
+                        pid: 4245,
+                        start_abstime: 99_004,
+                        ppid: 4242,
+                        parent_in_same_port_group: Some(4242),
+                        exe_basename: "node".to_string(),
+                        bundle_id: None,
+                        host_app_name: None,
+                        rss_mb: 8,
+                        uptime_secs: 117,
+                        runtime_hint: RuntimeHint::Node,
+                        protection: ProtectionTier::Unprotected,
+                        protection_reason_code: None,
+                        protection_completeness: ProtectionCompleteness::Complete,
+                        supervisor_tier: SupervisorTier::Normal,
+                        supervisor_hint_code: None,
+                        collateral_ports_count: 0,
+                        other_listening_ports: Vec::new(),
+                        other_listening_ports_truncated: false,
                         cwd_snippet: None,
                     },
                 ],
             }],
-            total_rss_mb: 80,
+            total_rss_mb: 96,
             any_lan_exposed: false,
             is_known_dev_port_hint: true,
         };
@@ -4904,11 +4959,17 @@ mod tests {
         let dto = evaluated_group_to_dto(&group);
         assert_eq!(dto.port, 3000);
         assert_eq!(dto.sockets.len(), 1);
-        assert_eq!(dto.sockets[0].owners.len(), 2);
+        assert_eq!(dto.sockets[0].owners.len(), 4);
         assert_eq!(
             dto.sockets[0].owners[0].cwd_snippet.as_deref(),
-            Some(".../projects/demo-web")
+            Some("…/projects/demo-web")
         );
-        assert_eq!(dto.sockets[0].owners[1].cwd_snippet, None);
+        assert_eq!(
+            dto.sockets[0].owners[1].cwd_snippet.as_deref(),
+            Some("…/app"),
+            "full non-home absolute paths like /opt/app must be shortened per SECURITY.md"
+        );
+        assert_eq!(dto.sockets[0].owners[2].cwd_snippet, None);
+        assert_eq!(dto.sockets[0].owners[3].cwd_snippet, None);
     }
 }

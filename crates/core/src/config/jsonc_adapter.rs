@@ -235,7 +235,9 @@ impl JsoncAdapter {
             }
         });
         let nested_range = mcp_obj
-            .get_object("servers")
+            .get("servers")
+            .filter(|prop| is_ast_servers_subcontainer(prop))
+            .and_then(|prop| prop.value.as_object())
             .and_then(|s| s.get(server))
             .map(|prop| {
                 let r = prop.value.range();
@@ -1123,6 +1125,16 @@ pub(crate) fn replace_json_stash_payload_raw_node(
     Ok(serde_json::to_string(&payload)?)
 }
 
+fn json_object_has_direct_server_fields(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let has_cmd = obj
+        .get("command")
+        .is_some_and(|v| v.is_string() || v.is_array());
+    let has_url_or_type = ["url", "serverUrl", "httpUrl", "type"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| v.is_string()));
+    has_cmd || has_url_or_type
+}
+
 fn is_opencode_servers_subcontainer_prop(prop: &CstObjectProp) -> bool {
     let Some(val) = prop.to_serde_value() else {
         return false;
@@ -1130,22 +1142,23 @@ fn is_opencode_servers_subcontainer_prop(prop: &CstObjectProp) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
-    !obj.contains_key("command")
-        && !obj.contains_key("url")
-        && !obj.contains_key("serverUrl")
-        && !obj.contains_key("httpUrl")
-        && !obj.contains_key("type")
+    // Shape-aware discriminator: only treat `mcp.servers` as a direct server entry when
+    // its entry fields have scalar/array shapes (not nested server objects such as a server named `"type"`).
+    !json_object_has_direct_server_fields(obj)
 }
 
 fn is_ast_servers_subcontainer(prop: &jsonc_parser::ast::ObjectProp<'_>) -> bool {
     let Some(obj) = prop.value.as_object() else {
         return false;
     };
-    obj.get("command").is_none()
-        && obj.get("url").is_none()
-        && obj.get("serverUrl").is_none()
-        && obj.get("httpUrl").is_none()
-        && obj.get("type").is_none()
+    let has_cmd = obj
+        .get("command")
+        .is_some_and(|p| p.value.as_string_lit().is_some() || p.value.as_array().is_some());
+    let has_url_or_type = ["url", "serverUrl", "httpUrl", "type"].iter().any(|k| {
+        obj.get(k)
+            .is_some_and(|p| p.value.as_string_lit().is_some())
+    });
+    !(has_cmd || has_url_or_type)
 }
 
 fn parse_jsonc_server_prop(prop: &CstObjectProp) -> Option<ParsedServer> {
@@ -1393,6 +1406,61 @@ pub fn patch_jsonc_raw_server_node_env_key(
         client: client.slug().to_string(),
         detail: format!("patched JSONC server node failed syntax verification: {e}"),
     })?;
+    Ok(patched)
+}
+
+/// Patches an unwrapped server's `env.<env_key>` (or `environment.<env_key>` for OpenCode)
+/// directly inside a full JSON/JSONC client config file using CST edits, preserving all inline
+/// comments and formatting across the entire file.
+pub fn patch_jsonc_file_server_env_key_preserving_comments(
+    client: ClientId,
+    raw_file: &str,
+    server_name: &str,
+    env_key: &str,
+    env_value: &str,
+) -> Result<String> {
+    let adapter = JsoncAdapter::new(client);
+    let root = adapter.parse_root(raw_file)?;
+    let (_, server_prop) = adapter
+        .find_server_prop_and_container(&root, server_name)?
+        .ok_or_else(|| CoreError::ServerNotFound {
+            client: client.slug().to_string(),
+            server: server_name.to_string(),
+        })?;
+    let server_obj = server_prop
+        .object_value()
+        .ok_or_else(|| CoreError::ConfigParse {
+            client: client.slug().to_string(),
+            detail: format!("server '{server_name}' must be a JSON object"),
+        })?;
+
+    let env_field = if matches!(client, ClientId::OpenCodeJsonc | ClientId::OpenCodeJson)
+        && (server_obj.get("environment").is_some() || server_obj.get("env").is_none())
+    {
+        "environment"
+    } else {
+        "env"
+    };
+
+    let env_obj = if let Some(existing_env) = server_obj.get(env_field) {
+        existing_env
+            .object_value()
+            .ok_or_else(|| CoreError::ConfigParse {
+                client: client.slug().to_string(),
+                detail: format!("server '{server_name}' '{env_field}' field must be an object"),
+            })?
+    } else {
+        server_obj.object_value_or_set(env_field)
+    };
+
+    if let Some(existing_key) = env_obj.get(env_key) {
+        existing_key.set_value(CstInputValue::String(env_value.to_string()));
+    } else {
+        env_obj.append(env_key, CstInputValue::String(env_value.to_string()));
+    }
+
+    let patched = root.to_string();
+    adapter.validate_syntax(&patched)?;
     Ok(patched)
 }
 

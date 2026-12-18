@@ -2492,6 +2492,7 @@ public final class AppCoordinator {
     }
 
     public func proxySleepAll() {
+        guard isConnected, supportsV25 else { return }
         let actionId = "proxy_sleep_all"
         runTrackedAction(actionId: actionId) { sock, key in
             guard let key else { throw SocketClientError.missingIdempotencyKey }
@@ -2515,7 +2516,7 @@ public final class AppCoordinator {
     }
 
     public func probeRemoteMcp(client clientName: String, serverName: String) {
-        guard let vm = dashboardViewModel, isConnected else { return }
+        guard let vm = dashboardViewModel, isConnected, supportsV25 else { return }
         let key = Self.remoteProbeKey(client: clientName, serverName: serverName)
         guard !vm.probingRemoteKeys.contains(key) else { return }
         let expectedDashboardId = ObjectIdentifier(vm)

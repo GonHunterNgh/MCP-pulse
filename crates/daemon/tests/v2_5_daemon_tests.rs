@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcp_pulse_core::config::manifest_cache::{
@@ -22,7 +22,7 @@ use mcp_pulse_ipc::protocol::{
     ListDevPortsResponse, RemoteProbeResultDto, RequestEnvelope, ResponseEnvelope, ResponsePayload,
     ServerToolsResponseDto, SyncServerResult, ToolCallMetaDto, ToolCallStatsResponseDto,
     ToolPolicyEntryDto, VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
-    MAX_SERVER_TOOLS_IPC_ITEMS, MAX_TOOL_DESCRIPTION_CHARS,
+    MAX_TOOL_DESCRIPTION_CHARS,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
@@ -827,10 +827,12 @@ async fn test_v2_5_batched_activity_flush_zero_idle_writes_threshold_and_shutdow
         seed_wrapped_server(&db, home, ClientId::Cursor, "act");
     }
 
-    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    // Disable background telemetry so no unrelated OS poll can touch SQLite during the idle check.
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
 
     // 1. With no activity reported, BOTH GetSnapshot and GetToolCallStats perform ZERO SQLite writes.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let file_stamp = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     let wal_path = paths.state_db_path.with_extension("db-wal");
     let db_before = file_stamp(&paths.state_db_path);
@@ -1239,7 +1241,8 @@ async fn test_v2_5_probe_remote_mcp_oauth_rfc9728_and_scheme_validation() {
                 let mut req_buf = Vec::with_capacity(512);
                 let mut tmp = [0u8; 512];
                 const MAX_REQ_BYTES: usize = 8192;
-                while req_buf.len() < MAX_REQ_BYTES && !req_buf.windows(2).any(|w| w == b"\r\n") {
+                while req_buf.len() < MAX_REQ_BYTES && !req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                {
                     match sock.read(&mut tmp).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
@@ -2108,6 +2111,7 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
 
     let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
     let long_name = format!("mega_tool_{}", "x".repeat(150));
+    let tilde_name = format!("~mega_tool_{}", "y".repeat(20));
     let mut tools = Vec::with_capacity(650);
     tools.push(json!({
         "name": long_name,
@@ -2116,7 +2120,11 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
             "padding ".repeat(200)
         )
     }));
-    for i in 1..650 {
+    tools.push(json!({
+        "name": tilde_name,
+        "description": "Tilde-prefixed short tool name"
+    }));
+    for i in 2..650 {
         tools.push(json!({
             "name": format!("tool_{i:04}"),
             "description": format!("Tool {i} description {}", "d".repeat(1200))
@@ -2183,7 +2191,11 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
     );
 
     let list_dto: ServerToolsResponseDto = serde_json::from_value(list_val).unwrap();
-    assert!(list_dto.tools.len() <= MAX_SERVER_TOOLS_IPC_ITEMS);
+    assert_eq!(
+        list_dto.tools.len(),
+        650,
+        "all 650 tools fit inside the 768 KiB IPC budget and must NOT be silently dropped at 512"
+    );
     assert!(list_dto
         .tools
         .iter()
@@ -2192,10 +2204,19 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
         .tools
         .iter()
         .find(|t| t.name == long_name)
-        .expect("long_name tool included in bounded listing");
+        .expect("long_name tool included in full listing");
     assert_eq!(
         long_tool.calls_24h, 1,
         "hashed >128-char tool_name activity must match back to ListServerTools"
+    );
+    let tilde_tool = list_dto
+        .tools
+        .iter()
+        .find(|t| t.name == tilde_name)
+        .expect("tilde_name tool included in full listing");
+    assert_eq!(
+        tilde_tool.calls_24h, 0,
+        "canonical_activity_tool_key must keep ~-prefixed short names disjoint from >128-char keys"
     );
 
     let policy_val = unwrap_ok(
@@ -2206,7 +2227,7 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
                 server_id: "cursor__huge".into(),
                 mode: None,
                 set_tools: vec![ToolPolicyEntryDto {
-                    tool_name: "tool_0001".into(),
+                    tool_name: "tool_0649".into(),
                     enabled: false,
                 }],
                 reset: false,
@@ -2216,7 +2237,15 @@ async fn test_v2_5_r1_list_server_tools_sanitizes_bounds_frame_and_matches_long_
     );
     let policy_dto: ServerToolsResponseDto = serde_json::from_value(policy_val).unwrap();
     assert!(policy_dto.saved_tokens > 0);
-    assert!(policy_dto.tools.len() <= MAX_SERVER_TOOLS_IPC_ITEMS);
+    assert_eq!(policy_dto.tools.len(), 650);
+    assert!(
+        !policy_dto
+            .tools
+            .iter()
+            .find(|t| t.name == "tool_0649")
+            .unwrap()
+            .enabled
+    );
 
     handle.shutdown().await;
 }
@@ -2414,10 +2443,13 @@ async fn test_v2_5_r1_remote_sync_preflight_atomic_and_probe_edge_cases() {
             tokio::spawn(async move {
                 let mut req_buf = Vec::with_capacity(512);
                 let mut tmp = [0u8; 512];
-                while req_buf.len() < 8192 && !req_buf.windows(2).any(|w| w == b"\r\n") {
+                while req_buf.len() < 8192 && !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
                     match sock.read(&mut tmp).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                        Ok(n) => {
+                            let take = n.min(8192 - req_buf.len());
+                            req_buf.extend_from_slice(&tmp[..take]);
+                        }
                     }
                 }
                 let req = String::from_utf8_lossy(&req_buf);
@@ -2547,6 +2579,11 @@ async fn test_v2_5_r1_remote_sync_preflight_atomic_and_probe_edge_cases() {
     ws_val["mcpServers"]["basic_srv"]["url"] = Value::String("https://custom.example/mcp".into());
     fs::write(&ws_cfg, serde_json::to_string_pretty(&ws_val).unwrap()).unwrap();
 
+    let snap_before_unsync: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+
     let mut ev_stream = UnixStream::connect(&handle.socket_path).await.unwrap();
     let sub_req = RequestEnvelope {
         request_id: Uuid::new_v4(),
@@ -2574,27 +2611,37 @@ async fn test_v2_5_r1_remote_sync_preflight_atomic_and_probe_edge_cases() {
     assert_eq!(unsync_res["user_modified_skipped"], true);
     assert_eq!(unsync_res["removed"], false);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    // Require observing the transaction's positive SnapshotUpdated completion fence (emitted
+    // after any ConfigChanged for that WAL tx) before declaring the negative assertion green.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_completion_fence = false;
     while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(40), read_frame(&mut ev_stream)).await {
-            Ok(Ok(bytes)) => {
-                if let Ok(ev) = serde_json::from_slice::<DaemonEvent>(&bytes) {
-                    assert!(
-                        !matches!(
-                            ev,
-                            DaemonEvent::ConfigChanged {
-                                ref client,
-                                ref server,
-                                enabled: false,
-                            } if client == "windsurf" && server == "basic_srv"
-                        ),
-                        "skipped remote unsync must NOT emit ConfigChanged(enabled=false): {ev:?}"
-                    );
-                }
-            }
-            _ => break,
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let bytes = tokio::time::timeout(remaining, read_frame(&mut ev_stream))
+            .await
+            .expect("timed out waiting for SnapshotUpdated fence after skipped remote unsync")
+            .expect("event stream closed before SnapshotUpdated fence");
+        let ev: DaemonEvent = serde_json::from_slice(&bytes).expect("valid DaemonEvent JSON frame");
+        assert!(
+            !matches!(
+                ev,
+                DaemonEvent::ConfigChanged {
+                    ref client,
+                    ref server,
+                    enabled: false,
+                } if client == "windsurf" && server == "basic_srv"
+            ),
+            "skipped remote unsync must NOT emit ConfigChanged(enabled=false): {ev:?}"
+        );
+        if matches!(ev, DaemonEvent::SnapshotUpdated { seq } if seq > snap_before_unsync.seq) {
+            saw_completion_fence = true;
+            break;
         }
     }
+    assert!(
+        saw_completion_fence,
+        "must observe SnapshotUpdated fence proving event stream covered the skipped unsync"
+    );
 
     let basic_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
         send_rpc(
@@ -2721,27 +2768,29 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
         .await;
 
     let allow_reload = Arc::new(AtomicBool::new(false));
-    let reload_calls = Arc::new(AtomicUsize::new(0));
+    let recorded_cmds: Arc<Mutex<Vec<BrokerControlCommand>>> = Arc::new(Mutex::new(Vec::new()));
     let allow_c = Arc::clone(&allow_reload);
-    let calls_c = Arc::clone(&reload_calls);
-    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| match cmd {
-        BrokerControlCommand::ReloadToolPolicies { .. }
-        | BrokerControlCommand::ReloadToolPins { .. } => {
-            calls_c.fetch_add(1, Ordering::SeqCst);
-            if allow_c.load(Ordering::SeqCst) {
-                Ok(BrokerControlReply::Ack {
-                    config_version: None,
-                })
-            } else {
-                Ok(BrokerControlReply::Error(ApiError::new(
-                    ErrorCode::ErrInternal,
-                    "simulated broker db reload failure",
-                )))
+    let cmds_c = Arc::clone(&recorded_cmds);
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        cmds_c.lock().unwrap().push(cmd.clone());
+        match cmd {
+            BrokerControlCommand::ReloadToolPolicies { .. }
+            | BrokerControlCommand::ReloadToolPins { .. } => {
+                if allow_c.load(Ordering::SeqCst) {
+                    Ok(BrokerControlReply::Ack {
+                        config_version: None,
+                    })
+                } else {
+                    Ok(BrokerControlReply::Error(ApiError::new(
+                        ErrorCode::ErrInternal,
+                        "simulated broker db reload failure",
+                    )))
+                }
             }
+            _ => Ok(BrokerControlReply::Ack {
+                config_version: None,
+            }),
         }
-        _ => Ok(BrokerControlReply::Ack {
-            config_version: None,
-        }),
     });
     handle.attach_broker_supervisor_for_test(mock_sup).await;
     handle.send_broker_status_for_test(true, Some(9999)).await;
@@ -2761,7 +2810,12 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
     )
     .await;
     assert_eq!(unwrap_err_code(pol_fail), ErrorCode::ErrBrokerUnavailable);
-    assert_eq!(reload_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *recorded_cmds.lock().unwrap(),
+        vec![BrokerControlCommand::ReloadToolPolicies {
+            server_id: "cursor__gov".into(),
+        }]
+    );
 
     allow_reload.store(true, Ordering::SeqCst);
     let pol_ok: ServerToolsResponseDto = serde_json::from_value(unwrap_ok(
@@ -2782,7 +2836,17 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
     ))
     .unwrap();
     assert!(!pol_ok.tools[0].enabled);
-    assert_eq!(reload_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *recorded_cmds.lock().unwrap(),
+        vec![
+            BrokerControlCommand::ReloadToolPolicies {
+                server_id: "cursor__gov".into(),
+            },
+            BrokerControlCommand::ReloadToolPolicies {
+                server_id: "cursor__gov".into(),
+            },
+        ]
+    );
 
     allow_reload.store(false, Ordering::SeqCst);
     let sb_fail = send_rpc(
@@ -2809,6 +2873,17 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
         .await,
     );
     assert_eq!(sb_ok["broker_applied"], true);
+    assert_eq!(
+        &recorded_cmds.lock().unwrap()[2..4],
+        &[
+            BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__gov".into(),
+            },
+            BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__gov".into(),
+            },
+        ]
+    );
 
     handle
         .send_broker_report_for_test(BrokerReport::ManifestCaptured {
@@ -2885,6 +2960,17 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
         .await,
     );
     assert_eq!(rev_ok["broker_applied"], true);
+    assert_eq!(
+        &recorded_cmds.lock().unwrap()[4..6],
+        &[
+            BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__gov".into(),
+            },
+            BrokerControlCommand::ReloadToolPins {
+                server_id: "cursor__gov".into(),
+            },
+        ]
+    );
     {
         let db = StateDb::open(&paths.state_db_path).unwrap();
         assert!(db
@@ -2942,12 +3028,22 @@ async fn test_v2_5_r1_duration_sum_rounding_and_broker_report_seq_advancement() 
         .unwrap();
     }
 
-    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    // Disable background telemetry so seq increments are strictly attributable to each broker report.
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
 
     let snap0: FullSnapshotDto = serde_json::from_value(unwrap_ok(
         send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
     ))
     .unwrap();
+    let srv0 = snap0
+        .mcps
+        .iter()
+        .find(|m| m.server_id.as_deref() == Some("cursor__seqsrv"))
+        .unwrap();
+    assert_eq!(srv0.estimated_tokens, None);
+    assert_eq!(srv0.tool_calls_24h, 2);
 
     handle
         .send_broker_report_for_test(BrokerReport::ManifestCaptured {
@@ -2977,9 +3073,19 @@ async fn test_v2_5_r1_duration_sum_rounding_and_broker_report_seq_advancement() 
         send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
     ))
     .unwrap();
+    assert_eq!(
+        snap1.seq,
+        snap0.seq + 1,
+        "clean ManifestCaptured updating snapshot metrics must advance seq by 1"
+    );
+    let srv1 = snap1
+        .mcps
+        .iter()
+        .find(|m| m.server_id.as_deref() == Some("cursor__seqsrv"))
+        .unwrap();
     assert!(
-        snap1.seq > snap0.seq,
-        "clean ManifestCaptured updating snapshot metrics must advance seq"
+        srv1.estimated_tokens.is_some(),
+        "ManifestCaptured must populate estimated_tokens on cursor__seqsrv"
     );
 
     handle
@@ -2996,10 +3102,17 @@ async fn test_v2_5_r1_duration_sum_rounding_and_broker_report_seq_advancement() 
         send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
     ))
     .unwrap();
-    assert!(
-        snap2.seq > snap1.seq,
-        "accepted ToolCallBatch changing tool_calls_24h must advance seq"
+    assert_eq!(
+        snap2.seq,
+        snap1.seq + 1,
+        "accepted ToolCallBatch changing tool_calls_24h must advance seq by 1"
     );
+    let srv2 = snap2
+        .mcps
+        .iter()
+        .find(|m| m.server_id.as_deref() == Some("cursor__seqsrv"))
+        .unwrap();
+    assert_eq!(srv2.tool_calls_24h, 3);
 
     let stats_pre_flush: ToolCallStatsResponseDto = serde_json::from_value(unwrap_ok(
         send_rpc(
@@ -3027,4 +3140,374 @@ async fn test_v2_5_r1_duration_sum_rounding_and_broker_report_seq_advancement() 
     assert_eq!(post.by_server[0].calls_count, 3);
     assert_eq!(post.by_server[0].total_duration_ms, 1);
     assert_eq!(post.by_server[0].avg_duration_ms, 0);
+}
+
+// =============================================================================
+// CodeRabbit Round 2 Regression Tests (CAS Drift Delete, JSONC Comments, Probe)
+// =============================================================================
+
+#[tokio::test]
+async fn test_v2_5_r2_older_drift_reload_does_not_delete_newer_drift_review_item() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "race": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__race", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "race");
+    }
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+    let tools_v1 = vec![json!({"name": "a", "description": "A"})];
+    let tools_a = vec![
+        json!({"name": "a", "description": "A"}),
+        json!({"name": "b", "description": "B"}),
+    ];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let pin_a = compute_tool_set_hashes(&tools_a).unwrap();
+    let hash_b = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    // Seed clean v1 pin, then capture A and report drift A.
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__race".into(),
+            config_fingerprint: "fp-race".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_v1).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_000,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__race".into(),
+            config_fingerprint: "fp-race".into(),
+            protocol_version: "2025-11-25".into(),
+            capabilities_json: "{}".into(),
+            tools_json: serde_json::to_string(&tools_a).unwrap(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_000_010,
+            cache_key_hmac: String::new(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__race".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_a.set_sha256.clone(),
+            added_tools: vec!["b".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_011,
+        })
+        .await;
+
+    // Pause the mock broker's ReloadToolPins reply so a newer drift B arrives mid-flight.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        if matches!(cmd, BrokerControlCommand::ReloadToolPins { .. }) {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+        Ok(BrokerControlReply::Ack {
+            config_version: None,
+        })
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(9999)).await;
+
+    let sock_path = handle.socket_path.clone();
+    let hash_a = pin_a.set_sha256.clone();
+    let approve_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_path,
+            Some("approve-a-race"),
+            Command::ResolveReviewItem {
+                instance_key: "drift:cursor__race".into(),
+                approve: true,
+                expected_config_hmac: hash_a,
+                idempotency_key: None,
+            },
+        )
+        .await
+    });
+
+    // Wait until ReloadToolPins for A is in flight, then replace queue item with drift B.
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ReloadToolPins for A should enter mock broker");
+    })
+    .await
+    .unwrap();
+
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__race".into(),
+            prev_sha256: pin_a.set_sha256.clone(),
+            observed_sha256: hash_b.into(),
+            added_tools: vec!["c_evil".into()],
+            modified_tools: Vec::new(),
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_000_020,
+        })
+        .await;
+
+    // Release A's ReloadToolPins ACK -> CAS delete must NOT erase B's newer review queue item!
+    let _ = release_tx.send(());
+    let resp_a = unwrap_ok(approve_task.await.unwrap());
+    assert_eq!(resp_a["resolved"], false);
+    assert_eq!(resp_a["superseded_by_newer_drift"], true);
+    assert_eq!(resp_a["reviewed_sha256"], pin_a.set_sha256);
+    assert_eq!(resp_a["drift_state"], "drifted");
+
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pending = db
+            .get_review_queue_item("drift:cursor__race")
+            .unwrap()
+            .expect("newer drift B review item must remain pending when older reload A finishes");
+        assert_eq!(pending.config_hmac, hash_b);
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_5_r2_unwrapped_jsonc_comments_preserved_and_probe_hardening() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    let total_hits_srv = Arc::clone(&total_hits);
+
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&total_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 512];
+                while req_buf.len() < 8192 && !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(8192 - req_buf.len());
+                            req_buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&req_buf);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/events") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                } else if first_line.contains("/.well-known/second-meta") {
+                    let body = json!({
+                        "authorization_servers": ["https://auth.example.com/oauth"],
+                        "scopes_supported": ["mcp:read"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/multi-meta") {
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://evil.example/.well-known/bad\", Bearer resource_metadata=\"http://127.0.0.1:{port}/.well-known/second-meta\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    // Unwrapped JSONC config containing comments inside the server object + R2 remote probe endpoints.
+    fs::write(
+        &cursor_cfg,
+        format!(
+            r#"{{
+  // top comment
+  "mcpServers": {{
+    "commented_unwrapped": {{
+      // keep inner comment!
+      "command": "/bin/echo",
+      "args": ["hello"],
+      "env": {{
+        /* preserve env comment */
+        "EXISTING": "1"
+      }}
+    }},
+    "redacted_path": {{
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:{port}/token/supersecret123/mcp"
+    }},
+    "sse_405": {{
+      "type": "sse",
+      "url": "http://127.0.0.1:{port}/events"
+    }},
+    "multi_meta": {{
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:{port}/multi-meta"
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = test_daemon_cfg(home);
+    cfg.test_disable_telemetry = true;
+    let handle = spawn_daemon_for_test(cfg).await.unwrap();
+
+    // 1. Unwrapped JSONC bind preserves ALL inline comments inside the server object!
+    let bound = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("r2-jsonc-comments-1"),
+            Command::BindKeychainEnv {
+                client: "cursor".into(),
+                server_name: "commented_unwrapped".into(),
+                env_key: "SECRET_KEY".into(),
+                keychain_ref: "keychain://my_secret".into(),
+                dry_run: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(bound["ok"], true);
+    let updated_raw = fs::read_to_string(&cursor_cfg).unwrap();
+    assert!(
+        updated_raw.contains("// keep inner comment!")
+            && updated_raw.contains("/* preserve env comment */"),
+        "unwrapped JSONC bind must preserve inline comments: {updated_raw}"
+    );
+    assert!(updated_raw.contains("keychain://dev.mcppulse.secrets/my_secret"));
+
+    // 2. Probe declines path-credential URL BEFORE hitting curl (0 HTTP hits; never sends <redacted>).
+    let red_err = send_rpc(
+        &handle.socket_path,
+        None,
+        Command::ProbeRemoteMcp {
+            client: "cursor".into(),
+            server_name: "redacted_path".into(),
+        },
+    )
+    .await;
+    assert_eq!(unwrap_err_code(red_err), ErrorCode::ErrRemoteProbeFailed);
+    assert_eq!(
+        total_hits.load(Ordering::SeqCst),
+        0,
+        "declined credential-bearing path must not send any request to curl"
+    );
+
+    // 3. Configured SSE endpoint returning 405 application/json stays sse_deprecated!
+    let sse_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "sse_405".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert_eq!(sse_probe.status_code, Some(405));
+    assert_eq!(sse_probe.detected_transport, "sse_deprecated");
+    assert!(sse_probe.deprecated_sse);
+
+    // 4. Multiple WWW-Authenticate challenges: skips 1st cross-origin URL, fetches 2nd same-origin URL!
+    let multi_probe: RemoteProbeResultDto = serde_json::from_value(unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            None,
+            Command::ProbeRemoteMcp {
+                client: "cursor".into(),
+                server_name: "multi_meta".into(),
+            },
+        )
+        .await,
+    ))
+    .unwrap();
+    assert!(multi_probe.oauth_required);
+    assert_eq!(
+        multi_probe.authorization_servers,
+        vec!["https://auth.example.com/oauth".to_string()]
+    );
+    assert_eq!(multi_probe.scopes_supported, vec!["mcp:read".to_string()]);
+
+    srv_task.abort();
+    handle.shutdown().await;
 }

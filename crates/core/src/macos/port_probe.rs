@@ -1142,9 +1142,10 @@ pub fn classify_bind_exposure(ip: IpAddr) -> BindExposure {
 
 /// Sanitizes a raw process CWD path into a compact, secret-free display snippet:
 /// - Inside `$HOME`: `~` or `~/...` (compacting to `~/…/<parent>/<leaf>` when exceeding 80 chars).
-/// - Outside `$HOME`: keeps 1–2 component paths (e.g. `/tmp`, `/opt/app`) or compacts deeper paths
-///   to `…/<parent>/<leaf>` (last 2 components only).
-/// - Strips control chars, redacts secret-looking path segments, and clamps to `<= 80` chars.
+/// - Outside `$HOME`: NEVER returns a full absolute OS path (`SECURITY.md §6`): returns `None`
+///   for bare `/`, `…/<leaf>` for 1–2 component paths (e.g., `/opt/app` -> `…/app`, `/tmp` -> `…/tmp`),
+///   and `…/<parent>/<leaf>` for deeper paths.
+/// - Strips control chars, redacts secret-looking path segments in full, and clamps to `<= 80` chars.
 pub fn sanitize_cwd_snippet(raw: &str, home: Option<&str>) -> Option<String> {
     let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if cleaned.is_empty() {
@@ -1206,9 +1207,8 @@ pub fn sanitize_cwd_snippet(raw: &str, home: Option<&str>) -> Option<String> {
 
 fn format_non_home_path(normalized: &str) -> String {
     if normalized == "/" {
-        return "/".to_string();
+        return String::new();
     }
-    let is_abs = normalized.starts_with('/');
     let parts: Vec<String> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
@@ -1216,20 +1216,8 @@ fn format_non_home_path(normalized: &str) -> String {
         .collect();
     match parts.as_slice() {
         [] => String::new(),
-        [a] => {
-            if is_abs {
-                format!("/{a}")
-            } else {
-                a.clone()
-            }
-        }
-        [a, b] => {
-            if is_abs {
-                format!("/{a}/{b}")
-            } else {
-                format!("{a}/{b}")
-            }
-        }
+        [a] => format!("…/{a}"),
+        [_, b] => format!("…/{b}"),
         many => {
             let n = many.len();
             format!("…/{}/{}", many[n - 2], many[n - 1])
@@ -1277,8 +1265,10 @@ fn segment_contains_sensitive_marker(seg: &str) -> bool {
         for (idx, _) in lower.match_indices(sep) {
             let lhs = lower[..idx].trim_end();
             let key_start = lhs
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .map(|i| i + 1)
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let key = &lhs[key_start..];
             let rhs = lower[idx + 1..].trim();
@@ -1510,7 +1500,7 @@ mod tests {
 
         assert_eq!(sanitize_cwd_snippet("", home), None);
         assert_eq!(sanitize_cwd_snippet("   \n\t ", home), None);
-        assert_eq!(sanitize_cwd_snippet("/", home).as_deref(), Some("/"));
+        assert_eq!(sanitize_cwd_snippet("/", home), None);
         assert_eq!(
             sanitize_cwd_snippet("/Users/example", home).as_deref(),
             Some("~")
@@ -1530,11 +1520,11 @@ mod tests {
             Some("…/work/my-service")
         );
 
-        // Outside $HOME: 1-2 components kept, >=3 compacted to last 2 components
-        assert_eq!(sanitize_cwd_snippet("/tmp", home).as_deref(), Some("/tmp"));
+        // Outside $HOME: never returns full absolute paths; 1-2 components shorten to `…/<leaf>`, >=3 to `…/<parent>/<leaf>`
+        assert_eq!(sanitize_cwd_snippet("/tmp", home).as_deref(), Some("…/tmp"));
         assert_eq!(
             sanitize_cwd_snippet("/opt/app", home).as_deref(),
-            Some("/opt/app")
+            Some("…/app")
         );
         assert_eq!(
             sanitize_cwd_snippet("/opt/homebrew/var/www/frontend", home).as_deref(),
@@ -1588,7 +1578,7 @@ mod tests {
         assert!(!non_home_secret.contains("value"));
 
         let non_home_colon = sanitize_cwd_snippet("/opt/token: secret tail", None).unwrap();
-        assert_eq!(non_home_colon, "/opt/[REDACTED]");
+        assert_eq!(non_home_colon, "…/[REDACTED]");
         assert!(!non_home_colon.contains("secret"));
         assert!(!non_home_colon.contains("tail"));
 
@@ -1599,7 +1589,25 @@ mod tests {
         );
         assert_eq!(
             sanitize_cwd_snippet("/opt/My Workspace", home).as_deref(),
-            Some("/opt/My Workspace")
+            Some("…/My Workspace")
+        );
+
+        // Multibyte UTF-8 characters before `=` or `:` MUST NOT panic on slice boundary (both branches).
+        assert_eq!(
+            sanitize_cwd_snippet("/tmp/đproject=demo", home).as_deref(),
+            Some("…/đproject=demo")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/home/dev/đproject=demo/app", home).as_deref(),
+            Some("~/đproject=demo/app")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/home/dev/đtoken=secret/app", home).as_deref(),
+            Some("~/[REDACTED]/app")
+        );
+        assert_eq!(
+            sanitize_cwd_snippet("/opt/work/🚀password=secret/app", None).as_deref(),
+            Some("…/[REDACTED]/app")
         );
     }
 }

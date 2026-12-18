@@ -5,7 +5,6 @@ use std::ptr;
 use secrecy::zeroize::Zeroize;
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::macos::c_char_array_to_string;
 use crate::CoreError;
 
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "dev.mcppulse.secrets";
@@ -220,6 +219,13 @@ type CFDataRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CFRange {
+    location: CFIndex,
+    length: CFIndex,
+}
+
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -242,13 +248,16 @@ extern "C" {
         is_external_representation: u8,
     ) -> CFStringRef;
     fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
-    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-    fn CFStringGetCString(
+    fn CFStringGetBytes(
         the_string: CFStringRef,
-        buffer: *mut libc::c_char,
-        buffer_size: CFIndex,
+        range: CFRange,
         encoding: u32,
-    ) -> u8;
+        loss_byte: u8,
+        is_external_representation: u8,
+        buffer: *mut u8,
+        max_buf_len: CFIndex,
+        used_buf_len: *mut CFIndex,
+    ) -> CFIndex;
     fn CFStringGetTypeID() -> usize;
 
     fn CFDictionaryCreate(
@@ -379,28 +388,90 @@ unsafe fn create_cf_dict(
     Ok(CfGuard(dict))
 }
 
+/// Copies a complete `CFStringRef` as UTF-8 using explicit byte length (`CFStringGetBytes`),
+/// preserving interior NUL (`\0`) bytes instead of truncating at C-string terminators.
+unsafe fn cfstring_to_string_lossless(cf_str: CFStringRef) -> Option<String> {
+    if cf_str.is_null() {
+        return None;
+    }
+    let len = CFStringGetLength(cf_str);
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(String::new());
+    }
+    let range = CFRange {
+        location: 0,
+        length: len,
+    };
+    let mut used_len: CFIndex = 0;
+    let converted = CFStringGetBytes(
+        cf_str,
+        range,
+        K_CF_STRING_ENCODING_UTF8,
+        0,
+        0,
+        ptr::null_mut(),
+        0,
+        &mut used_len,
+    );
+    if converted != len || used_len < 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; used_len as usize];
+    let mut written: CFIndex = 0;
+    let converted2 = CFStringGetBytes(
+        cf_str,
+        range,
+        K_CF_STRING_ENCODING_UTF8,
+        0,
+        0,
+        buf.as_mut_ptr(),
+        used_len,
+        &mut written,
+    );
+    if converted2 != len || written != used_len {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Copies a `CFDataRef` using explicit byte length (`CFDataGetLength`), preserving any interior
+/// NUL (`\0`) bytes so account validation rejects them instead of truncating.
+unsafe fn cfdata_to_string_lossless(data_ref: CFDataRef) -> Option<String> {
+    if data_ref.is_null() {
+        return None;
+    }
+    let len = CFDataGetLength(data_ref);
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(String::new());
+    }
+    let byte_ptr = CFDataGetBytePtr(data_ref);
+    if byte_ptr.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    ptr::copy_nonoverlapping(byte_ptr, buf.as_mut_ptr(), len as usize);
+    String::from_utf8(buf).ok()
+}
+
 unsafe fn dict_get_cfstring(dict: CFDictionaryRef, key: CFStringRef) -> Option<String> {
     let val = CFDictionaryGetValue(dict, key);
-    if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
+    if val.is_null() {
         return None;
     }
-    let cf_str = val as CFStringRef;
-    let len = CFStringGetLength(cf_str);
-    let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
-    if max_size <= 0 {
-        return None;
+    let tid = CFGetTypeID(val);
+    if tid == CFStringGetTypeID() {
+        cfstring_to_string_lossless(val as CFStringRef)
+    } else if tid == CFDataGetTypeID() {
+        cfdata_to_string_lossless(val as CFDataRef)
+    } else {
+        None
     }
-    let mut buf = vec![0 as libc::c_char; max_size as usize];
-    let ok = CFStringGetCString(
-        cf_str,
-        buf.as_mut_ptr(),
-        max_size,
-        K_CF_STRING_ENCODING_UTF8,
-    );
-    if ok == 0 {
-        return None;
-    }
-    Some(c_char_array_to_string(&buf))
 }
 
 /// Reads a generic-password secret directly from macOS Keychain via `SecItemCopyMatching`
@@ -816,5 +887,27 @@ mod tests {
         assert!(
             validate_keychain_secret_value(&SecretString::from("line1\nline2".to_string())).is_ok()
         );
+    }
+
+    #[test]
+    fn test_cfstring_and_cfdata_preserve_interior_nul_before_account_validation() {
+        let raw_with_nul = "prefix\0suffix";
+        unsafe {
+            let cf_str = create_cf_string(raw_with_nul, "test").unwrap();
+            let extracted_str = cfstring_to_string_lossless(cf_str.0 as CFStringRef).unwrap();
+            assert_eq!(extracted_str, raw_with_nul);
+            assert!(matches!(
+                KeychainRef::new(DEFAULT_KEYCHAIN_SERVICE, &extracted_str),
+                Err(KeychainError::InvalidUri(_))
+            ));
+
+            let cf_data = create_cf_data(raw_with_nul.as_bytes(), "test").unwrap();
+            let extracted_data = cfdata_to_string_lossless(cf_data.0 as CFDataRef).unwrap();
+            assert_eq!(extracted_data, raw_with_nul);
+            assert!(matches!(
+                KeychainRef::new(DEFAULT_KEYCHAIN_SERVICE, &extracted_data),
+                Err(KeychainError::InvalidUri(_))
+            ));
+        }
     }
 }

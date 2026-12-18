@@ -18,7 +18,11 @@ const MAX_SCOPE_LEN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedRemoteUrl {
+    /// Real `scheme://host[:port]/path` (stripped of userinfo, query, and fragment) for curl.
+    /// Never contains `<redacted>` display placeholders.
     pub probe_url: String,
+    /// Strictly secret-free display URL (`sanitize_remote_url_display(&probe_url)`).
+    pub url_display: String,
     pub origin: String,
     pub normalized_origin: String,
     pub scheme: String,
@@ -26,9 +30,19 @@ pub struct ValidatedRemoteUrl {
     pub path: String,
 }
 
-/// Validates and sanitizes a remote MCP endpoint URL for on-demand probing.
+impl ValidatedRemoteUrl {
+    /// Returns `true` when `sanitize_remote_url_display` replaced any path segment with
+    /// `<redacted>`, indicating the path cannot be probed without risking path-secret exposure
+    /// or requesting a placeholder path.
+    pub fn path_requires_redaction(&self) -> bool {
+        self.url_display != self.probe_url
+    }
+}
+
+/// Validates and parses a remote MCP endpoint URL for on-demand probing.
 /// Keeps ONLY `scheme://host[:port]/path` (strips userinfo, query string, fragment)
 /// and rejects any non-`http`/`https` scheme or malformed authority.
+/// Keeps display redaction (`url_display`) strictly separate from `probe_url`.
 #[allow(clippy::result_large_err)]
 pub fn parse_and_validate_probe_url(raw_url: &str) -> Result<ValidatedRemoteUrl, ApiError> {
     let trimmed = raw_url.trim();
@@ -51,15 +65,16 @@ pub fn parse_and_validate_probe_url(raw_url: &str) -> Result<ValidatedRemoteUrl,
         ));
     }
 
-    let sanitized = sanitize_remote_url_display(trimmed);
-    let Some(scheme_sep) = sanitized.find("://") else {
+    // Strip query string and fragment before parsing scheme, authority, and raw path.
+    let before_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let Some(scheme_sep) = before_qf.find("://") else {
         return Err(ApiError::new(
             ErrorCode::ErrRemoteProbeFailed,
             "remote MCP URL must include an explicit http:// or https:// scheme",
         ));
     };
 
-    let scheme = sanitized[..scheme_sep].to_ascii_lowercase();
+    let scheme = before_qf[..scheme_sep].to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(ApiError::new(
             ErrorCode::ErrRemoteProbeFailed,
@@ -69,10 +84,15 @@ pub fn parse_and_validate_probe_url(raw_url: &str) -> Result<ValidatedRemoteUrl,
         ));
     }
 
-    let rest = &sanitized[scheme_sep + 3..];
-    let (host_port_raw, path_raw) = match rest.find('/') {
+    let rest = &before_qf[scheme_sep + 3..];
+    let (authority_raw, path_raw) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
+    };
+    // Strip userinfo (`user:pass@`) so credentials in authority never reach curl or DTOs.
+    let host_port_raw = match authority_raw.rfind('@') {
+        Some(at) => &authority_raw[at + 1..],
+        None => authority_raw,
     };
 
     if host_port_raw.is_empty()
@@ -103,9 +123,11 @@ pub fn parse_and_validate_probe_url(raw_url: &str) -> Result<ValidatedRemoteUrl,
     let origin = format!("{scheme}://{host_port}");
     let normalized_origin = format!("{scheme}://{host_lower}:{effective_port}");
     let probe_url = format!("{origin}{path_raw}");
+    let url_display = sanitize_remote_url_display(&probe_url);
 
     Ok(ValidatedRemoteUrl {
         probe_url,
+        url_display,
         origin,
         normalized_origin,
         scheme,
@@ -401,20 +423,15 @@ fn parse_www_authenticate(header: &str) -> ParsedWwwAuthenticate {
     out
 }
 
-fn extract_resource_metadata_param(www_authenticate: &str) -> Option<String> {
-    parse_www_authenticate(www_authenticate)
-        .resource_metadata_values
-        .into_iter()
-        .next()
-}
-
 fn is_valid_resource_metadata_url(base: &ValidatedRemoteUrl, candidate: &str) -> bool {
     if candidate.starts_with('/') && !candidate.starts_with("//") {
         let joined = format!("{}{}", base.origin, candidate);
-        parse_and_validate_probe_url(&joined)
-            .is_ok_and(|parsed| parsed.normalized_origin == base.normalized_origin)
+        parse_and_validate_probe_url(&joined).is_ok_and(|parsed| {
+            parsed.normalized_origin == base.normalized_origin && !parsed.path_requires_redaction()
+        })
     } else {
-        parse_and_validate_probe_url(candidate).is_ok()
+        parse_and_validate_probe_url(candidate)
+            .is_ok_and(|parsed| !parsed.path_requires_redaction())
     }
 }
 
@@ -432,6 +449,7 @@ fn www_authenticate_indicates_oauth(www_authenticate: &str, base: &ValidatedRemo
 fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
     vec![
         "--disable".to_string(),
+        "--globoff".to_string(),
         "--silent".to_string(),
         "--show-error".to_string(),
         "--proto".to_string(),
@@ -460,6 +478,7 @@ fn build_probe_curl_args(probe_url: &str) -> Vec<String> {
 fn build_meta_curl_args(meta_url: &str, connect_secs: u64, max_time_secs: u64) -> Vec<String> {
     vec![
         "--disable".to_string(),
+        "--globoff".to_string(),
         "--silent".to_string(),
         "--show-error".to_string(),
         "--proto".to_string(),
@@ -511,8 +530,6 @@ fn classify_remote_transport(
             Some(RemoteTransportSubtype::HttpGeneric) if !path_is_sse => ("http", false),
             _ => ("sse_deprecated", true),
         }
-    } else if content_type_lower.contains("application/json") && !path_is_sse {
-        ("streamable_http", false)
     } else if default_transport == "sse_deprecated" {
         ("sse_deprecated", true)
     } else {
@@ -637,17 +654,16 @@ fn sanitize_error_message(raw: &str) -> String {
 
 fn resolve_oauth_metadata_url(base: &ValidatedRemoteUrl, www_authenticate: &[String]) -> String {
     for header in www_authenticate {
-        if let Some(candidate) = extract_resource_metadata_param(header) {
-            if candidate.starts_with('/') && !candidate.starts_with("//") {
+        for candidate in parse_www_authenticate(header).resource_metadata_values {
+            let parsed = if candidate.starts_with('/') && !candidate.starts_with("//") {
                 let joined = format!("{}{}", base.origin, candidate);
-                if let Ok(parsed) = parse_and_validate_probe_url(&joined) {
-                    if parsed.normalized_origin == base.normalized_origin {
-                        return parsed.probe_url;
-                    }
-                }
-            } else if let Ok(parsed) = parse_and_validate_probe_url(&candidate) {
-                if parsed.normalized_origin == base.normalized_origin {
-                    return parsed.probe_url;
+                parse_and_validate_probe_url(&joined).ok()
+            } else {
+                parse_and_validate_probe_url(&candidate).ok()
+            };
+            if let Some(p) = parsed {
+                if p.normalized_origin == base.normalized_origin && !p.path_requires_redaction() {
+                    return p.probe_url;
                 }
             }
         }
@@ -671,7 +687,7 @@ fn parse_oauth_protected_resource_json(body: &[u8]) -> (Vec<String>, Vec<String>
             }
             if let Some(raw_s) = item.as_str() {
                 if let Ok(validated) = parse_and_validate_probe_url(raw_s) {
-                    auth_servers.insert(validated.probe_url);
+                    auth_servers.insert(validated.url_display);
                 }
             }
         }
@@ -709,6 +725,12 @@ pub async fn probe_remote_endpoint(
     configured_subtype: Option<RemoteTransportSubtype>,
 ) -> Result<RemoteProbeResultDto, ApiError> {
     let validated = parse_and_validate_probe_url(raw_url)?;
+    if validated.path_requires_redaction() {
+        return Err(ApiError::new(
+            ErrorCode::ErrRemoteProbeFailed,
+            "refusing to probe remote URL whose path may contain an embedded credential or opaque token; use header-based auth instead",
+        ));
+    }
     let started = Instant::now();
     let deadline = started + Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS);
 
@@ -749,7 +771,7 @@ pub async fn probe_remote_endpoint(
         return Ok(RemoteProbeResultDto {
             client: client_slug.to_string(),
             server_name: server_name.to_string(),
-            url_display: validated.probe_url,
+            url_display: validated.url_display,
             reachable: false,
             status_code: None,
             latency_ms,
@@ -792,7 +814,7 @@ pub async fn probe_remote_endpoint(
     Ok(RemoteProbeResultDto {
         client: client_slug.to_string(),
         server_name: server_name.to_string(),
-        url_display: validated.probe_url,
+        url_display: validated.url_display,
         reachable: true,
         status_code: Some(status_code),
         latency_ms,
@@ -847,15 +869,62 @@ mod tests {
     }
 
     #[test]
-    fn test_curl_args_pass_disable_first_to_ignore_curlrc() {
-        let probe = build_probe_curl_args("https://example.com/mcp");
+    fn test_curl_args_pass_disable_and_globoff_first() {
+        let probe = build_probe_curl_args("https://example.com/mcp/{one,two}");
         assert_eq!(probe.first().map(String::as_str), Some("--disable"));
+        assert_eq!(probe.get(1).map(String::as_str), Some("--globoff"));
         let meta = build_meta_curl_args(
             "https://example.com/.well-known/oauth-protected-resource",
             2,
             4,
         );
         assert_eq!(meta.first().map(String::as_str), Some("--disable"));
+        assert_eq!(meta.get(1).map(String::as_str), Some("--globoff"));
+    }
+
+    #[test]
+    fn test_probe_url_keeps_display_redaction_separate_and_flags_redacted_paths() {
+        let secret_path =
+            parse_and_validate_probe_url("https://api.example.com/token/supersecret123/mcp")
+                .unwrap();
+        assert_eq!(
+            secret_path.probe_url,
+            "https://api.example.com/token/supersecret123/mcp"
+        );
+        assert_eq!(
+            secret_path.url_display,
+            "https://api.example.com/token/<redacted>/mcp"
+        );
+        assert!(secret_path.path_requires_redaction());
+        assert!(!secret_path.probe_url.contains("<redacted>"));
+
+        let heuristic_path =
+            parse_and_validate_probe_url("https://api.example.com/workspace2026teamname/mcp")
+                .unwrap();
+        assert!(!heuristic_path.probe_url.contains("<redacted>"));
+        assert!(heuristic_path.path_requires_redaction());
+    }
+
+    #[test]
+    fn test_json_error_on_sse_endpoint_does_not_reclassify_to_streamable_http() {
+        let parsed = ParsedHttpHeaders {
+            status_code: Some(405),
+            content_type: Some("application/json".to_string()),
+            has_mcp_session_id: false,
+            www_authenticate: Vec::new(),
+        };
+        assert_eq!(
+            classify_remote_transport(
+                &parsed,
+                Some(RemoteTransportSubtype::SseDeprecated),
+                "/events"
+            ),
+            ("sse_deprecated", true)
+        );
+        assert_eq!(
+            classify_remote_transport(&parsed, Some(RemoteTransportSubtype::HttpGeneric), "/mcp"),
+            ("http", false)
+        );
     }
 
     #[test]
@@ -960,6 +1029,23 @@ mod tests {
                 ]
             ),
             "http://127.0.0.1:9999/.well-known/oauth-protected-resource"
+        );
+        // When a single header advertises a cross-origin metadata URL first and a same-origin
+        // URL second, the resolver must examine every candidate before falling back.
+        assert_eq!(
+            resolve_oauth_metadata_url(
+                &base,
+                &[r#"Bearer resource_metadata="https://evil.example/.well-known/oauth", Bearer resource_metadata="http://127.0.0.1:9999/.well-known/second""#.to_string()]
+            ),
+            "http://127.0.0.1:9999/.well-known/second"
+        );
+        // Metadata candidate with a redacted/credential path must be skipped rather than sent to curl.
+        assert_eq!(
+            resolve_oauth_metadata_url(
+                &base,
+                &[r#"Bearer resource_metadata="http://127.0.0.1:9999/token/secret123/meta", Bearer resource_metadata="http://127.0.0.1:9999/.well-known/clean""#.to_string()]
+            ),
+            "http://127.0.0.1:9999/.well-known/clean"
         );
     }
 }

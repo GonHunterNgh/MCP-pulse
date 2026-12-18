@@ -375,6 +375,29 @@ pub struct RemoteSyncedLinkRecord {
     pub tombstoned_tx_id: Option<String>,
 }
 
+/// Deterministic authoritative owner for `(target_client, target_server_name)` across legacy
+/// multi-row databases, sync/unsync decisions, and WAL rollback/replay: chooses the
+/// non-tombstoned link with the highest `(created_at, link_id)` tuple (independent of SQLite
+/// `rowid` or slice order).
+pub fn authoritative_remote_link_owner<'a>(
+    links: &'a [RemoteSyncedLinkRecord],
+    target_client: ClientId,
+    target_server_name: &str,
+) -> Option<&'a RemoteSyncedLinkRecord> {
+    links
+        .iter()
+        .filter(|l| {
+            l.target_client == target_client
+                && l.target_server_name == target_server_name
+                && l.tombstoned_tx_id.is_none()
+        })
+        .max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.link_id.cmp(&b.link_id))
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrphanObservationRecord {
     pub pid: u32,
@@ -2462,6 +2485,22 @@ impl StateDb {
         Ok(count > 0)
     }
 
+    /// Conditionally deletes a `review_queue` row only when `instance_key`, `kind`, and
+    /// `config_hmac` all match, ensuring a stale resolution cannot erase a newer entry.
+    pub fn delete_review_queue_item_by_kind_and_hmac(
+        &self,
+        instance_key: &str,
+        kind: &str,
+        expected_config_hmac: &str,
+    ) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM review_queue
+             WHERE instance_key = ?1 AND kind = ?2 AND config_hmac = ?3",
+            params![instance_key, kind, expected_config_hmac],
+        )?;
+        Ok(count > 0)
+    }
+
     // -------------------------------------------------------------------------
     // server_tool_policies & server_tool_policy_modes (v6)
     // -------------------------------------------------------------------------
@@ -2539,6 +2578,66 @@ impl StateDb {
         )?;
         tx.commit()?;
         Ok(c1 + c2)
+    }
+
+    /// Atomically applies a tool-policy update (optional reset, optional mode change, and
+    /// per-tool enable/disable entries) inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// Any SQLite error rolls back the entire update so previous policies remain intact.
+    pub fn apply_tool_policy_update_atomic(
+        &self,
+        server_id: &str,
+        reset: bool,
+        mode: Option<&str>,
+        entries: &[(String, bool)],
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<()> {
+            if reset {
+                self.conn.execute(
+                    "DELETE FROM server_tool_policies WHERE server_id = ?1",
+                    params![server_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM server_tool_policy_modes WHERE server_id = ?1",
+                    params![server_id],
+                )?;
+            }
+            if let Some(m) = mode {
+                self.conn.execute(
+                    "INSERT INTO server_tool_policy_modes (server_id, mode, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(server_id) DO UPDATE SET
+                         mode = excluded.mode,
+                         updated_at = excluded.updated_at",
+                    params![server_id, m, updated_at],
+                )?;
+            }
+            if !entries.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "INSERT INTO server_tool_policies (server_id, tool_name, enabled, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                         enabled = excluded.enabled,
+                         updated_at = excluded.updated_at",
+                )?;
+                for (tool_name, enabled) in entries {
+                    stmt.execute(params![
+                        server_id,
+                        tool_name,
+                        if *enabled { 1i64 } else { 0i64 },
+                        updated_at,
+                    ])?;
+                }
+            }
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+
+        if tx_res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        tx_res
     }
 
     // -------------------------------------------------------------------------
@@ -2896,7 +2995,7 @@ impl StateDb {
                     injected_node_sha256, created_at, tombstoned_tx_id
              FROM remote_synced_links
              WHERE target_client = ?1 AND target_server_name = ?2 AND tombstoned_tx_id IS NULL
-             ORDER BY created_at ASC, rowid ASC",
+             ORDER BY created_at ASC, link_id ASC",
         )?;
         let rows = stmt.query_map(
             params![target_client.slug(), target_server_name],
@@ -5870,5 +5969,131 @@ mod tests {
         // SQLite ROUND(0.5) = 1, so avg_duration_ms is 1, while exact total_duration_ms is 1 (not 2!).
         assert_eq!(stats.by_server[0].avg_duration_ms, 1);
         assert_eq!(stats.by_server[0].total_duration_ms, 1);
+    }
+
+    #[test]
+    fn test_r2_atomic_tool_policy_update_and_compare_and_delete_review_queue() {
+        let tmp = TempDir::new().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+
+        // Seed a wrapped server so FK constraints on server_tool_policies / modes hold.
+        insert_test_wrapped_server(&db, "cursor__demo", ClientId::Cursor, "demo");
+
+        // 1. Atomic policy update succeeds cleanly (reset + mode + multiple entries).
+        db.apply_tool_policy_update_atomic(
+            "cursor__demo",
+            true,
+            Some("allowlist"),
+            &[("read".into(), true), ("write".into(), false)],
+            1_700_000_100,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_tool_policy_mode("cursor__demo").unwrap().as_deref(),
+            Some("allowlist")
+        );
+        assert_eq!(db.list_tool_policies("cursor__demo").unwrap().len(), 2);
+
+        // 2. If a subsequent update with `reset = true` fails (invalid mode violating CHECK),
+        //    SQLite rolls back the entire transaction so prior mode + policies stay intact!
+        let err = db.apply_tool_policy_update_atomic(
+            "cursor__demo",
+            true,
+            Some("invalid_mode"),
+            &[("delete".into(), false)],
+            1_700_000_200,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            db.get_tool_policy_mode("cursor__demo").unwrap().as_deref(),
+            Some("allowlist")
+        );
+        let preserved = db.list_tool_policies("cursor__demo").unwrap();
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(preserved[0].tool_name, "read");
+        assert!(preserved[0].enabled);
+
+        // 3. Compare-and-delete on review_queue never deletes a newer drift item with different HMAC.
+        let item = ReviewQueueRecord {
+            instance_key: "tool_drift:cursor__demo".into(),
+            client: ClientId::Cursor,
+            server_name: "demo".into(),
+            config_path: "/home/dev/.cursor/mcp.json".into(),
+            config_hmac: "hmac-newer-drift".into(),
+            hmac_epoch: 1,
+            reason_codes_json: "[\"tool_drift\"]".into(),
+            redacted_preview_json: "{}".into(),
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_200,
+            kind: "tool_drift".into(),
+            drift_detail_json: Some("{}".into()),
+        };
+        db.upsert_review_queue_item(&item).unwrap();
+
+        // Stale HMAC MUST NOT delete the newer row.
+        assert!(!db
+            .delete_review_queue_item_by_kind_and_hmac(
+                "tool_drift:cursor__demo",
+                "tool_drift",
+                "hmac-older-stale"
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("tool_drift:cursor__demo")
+            .unwrap()
+            .is_some());
+
+        // Matching HMAC deletes it cleanly.
+        assert!(db
+            .delete_review_queue_item_by_kind_and_hmac(
+                "tool_drift:cursor__demo",
+                "tool_drift",
+                "hmac-newer-drift"
+            )
+            .unwrap());
+        assert!(db
+            .get_review_queue_item("tool_drift:cursor__demo")
+            .unwrap()
+            .is_none());
+
+        // 4. `list_remote_synced_links_for_target` and `authoritative_remote_link_owner` agree
+        //    deterministically by `(created_at, link_id)` regardless of SQLite rowid / insertion order.
+        let link_z = RemoteSyncedLinkRecord {
+            link_id: "rlink-z".into(),
+            source_client: ClientId::Cursor,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-1".into(),
+            created_at: 1_700_000_500,
+            tombstoned_tx_id: None,
+        };
+        let link_a = RemoteSyncedLinkRecord {
+            link_id: "rlink-a".into(),
+            source_client: ClientId::Cline,
+            source_server_name: "linear".into(),
+            target_client: ClientId::GeminiCli,
+            target_server_name: "linear".into(),
+            injected_node_sha256: "sha-1".into(),
+            created_at: 1_700_000_500,
+            tombstoned_tx_id: None,
+        };
+        // Insert `rlink-z` FIRST (lower rowid), then `rlink-a` SECOND (higher rowid).
+        db.upsert_remote_synced_link(&link_z).unwrap();
+        db.upsert_remote_synced_link(&link_a).unwrap();
+
+        let all_links = db.list_remote_synced_links().unwrap();
+        let target_links = db
+            .list_remote_synced_links_for_target(ClientId::GeminiCli, "linear")
+            .unwrap();
+        assert_eq!(target_links, vec![link_a.clone(), link_z.clone()]);
+        assert_eq!(
+            authoritative_remote_link_owner(&all_links, ClientId::GeminiCli, "linear"),
+            Some(&link_z)
+        );
+        assert_eq!(
+            authoritative_remote_link_owner(&target_links, ClientId::GeminiCli, "linear"),
+            Some(&link_z)
+        );
     }
 }

@@ -1023,3 +1023,112 @@ fn test_r1_gemini_cli_entrypoint_matching_and_vscode_native_vs_extension_tie_bre
     assert_eq!(find(2402).real_host, "VS Code");
     assert_eq!(find(2402).client, Some(ClientId::Cline));
 }
+
+#[test]
+fn test_r2_vscode_workspace_named_cline_or_roo_preserves_native_vscode_attribution() {
+    let vscode_helper = make_proc(
+        3400,
+        1,
+        3400,
+        "Code Helper (Plugin)",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+        &["Code Helper (Plugin)", "--type=extensionHost"],
+        Some("/home/dev/cline/project"),
+        vec![],
+        80_000_000,
+    );
+    let native_in_cline_repo = make_proc(
+        3401,
+        3400,
+        3401,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio", "--root=/home/dev/cline/project"],
+        Some("/home/dev/cline/project"),
+        vec![],
+        20_000_000,
+    );
+    let native_in_roo_repo = make_proc(
+        3402,
+        3400,
+        3402,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &["shared-fs", "--stdio", "--root=/home/dev/roo-code/project"],
+        Some("/home/dev/roo-code/project"),
+        vec![],
+        20_000_000,
+    );
+    let explicit_roo_ext = make_proc(
+        3403,
+        3400,
+        3403,
+        "shared-fs",
+        "/usr/local/bin/shared-fs",
+        &[
+            "shared-fs",
+            "--stdio",
+            "--state=/home/dev/.vscode/globalStorage/rooveterinaryinc.roo-cline/mcp",
+        ],
+        Some("/home/dev/work/app"),
+        vec![],
+        20_000_000,
+    );
+
+    let configured = vec![
+        ConfiguredServer {
+            client: ClientId::VsCode,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::Cline,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+        ConfiguredServer {
+            client: ClientId::RooCode,
+            server_name: "shared-fs".into(),
+            command: Some("/usr/local/bin/shared-fs".into()),
+            args: vec!["--stdio".into()],
+            url: None,
+            enabled: true,
+            project_level: false,
+            expected_fingerprint: None,
+        },
+    ];
+
+    let mut lineage = LineageTracker::new();
+    let snap = classify_snapshot_with_options(
+        &[
+            vscode_helper,
+            native_in_cline_repo,
+            native_in_roo_repo,
+            explicit_roo_ext,
+        ],
+        &configured,
+        &mut lineage,
+        default_caps(),
+        ClassifyOptions {
+            salt: [0x77u8; 32],
+            include_system: false,
+        },
+    );
+    let find = |pid: u32| snap.mcps.iter().find(|m| m.root_pid == pid).unwrap();
+
+    // Workspace paths containing `/cline/` or `/roo-code/` MUST NOT steal native VS Code attribution.
+    assert_eq!(find(3401).client, Some(ClientId::VsCode));
+    assert_eq!(find(3402).client, Some(ClientId::VsCode));
+    // Explicit Roo Code extension ID (`rooveterinaryinc.roo-cline`) MUST still attribute to RooCode.
+    assert_eq!(find(3403).client, Some(ClientId::RooCode));
+}

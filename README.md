@@ -201,7 +201,7 @@ printf '%s' "$TOKEN" | mcp-pulse keychain set github_token --stdin
 mcp-pulse keychain set github_token --env GITHUB_TOKEN
 mcp-pulse keychain list                      # Account names only (zero secret values; --service, --json)
 mcp-pulse keychain delete github_token --yes
-mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Requires `mcp-pulse proxy wrap` for spawn-time Keychain resolution
+mcp-pulse keychain bind gemini_cli github GITHUB_TOKEN keychain://github_token --dry-run   # Wrap with `mcp-pulse proxy wrap` FIRST (only broker resolves keychain:// at spawn)
 
 # 13-Client WAL Config Control & On-Demand Remote Probe
 mcp-pulse mcp list

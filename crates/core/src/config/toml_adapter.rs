@@ -528,6 +528,18 @@ impl ConfigAdapter for TomlAdapter {
                 "remote server url must use http://, https://, ws://, or wss:// scheme".to_string(),
             ));
         }
+        if matches!(
+            spec.transport_subtype,
+            RemoteTransportSubtype::SseDeprecated | RemoteTransportSubtype::WebSocket
+        ) {
+            return Err(CoreError::UnsupportedOperation {
+                client: ClientId::Codex.slug().to_string(),
+                detail: format!(
+                    "Codex TOML remote entries only support HTTP / Streamable HTTP URLs and cannot preserve '{}' transport",
+                    spec.transport_subtype.as_str()
+                ),
+            });
+        }
 
         let mut doc = raw
             .parse::<DocumentMut>()
