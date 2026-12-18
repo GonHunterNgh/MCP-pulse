@@ -457,7 +457,9 @@ public final class DashboardViewModel {
     public var lastPortKillOutcome: KillPortResponse?
     public var activeJobs: [UUID: KillJobResult] = [:]
 
-    private var tasks: [Task<Void, Never>] = []
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+
+    public var trackedTaskCount: Int { tasks.count }
 
     public init(userDefaults: UserDefaults? = nil) {
         self.userDefaults = userDefaults
@@ -478,12 +480,28 @@ public final class DashboardViewModel {
         self.mcpClientFilter = userDefaults?.string(forKey: Self.clientFilterDefaultsKey)
     }
 
+    @discardableResult
+    public func trackTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.tasks.removeValue(forKey: id) }
+            await operation()
+        }
+        tasks[id] = task
+        return task
+    }
+
     public func trackTask(_ task: Task<Void, Never>) {
-        tasks.append(task)
+        let id = UUID()
+        tasks[id] = task
+        Task { @MainActor [weak self] in
+            _ = await task.value
+            self?.tasks.removeValue(forKey: id)
+        }
     }
 
     public func tearDown() {
-        for task in tasks {
+        for task in tasks.values {
             task.cancel()
         }
         tasks.removeAll()
@@ -577,9 +595,24 @@ public final class AppCoordinator {
     public var lastSyncConflict: ConflictDetail?
     public var pendingCascadeUnwrap: CascadeUnwrapPrompt?
     public var pendingReconcilePrompt: ReconcileLegacyPrompt?
+    public var showWrapAllSafeSheet: Bool = false
     public private(set) var cachedDevPortsCount: Int?
+    public var isPopoverVisible: Bool = false {
+        didSet {
+            guard isPopoverVisible != oldValue else { return }
+            handleUIVisibilityChanged()
+        }
+    }
     public private(set) var isDashboardVisible: Bool = false
     public private(set) var isPortsAutoRefreshActive: Bool = false
+    public private(set) var menuBarTitle: String = "MCP Pulse"
+    public private(set) var menuBarIconName: String = "bolt.slash"
+    public private(set) var menuBarPressure: MemoryPressureDto = .unknown("unknown")
+    public private(set) var cachedProxyBinaryInstalled: Bool = false
+
+    public var hasVisibleUI: Bool {
+        isPopoverVisible || isDashboardVisible
+    }
 
     public var uiSessionId: UUID { client.uiSessionId }
 
@@ -633,19 +666,25 @@ public final class AppCoordinator {
     private let helperInstaller: HelperInstaller
     private let homeDirectory: String?
     private let portsAutoRefreshIntervalNanoseconds: UInt64
+    private let compactPollIntervalNanoseconds: UInt64
+    private let heartbeatIntervalNanoseconds: UInt64
     private let isAppActiveForPortsPolling: @MainActor () -> Bool
     private var intentTracker = IntentIdempotencyTracker()
     private var heartbeatTask: Task<Void, Never>?
+    private var compactPollTask: Task<Void, Never>?
+    private var liveStreamSyncTask: Task<Void, Never>?
     private var portsAutoRefreshTask: Task<Void, Never>?
     private var workspaceObserver: NSObjectProtocol?
     private var appActivityObservers: [NSObjectProtocol] = []
     private var pendingInitialDashboardTab: DashboardTab?
+    private var lastHandledSelectedTab: DashboardTab?
     private var lastSampleSeq: UInt64 = 0
     private var inFlightActions: Set<UUID> = []
     private var started = false
     private var isOpeningPortKillModal = false
     private var portKillOpenSeq: UInt64 = 0
     private var portKillRePrepareSeq: UInt64 = 0
+    private var portsFetchGeneration: UInt64 = 0
     private var dashboardGeneration: UInt64 = 0
 
     public init(
@@ -655,14 +694,22 @@ public final class AppCoordinator {
         helperInstaller: HelperInstaller = HelperInstaller(),
         homeDirectory: String? = nil,
         portsAutoRefreshIntervalNanoseconds: UInt64 = 12_000_000_000,
+        compactPollIntervalNanoseconds: UInt64 = 12_000_000_000,
+        heartbeatIntervalNanoseconds: UInt64 = 12_000_000_000,
         isAppActiveForPortsPolling: (@MainActor () -> Bool)? = nil,
         peerVerifier: @escaping DaemonPeerVerifier.PeerVerifier = DaemonPeerVerifier.liveVerifyDaemonPeer
     ) {
-        self.client = SocketClient(socketPath: socketPath, peerVerifier: peerVerifier)
+        self.client = SocketClient(
+            socketPath: socketPath,
+            autoSubscribeEvents: false,
+            peerVerifier: peerVerifier
+        )
         self.userDefaults = userDefaults
         self.helperInstaller = helperInstaller
         self.homeDirectory = homeDirectory
         self.portsAutoRefreshIntervalNanoseconds = max(10_000_000_000, portsAutoRefreshIntervalNanoseconds)
+        self.compactPollIntervalNanoseconds = compactPollIntervalNanoseconds
+        self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
         self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp.isActive }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
         self.showOnboardingSheet = !userDefaults.bool(forKey: Self.onboardingCompletedKey)
@@ -672,6 +719,7 @@ public final class AppCoordinator {
         guard !started else { return }
         started = true
         refreshStartupError()
+        refreshProxyBinaryInstalled()
 
         Task { [weak self] in
             guard let self else { return }
@@ -697,6 +745,7 @@ public final class AppCoordinator {
                     }
                 }
             )
+            await self.client.setEventStreamEnabled(self.hasVisibleUI)
             await self.client.start()
         }
 
@@ -709,6 +758,9 @@ public final class AppCoordinator {
         started = false
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        stopCompactPollLoop()
+        liveStreamSyncTask?.cancel()
+        liveStreamSyncTask = nil
         stopPortsAutoRefreshLoop()
         if let observer = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -724,15 +776,112 @@ public final class AppCoordinator {
         }
     }
 
-    // MARK: - Dashboard Lifecycle (<= 20 MB Menu Bar idle budget)
+    // MARK: - Visibility-Aware Dual-Mode Telemetry & Dashboard Lifecycle
+
+    public func setPopoverVisible(_ visible: Bool) {
+        guard isPopoverVisible != visible else { return }
+        isPopoverVisible = visible
+    }
+
+    public func setDashboardVisibility(_ visible: Bool) {
+        if visible {
+            if dashboardViewModel == nil {
+                openDashboard()
+            } else if !isDashboardVisible {
+                isDashboardVisible = true
+                handleUIVisibilityChanged()
+                updatePortsAutoRefreshLoop()
+            }
+        } else {
+            guard isDashboardVisible else { return }
+            isDashboardVisible = false
+            stopPortsAutoRefreshLoop()
+            handleUIVisibilityChanged()
+        }
+    }
+
+    private func handleUIVisibilityChanged() {
+        syncTelemetryMode(triggerImmediateRefresh: hasVisibleUI)
+    }
+
+    private func syncTelemetryMode(triggerImmediateRefresh: Bool) {
+        guard started else { return }
+        if hasVisibleUI {
+            stopCompactPollLoop()
+            if triggerImmediateRefresh && isConnected {
+                refreshSnapshot()
+            }
+        } else {
+            updateCompactPollLoop()
+        }
+
+        let previous = liveStreamSyncTask
+        liveStreamSyncTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let desired = self.started && self.hasVisibleUI
+            await self.client.setEventStreamEnabled(desired)
+        }
+    }
+
+    private func updateCompactPollLoop() {
+        guard started && isConnected && !hasVisibleUI else {
+            stopCompactPollLoop()
+            return
+        }
+        guard compactPollTask == nil else { return }
+        let intervalNs = compactPollIntervalNanoseconds
+        compactPollTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                if Task.isCancelled || !self.started || !self.isConnected || self.hasVisibleUI {
+                    break
+                }
+                await self.pollCompactStatusOnce()
+            }
+            self?.compactPollTask = nil
+        }
+    }
+
+    private func stopCompactPollLoop() {
+        compactPollTask?.cancel()
+        compactPollTask = nil
+    }
+
+    private func pollCompactStatusOnce() async {
+        guard started && isConnected && !hasVisibleUI else { return }
+        do {
+            let compact = try await client.status(compact: true)
+            guard !Task.isCancelled, !hasVisibleUI else { return }
+            applyCompactStatus(compact)
+        } catch {
+            // Idle compact polling errors are transient or handled by SocketClient reconnect;
+            // never clobber user-visible `lastErrorMessage`.
+        }
+    }
+
+    public func applyCompactStatus(_ status: CompactStatus) {
+        let parsedPressure = MemoryPressureDto.fromCompactWire(status.pressure)
+        let title = Self.formatMenuBarTitle(from: status)
+        let icon = Self.menuBarIconName(for: parsedPressure, isConnected: isConnected)
+        updateMenuBarSummary(title: title, iconName: icon, pressure: parsedPressure)
+    }
 
     public func openPortsTab() {
-        if let vm = dashboardViewModel {
-            vm.selectedTab = .ports
-            handleSelectedTabChange(.ports)
+        if dashboardViewModel != nil {
+            selectDashboardTab(.ports)
         } else {
             pendingInitialDashboardTab = .ports
         }
+    }
+
+    public func openWrapAllSafePreview() {
+        if dashboardViewModel != nil {
+            selectDashboardTab(.mcp)
+        } else {
+            pendingInitialDashboardTab = .mcp
+        }
+        showWrapAllSafeSheet = true
     }
 
     public func openDashboard() {
@@ -748,9 +897,16 @@ public final class AppCoordinator {
             dashboardViewModel?.selectedTab = initialTab
             pendingInitialDashboardTab = nil
         }
+        let wasVisible = isDashboardVisible
         isDashboardVisible = true
+        lastHandledSelectedTab = dashboardViewModel?.selectedTab
         refreshStartupError()
-        refreshSnapshot()
+        refreshProxyBinaryInstalled()
+        if !wasVisible {
+            syncTelemetryMode(triggerImmediateRefresh: true)
+        } else if isConnected {
+            refreshSnapshot()
+        }
         refreshAudit()
         if dashboardViewModel?.selectedTab == .ports {
             refreshDevPorts(refresh: false)
@@ -759,14 +915,21 @@ public final class AppCoordinator {
     }
 
     public func closeDashboard() {
+        let wasVisible = isDashboardVisible
         isDashboardVisible = false
+        showWrapAllSafeSheet = false
+        lastHandledSelectedTab = nil
         stopPortsAutoRefreshLoop()
         dashboardGeneration &+= 1
+        portsFetchGeneration &+= 1
         portKillOpenSeq &+= 1
         isOpeningPortKillModal = false
         portKillRePrepareSeq &+= 1
         dashboardViewModel?.tearDown()
         dashboardViewModel = nil
+        if wasVisible {
+            handleUIVisibilityChanged()
+        }
     }
 
     public func selectDashboardTab(_ tab: DashboardTab) {
@@ -775,6 +938,11 @@ public final class AppCoordinator {
     }
 
     public func handleSelectedTabChange(_ tab: DashboardTab) {
+        guard lastHandledSelectedTab != tab else {
+            updatePortsAutoRefreshLoop()
+            return
+        }
+        lastHandledSelectedTab = tab
         if tab == .ports {
             refreshDevPorts(refresh: false)
         }
@@ -868,9 +1036,79 @@ public final class AppCoordinator {
         duplicateOrOrphanMcps.reduce(0) { $0 + $1.selfPhysFootprintMb }
     }
 
-    public var menuBarTitle: String {
-        guard snapshot != nil else { return "MCP Pulse" }
-        return "\(usedPercent)% · \(activeMcpCount) MCP"
+    public var pendingRestartCount: Int {
+        guard let snap = snapshot else { return 0 }
+        let dismissedRestartClients = Set(
+            snap.pendingRestarts
+                .filter(\.bannerDismissed)
+                .map { SyncClientTarget.canonicalSlug($0.client) }
+        )
+        var clientsNeedingRestart = Set<String>()
+        for item in snap.pendingRestarts where !item.bannerDismissed {
+            clientsNeedingRestart.insert(SyncClientTarget.canonicalSlug(item.client))
+        }
+        for item in snap.pendingUnwrapRestarts where !item.dismissed {
+            clientsNeedingRestart.insert(SyncClientTarget.canonicalSlug(item.client))
+        }
+        for entry in snap.mcps where entry.restartState == "restart_required" {
+            let slug = SyncClientTarget.canonicalSlug(entry.client)
+            if !dismissedRestartClients.contains(slug) {
+                clientsNeedingRestart.insert(slug)
+            }
+        }
+        return clientsNeedingRestart.count
+    }
+
+    public static func menuBarIconName(for pressure: MemoryPressureDto, isConnected: Bool) -> String {
+        guard isConnected else { return "bolt.slash" }
+        switch pressure {
+        case .normal: return "memorychip"
+        case .warn: return "exclamationmark.triangle"
+        case .critical: return "flame.fill"
+        case .unknown: return "memorychip"
+        }
+    }
+
+    public static func formatMenuBarTitle(usedPercent: Int, activeMcpCount: Int) -> String {
+        "\(usedPercent)% · \(activeMcpCount) MCP"
+    }
+
+    public static func formatMenuBarTitle(from compact: CompactStatus) -> String {
+        if let pct = parsePercent(fromCompactRam: compact.ram) {
+            return formatMenuBarTitle(usedPercent: pct, activeMcpCount: compact.mcpOn)
+        }
+        return "\(compact.ram) · \(compact.mcpOn) MCP"
+    }
+
+    public static func parsePercent(fromCompactRam raw: String) -> Int? {
+        let cleaned = raw
+            .replacingOccurrences(of: "GB", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = cleaned.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2,
+              let used = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+              let total = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+              total > 0
+        else {
+            return nil
+        }
+        return Int((used / total * 100.0).rounded())
+    }
+
+    private func updateMenuBarSummary(
+        title: String,
+        iconName: String,
+        pressure: MemoryPressureDto
+    ) {
+        if menuBarTitle != title {
+            menuBarTitle = title
+        }
+        if menuBarIconName != iconName {
+            menuBarIconName = iconName
+        }
+        if menuBarPressure != pressure {
+            menuBarPressure = pressure
+        }
     }
 
     public var topUserApps: [AppGroupDto] {
@@ -891,7 +1129,9 @@ public final class AppCoordinator {
                 let snap = try await client.getSnapshot()
                 self.applySnapshot(snap)
             } catch {
-                self.recordError(error)
+                if !Task.isCancelled && !Self.isPassiveTransportDisconnect(error) {
+                    self.recordError(error)
+                }
             }
         }
     }
@@ -899,7 +1139,7 @@ public final class AppCoordinator {
     public func refreshAudit() {
         guard let vm = dashboardViewModel else { return }
         vm.isLoadingAudit = true
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             defer { self.dashboardViewModel?.isLoadingAudit = false }
             do {
@@ -908,12 +1148,11 @@ public final class AppCoordinator {
                     self.dashboardViewModel?.auditRecords = records
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && !Self.isPassiveTransportDisconnect(error) {
                     self.recordError(error)
                 }
             }
         }
-        vm.trackTask(task)
     }
 
     public func refreshStartupError() {
@@ -926,16 +1165,30 @@ public final class AppCoordinator {
         case .connected:
             daemonStartupError = nil
             handshakeError = nil
+            refreshProxyBinaryInstalled()
+            let nextIcon = Self.menuBarIconName(for: menuBarPressure, isConnected: true)
+            if menuBarIconName != nextIcon {
+                menuBarIconName = nextIcon
+            }
+            syncTelemetryMode(triggerImmediateRefresh: false)
             if isDashboardVisible && dashboardViewModel?.selectedTab == .ports {
                 refreshDevPorts(refresh: false)
             }
             updatePortsAutoRefreshLoop()
         case .disconnected:
+            stopCompactPollLoop()
             stopPortsAutoRefreshLoop()
             refreshStartupError()
+            if menuBarIconName != "bolt.slash" {
+                menuBarIconName = "bolt.slash"
+            }
         case .reconnecting(_, let message):
+            stopCompactPollLoop()
             stopPortsAutoRefreshLoop()
             refreshStartupError()
+            if menuBarIconName != "bolt.slash" {
+                menuBarIconName = "bolt.slash"
+            }
             if message.localizedCaseInsensitiveContains("protocol") || message.localizedCaseInsensitiveContains("handshake") {
                 handshakeError = message
             }
@@ -954,6 +1207,9 @@ public final class AppCoordinator {
             )
             lastErrorMessage = handshakeError
         } else {
+            if let oldHandshakeErr = handshakeError, lastErrorMessage == oldHandshakeErr {
+                lastErrorMessage = nil
+            }
             handshakeError = nil
             if reply.daemonMinor < SocketClient.supportedClientMinor {
                 handshakeCompatibilityNotice = l10n.handshakeMinorCompatibilityNotice(
@@ -966,15 +1222,29 @@ public final class AppCoordinator {
         updatePortsAutoRefreshLoop()
     }
 
-    private func applySnapshot(_ snap: FullSnapshotDto) {
+    internal func applySnapshot(_ snap: FullSnapshotDto) {
         self.snapshot = snap
         self.daemonStartupError = nil
-        self.lastErrorMessage = nil
-        self.settingsEditor.syncFromSnapshot(snap)
+
+        let nextEditor = self.settingsEditor.synced(from: snap)
+        if nextEditor != self.settingsEditor {
+            self.settingsEditor = nextEditor
+        }
+
+        let total = snap.systemMemory.totalBytes
+        let usedPct = total > 0
+            ? Int((Double(snap.systemMemory.usedBytes) / Double(total) * 100.0).rounded())
+            : 0
+        let activeCount = snap.mcps.filter { $0.status != .stopped && $0.proxyState != .sleeping }.count
+        let snapPressure = snap.systemMemory.pressure
+        updateMenuBarSummary(
+            title: Self.formatMenuBarTitle(usedPercent: usedPct, activeMcpCount: activeCount),
+            iconName: Self.menuBarIconName(for: snapPressure, isConnected: true),
+            pressure: snapPressure
+        )
 
         if snap.seq != lastSampleSeq || ramHistory.isEmpty {
             lastSampleSeq = snap.seq
-            let total = snap.systemMemory.totalBytes
             let pct = total > 0
                 ? Double(snap.systemMemory.usedBytes) / Double(total) * 100.0
                 : 0
@@ -1020,14 +1290,15 @@ public final class AppCoordinator {
         }
     }
 
-    // MARK: - Foreground Heartbeat (5s + NSWorkspace active app change)
+    // MARK: - Foreground Heartbeat (12s + NSWorkspace active app change)
 
     private func startHeartbeatLoop() {
         heartbeatTask?.cancel()
+        let intervalNs = heartbeatIntervalNanoseconds
         heartbeatTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 await self.sendCurrentForegroundHeartbeat()
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -1194,6 +1465,7 @@ public final class AppCoordinator {
             expectedStartAbstime: app.rootStartAbstime
         )
         if ok {
+            lastErrorMessage = nil
             bannerNotice = l10n.noticeGracefulQuitSent(app.name)
             refreshSnapshot()
         } else {
@@ -1215,6 +1487,7 @@ public final class AppCoordinator {
             )
             switch outcome {
             case .restarted, .launched:
+                self.lastErrorMessage = nil
                 self.bannerNotice = self.l10n.noticeHostRestarted(entry.client)
                 self.refreshSnapshot()
             case .cliReloadHintNeeded(let client):
@@ -1265,6 +1538,21 @@ public final class AppCoordinator {
         FileManager.default.isExecutableFile(atPath: proxyBinaryPath)
     }
 
+    /// Asynchronously checks `proxyBinaryPath` off the Main Thread and caches the result
+    /// so SwiftUI view rendering never performs synchronous filesystem syscalls.
+    public func refreshProxyBinaryInstalled() {
+        let path = proxyBinaryPath
+        Task.detached(priority: .utility) { [weak self] in
+            let installed = FileManager.default.isExecutableFile(atPath: path)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.cachedProxyBinaryInstalled != installed {
+                    self.cachedProxyBinaryInstalled = installed
+                }
+            }
+        }
+    }
+
     public func proxyCommandString(serverId: String, clientFlag: String) -> String {
         "\(proxyBinaryPath) proxy --server-id \(serverId) --client \(clientFlag)"
     }
@@ -1296,6 +1584,7 @@ public final class AppCoordinator {
             switch result {
             case .installed(let version), .alreadyUpToDate(let version):
                 self.helperInstallState = .idle
+                self.refreshProxyBinaryInstalled()
                 self.bannerNotice = self.l10n.helperInstalledNotice(version: version)
                 await self.client.reconnectNow()
                 self.refreshSnapshot()
@@ -1326,6 +1615,7 @@ public final class AppCoordinator {
             switch result {
             case .installed(let version), .alreadyUpToDate(let version):
                 self.helperInstallState = .idle
+                self.refreshProxyBinaryInstalled()
                 self.bannerNotice = self.l10n.helperInstalledNotice(version: version)
                 await self.client.reconnectNow()
                 self.refreshSnapshot()
@@ -1359,6 +1649,12 @@ public final class AppCoordinator {
             case .uninstalled:
                 self.helperInstallState = .idle
                 self.snapshot = nil
+                self.updateMenuBarSummary(
+                    title: "MCP Pulse",
+                    iconName: "bolt.slash",
+                    pressure: .unknown("unknown")
+                )
+                self.refreshProxyBinaryInstalled()
                 self.bannerNotice = self.l10n.helperUninstalledNotice
                 await self.client.reconnectNow()
             case .aborted(let reason):
@@ -1724,6 +2020,7 @@ public final class AppCoordinator {
                 if self.pendingCascadeUnwrap?.client == clientName && self.pendingCascadeUnwrap?.server == server {
                     self.pendingCascadeUnwrap = nil
                 }
+                self.lastErrorMessage = nil
                 self.bannerNotice = self.l10n.noticeUnwrap(client: clientName, server: server, dryRun: dryRun)
                 self.refreshSnapshot()
                 self.refreshAudit()
@@ -1830,6 +2127,9 @@ public final class AppCoordinator {
                 warningNotice = result.warnings.joined(separator: " · ")
             }
             if !result.synced.isEmpty {
+                if result.skippedConflicts.isEmpty {
+                    lastErrorMessage = nil
+                }
                 bannerNotice = l10n.noticeSyncCompleted(
                     count: result.synced.count,
                     server: sourceServer,
@@ -1891,6 +2191,7 @@ public final class AppCoordinator {
                 idempotencyKey: key
             )
         }
+        lastErrorMessage = nil
         bannerNotice = l10n.noticeProfileSaved(name: trimmed)
         refreshSnapshot()
         refreshAudit()
@@ -2026,6 +2327,7 @@ public final class AppCoordinator {
                 if !dryRun {
                     self.intentTracker.settle(actionId: actionId)
                 }
+                self.lastErrorMessage = nil
                 if let notice {
                     self.bannerNotice = notice
                 }
@@ -2081,7 +2383,7 @@ public final class AppCoordinator {
         force: Bool = false
     ) {
         guard let vm = dashboardViewModel else { return }
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let preview = try await self.client.killProcess(
@@ -2120,7 +2422,6 @@ public final class AppCoordinator {
                 }
             }
         }
-        vm.trackTask(task)
     }
 
     private func killActionId(for modal: KillModalState) -> String {
@@ -2181,6 +2482,7 @@ public final class AppCoordinator {
                 )
                 self.intentTracker.settle(actionId: actionId)
                 self.dashboardViewModel?.killModal = nil
+                self.lastErrorMessage = nil
                 self.bannerNotice = self.l10n.noticeKillingPid(
                     pid: accepted.pid,
                     jobPrefix: String(accepted.jobId.uuidString.prefix(8))
@@ -2210,7 +2512,7 @@ public final class AppCoordinator {
 
     private func pollKillJob(jobId: UUID) {
         guard let vm = dashboardViewModel else { return }
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -2220,6 +2522,7 @@ public final class AppCoordinator {
                     self.dashboardViewModel?.activeJobs[jobId] = status
                     if status.state == .completed || status.state == .failed {
                         if status.state == .completed {
+                            self.lastErrorMessage = nil
                             self.bannerNotice = self.l10n.noticeKillCompleted(
                                 pid: status.pid,
                                 freedMb: status.freedMb
@@ -2236,7 +2539,6 @@ public final class AppCoordinator {
                 }
             }
         }
-        vm.trackTask(task)
     }
 
     // MARK: - v2.4 Dev Ports Discovery, Zero-Background-Polling & Frozen Kill Modal
@@ -2311,37 +2613,87 @@ public final class AppCoordinator {
             cachedDevPortsCount = nil
             return
         }
-        let task = Task { @MainActor [weak self] in
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        portsFetchGeneration &+= 1
+        let fetchGen = portsFetchGeneration
+        let includeAll = vm.portsShowAll
+        vm.isLoadingDevPorts = true
+        vm.devPortsError = nil
+
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
-            await self.performDevPortsFetch(refresh: refresh)
+            await self.performDevPortsFetch(
+                refresh: refresh,
+                includeAll: includeAll,
+                fetchGen: fetchGen,
+                expectedDashboardId: expectedDashboardId,
+                expectedDashboardGen: expectedDashboardGen
+            )
         }
-        vm.trackTask(task)
     }
 
     private func performDevPortsFetch(refresh: Bool) async {
         guard let vm = dashboardViewModel else { return }
         guard isConnected && supportsDevPorts else { return }
+        let expectedDashboardId = ObjectIdentifier(vm)
+        let expectedDashboardGen = dashboardGeneration
+        portsFetchGeneration &+= 1
+        let fetchGen = portsFetchGeneration
+        let includeAll = vm.portsShowAll
         vm.isLoadingDevPorts = true
         vm.devPortsError = nil
-        defer { self.dashboardViewModel?.isLoadingDevPorts = false }
+        await performDevPortsFetch(
+            refresh: refresh,
+            includeAll: includeAll,
+            fetchGen: fetchGen,
+            expectedDashboardId: expectedDashboardId,
+            expectedDashboardGen: expectedDashboardGen
+        )
+    }
+
+    private func performDevPortsFetch(
+        refresh: Bool,
+        includeAll: Bool,
+        fetchGen: UInt64,
+        expectedDashboardId: ObjectIdentifier,
+        expectedDashboardGen: UInt64
+    ) async {
+        guard isConnected && supportsDevPorts else { return }
+        defer {
+            if self.portsFetchGeneration == fetchGen,
+               self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen)
+            {
+                self.dashboardViewModel?.isLoadingDevPorts = false
+            }
+        }
 
         do {
-            let includeAll = vm.portsShowAll
             let response = try await client.listDevPorts(refresh: refresh, includeAll: includeAll)
-            if !Task.isCancelled, let currentVm = dashboardViewModel {
-                currentVm.devPortsSnapshot = response
-                currentVm.devPortsError = nil
-                cachedDevPortsCount = response.groups.count
+            guard !Task.isCancelled,
+                  self.portsFetchGeneration == fetchGen,
+                  self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                  let currentVm = dashboardViewModel
+            else {
+                return
             }
+            currentVm.devPortsSnapshot = response
+            currentVm.devPortsError = nil
+            cachedDevPortsCount = response.groups.count
         } catch {
-            if !Task.isCancelled, let currentVm = dashboardViewModel {
-                if let apiErr = error as? ApiError,
-                   apiErr.code == .errUnsupportedCommand || apiErr.code == .errInvalidJson
-                {
-                    currentVm.devPortsError = l10n.portsRequiresDaemonV24Title
-                } else {
-                    currentVm.devPortsError = friendlyErrorMessage(error)
-                }
+            guard !Task.isCancelled,
+                  self.portsFetchGeneration == fetchGen,
+                  self.isCurrentDashboard(expectedDashboardId, generation: expectedDashboardGen),
+                  let currentVm = dashboardViewModel
+            else {
+                return
+            }
+            if let apiErr = error as? ApiError,
+               apiErr.code == .errUnsupportedCommand || apiErr.code == .errInvalidJson
+            {
+                currentVm.devPortsError = l10n.portsRequiresDaemonV24Title
+            } else {
+                currentVm.devPortsError = friendlyErrorMessage(error)
             }
         }
     }
@@ -2396,7 +2748,7 @@ public final class AppCoordinator {
         let openSeq = portKillOpenSeq
         let idempotencyKey = UUID().uuidString.lowercased()
 
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 if self.portKillOpenSeq == openSeq {
@@ -2439,7 +2791,6 @@ public final class AppCoordinator {
                 }
             }
         }
-        vm.trackTask(task)
     }
 
     private func handlePreparePortKillResponse(
@@ -2505,7 +2856,7 @@ public final class AppCoordinator {
         let targetOwners = modal.targetOwners
         let includeAll = vm.portsShowAll
 
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             do {
                 if let submitted = uncertainSubmission {
@@ -2688,7 +3039,6 @@ public final class AppCoordinator {
                 self.dashboardViewModel?.portKillModal?.errorMessage = self.friendlyErrorMessage(error)
             }
         }
-        vm.trackTask(task)
     }
 
     public func executePortKill() {
@@ -2726,7 +3076,7 @@ public final class AppCoordinator {
         modal.retryableErrorCode = nil
         vm.portKillModal = modal
 
-        let task = Task { @MainActor [weak self] in
+        vm.trackTask { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let response = try await self.client.killPort(
@@ -2767,7 +3117,6 @@ public final class AppCoordinator {
                 }
             }
         }
-        vm.trackTask(task)
     }
 
     public func dismissPortKillModal() {
@@ -2797,6 +3146,24 @@ public final class AppCoordinator {
     }
 
     // MARK: - Error Helpers
+
+    private static func isPassiveTransportDisconnect(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let sockErr = error as? SocketClientError {
+            switch sockErr {
+            case .notConnected, .connectionFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if let frameErr = error as? FrameError, case .unexpectedEOF = frameErr {
+            return true
+        }
+        return false
+    }
 
     private func recordError(_ error: Error) {
         lastErrorMessage = friendlyErrorMessage(error)

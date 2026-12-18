@@ -190,7 +190,6 @@ struct McpTabView: View {
     @Bindable var vm: DashboardViewModel
 
     @State private var restartBannerExpanded = false
-    @State private var showWrapAllSafeSheet = false
     @State private var sharingEntry: McpEntryDto? = nil
 
     private var l10n: L10n { coordinator.l10n }
@@ -322,8 +321,8 @@ struct McpTabView: View {
         .onAppear {
             initializeDefaultFilterIfNeeded()
         }
-        .onChange(of: coordinator.snapshot) { _, newSnapshot in
-            guard let newSnapshot else { return }
+        .onChange(of: coordinator.snapshot?.seq) { _, _ in
+            guard let newSnapshot = coordinator.snapshot else { return }
             if vm.mcpStatusFilter == nil {
                 vm.mcpStatusFilter = McpFilterState.defaultStatusFilter(for: newSnapshot.mcps)
             }
@@ -332,9 +331,6 @@ struct McpTabView: View {
             {
                 vm.mcpClientFilter = nil
             }
-        }
-        .sheet(isPresented: $showWrapAllSafeSheet) {
-            WrapAllSafePreviewSheet(coordinator: coordinator)
         }
         .sheet(item: $sharingEntry) { entry in
             ShareServerSheet(coordinator: coordinator, entry: entry)
@@ -366,7 +362,7 @@ struct McpTabView: View {
             Spacer()
 
             Button {
-                showWrapAllSafeSheet = true
+                coordinator.showWrapAllSafeSheet = true
             } label: {
                 Label(
                     l10n.mcpWrapAllSafeButton(count: eligibleWrapAllSafeCount),
@@ -670,6 +666,8 @@ struct McpTabView: View {
             targetBundleIds = ["com.exafunction.windsurf"]
         case "antigravity":
             targetBundleIds = ["com.google.antigravity"]
+        case "orca":
+            targetBundleIds = ["com.stablyai.orca"]
         default:
             targetBundleIds = []
         }
@@ -854,7 +852,10 @@ private struct McpCardRow: View {
                         if !entry.realHost.isEmpty
                             && entry.realHost.lowercased() != entry.client.lowercased()
                             && entry.realHost.lowercased() != l10n.clientDisplayName(entry.client).lowercased() {
-                            StatusPillBadge(text: "Config: \(l10n.clientDisplayName(entry.client))", color: .secondary)
+                            StatusPillBadge(
+                                text: l10n.mcpConfigSourceBadge(l10n.clientDisplayName(entry.client)),
+                                color: .secondary
+                            )
                         }
 
                         if entry.isRemote {
@@ -1202,7 +1203,7 @@ private struct McpCardRow: View {
                     .font(.caption)
                     .disabled(!coordinator.isConnected || coordinator.isBusyAction)
 
-                    let helperInstalled = coordinator.isProxyBinaryInstalled
+                    let helperInstalled = coordinator.cachedProxyBinaryInstalled
                     Button {
                         if let sid = targetServerId {
                             coordinator.copyProxyCommand(serverId: sid, client: entry.client)
@@ -1326,7 +1327,7 @@ private struct McpCardRow: View {
 
 // MARK: - WrapAllSafe Preview & Partial-Failure Recovery Modal
 
-private struct WrapAllSafePreviewSheet: View {
+struct WrapAllSafePreviewSheet: View {
     @Bindable var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
 

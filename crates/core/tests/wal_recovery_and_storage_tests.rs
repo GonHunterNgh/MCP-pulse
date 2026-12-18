@@ -749,3 +749,242 @@ fn test_flag_verifier_lazy_respawn_rearm_and_external_clear() {
     assert!(FlagVerifierConfig::default().spawn_grace_ticks > 0);
     assert!(mcp_pulse_core::config::flag_verifier::current_mach_abstime() > 0);
 }
+
+#[test]
+fn test_wal_preserves_dotfile_symlink_on_disable_and_enable() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let dotfiles_dir = tmp.path().join("dotfiles");
+    let client_dir = tmp.path().join("client");
+    let stash_dir = tmp.path().join("stash");
+    let backups_dir = tmp.path().join("backups");
+    let audit_dir = tmp.path().join("audit");
+    for d in [
+        &dotfiles_dir,
+        &client_dir,
+        &stash_dir,
+        &backups_dir,
+        &audit_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let real_cfg = dotfiles_dir.join("mcp_config.json");
+    fs::write(&real_cfg, ANTIGRAVITY_SAMPLE).unwrap();
+    fs::set_permissions(&real_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let symlink_cfg = client_dir.join("mcp_config.json");
+    symlink(&real_cfg, &symlink_cfg).unwrap();
+
+    let journal_path = tmp.path().join("journal.json");
+    let db = StateDb::open(&tmp.path().join("state.db")).unwrap();
+    let stash = Plaintext0600Stash::new(stash_dir, backups_dir);
+    let audit = AuditLog::new(audit_dir);
+    let wal = WalEngine::new(&journal_path, &stash, &db, &audit);
+
+    wal.execute_disable(
+        "tx-symlink-dis",
+        ClientId::Antigravity,
+        "claude-mem",
+        &symlink_cfg,
+        "test",
+        1_700_000_500,
+    )
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&symlink_cfg)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "disable WAL write MUST preserve symlink"
+    );
+    assert_eq!(fs::read_link(&symlink_cfg).unwrap(), real_cfg);
+    assert!(!fs::read_to_string(&real_cfg)
+        .unwrap()
+        .contains("claude-mem"));
+    assert_eq!(
+        fs::metadata(&real_cfg).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    wal.execute_enable(
+        "tx-symlink-en",
+        ClientId::Antigravity,
+        "claude-mem",
+        &symlink_cfg,
+        "test",
+        1_700_000_510,
+    )
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&symlink_cfg)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "enable WAL write MUST preserve symlink"
+    );
+    assert_eq!(fs::read_link(&symlink_cfg).unwrap(), real_cfg);
+    assert!(fs::read_to_string(&real_cfg)
+        .unwrap()
+        .contains("secret-wal-token"));
+}
+
+#[test]
+fn test_flag_verifier_hermes_exempt_from_stash_and_remove_escalation() {
+    let hermes_raw = r#"# Hermes YAML config
+mcp_servers:
+  codegraph:
+    command: codegraph-mcp
+    enabled: true
+"#;
+    let env = TestEnv::new("config.yaml", hermes_raw);
+    let wal = env.wal();
+    let t0 = 1_700_000_000i64;
+    let edited_abstime = 1_000_000_000u64;
+
+    let dis = wal
+        .execute_disable(
+            "tx-hermes-dis-1",
+            ClientId::Hermes,
+            "codegraph",
+            &env.target_path,
+            "mcp-pulse",
+            t0,
+        )
+        .unwrap();
+    assert_eq!(dis.strategy_used, DisableStrategy::ToggleFlag);
+
+    let verifier = FlagVerifier::with_config(FlagVerifierConfig {
+        floor_ttl_secs: 86_400,
+        max_rearm_secs: 7 * 86_400,
+        spawn_grace_ticks: 5_000,
+    });
+    verifier
+        .record_flag_disable(
+            &env.db,
+            ClientId::Hermes,
+            "codegraph",
+            &dis.sha256_after,
+            t0,
+            edited_abstime,
+        )
+        .unwrap();
+
+    // Even when Hermes respawns past spawn_grace_ticks, FlagVerifier MUST NOT escalate to StashAndRemove.
+    let events = verifier
+        .on_live_snapshot(
+            &env.db,
+            Some(&env.audit),
+            &[LiveMcpObservation {
+                client: Some(ClientId::Hermes),
+                server_name: "codegraph".into(),
+                pid: 4242,
+                start_abstime: edited_abstime + 50_000,
+            }],
+            t0 + 60,
+        )
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(
+        env.db
+            .get_strategy_override(ClientId::Hermes, "codegraph")
+            .unwrap(),
+        None
+    );
+    assert!(env
+        .db
+        .get_flag_pending(ClientId::Hermes, "codegraph")
+        .unwrap()
+        .is_none());
+
+    // Defense-in-depth: even if a legacy StashAndRemove override exists in state.db, WAL keeps Hermes ToggleFlag!
+    env.db
+        .set_strategy_override(
+            ClientId::Hermes,
+            "codegraph",
+            DisableStrategy::StashAndRemove,
+            "LEGACY",
+            t0 + 61,
+        )
+        .unwrap();
+    let dis2 = wal
+        .execute_disable(
+            "tx-hermes-dis-2",
+            ClientId::Hermes,
+            "codegraph",
+            &env.target_path,
+            "mcp-pulse",
+            t0 + 62,
+        )
+        .unwrap();
+    assert_eq!(dis2.strategy_used, DisableStrategy::ToggleFlag);
+    assert!(fs::read_to_string(&env.target_path)
+        .unwrap()
+        .contains("codegraph:"));
+    assert!(env
+        .stash
+        .read_stash(ClientId::Hermes, "codegraph")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn test_state_db_hardens_wal_and_shm_permissions_to_0600() {
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("state.db");
+    let wal_path = db_dir.path().join("state.db-wal");
+    let shm_path = db_dir.path().join("state.db-shm");
+
+    // 1. Fresh DB open + write forces WAL/SHM creation; keep connection alive while checking modes.
+    {
+        let db = StateDb::open(&db_path).unwrap();
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        db.put_idempotency("perm-key", r#"{"ok":true}"#, 1_700_000_000)
+            .unwrap();
+        assert!(wal_path.exists());
+        assert!(shm_path.exists());
+
+        // Simulate overly permissive sidecar files created by another opener / default umask
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&shm_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Opening StateDb MUST harden both -wal and -shm back to 0600
+        let _db2 = StateDb::open(&db_path).unwrap();
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&shm_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // 2. When -wal / -shm do not exist, StateDb::open ignores NotFound cleanly
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    let db3 = StateDb::open(&db_path).unwrap();
+    assert_eq!(
+        fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    if wal_path.exists() {
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    if shm_path.exists() {
+        assert_eq!(
+            fs::metadata(&shm_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    drop(db3);
+}

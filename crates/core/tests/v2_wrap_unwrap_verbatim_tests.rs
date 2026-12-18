@@ -585,3 +585,224 @@ command = "zeta"
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn test_unwrap_and_kill_switch_skip_user_modified_live_entry_and_preserve_vscode_jsonc() {
+    let h = WrapHarness::new();
+    let ag_path = ClientId::Antigravity.default_config_path(h._tmp.path());
+    let vs_path = ClientId::VsCode.default_config_path(h._tmp.path());
+    let cur_path = ClientId::Cursor.default_config_path(h._tmp.path());
+    for p in [&ag_path, &vs_path, &cur_path] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    let orig_ag = r#"{
+  "mcpServers": {
+    "claude-mem": {
+      "command": "bun",
+      "args": ["mem.js"],
+      "env": { "KEY": "ag-secret" }
+    }
+  }
+}
+"#;
+    // VS Code config using JSONC comments and trailing commas
+    let orig_vs_jsonc = r#"{
+  // VS Code MCP servers
+  "servers": {
+    "codegraph": {
+      "type": "stdio",
+      "command": "codegraph-mcp",
+      "args": ["--workspace", "/tmp/ws",],
+      "env": {
+        "API_KEY": "vs-secret",
+      },
+    },
+  },
+}
+"#;
+    let orig_cur = r#"{
+  "mcpServers": {
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    }
+  }
+}
+"#;
+    fs::write(&ag_path, orig_ag).unwrap();
+    fs::write(&vs_path, orig_vs_jsonc).unwrap();
+    fs::write(&cur_path, orig_cur).unwrap();
+
+    let engine = h.engine();
+    let ag_w = engine
+        .wrap_server(ClientId::Antigravity, "claude-mem", &ag_path, false)
+        .unwrap();
+    let vs_w = engine
+        .wrap_server(ClientId::VsCode, "codegraph", &vs_path, false)
+        .unwrap();
+    let cur_w = engine
+        .wrap_server(ClientId::Cursor, "context7", &cur_path, false)
+        .unwrap();
+
+    // VS Code JSONC wrap must preserve comments while removing secrets
+    let vs_wrapped = fs::read_to_string(&vs_path).unwrap();
+    assert!(vs_wrapped.contains("// VS Code MCP servers"));
+    assert!(!vs_wrapped.contains("vs-secret"));
+
+    // 1. Unwrap unmodified VS Code JSONC first to confirm verbatim JSONC restore + status == "UNWRAPPED"
+    let vs_unwrapped = engine
+        .unwrap_server(ClientId::VsCode, "codegraph", &vs_path, false)
+        .unwrap();
+    assert_eq!(vs_unwrapped.status, "UNWRAPPED");
+    assert_eq!(fs::read_to_string(&vs_path).unwrap(), orig_vs_jsonc);
+
+    // Re-wrap VS Code so we can test manual edit guard on both command change and remote URL change
+    let vs_w2 = engine
+        .wrap_server(ClientId::VsCode, "codegraph", &vs_path, false)
+        .unwrap();
+    assert_eq!(vs_w.server_id, vs_w2.server_id);
+
+    // User manually edits VS Code entry to a custom command (no longer mcp-pulse proxy)
+    let user_edited_vs = r#"{
+  // VS Code MCP servers
+  "servers": {
+    "codegraph": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["my-custom-codegraph.js"],
+    },
+  },
+}
+"#;
+    fs::write(&vs_path, user_edited_vs).unwrap();
+
+    // Dry-run unwrap MUST report USER_MODIFIED_SKIPPED without deleting DB row or touching file
+    let dry_skip = engine
+        .unwrap_server(ClientId::VsCode, "codegraph", &vs_path, true)
+        .unwrap();
+    assert_eq!(dry_skip.status, "USER_MODIFIED_SKIPPED");
+    assert!(dry_skip.dry_run);
+    assert_eq!(dry_skip.sha256_before, dry_skip.sha256_after);
+    assert!(dry_skip.backup_path.is_none());
+    assert!(h.db.get_wrapped_server(&vs_w2.server_id).unwrap().is_some());
+    assert_eq!(fs::read_to_string(&vs_path).unwrap(), user_edited_vs);
+
+    // Real unwrap MUST skip overwriting live config, clean stale DB row, and audit USER_MODIFIED_SKIPPED
+    let live_skip = engine
+        .unwrap_server_at(
+            "tx-unwrap-user-mod-vs",
+            ClientId::VsCode,
+            "codegraph",
+            &vs_path,
+            false,
+            "test-caller",
+            1_700_000_000,
+        )
+        .unwrap();
+    assert_eq!(live_skip.status, "USER_MODIFIED_SKIPPED");
+    assert!(!live_skip.dry_run);
+    assert_eq!(live_skip.sha256_before, live_skip.sha256_after);
+    assert!(live_skip.backup_path.is_none());
+    assert_eq!(fs::read_to_string(&vs_path).unwrap(), user_edited_vs);
+    assert!(h.db.get_wrapped_server(&vs_w2.server_id).unwrap().is_none());
+    let audit_entries = h.audit.read_entries_for_date("2023-11-14").unwrap();
+    assert!(audit_entries
+        .iter()
+        .any(|e| e.tx_id == "tx-unwrap-user-mod-vs" && e.outcome == "USER_MODIFIED_SKIPPED"));
+
+    // User manually migrates Cursor entry to a remote URL while leaving Antigravity unmodified;
+    // activate disable-v2 kill-switch and run unwrap_all:
+    let user_edited_cur = r#"{
+  "mcpServers": {
+    "context7": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp"
+    }
+  }
+}
+"#;
+    fs::write(&cur_path, user_edited_cur).unwrap();
+    fs::write(h.paths.disable_v2_path(), b"1").unwrap();
+
+    let outcomes = engine.unwrap_all(false).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    let ag_out = outcomes
+        .iter()
+        .find(|o| o.server_id == ag_w.server_id)
+        .unwrap();
+    let cur_out = outcomes
+        .iter()
+        .find(|o| o.server_id == cur_w.server_id)
+        .unwrap();
+    assert_eq!(ag_out.status, "UNWRAPPED");
+    assert_eq!(cur_out.status, "USER_MODIFIED_SKIPPED");
+    assert_eq!(cur_out.sha256_before, cur_out.sha256_after);
+
+    // Antigravity restored verbatim; Cursor manual remote edit preserved untouched; DB clean!
+    assert_eq!(fs::read_to_string(&ag_path).unwrap(), orig_ag);
+    assert_eq!(fs::read_to_string(&cur_path).unwrap(), user_edited_cur);
+    assert!(h.db.list_wrapped_servers().unwrap().is_empty());
+
+    // Clear kill-switch and verify:
+    // (a) Stashed wrapped entry unwraps with status == "UNWRAPPED_STASHED"
+    // (b) ToggleFlag-disabled wrapped entry still matches canonical stub and unwraps with status == "UNWRAPPED"
+    fs::remove_file(h.paths.disable_v2_path()).unwrap();
+    let wal = WalEngine::new(&h.paths.journal_path, &h.stash, &h.db, &h.audit);
+
+    engine
+        .wrap_server(ClientId::Antigravity, "claude-mem", &ag_path, false)
+        .unwrap();
+    wal.execute_disable(
+        "tx-stash-before-unwrap",
+        ClientId::Antigravity,
+        "claude-mem",
+        &ag_path,
+        "test",
+        1_700_000_050,
+    )
+    .unwrap();
+    let stashed_out = engine
+        .unwrap_server(ClientId::Antigravity, "claude-mem", &ag_path, false)
+        .unwrap();
+    assert_eq!(stashed_out.status, "UNWRAPPED_STASHED");
+
+    let oc_path = ClientId::OpenCodeJsonc.default_config_path(h._tmp.path());
+    fs::create_dir_all(oc_path.parent().unwrap()).unwrap();
+    fs::write(
+        &oc_path,
+        r#"{
+  "mcp": {
+    "pw": {
+      "type": "local",
+      "command": ["npx", "@playwright/mcp"],
+      "enabled": true
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    engine
+        .wrap_server(ClientId::OpenCodeJsonc, "pw", &oc_path, false)
+        .unwrap();
+    wal.execute_disable(
+        "tx-oc-flag-disable",
+        ClientId::OpenCodeJsonc,
+        "pw",
+        &oc_path,
+        "test",
+        1_700_000_060,
+    )
+    .unwrap();
+    let oc_unwrapped = engine
+        .unwrap_server(ClientId::OpenCodeJsonc, "pw", &oc_path, false)
+        .unwrap();
+    assert_eq!(oc_unwrapped.status, "UNWRAPPED");
+    let oc_list = adapter_for(ClientId::OpenCodeJsonc)
+        .list_servers(&fs::read_to_string(&oc_path).unwrap())
+        .unwrap();
+    assert_eq!(oc_list.len(), 1);
+    assert!(!oc_list[0].enabled);
+    assert_eq!(oc_list[0].command.as_deref(), Some("npx"));
+}

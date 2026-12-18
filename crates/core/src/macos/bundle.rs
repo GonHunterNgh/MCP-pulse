@@ -48,6 +48,16 @@ impl BundleIdCache {
 
     pub fn lookup(&mut self, bundle_or_plist: &Path) -> BundlePlistLookup {
         let (app_root, plist_path) = resolve_app_and_plist_paths(bundle_or_plist);
+        self.lookup_resolved(app_root, plist_path)
+    }
+
+    fn lookup_canonical_app_root(&mut self, canon_app_root: &Path) -> BundlePlistLookup {
+        let app_root = canon_app_root.to_path_buf();
+        let plist_path = app_root.join("Contents").join("Info.plist");
+        self.lookup_resolved(app_root, plist_path)
+    }
+
+    fn lookup_resolved(&mut self, app_root: PathBuf, plist_path: PathBuf) -> BundlePlistLookup {
         let plist_mtime = fs::metadata(&plist_path).and_then(|m| m.modified()).ok();
         let cache_key = (app_root.clone(), plist_mtime);
         if let Some(cached) = self.entries.get(&cache_key) {
@@ -57,7 +67,10 @@ impl BundleIdCache {
             self.entries.clear();
         }
         let result = read_bundle_plist_uncached(&plist_path, &app_root);
-        self.entries.insert(cache_key, result.clone());
+        // Avoid caching transient unreadable reads when Info.plist exists on disk (e.g. chmod/plutil hiccup).
+        if matches!(result, BundlePlistLookup::Parsed(_)) || plist_mtime.is_none() {
+            self.entries.insert(cache_key, result.clone());
+        }
         result
     }
 }
@@ -72,6 +85,13 @@ pub fn lookup_bundle_plist_cached(bundle_or_plist: &Path) -> BundlePlistLookup {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     guard.lookup(bundle_or_plist)
+}
+
+fn lookup_bundle_plist_cached_canonical(canon_app_root: &Path) -> BundlePlistLookup {
+    let mut guard = global_bundle_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.lookup_canonical_app_root(canon_app_root)
 }
 
 pub fn resolve_bundle_id(bundle_or_plist: &Path) -> Option<String> {
@@ -133,27 +153,12 @@ pub fn identify_bundled_ai_host(exe_path: &str) -> Option<&'static str> {
     computed
 }
 
-/// Fail-closed host identification for kill/denylist protection checks: reuses positive
-/// cache hits and deterministic non-bundle misses, but re-verifies any cached negative
-/// `.app` bundle lookup fresh so a transient metadata failure never weakens protection.
+/// Fail-closed host identification for kill/denylist protection checks: trusts fresh
+/// deterministic cache hits (both positive and negative), while `identify_bundled_ai_host_uncached`
+/// never negatively caches `BundlePlistLookup::Unreadable` so transient metadata failures
+/// re-verify fresh on the next call.
 pub fn identify_bundled_ai_host_for_protection(exe_path: &str) -> Option<&'static str> {
-    if exe_path.is_empty() {
-        return None;
-    }
-    if let Some(host) = identify_bundled_ai_host(exe_path) {
-        return Some(host);
-    }
-    if !exe_path.contains(".app/") && !exe_path.ends_with(".app") {
-        return None;
-    }
-    let (fresh, cacheable) = identify_bundled_ai_host_uncached(exe_path);
-    if fresh.is_some() && cacheable {
-        let mut cache = global_identified_host_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.insert(exe_path.to_string(), (Instant::now(), fresh));
-    }
-    fresh
+    identify_bundled_ai_host(exe_path)
 }
 
 fn identify_bundled_ai_host_uncached(exe_path: &str) -> (Option<&'static str>, bool) {
@@ -169,10 +174,15 @@ fn identify_bundled_ai_host_uncached(exe_path: &str) -> (Option<&'static str>, b
     let Some(canon_app_root) = canonical_outermost_app_root(exe_path) else {
         return (None, false);
     };
-    match lookup_bundle_plist_cached(&canon_app_root) {
+    match lookup_bundle_plist_cached_canonical(&canon_app_root) {
         BundlePlistLookup::Parsed(info) => {
-            if let Some(host) = info.bundle_id.as_deref().and_then(map_bundle_id_to_host) {
-                return (Some(host), true);
+            if let Some(bid) = info
+                .bundle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return (map_bundle_id_to_host(bid), true);
             }
             if let Some(id) = static_signing_identifier(&canon_app_root) {
                 return (map_bundle_id_to_host(&id), true);
@@ -391,5 +401,75 @@ pub fn parse_plist_string_key(xml: &str, key_name: &str) -> Option<String> {
         None
     } else {
         Some(val.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_protection_lookup_caches_deterministic_negative_but_not_unreadable() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Deterministic non-AI `.app` with readable Info.plist IS negatively cached.
+        let non_ai_app = tmp.path().join("NotesApp.app");
+        let non_ai_contents = non_ai_app.join("Contents");
+        let non_ai_exe = non_ai_contents.join("MacOS").join("NotesApp");
+        fs::create_dir_all(non_ai_exe.parent().unwrap()).unwrap();
+        fs::write(&non_ai_exe, b"#!/bin/sh\n").unwrap();
+        fs::write(
+            non_ai_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.notes</string></dict></plist>"#,
+        )
+        .unwrap();
+
+        let non_ai_exe_str = non_ai_exe.to_string_lossy().into_owned();
+        assert_eq!(
+            identify_bundled_ai_host_for_protection(&non_ai_exe_str),
+            None
+        );
+        {
+            let cache = global_identified_host_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.get(&non_ai_exe_str).map(|(_, v)| *v), Some(None));
+        }
+
+        // 2. Unreadable Info.plist is NEVER negatively cached so protection fails closed once readable.
+        let cursor_app = tmp.path().join("DelayedCursor.app");
+        let cursor_contents = cursor_app.join("Contents");
+        let cursor_exe = cursor_contents.join("MacOS").join("Cursor");
+        fs::create_dir_all(cursor_exe.parent().unwrap()).unwrap();
+        fs::write(&cursor_exe, b"#!/bin/sh\n").unwrap();
+
+        let cursor_exe_str = cursor_exe.to_string_lossy().into_owned();
+        assert_eq!(
+            identify_bundled_ai_host_for_protection(&cursor_exe_str),
+            None
+        );
+        {
+            let cache = global_identified_host_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache.contains_key(&cursor_exe_str),
+                "unreadable bundle must never be negatively cached"
+            );
+        }
+
+        // Now write Cursor's Info.plist -> next protection check MUST immediately see Cursor!
+        fs::write(
+            cursor_contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{CURSOR_BUNDLE_ID}</string></dict></plist>"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            identify_bundled_ai_host_for_protection(&cursor_exe_str),
+            Some("Cursor")
+        );
     }
 }

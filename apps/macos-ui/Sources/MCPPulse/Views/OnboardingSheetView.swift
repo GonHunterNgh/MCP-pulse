@@ -206,9 +206,14 @@ struct OnboardingSheetView: View {
                 HStack(spacing: 10) {
                     Button {
                         isWrappingSafe = true
+                        coordinator.lastErrorMessage = nil
                         Task { @MainActor in
                             defer { isWrappingSafe = false }
-                            wrapExecutedResult = try? await coordinator.executeWrapAllSafe()
+                            do {
+                                wrapExecutedResult = try await coordinator.executeWrapAllSafe()
+                            } catch {
+                                coordinator.lastErrorMessage = l10n.friendlyError(error)
+                            }
                         }
                     } label: {
                         Label(l10n.onboardingWrapAllNowButton, systemImage: "bolt.shield.fill")
@@ -223,18 +228,52 @@ struct OnboardingSheetView: View {
                 }
 
                 if let execRes = wrapExecutedResult {
-                    Text(
-                        l10n.wrapAllSafeSuccessSummary(
-                            wrapped: execRes.wrapped.count,
-                            skipped: execRes.skipped.count
+                    if !execRes.failed.isEmpty {
+                        Label(
+                            l10n.wrapAllSafePartialFailureSummary(
+                                wrapped: execRes.wrapped.count,
+                                failed: execRes.failed.count
+                            ),
+                            systemImage: "exclamationmark.triangle.fill"
                         )
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                    } else {
+                        Label(
+                            l10n.wrapAllSafeSuccessSummary(
+                                wrapped: execRes.wrapped.count,
+                                skipped: execRes.skipped.count
+                            ),
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                    }
                 } else if let preview = wrapPreviewResult {
-                    Text(l10n.wrapAllSafePreviewReady(count: preview.candidates.count + preview.wrapped.count))
+                    Text(l10n.wrapAllSafePreviewReady(count: preview.candidates.count))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if let err = coordinator.lastErrorMessage {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            coordinator.lastErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
 
                 if let policies = coordinator.snapshot?.autoWrap?.clients, !policies.isEmpty {
@@ -280,7 +319,11 @@ struct OnboardingSheetView: View {
         }
         .task(id: currentStep) {
             if currentStep == 3, coordinator.isConnected, wrapPreviewResult == nil {
-                wrapPreviewResult = try? await coordinator.previewWrapAllSafe()
+                do {
+                    wrapPreviewResult = try await coordinator.previewWrapAllSafe()
+                } catch {
+                    coordinator.lastErrorMessage = l10n.friendlyError(error)
+                }
             }
         }
     }

@@ -260,11 +260,22 @@ public struct SettingsEditorState: Equatable, Sendable {
     public mutating func syncFromSnapshot(_ snapshot: FullSnapshotDto) {
         let fresh = SettingsDraft(snapshot: snapshot)
         if !isDirty {
-            committed = fresh
-            draft = fresh
-        } else {
+            if committed != fresh {
+                committed = fresh
+            }
+            if draft != fresh {
+                draft = fresh
+            }
+        } else if committed != fresh {
             committed = fresh
         }
+    }
+
+    /// Pure non-mutating variant used by `AppCoordinator` to guard `@Observable` writes (`next != settingsEditor`).
+    public func synced(from snapshot: FullSnapshotDto) -> SettingsEditorState {
+        var next = self
+        next.syncFromSnapshot(snapshot)
+        return next
     }
 
     public mutating func forceResetFromSnapshot(_ snapshot: FullSnapshotDto) {

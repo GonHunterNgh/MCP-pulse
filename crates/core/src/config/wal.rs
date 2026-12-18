@@ -219,10 +219,13 @@ impl<'a> WalEngine<'a> {
     {
         self.ensure_no_active_tx()?;
 
-        let strategy = self
-            .db
-            .get_strategy_override(client, server_name)?
-            .unwrap_or_else(|| client.default_strategy());
+        let strategy = if client == ClientId::Hermes {
+            DisableStrategy::ToggleFlag
+        } else {
+            self.db
+                .get_strategy_override(client, server_name)?
+                .unwrap_or_else(|| client.default_strategy())
+        };
         let adapter = adapter_for(client);
 
         let raw_before_bytes = fs::read(target_path)?;
@@ -985,7 +988,7 @@ fn audit_action_for_op(op: WalOpKind) -> AuditAction {
     }
 }
 
-fn cleanup_leftover_tmp_files(target_path: &Path) {
+fn cleanup_leftover_tmp_files_in_dir(target_path: &Path) {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1000,6 +1003,17 @@ fn cleanup_leftover_tmp_files(target_path: &Path) {
                 if name.starts_with(&prefix) {
                     let _ = fs::remove_file(entry.path());
                 }
+            }
+        }
+    }
+}
+
+fn cleanup_leftover_tmp_files(target_path: &Path) {
+    cleanup_leftover_tmp_files_in_dir(target_path);
+    if fs::symlink_metadata(target_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(resolved) = fs::canonicalize(target_path) {
+            if resolved != target_path {
+                cleanup_leftover_tmp_files_in_dir(&resolved);
             }
         }
     }
@@ -1022,15 +1036,35 @@ fn atomic_write_target_inner(
     bytes: &[u8],
     adapter: Option<&dyn ConfigAdapter>,
 ) -> Result<()> {
-    let parent = target_path
+    let resolved_path: std::borrow::Cow<'_, Path> = match fs::symlink_metadata(target_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let real = fs::canonicalize(target_path).map_err(|e| {
+                CoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to resolve symlink target for {}: {e}",
+                        target_path.display()
+                    ),
+                ))
+            })?;
+            std::borrow::Cow::Owned(real)
+        }
+        Ok(_) => std::borrow::Cow::Borrowed(target_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::borrow::Cow::Borrowed(target_path)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let effective_target = resolved_path.as_ref();
+    let parent = effective_target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file_name = target_path
+    let file_name = effective_target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let mode = fs::metadata(target_path)
+    let mode = fs::metadata(effective_target)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
     let seq = TARGET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1055,7 +1089,7 @@ fn atomic_write_target_inner(
             ad.validate_syntax(&verify_raw)?;
         }
 
-        fs::rename(&tmp_path, target_path)?;
+        fs::rename(&tmp_path, effective_target)?;
         full_fsync_dir(parent)?;
         Ok(())
     })();
@@ -1072,4 +1106,60 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
     cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_write_preserves_symlink_and_fails_cleanly_on_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let dotfiles_dir = tmp.path().join("dotfiles");
+        let client_dir = tmp.path().join("client");
+        fs::create_dir_all(&dotfiles_dir).unwrap();
+        fs::create_dir_all(&client_dir).unwrap();
+
+        let real_target = dotfiles_dir.join("mcp_config.json");
+        fs::write(&real_target, b"{\"mcpServers\":{}}\n").unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link_path = client_dir.join("mcp_config.json");
+        symlink(&real_target, &link_path).unwrap();
+
+        let updated = b"{\"mcpServers\":{\"a\":{\"command\":\"node\"}}}\n";
+        atomic_write_target_raw(&link_path, updated).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink itself must remain a symlink"
+        );
+        assert_eq!(fs::read_link(&link_path).unwrap(), real_target);
+        assert_eq!(fs::read(&real_target).unwrap(), updated);
+        assert_eq!(fs::read(&link_path).unwrap(), updated);
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let missing_target = dotfiles_dir.join("does-not-exist.json");
+        let dangling_link = client_dir.join("dangling.json");
+        symlink(&missing_target, &dangling_link).unwrap();
+
+        let err = atomic_write_target_raw(&dangling_link, b"{}").unwrap_err();
+        assert!(matches!(err, CoreError::Io(_)));
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must not be replaced by a regular file"
+        );
+        assert!(!missing_target.exists());
+    }
 }

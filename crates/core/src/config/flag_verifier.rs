@@ -176,6 +176,36 @@ impl FlagVerifier {
             });
 
             if let Some(obs) = matched {
+                if rec.client == ClientId::Hermes {
+                    // Hermes YAML is strictly toggle-only (`enabled: false`): never escalate to
+                    // `StashAndRemove` so Hermes YAML blocks are never removed.
+                    db.delete_flag_pending(rec.client, &rec.server_name)?;
+                    if let Some(audit_log) = audit {
+                        let entry = AuditEntry {
+                            tx_id: format!(
+                                "flag-ignored-{}-{}-{}",
+                                rec.client.slug(),
+                                rec.server_name,
+                                obs.start_abstime
+                            ),
+                            timestamp_utc: AuditEntry::format_utc(now_epoch_secs),
+                            epoch_secs: now_epoch_secs,
+                            action: AuditAction::FlagIgnoredDetected,
+                            client: Some(rec.client),
+                            server_name: Some(rec.server_name.clone()),
+                            caller_exe: "mcp-pulsed".to_string(),
+                            pid: Some(obs.pid),
+                            freed_bytes: None,
+                            outcome: "FLAG_IGNORED_TOGGLE_ONLY".to_string(),
+                            detail: Some(
+                                "Hermes YAML is toggle-only; skipped StashAndRemove escalation"
+                                    .to_string(),
+                            ),
+                        };
+                        audit_log.append_idempotent(db, &entry)?;
+                    }
+                    continue;
+                }
                 db.set_strategy_override(
                     rec.client,
                     &rec.server_name,

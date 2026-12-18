@@ -1,9 +1,9 @@
 ---
 name: mcp-pulse
-description: Check macOS RAM, active/duplicate/orphan MCP servers, TCP listening dev ports, and toggle 9-client MCP configs safely via mcp-pulse v2.4.0 CLI instead of ps, lsof, or reading raw config files.
+description: Check macOS RAM, active/duplicate/orphan MCP servers, TCP listening dev ports, and toggle 9-client MCP configs safely via mcp-pulse v2.4.1 CLI instead of ps, lsof, or reading raw config files.
 ---
 
-# MCP Pulse Agent Tooling (v2.4.0)
+# MCP Pulse Agent Tooling (v2.4.1)
 
 1. **Always prefer `mcp-pulse` over `ps`, `lsof`, or reading the 9 client config files (`cursor`, `windsurf`, `claude_desktop`, `claude_code`, `vscode`, `codex`, `opencode`, `antigravity`, `hermes`) directly** (saves ~95% tokens and never exposes env secrets):
    - `mcp-pulse status --compact` — RAM pressure, running/duplicate/orphan counts, reclaimable MB.

@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use mcp_pulse_core::macos::code_sign::clock_uptime_raw_secs;
-use mcp_pulse_core::macos::proc_collect::{collect_descendant_pids, read_process_rusage_sample};
+use mcp_pulse_core::macos::proc_collect::{
+    collect_descendants_via_proc_listchildpids, read_process_footprint_bytes,
+    read_process_rusage_sample,
+};
 use mcp_pulse_ipc::broker_protocol::{
     BrokerPoolStatsDto, BrokerReport, LockOwnerDto, ProxyInstanceStateDto, SharedPoolEntryDto,
 };
@@ -379,6 +382,34 @@ pub struct PoolInstance {
     pub replay_queue: NotificationReplayQueue,
 }
 
+#[derive(Debug, Clone)]
+pub struct IdleRusageProbe {
+    pub footprint_bytes: Option<u64>,
+    pub samples: Vec<(u32, u64, u64)>,
+}
+
+/// Probes process memory footprint and (when `probe_tree_rusage` is true) CPU/disk rusage
+/// across `root_pid` and its descendants via `proc_listchildpids`. Designed to be called
+/// outside `core.pool` lock so JSON-RPC routing never stalls on kernel syscalls.
+pub fn probe_process_tree_idle_rusage(root_pid: u32, probe_tree_rusage: bool) -> IdleRusageProbe {
+    let footprint_bytes = read_process_footprint_bytes(root_pid);
+    let mut samples = Vec::new();
+    if probe_tree_rusage {
+        let mut pids = vec![root_pid];
+        pids.extend(collect_descendants_via_proc_listchildpids(root_pid));
+        samples.reserve(pids.len());
+        for check_pid in pids {
+            if let Some((_, cur_cpu_ns, cur_disk)) = read_process_rusage_sample(check_pid) {
+                samples.push((check_pid, cur_cpu_ns, cur_disk));
+            }
+        }
+    }
+    IdleRusageProbe {
+        footprint_bytes,
+        samples,
+    }
+}
+
 impl PoolInstance {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -453,16 +484,16 @@ impl PoolInstance {
         self.idle_since = None;
     }
 
-    pub fn is_idle_ready_4_signals(&mut self, now: Instant) -> bool {
+    /// Fast in-memory check for Signals 1 & 3 (zero child-tree syscalls).
+    pub fn passes_idle_rpc_signals(&mut self, now: Instant) -> bool {
         if self.state != ProxyInstanceStateDto::Active || self.dirty_draining {
             self.idle_since = None;
             return false;
         }
-        let Some(ref child) = self.child else {
+        if self.child.is_none() {
             self.idle_since = None;
             return false;
-        };
-        let pid = child.pid;
+        }
 
         // Signal 1: in_flight == 0 and no queued RPCs.
         if !self.in_flight.is_empty()
@@ -487,36 +518,43 @@ impl PoolInstance {
                 return false;
             }
         }
+        true
+    }
 
-        // Signals 2 & 4: upstream AND all descendant workers have cpu_pct <= 0.2% and disk_io < 4096B.
-        let mut pids_to_check = vec![pid];
-        pids_to_check.extend(collect_descendant_pids(pid));
+    /// Evaluates Signals 2 & 4 from pre-collected `(pid, cpu_ns, disk_bytes)` samples
+    /// gathered outside `core.pool` lock.
+    pub fn evaluate_idle_rusage_samples(
+        &mut self,
+        now: Instant,
+        samples: &[(u32, u64, u64)],
+    ) -> bool {
+        if !self.passes_idle_rpc_signals(now) {
+            return false;
+        }
 
         let mut all_had_prev = true;
         let mut active_detected = false;
-        let mut next_prev = HashMap::with_capacity(pids_to_check.len());
+        let mut next_prev = HashMap::with_capacity(samples.len());
 
-        for check_pid in pids_to_check {
-            if let Some((_, cur_cpu_ns, cur_disk)) = read_process_rusage_sample(check_pid) {
-                if let Some(&(prev_cpu, prev_disk, prev_at)) = self.rusage_prev.get(&check_pid) {
-                    let dt_ns = now.duration_since(prev_at).as_nanos() as u64;
-                    let cpu_delta = cur_cpu_ns.saturating_sub(prev_cpu);
-                    let disk_delta = cur_disk.saturating_sub(prev_disk);
-                    let cpu_pct = if dt_ns > 0 {
-                        (cpu_delta as f64 / dt_ns as f64) * 100.0
-                    } else if cpu_delta > 0 {
-                        100.0
-                    } else {
-                        0.0
-                    };
-                    if cpu_pct >= IDLE_CPU_PCT_MAX || disk_delta >= IDLE_DISK_BYTES_MAX {
-                        active_detected = true;
-                    }
+        for &(check_pid, cur_cpu_ns, cur_disk) in samples {
+            if let Some(&(prev_cpu, prev_disk, prev_at)) = self.rusage_prev.get(&check_pid) {
+                let dt_ns = now.duration_since(prev_at).as_nanos() as u64;
+                let cpu_delta = cur_cpu_ns.saturating_sub(prev_cpu);
+                let disk_delta = cur_disk.saturating_sub(prev_disk);
+                let cpu_pct = if dt_ns > 0 {
+                    (cpu_delta as f64 / dt_ns as f64) * 100.0
+                } else if cpu_delta > 0 {
+                    100.0
                 } else {
-                    all_had_prev = false;
+                    0.0
+                };
+                if cpu_pct >= IDLE_CPU_PCT_MAX || disk_delta >= IDLE_DISK_BYTES_MAX {
+                    active_detected = true;
                 }
-                next_prev.insert(check_pid, (cur_cpu_ns, cur_disk, now));
+            } else {
+                all_had_prev = false;
             }
+            next_prev.insert(check_pid, (cur_cpu_ns, cur_disk, now));
         }
         self.rusage_prev = next_prev;
 
@@ -531,6 +569,17 @@ impl PoolInstance {
             self.idle_since = Some(now);
         }
         true
+    }
+
+    pub fn is_idle_ready_4_signals(&mut self, now: Instant) -> bool {
+        if !self.passes_idle_rpc_signals(now) {
+            return false;
+        }
+        let Some(ref child) = self.child else {
+            return false;
+        };
+        let probe = probe_process_tree_idle_rusage(child.pid, true);
+        self.evaluate_idle_rusage_samples(now, &probe.samples)
     }
 
     pub fn to_shared_pool_dto(&self, now: Instant) -> SharedPoolEntryDto {

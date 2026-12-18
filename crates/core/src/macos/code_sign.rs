@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::macos::c_char_array_to_string;
 use crate::macos::proc_collect::{read_process_pidpath, read_process_rusage_sample};
@@ -461,19 +462,86 @@ unsafe fn dict_get_cfstring(dict: CFDictionaryRef, key: CFStringRef) -> Option<S
 }
 
 const STATIC_SIGNING_ID_CACHE_MAX_ENTRIES: usize = 512;
+const STATIC_SIGNING_ID_CACHE_TTL: Duration = Duration::from_secs(600);
 
 type StaticSigningIdCacheKey = (PathBuf, u64, u64, u64, i64, i64);
 
-static STATIC_SIGNING_ID_CACHE: OnceLock<Mutex<HashMap<StaticSigningIdCacheKey, Option<String>>>> =
-    OnceLock::new();
+#[derive(Debug, Clone)]
+struct StaticSigningCacheEntry {
+    last_used: Instant,
+    last_used_seq: u64,
+    value: Option<String>,
+}
 
-fn static_signing_id_cache() -> &'static Mutex<HashMap<StaticSigningIdCacheKey, Option<String>>> {
-    STATIC_SIGNING_ID_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Debug, Default)]
+struct StaticSigningIdCache {
+    entries: HashMap<StaticSigningIdCacheKey, StaticSigningCacheEntry>,
+    next_seq: u64,
+}
+
+impl StaticSigningIdCache {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn get(&mut self, key: &StaticSigningIdCacheKey, now: Instant) -> Option<Option<String>> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| now.duration_since(e.last_used) >= STATIC_SIGNING_ID_CACHE_TTL);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let seq = self.bump_seq();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        entry.last_used_seq = seq;
+        Some(entry.value.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: StaticSigningIdCacheKey,
+        value: Option<String>,
+        now: Instant,
+        max_entries: usize,
+    ) {
+        let seq = self.bump_seq();
+        if !self.entries.contains_key(&key) && self.entries.len() >= max_entries {
+            self.entries
+                .retain(|_, e| now.duration_since(e.last_used) < STATIC_SIGNING_ID_CACHE_TTL);
+            if self.entries.len() >= max_entries {
+                let target_len = max_entries.saturating_sub((max_entries / 4).max(1));
+                let remove_count = self.entries.len().saturating_sub(target_len).max(1);
+                let mut seqs: Vec<u64> = self.entries.values().map(|e| e.last_used_seq).collect();
+                let pivot = remove_count.saturating_sub(1).min(seqs.len() - 1);
+                let (_, &mut cutoff_seq, _) = seqs.select_nth_unstable(pivot);
+                self.entries.retain(|_, e| e.last_used_seq > cutoff_seq);
+            }
+        }
+        self.entries.insert(
+            key,
+            StaticSigningCacheEntry {
+                last_used: now,
+                last_used_seq: seq,
+                value,
+            },
+        );
+    }
+}
+
+static STATIC_SIGNING_ID_CACHE: OnceLock<Mutex<StaticSigningIdCache>> = OnceLock::new();
+
+fn static_signing_id_cache() -> &'static Mutex<StaticSigningIdCache> {
+    STATIC_SIGNING_ID_CACHE.get_or_init(|| Mutex::new(StaticSigningIdCache::default()))
 }
 
 /// Extracts the static code-signing `kSecCodeInfoIdentifier` for an on-disk binary or `.app` bundle.
-/// Results are cached by `(path, dev, ino, size, mtime_ns, ctime_ns)` (bounded 512 entries)
-/// so repeated 2-second telemetry ticks do not re-invoke Security.framework on unchanged binaries.
+/// Results are cached by `(path, dev, ino, size, mtime_ns, ctime_ns)` (bounded 512 entries with
+/// expired + oldest-used eviction) so repeated 2-second telemetry ticks do not re-invoke
+/// Security.framework on unchanged binaries.
 pub fn static_signing_identifier(path: &Path) -> Option<String> {
     let raw_bytes = path.as_os_str().as_encoded_bytes();
     if raw_bytes.is_empty() {
@@ -496,12 +564,13 @@ pub fn static_signing_identifier(path: &Path) -> Option<String> {
         mtime_ns,
         ctime_ns,
     );
+    let now = Instant::now();
     {
-        let cache = static_signing_id_cache()
+        let mut cache = static_signing_id_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&cache_key) {
-            return hit.clone();
+        if let Some(hit) = cache.get(&cache_key, now) {
+            return hit;
         }
     }
 
@@ -543,10 +612,12 @@ pub fn static_signing_identifier(path: &Path) -> Option<String> {
     let mut cache = static_signing_id_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !cache.contains_key(&cache_key) && cache.len() >= STATIC_SIGNING_ID_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(cache_key, computed.clone());
+    cache.insert(
+        cache_key,
+        computed.clone(),
+        Instant::now(),
+        STATIC_SIGNING_ID_CACHE_MAX_ENTRIES,
+    );
     computed
 }
 
@@ -712,5 +783,44 @@ mod tests {
         let sym_exe = tmp.path().join("sym_bin");
         symlink(&cur_exe, &sym_exe).unwrap();
         assert!(!verify_peer_executable_non_symlink_inode(pid, &[sym_exe]).unwrap());
+    }
+
+    #[test]
+    fn test_static_signing_id_cache_evicts_expired_and_oldest_without_full_clear() {
+        let mut cache = StaticSigningIdCache::default();
+        let t0 = Instant::now();
+        let make_key = |i: u64| (PathBuf::from(format!("/bin/tool-{i}")), 1, i, 100, 1, 1);
+
+        for i in 0..8 {
+            cache.insert(make_key(i), Some(format!("id.{i}")), t0, 8);
+        }
+        assert_eq!(cache.entries.len(), 8);
+
+        // Touch keys 0 and 1 so they become the most recently used entries.
+        assert_eq!(cache.get(&make_key(0), t0), Some(Some("id.0".into())));
+        assert_eq!(cache.get(&make_key(1), t0), Some(Some("id.1".into())));
+
+        // Inserting a 9th entry evicts only the oldest batch (~25%), preserving hot entries.
+        cache.insert(make_key(8), Some("id.8".into()), t0, 8);
+        assert!(cache.entries.len() <= 8);
+        assert!(cache.entries.len() >= 6);
+        assert_eq!(cache.get(&make_key(0), t0), Some(Some("id.0".into())));
+        assert_eq!(cache.get(&make_key(1), t0), Some(Some("id.1".into())));
+        assert_eq!(cache.get(&make_key(8), t0), Some(Some("id.8".into())));
+        assert_eq!(cache.get(&make_key(2), t0), None);
+
+        // Expired entries are evicted on lookup and pruned when inserting at capacity.
+        let t_expired = t0 + STATIC_SIGNING_ID_CACHE_TTL + Duration::from_secs(1);
+        assert_eq!(cache.get(&make_key(0), t_expired), None);
+        while cache.entries.len() < 8 {
+            let next_i = 100 + cache.entries.len() as u64;
+            cache.insert(make_key(next_i), Some("old".into()), t0, 8);
+        }
+        cache.insert(make_key(9), Some("id.9".into()), t_expired, 8);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            cache.get(&make_key(9), t_expired),
+            Some(Some("id.9".into()))
+        );
     }
 }

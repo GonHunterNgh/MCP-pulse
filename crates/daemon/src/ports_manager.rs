@@ -174,9 +174,11 @@ struct InFlightListScan {
 #[derive(Default)]
 struct ScanSchedulerState {
     pending_waiters: usize,
-    cache: HashMap<bool, CachedScan>,
-    generation: HashMap<bool, u64>,
-    in_flight: HashMap<bool, InFlightListScan>,
+    /// Shared raw `scan_listening_tcp_ports()` cache across both `include_all: false` and `true`
+    /// (filtering happens downstream in `finish_list_dev_ports`).
+    cache: Option<CachedScan>,
+    generation: u64,
+    in_flight: Option<InFlightListScan>,
 }
 
 struct ScanOutcome {
@@ -210,7 +212,7 @@ impl ScanCoordinator {
 
     pub async fn request_list_scan(
         &self,
-        include_all: bool,
+        _include_all: bool,
         refresh: bool,
         hooks: Option<Arc<PortKillTestHooks>>,
     ) -> Result<(u64, Arc<ListeningPortScanResult>), Box<ApiError>> {
@@ -220,10 +222,16 @@ impl ScanCoordinator {
         {
             let mut st = self.state.lock().await;
             let ttl = Duration::from_secs(SCAN_CACHE_TTL_SECS);
-            st.cache.retain(|_, v| v.scanned_at.elapsed() < ttl);
+            if st
+                .cache
+                .as_ref()
+                .is_some_and(|v| v.scanned_at.elapsed() >= ttl)
+            {
+                st.cache = None;
+            }
 
             if !refresh {
-                if let Some(cached) = st.cache.get(&include_all) {
+                if let Some(ref cached) = st.cache {
                     return Ok((cached.scanned_at_unix_ms, Arc::clone(&cached.raw_scan)));
                 }
             }
@@ -237,25 +245,22 @@ impl ScanCoordinator {
 
             let can_coalesce = st
                 .in_flight
-                .get(&include_all)
+                .as_ref()
                 .is_some_and(|inf| !refresh || !inf.started);
             if can_coalesce {
-                if let Some(inf) = st.in_flight.get(&include_all) {
+                if let Some(ref inf) = st.in_flight {
                     rx_opt = Some(inf.tx.subscribe());
                     st.pending_waiters += 1;
                 }
             } else {
-                let next_gen = st.generation.get(&include_all).copied().unwrap_or(0) + 1;
-                st.generation.insert(include_all, next_gen);
+                let next_gen = st.generation.saturating_add(1);
+                st.generation = next_gen;
                 let (tx, rx) = broadcast::channel(16);
-                st.in_flight.insert(
-                    include_all,
-                    InFlightListScan {
-                        gen_id: next_gen,
-                        started: false,
-                        tx: tx.clone(),
-                    },
-                );
+                st.in_flight = Some(InFlightListScan {
+                    gen_id: next_gen,
+                    started: false,
+                    tx: tx.clone(),
+                });
                 st.pending_waiters += 1;
                 rx_opt = Some(rx);
                 spawn_gen = Some((next_gen, tx));
@@ -270,9 +275,7 @@ impl ScanCoordinator {
             let coord = self.clone();
             let hooks_clone = hooks.clone();
             tokio::spawn(async move {
-                coord
-                    .run_list_scan_worker(include_all, gen_id, tx, hooks_clone)
-                    .await;
+                coord.run_list_scan_worker(gen_id, tx, hooks_clone).await;
             });
         }
 
@@ -286,7 +289,6 @@ impl ScanCoordinator {
 
     async fn run_list_scan_worker(
         &self,
-        include_all: bool,
         gen_id: u64,
         tx: broadcast::Sender<Arc<ScanOutcome>>,
         hooks: Option<Arc<PortKillTestHooks>>,
@@ -296,8 +298,7 @@ impl ScanCoordinator {
             if self.priority_pending.load(Ordering::Acquire) > 0 {
                 let rem = wait_deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    self.finish_list_scan_timeout(include_all, gen_id, &tx)
-                        .await;
+                    self.finish_list_scan_timeout(gen_id, &tx).await;
                     return;
                 }
                 let _ = tokio::time::timeout(rem, self.priority_done_notify.notified()).await;
@@ -306,8 +307,7 @@ impl ScanCoordinator {
 
             let rem = wait_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                self.finish_list_scan_timeout(include_all, gen_id, &tx)
-                    .await;
+                self.finish_list_scan_timeout(gen_id, &tx).await;
                 return;
             }
             match tokio::time::timeout(rem, self.scan_semaphore.clone().acquire_owned()).await {
@@ -320,8 +320,7 @@ impl ScanCoordinator {
                     break p;
                 }
                 _ => {
-                    self.finish_list_scan_timeout(include_all, gen_id, &tx)
-                        .await;
+                    self.finish_list_scan_timeout(gen_id, &tx).await;
                     return;
                 }
             }
@@ -329,7 +328,7 @@ impl ScanCoordinator {
 
         {
             let mut st = self.state.lock().await;
-            if let Some(inf) = st.in_flight.get_mut(&include_all) {
+            if let Some(ref mut inf) = st.in_flight {
                 if inf.gen_id == gen_id {
                     inf.started = true;
                 }
@@ -375,21 +374,18 @@ impl ScanCoordinator {
                     .partial_reasons
                     .contains(&PartialScanReason::ScanTimeout);
             if should_cache {
-                st.cache.insert(
-                    include_all,
-                    CachedScan {
-                        scanned_at: Instant::now(),
-                        scanned_at_unix_ms,
-                        raw_scan: Arc::clone(&outcome.raw_scan),
-                    },
-                );
+                st.cache = Some(CachedScan {
+                    scanned_at: Instant::now(),
+                    scanned_at_unix_ms,
+                    raw_scan: Arc::clone(&outcome.raw_scan),
+                });
             }
             if st
                 .in_flight
-                .get(&include_all)
+                .as_ref()
                 .is_some_and(|inf| inf.gen_id == gen_id)
             {
-                st.in_flight.remove(&include_all);
+                st.in_flight = None;
             }
         }
         let _ = tx.send(outcome);
@@ -397,7 +393,6 @@ impl ScanCoordinator {
 
     async fn finish_list_scan_timeout(
         &self,
-        include_all: bool,
         gen_id: u64,
         tx: &broadcast::Sender<Arc<ScanOutcome>>,
     ) {
@@ -405,10 +400,10 @@ impl ScanCoordinator {
             let mut st = self.state.lock().await;
             if st
                 .in_flight
-                .get(&include_all)
+                .as_ref()
                 .is_some_and(|inf| inf.gen_id == gen_id)
             {
-                st.in_flight.remove(&include_all);
+                st.in_flight = None;
             }
         }
         let _ = tx.send(Arc::new(ScanOutcome {
@@ -4822,5 +4817,22 @@ fn kill_port_plan_to_dto(
         supervisor_hint_code: plan.supervisor_hint_code.clone(),
         target_rss_mb: plan.target_rss_mb,
         expires_at_unix_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_scan_coordinator_shares_raw_cache_across_include_all_modes() {
+        let coord = ScanCoordinator::new();
+        let (ts1, scan1) = coord.request_list_scan(false, false, None).await.unwrap();
+        let (ts2, scan2) = coord.request_list_scan(true, false, None).await.unwrap();
+        assert_eq!(ts1, ts2, "include_all toggle must reuse cached raw scan");
+        assert!(
+            Arc::ptr_eq(&scan1, &scan2),
+            "include_all=false and include_all=true must share the exact cached Arc<ListeningPortScanResult>"
+        );
     }
 }

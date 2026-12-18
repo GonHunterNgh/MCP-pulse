@@ -15,8 +15,8 @@ use crate::config::wal::{
 };
 use crate::config::{
     adapter_for, attach_config_path, detect_pulse_proxy_entry, extract_pulse_proxy_server_id,
-    matches_canonical_proxy_stub_exact, ClientId, ConfigFormat, ParsedServer, StubRemovalOutcome,
-    TransportKind,
+    matches_canonical_proxy_stub_exact, matches_canonical_proxy_stub_with_client, ClientId,
+    ConfigFormat, ParsedServer, StubRemovalOutcome, TransportKind,
 };
 use crate::model::classifier::classify_safety_class;
 use crate::paths::{validate_server_id, AppPaths, MAX_SERVER_ID_LEN};
@@ -49,6 +49,7 @@ pub struct UnwrapOutcome {
     pub server_id: String,
     pub client: ClientId,
     pub server_name: String,
+    pub status: String,
     pub dry_run: bool,
     pub backup_path: Option<PathBuf>,
     pub sha256_before: String,
@@ -826,7 +827,7 @@ impl<'a> WrapEngine<'a> {
             .inspect_server_entry(&raw_before, server_name)
             .map_err(|e| attach_config_path(e, target_path))?;
 
-        if let (Some(mut block), None) = (stashed_block, live_entry_opt) {
+        if let (Some(mut block), None) = (stashed_block, &live_entry_opt) {
             let updated_payload = match client.format() {
                 ConfigFormat::Json | ConfigFormat::Jsonc => replace_json_stash_payload_raw_node(
                     block.payload.expose_secret(),
@@ -847,6 +848,7 @@ impl<'a> WrapEngine<'a> {
                     server_id,
                     client,
                     server_name: server_name.to_string(),
+                    status: "UNWRAPPED_STASHED".to_string(),
                     dry_run: true,
                     backup_path: None,
                     sha256_before: sha256_before.clone(),
@@ -883,11 +885,78 @@ impl<'a> WrapEngine<'a> {
                 server_id,
                 client,
                 server_name: server_name.to_string(),
+                status: "UNWRAPPED_STASHED".to_string(),
                 dry_run: false,
                 backup_path: None,
                 sha256_before: sha256_before.clone(),
                 sha256_after: sha256_before,
             });
+        }
+
+        // Manual-edit guard: before overwriting a live server entry with `original_raw_node`,
+        // verify it still matches `wrapped_node_sha256` OR is a canonical `mcp-pulse proxy` stub
+        // for this server. If the user manually edited the entry, leave the live config untouched,
+        // clean up the stale DB record, audit it, and return `USER_MODIFIED_SKIPPED`.
+        if let Some((ref live_cmd, ref live_args)) = live_entry_opt {
+            let live_node_sha = adapter
+                .extract_server_node_sha256(&raw_before, server_name)
+                .map_err(|e| attach_config_path(e, target_path))?;
+            let matches_wrapped_sha =
+                live_node_sha.as_deref() == Some(rec.wrapped_node_sha256.as_str());
+            let client_flag = client_cli_flag(client)?;
+            let proxy_bin_str = self.proxy_bin.to_string_lossy();
+            let is_canonical_stub = matches_canonical_proxy_stub_exact(
+                live_cmd.as_deref(),
+                live_args,
+                &proxy_bin_str,
+                &server_id,
+                client_flag,
+            ) || matches_canonical_proxy_stub_with_client(
+                live_cmd.as_deref(),
+                live_args,
+                &server_id,
+                Some(client_flag),
+            );
+            if !matches_wrapped_sha && !is_canonical_stub {
+                if !dry_run {
+                    let wal = WalEngine::new(self.journal_path, self.stash, self.db, self.audit);
+                    wal.ensure_no_active_tx()?;
+                    if is_cancelled(cancel_flag) {
+                        return Err(CoreError::InvalidState(
+                            "unwrap cancelled before cleaning stale wrapped record".into(),
+                        ));
+                    }
+                    self.db.delete_wrapped_server(&server_id)?;
+                    self.audit.append_idempotent(
+                        self.db,
+                        &AuditEntry {
+                            tx_id: tx_id.to_string(),
+                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                            epoch_secs: now_secs,
+                            action: AuditAction::ProfileApply,
+                            client: Some(client),
+                            server_name: Some(server_name.to_string()),
+                            caller_exe: caller_exe.to_string(),
+                            pid: None,
+                            freed_bytes: None,
+                            outcome: "USER_MODIFIED_SKIPPED".to_string(),
+                            detail: Some(format!(
+                                "server_id={server_id}; live entry was manually modified and no longer matches wrapped proxy stub"
+                            )),
+                        },
+                    )?;
+                }
+                return Ok(UnwrapOutcome {
+                    server_id,
+                    client,
+                    server_name: server_name.to_string(),
+                    status: "USER_MODIFIED_SKIPPED".to_string(),
+                    dry_run,
+                    backup_path: None,
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: sha256_before,
+                });
+            }
         }
 
         // Check live ToggleFlag disabled state (`F-10`): preserve disabled if wrapped stub was disabled.
@@ -917,6 +986,7 @@ impl<'a> WrapEngine<'a> {
                 server_id,
                 client,
                 server_name: server_name.to_string(),
+                status: "UNWRAPPED".to_string(),
                 dry_run: true,
                 backup_path: None,
                 sha256_before,
@@ -1026,6 +1096,7 @@ impl<'a> WrapEngine<'a> {
             server_id,
             client,
             server_name: server_name.to_string(),
+            status: "UNWRAPPED".to_string(),
             dry_run: false,
             backup_path: Some(backup_path),
             sha256_before,

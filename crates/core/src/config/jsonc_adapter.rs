@@ -46,8 +46,7 @@ impl JsoncAdapter {
             | ClientId::Cursor
             | ClientId::Windsurf => &["mcpServers"],
             ClientId::VsCode => &["servers"],
-            ClientId::OpenCodeJson => &["mcp"],
-            ClientId::OpenCodeJsonc => &["mcp", "servers"],
+            ClientId::OpenCodeJson | ClientId::OpenCodeJsonc => &["mcp"],
             ClientId::Codex | ClientId::Hermes => &[],
         }
     }
@@ -159,15 +158,8 @@ impl JsoncAdapter {
                 return servers_obj;
             }
         }
-        // If `mcp` already contains direct server objects (and no `mcp.servers`), keep inserting into `mcp`.
-        let has_direct_entries = mcp_obj.properties().iter().any(|p| {
-            p.decoded_name().as_deref() != Some("servers")
-                && p.to_serde_value().is_some_and(|v| v.is_object())
-        });
-        if has_direct_entries || self.client == ClientId::OpenCodeJson {
-            return mcp_obj;
-        }
-        mcp_obj.object_value_or_set("servers")
+        // Official OpenCode schema places server entries directly under `mcp.<name>`.
+        mcp_obj
     }
 
     fn ast_server_value_range(&self, raw: &str, server: &str) -> Result<Option<(usize, usize)>> {

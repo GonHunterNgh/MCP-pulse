@@ -13,13 +13,9 @@ struct MCPPulseApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopoverView(coordinator: coordinator)
+            MenuBarPopoverHost(coordinator: coordinator)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: menuBarIconName)
-                Text(coordinator.menuBarTitle)
-                    .monospacedDigit()
-            }
+            MenuBarLabelView(coordinator: coordinator)
         }
         .menuBarExtraStyle(.window)
 
@@ -28,17 +24,51 @@ struct MCPPulseApp: App {
         }
         .defaultSize(width: 960, height: 640)
     }
+}
 
-    private var menuBarIconName: String {
-        switch coordinator.pressure {
-        case .normal:
-            return "memorychip"
-        case .warn:
-            return "exclamationmark.triangle"
-        case .critical:
-            return "flame.fill"
-        case .unknown:
-            return coordinator.isConnected ? "memorychip" : "bolt.slash"
+/// Isolated menu bar label observing ONLY stored `menuBarIconName` and `menuBarTitle`
+/// so snapshot ticks that do not change the visible status text never trigger NSStatusItem redraws.
+private struct MenuBarLabelView: View {
+    let coordinator: AppCoordinator
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: coordinator.menuBarIconName)
+            Text(coordinator.menuBarTitle)
+                .monospacedDigit()
         }
+    }
+}
+
+/// Tracks actual `MenuBarExtra(.window)` popover visibility via AppKit window lifecycle and
+/// keeps the heavy `MenuBarPopoverView` unmounted whenever the popover is hidden.
+private struct MenuBarPopoverHost: View {
+    @Bindable var coordinator: AppCoordinator
+
+    var body: some View {
+        Group {
+            if coordinator.isPopoverVisible {
+                MenuBarPopoverView(coordinator: coordinator)
+            } else {
+                Color.clear
+                    .frame(width: 390, height: 1)
+            }
+        }
+        .onAppear {
+            coordinator.setPopoverVisible(true)
+        }
+        .onDisappear {
+            coordinator.setPopoverVisible(false)
+        }
+        .background(
+            WindowVisibilityObserver(
+                onVisibilityChange: { visible in
+                    coordinator.setPopoverVisible(visible)
+                },
+                onWindowClose: {
+                    coordinator.setPopoverVisible(false)
+                }
+            )
+        )
     }
 }

@@ -3,7 +3,7 @@
 
 [English (README.md)](README.md) · [Chính sách Bảo mật](SECURITY.md) · [Đóng góp](CONTRIBUTING.md) · [Giấy phép MIT](LICENSE)
 
-[![Release v2.4.0](https://img.shields.io/badge/release-v2.4.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.4.0)
+[![Release v2.4.1](https://img.shields.io/badge/release-v2.4.1-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.4.1)
 [![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#hỗ-trợ-nền-tảng)
 [![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#tổng-quan-kiến-trúc)
 [![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -71,7 +71,7 @@ Khi chạy đồng thời nhiều IDE/agent AI (`Cursor`, `Windsurf`, `Claude De
 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | JSONC | `StashAndRemove` | Chỉ Stdio (`Remote` loại trừ) |
 | **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` | JSON | `StashAndRemove` | Chỉ Stdio |
 | **Claude Code** | `~/.claude.json` (+ đọc chỉ-xem `projects[...].mcpServers`) | JSON | `StashAndRemove` | Chỉ Stdio (mục toàn cục) |
-| **VS Code** | `~/Library/Application Support/Code/User/mcp.json` | JSON | `StashAndRemove` (giữ `inputs`) | Chỉ Stdio |
+| **VS Code** | `~/Library/Application Support/Code/User/mcp.json` | JSONC | `StashAndRemove` (giữ `inputs`) | Chỉ Stdio |
 | **Codex** | `~/.codex/config.toml` | TOML | `StashAndRemove` (`toml_edit`) | Chỉ Stdio |
 | **OpenCode** | `~/.config/opencode/opencode.jsonc` / `.json` | JSONC / JSON | `enabled: false` gốc (hỗ trợ cả `mcp.<name>` và `mcp.servers.<name>`) | Chỉ Stdio (Array-form) |
 | **Antigravity** | `~/.gemini/config/mcp_config.json` | JSON | `StashAndRemove` | Chỉ Stdio |
@@ -115,12 +115,12 @@ Binary tự biên dịch trên máy không bị gắn cờ `com.apple.quarantine
 
 ### Cách 2: Tải gói `.zip` dựng sẵn (macOS 15+ Gatekeeper)
 
-1. Tải `MCPPulse-v2.4.0-macos-arm64.zip` và `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Tải `MCPPulse-v2.4.1-macos-arm64.zip` và `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Kiểm tra checksum (**lưu ý trung thực:** `SHA256SUMS.txt` chỉ kiểm tra toàn vẹn tệp, **không** phải chữ ký mật mã hay Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Giải nén (`ditto -x -k MCPPulse-v2.4.0-macos-arm64.zip .` hoặc nhấp đúp trong Finder) rồi kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`). **Không** chạy trực tiếp từ `~/Downloads` vì macOS App Translocation đẩy app vào đường dẫn ngẫu nhiên chỉ-đọc khiến `HelperInstaller` từ chối cài đặt.
+3. Giải nén (`ditto -x -k MCPPulse-v2.4.1-macos-arm64.zip .` hoặc nhấp đúp trong Finder) rồi kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`). **Không** chạy trực tiếp từ `~/Downloads` vì macOS App Translocation đẩy app vào đường dẫn ngẫu nhiên chỉ-đọc khiến `HelperInstaller` từ chối cài đặt.
 4. **TRƯỚC KHI mở lần đầu**, gỡ cờ quarantine trong Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app

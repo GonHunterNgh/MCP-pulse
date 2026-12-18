@@ -128,14 +128,15 @@ impl ClientId {
 
     pub fn format(self) -> ConfigFormat {
         match self {
-            ClientId::OpenCodeJsonc | ClientId::Cursor | ClientId::Windsurf => ConfigFormat::Jsonc,
+            ClientId::OpenCodeJsonc | ClientId::VsCode | ClientId::Cursor | ClientId::Windsurf => {
+                ConfigFormat::Jsonc
+            }
             ClientId::Codex => ConfigFormat::Toml,
             ClientId::Hermes => ConfigFormat::Yaml,
             ClientId::Antigravity
             | ClientId::OpenCodeJson
             | ClientId::ClaudeDesktop
-            | ClientId::ClaudeCode
-            | ClientId::VsCode => ConfigFormat::Json,
+            | ClientId::ClaudeCode => ConfigFormat::Json,
         }
     }
 
