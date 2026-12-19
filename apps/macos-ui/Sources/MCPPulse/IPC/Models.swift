@@ -2222,10 +2222,7 @@ public struct SharedPoolEntryDto: Sendable, Codable, Equatable, Identifiable {
     public let lockOwner: LockOwnerDto?
 
     public var id: String {
-        if let cwd, !cwd.isEmpty {
-            return "\(serverId):\(cwd)"
-        }
-        return serverId
+        "\(serverId):\(cwd ?? ""):\(state.rawValue):\(pid.map(String.init) ?? "")"
     }
 
     public enum CodingKeys: String, CodingKey {

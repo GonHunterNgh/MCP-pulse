@@ -1,9 +1,9 @@
 ---
 name: mcp-pulse
-description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP servers, per-tool governance, opt-in Keychain refs, TCP listening dev ports, and toggle 13-client MCP configs safely via mcp-pulse v2.5.0 CLI instead of ps, lsof, or reading raw config files.
+description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP servers, per-tool governance, opt-in Keychain refs, TCP listening dev ports, and toggle 13-client MCP configs safely via mcp-pulse v2.5.1 CLI instead of ps, lsof, or reading raw config files.
 ---
 
-# MCP Pulse Agent Tooling (v2.5.0)
+# MCP Pulse Agent Tooling (v2.5.1)
 
 1. **Always prefer `mcp-pulse` over `ps`, `lsof`, or reading the 13 client config files (`cursor`, `windsurf`, `claude_desktop`, `claude_code`, `vscode`, `vscode_insiders`, `codex`, `opencode`, `antigravity`, `hermes`, `gemini_cli`, `cline`, `roo_code`) directly** (saves ~95% tokens and never exposes env secrets):
    - `mcp-pulse status --compact` — RAM pressure, running/duplicate/orphan counts, reclaimable MB, and Context Token Tax (`tok_total`, `tok_grade`).
