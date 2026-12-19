@@ -76,6 +76,14 @@ struct DashboardView: View {
                 Color.clear
             }
         }
+        .frame(
+            minWidth: DashboardWindowFrameHelper.minWindowSize.width,
+            idealWidth: DashboardWindowFrameHelper.defaultWindowSize.width,
+            maxWidth: .infinity,
+            minHeight: DashboardWindowFrameHelper.minWindowSize.height,
+            idealHeight: DashboardWindowFrameHelper.defaultWindowSize.height,
+            maxHeight: .infinity
+        )
         .background(
             WindowVisibilityObserver(
                 onVisibilityChange: { visible in

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MCPPulse
 
@@ -608,6 +610,125 @@ final class V2_6Tests: XCTestCase {
         XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: empty))
         XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: directChanged))
         XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: remoteMissing))
+    }
+
+    // MARK: - 10. Dashboard Fitting Height & Visible-Screen Window Frame Clamp (v2.6.1)
+
+    @MainActor
+    func testMcpTabViewFittingHeightDoesNotOverflowScreenAndClampsOversizedWindowFrame() {
+        let suite = "dev.mcppulse.tests.v261.layout.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = AppCoordinator(
+            socketPath: "/tmp/nonexistent-\(UUID().uuidString).sock",
+            userDefaults: defaults,
+            initialLanguage: .vi
+        )
+        coord.openDashboard()
+        defer { coord.closeDashboard() }
+
+        let entries = (0..<24).map { idx in
+            makeEntry(
+                name: "tool-\(idx)",
+                client: idx % 2 == 0 ? "antigravity" : "opencode_jsonc",
+                status: .stopped,
+                configuredEnabled: true,
+                pid: nil,
+                proxyState: .sleeping,
+                serverId: "srv__\(idx)"
+            )
+        }
+        let snap = FullSnapshotDto(
+            seq: 10,
+            timestampUnixMs: 1_700_000_000_000,
+            systemMemory: SystemMemoryDto(
+                totalBytes: 25_769_803_776,
+                usedBytes: 19_220_000_000,
+                wiredBytes: 3_000_000_000,
+                compressedBytes: 1_000_000_000,
+                activeBytes: 10_000_000_000,
+                inactiveBytes: 5_000_000_000,
+                freeBytes: 6_549_803_776,
+                swapTotalBytes: 0,
+                swapUsedBytes: 0,
+                pressure: .normal,
+                pressureRaw: 1
+            ),
+            mcps: entries,
+            apps: [],
+            profiles: [],
+            autoReapSettings: AutoReapConfigDto(
+                autoCleanOrphans: true,
+                autoIdleEnabled: true,
+                idleMinutes: 15,
+                protectedApps: []
+            ),
+            daemonPid: 100,
+            daemonSelfMb: 20,
+            foregroundStateUnknown: false,
+            opencodeAutoSleep: OpenCodeAutoSleepConfigDto(
+                enabled: true,
+                dryRun: false,
+                idleMinutes: 15
+            ),
+            v2KillSwitchActive: false,
+            brokerAlive: true,
+            lazyIdleMinutes: 10,
+            pendingRestarts: [
+                PendingClientRestartDto(
+                    client: "antigravity",
+                    clientDisplayName: "Antigravity",
+                    serverCount: 2,
+                    hostWasRunning: true,
+                    hostStillRunning: true
+                )
+            ],
+            pendingUnwrapRestarts: [
+                PendingUnwrapRestartDto(
+                    client: "opencode_jsonc",
+                    serverName: "osmates",
+                    unwrappedWallUnix: 1_700_000_000,
+                    dismissed: false
+                ),
+                PendingUnwrapRestartDto(
+                    client: "antigravity",
+                    serverName: "osmates",
+                    unwrappedWallUnix: 1_700_000_000,
+                    dismissed: false
+                ),
+            ]
+        )
+        coord.applySnapshot(snap)
+
+        let vm = coord.dashboardViewModel!
+        // `NSHostingController.sizeThatFits(in: .zero)` runs the exact `ProposedViewSize.zero`
+        // probe AppKit uses to compute `NSWindow.contentMinSize` (previously 1177–1965pt when
+        // multi-line `.fixedSize(horizontal: false, vertical: true)` banners lived outside ScrollView).
+        let mcpHc = NSHostingController(rootView: McpTabView(coordinator: coord, vm: vm))
+        let mcpMinSize = mcpHc.sizeThatFits(in: .zero)
+        XCTAssertLessThan(mcpMinSize.height, 220)
+
+        let dashHc = NSHostingController(rootView: DashboardView(coordinator: coord))
+        let dashMinSize = dashHc.sizeThatFits(in: .zero)
+        XCTAssertLessThanOrEqual(dashMinSize.height, 600)
+        XCTAssertLessThan(dashMinSize.height, 1074)
+
+        // Exact oversized window frame observed on 14" MacBook (`0 -103 1250 1177` on `1710x1074`).
+        let visible = CGRect(x: 0, y: 0, width: 1710, height: 1074)
+        let broken = CGRect(x: 0, y: -103, width: 1250, height: 1177)
+        XCTAssertTrue(DashboardWindowFrameHelper.needsClamp(windowFrame: broken, visibleFrame: visible))
+        let clamped = DashboardWindowFrameHelper.clampedFrame(
+            windowFrame: broken,
+            visibleFrame: visible
+        )
+        XCTAssertGreaterThanOrEqual(clamped.minY, visible.minY)
+        XCTAssertLessThanOrEqual(clamped.maxY, visible.maxY)
+        XCTAssertLessThanOrEqual(clamped.height, visible.height - 24)
+        XCTAssertEqual(clamped.width, 1250)
+
+        // Native macOS green-button Zoom (`windowFrame == visibleFrame`) must NOT be treated as broken.
+        XCTAssertFalse(DashboardWindowFrameHelper.needsClamp(windowFrame: visible, visibleFrame: visible))
     }
 
     // MARK: - Helpers

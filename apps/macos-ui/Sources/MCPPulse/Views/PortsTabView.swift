@@ -218,7 +218,7 @@ struct PortsTabView: View {
                 Text(l10n.portsPartialScanBanner(reasons: snap.partialReasons))
                     .font(.caption)
                     .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
                 Spacer()
             }
             .padding(.horizontal, 16)
@@ -313,7 +313,7 @@ private struct PortKillOutcomeBanner: View {
             }
             Text(l10n.portKillOutcomeBannerText(outcome))
                 .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(3)
 
             if !outcome.perOwnerResults.isEmpty {
                 HStack(spacing: 6) {

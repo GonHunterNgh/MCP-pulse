@@ -530,51 +530,75 @@ struct McpTabView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if coordinator.isSimpleMode {
-                simpleToolbar
-            } else {
-                toolbar
-                filterPillsBar
-            }
-            Divider()
-
-            if restartBannerSummary.mode != .hidden {
-                pendingRestartsSection
+        ScrollViewReader { scrollProxy in
+            VStack(spacing: 0) {
+                if coordinator.isSimpleMode {
+                    simpleToolbar
+                } else {
+                    toolbar
+                    filterPillsBar
+                }
                 Divider()
-            }
 
-            let pendingUnwrap = (coordinator.snapshot?.pendingUnwrapRestarts ?? []).filter { !$0.dismissed }
-            if !pendingUnwrap.isEmpty {
-                pendingUnwrapRestartsSection(pendingUnwrap)
-                Divider()
-            }
-
-            let reviewItems = coordinator.snapshot?.reviewQueue ?? []
-            if !reviewItems.isEmpty {
-                reviewQueueSection(reviewItems)
-                Divider()
-            }
-
-            autopilotHeroCard
-            Divider()
-
-            if filteredMcps.isEmpty {
-                ContentUnavailableView(
-                    l10n.mcpEmptyTitle,
-                    systemImage: "server.rack",
-                    description: Text(
-                        coordinator.isConnected
-                            ? l10n.mcpEmptyFiltered
-                            : l10n.mcpEmptyWaiting
-                    )
-                )
-            } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        mcpListSection
+                    VStack(alignment: .leading, spacing: 0) {
+                        if restartBannerSummary.mode != .hidden {
+                            pendingRestartsSection
+                            Divider()
+                        }
+
+                        let pendingUnwrap = (coordinator.snapshot?.pendingUnwrapRestarts ?? []).filter { !$0.dismissed }
+                        if !pendingUnwrap.isEmpty {
+                            pendingUnwrapRestartsSection(pendingUnwrap)
+                            Divider()
+                        }
+
+                        let reviewItems = coordinator.snapshot?.reviewQueue ?? []
+                        if !reviewItems.isEmpty {
+                            reviewQueueSection(reviewItems)
+                                .id("review-queue-section")
+                            Divider()
+                        }
+
+                        autopilotHeroCard
+                        Divider()
+
+                        if filteredMcps.isEmpty {
+                            ContentUnavailableView(
+                                l10n.mcpEmptyTitle,
+                                systemImage: "server.rack",
+                                description: Text(
+                                    coordinator.isConnected
+                                        ? l10n.mcpEmptyFiltered
+                                        : l10n.mcpEmptyWaiting
+                                )
+                            )
+                            .frame(maxWidth: .infinity, minHeight: 260)
+                            .padding(.vertical, 24)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 14) {
+                                mcpListSection
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                            .padding(.bottom, 28)
+                        }
                     }
-                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .onChange(of: vm.reviewQueueScrollNonce, initial: true) { _, _ in
+                guard vm.consumePendingReviewQueueHighlight() else { return }
+                reviewQueueHighlightTask?.cancel()
+                reviewQueueHighlighted = true
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    scrollProxy.scrollTo("review-queue-section", anchor: .top)
+                }
+                reviewQueueHighlightTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    reviewQueueHighlighted = false
                 }
             }
         }
@@ -594,16 +618,6 @@ struct McpTabView: View {
         }
         .onChange(of: vm.searchFocusNonce) { _, _ in
             isSearchFocused = true
-        }
-        .onChange(of: vm.reviewQueueScrollNonce, initial: true) { _, _ in
-            guard vm.consumePendingReviewQueueHighlight() else { return }
-            reviewQueueHighlightTask?.cancel()
-            reviewQueueHighlighted = true
-            reviewQueueHighlightTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else { return }
-                reviewQueueHighlighted = false
-            }
         }
         .onDisappear {
             reviewQueueHighlightTask?.cancel()

@@ -22,7 +22,11 @@ struct MCPPulseApp: App {
         Window("MCP Pulse", id: "dashboard") {
             DashboardView(coordinator: coordinator)
         }
-        .defaultSize(width: 960, height: 640)
+        .defaultSize(
+            width: DashboardWindowFrameHelper.defaultWindowSize.width,
+            height: DashboardWindowFrameHelper.defaultWindowSize.height
+        )
+        .windowResizability(.contentMinSize)
         .commands {
             DashboardCommands(coordinator: coordinator)
         }

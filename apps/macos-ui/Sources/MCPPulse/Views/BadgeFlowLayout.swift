@@ -59,6 +59,19 @@ public struct BadgeFlowLayout: Layout {
         guard !subviews.isEmpty else {
             return LayoutResult(size: .zero, rows: [], rowHeights: [])
         }
+        // When NSHostingView probes `ProposedViewSize.zero` (`proposalWidth == 0`) to compute
+        // `window.contentMinSize`, report a single-row minimum height instead of stacking every
+        // badge vertically into a multi-row column.
+        if let pw = proposalWidth, pw <= 0 {
+            let singleRowMinHeight = subviews
+                .map { $0.sizeThatFits(.unspecified).height }
+                .max() ?? 0
+            return LayoutResult(
+                size: CGSize(width: 0, height: singleRowMinHeight),
+                rows: [],
+                rowHeights: []
+            )
+        }
 
         let maxWidth: CGFloat = proposalWidth ?? .infinity
         var rows: [[RowItem]] = []
