@@ -3,7 +3,7 @@
 
 [Tiếng Việt (README.vi.md)](README.vi.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
 
-[![Release v2.5.0](https://img.shields.io/badge/release-v2.5.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.5.0)
+[![Release v2.5.1](https://img.shields.io/badge/release-v2.5.1-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.5.1)
 [![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#platform-support)
 [![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#architecture-overview)
 [![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -124,12 +124,12 @@ Locally compiled binaries do not receive `com.apple.quarantine`, so macOS Gateke
 
 ### Path 2: Prebuilt `.zip` (macOS 15+ Gatekeeper Steps)
 
-1. Download `MCPPulse-v2.5.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Download `MCPPulse-v2.5.1-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Verify download integrity (**note:** `SHA256SUMS.txt` is an integrity checksum only, **not** an Apple Notarization or cryptographic signature):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Unzip (`ditto -x -k MCPPulse-v2.5.0-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
+3. Unzip (`ditto -x -k MCPPulse-v2.5.1-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
 4. **Before opening `MCPPulse.app` for the first time**, strip the quarantine attribute in Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app

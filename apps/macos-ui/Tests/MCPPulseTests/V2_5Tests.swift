@@ -1993,6 +1993,124 @@ final class V2_5Tests: XCTestCase {
             reviewQueue: reviewQueue
         )
     }
+
+    func testSharedPoolByServerIdAndSettingsDraftDoNotTrapOnDuplicateKeys() throws {
+        let poolEntries: [SharedPoolEntryDto] = [
+            SharedPoolEntryDto(
+                serverId: "opencode_jsonc__codegraph",
+                serverName: "codegraph",
+                shareMode: "ISOLATE_PER_CWD",
+                state: .sleeping,
+                attachedClients: ["opencode"],
+                cwd: "/tmp/ws-a",
+                physFootprintMb: 0,
+                savedMb: 67,
+                inFlightCalls: 0,
+                lastCallUnixMs: 1_000,
+                manifestCached: true,
+                toolsCount: 1,
+                safetyClass: "stateless"
+            ),
+            SharedPoolEntryDto(
+                serverId: "opencode_jsonc__codegraph",
+                serverName: "codegraph",
+                shareMode: "ISOLATE_PER_CWD",
+                state: .sleeping,
+                attachedClients: ["opencode"],
+                cwd: "/tmp/ws-b",
+                physFootprintMb: 0,
+                savedMb: 61,
+                inFlightCalls: 0,
+                lastCallUnixMs: 2_000,
+                manifestCached: true,
+                toolsCount: 1,
+                safetyClass: "stateless"
+            ),
+            SharedPoolEntryDto(
+                serverId: "opencode_jsonc__codegraph",
+                serverName: "codegraph",
+                shareMode: "ISOLATE_PER_CWD",
+                state: .active,
+                attachedClients: ["antigravity"],
+                cwd: "/tmp/ws-b",
+                pid: 82518,
+                physFootprintMb: 60,
+                savedMb: 0,
+                inFlightCalls: 2,
+                lastCallUnixMs: 3_000,
+                idleSecondsRemaining: 45,
+                manifestCached: true,
+                toolsCount: 1,
+                safetyClass: "stateless"
+            ),
+            SharedPoolEntryDto(
+                serverId: "antigravity__skill-manager",
+                serverName: "skill-manager",
+                shareMode: "ISOLATE_PER_CWD",
+                state: .sleeping,
+                cwd: "/",
+                savedMb: 10,
+                manifestCached: true,
+                toolsCount: 2,
+                safetyClass: "stateless"
+            ),
+        ]
+
+        // Same (serverId, cwd) with different state/pid must have distinct Identifiable IDs.
+        XCTAssertNotEqual(poolEntries[1].id, poolEntries[2].id)
+
+        let byServerId = McpCardHelper.sharedPoolByServerId(poolEntries)
+        XCTAssertEqual(byServerId.count, 2)
+        let aggregated = try XCTUnwrap(byServerId["opencode_jsonc__codegraph"])
+        XCTAssertEqual(aggregated.savedMb, 128)
+        XCTAssertEqual(aggregated.physFootprintMb, 60)
+        XCTAssertEqual(aggregated.inFlightCalls, 2)
+        XCTAssertEqual(aggregated.state, .active)
+        XCTAssertEqual(aggregated.pid, 82518)
+        XCTAssertEqual(aggregated.lastCallUnixMs, 3_000)
+        XCTAssertEqual(aggregated.idleSecondsRemaining, 45)
+        XCTAssertEqual(Set(aggregated.attachedClients), Set(["opencode", "antigravity"]))
+        XCTAssertEqual(byServerId["antigravity__skill-manager"]?.savedMb, 10)
+
+        let snapshotWithDupAutoWrap = FullSnapshotDto(
+            seq: 2,
+            timestampUnixMs: 1_730_000_000_000,
+            systemMemory: SystemMemoryDto(
+                totalBytes: 17_179_869_184,
+                usedBytes: 8_589_934_592,
+                wiredBytes: 0,
+                compressedBytes: 0,
+                activeBytes: 0,
+                inactiveBytes: 0,
+                freeBytes: 8_589_934_592,
+                swapTotalBytes: 0,
+                swapUsedBytes: 0,
+                pressure: .normal,
+                pressureRaw: nil
+            ),
+            mcps: [],
+            apps: [],
+            profiles: [],
+            autoReapSettings: AutoReapConfigDto(
+                autoCleanOrphans: false,
+                autoIdleEnabled: false,
+                idleMinutes: 15,
+                protectedApps: []
+            ),
+            daemonPid: 1,
+            daemonSelfMb: 10,
+            foregroundStateUnknown: false,
+            sharedPool: poolEntries,
+            autoWrap: AutoWrapSummaryDto(
+                clients: [
+                    AutoWrapClientPolicyDto(client: "opencode_jsonc", enabled: false),
+                    AutoWrapClientPolicyDto(client: "opencode_jsonc", enabled: true),
+                ]
+            )
+        )
+        let draft = SettingsDraft(snapshot: snapshotWithDupAutoWrap)
+        XCTAssertEqual(draft.autoWrapPolicies["opencode_jsonc"], true)
+    }
 }
 
 private struct V25MockTimeoutError: Error, Sendable {

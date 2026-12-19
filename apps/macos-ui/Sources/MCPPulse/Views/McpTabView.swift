@@ -273,6 +273,68 @@ public enum McpCardHelper: Sendable {
             grade: clientTokenGrade(for: estimatedTokens)
         )
     }
+
+    private static func poolStateRank(_ state: ProxyInstanceStateDto) -> Int {
+        switch state {
+        case .unhealthy: return 5
+        case .active: return 4
+        case .warming: return 3
+        case .dirtyDraining: return 2
+        case .sleeping: return 1
+        case .direct, .unknown: return 0
+        }
+    }
+
+    public static func sharedPoolByServerId(
+        _ sharedPool: [SharedPoolEntryDto]
+    ) -> [String: SharedPoolEntryDto] {
+        sharedPool.reduce(into: [String: SharedPoolEntryDto]()) { acc, entry in
+            guard let existing = acc[entry.serverId] else {
+                acc[entry.serverId] = entry
+                return
+            }
+            let preferIncoming = poolStateRank(entry.state) >= poolStateRank(existing.state)
+            let primary = preferIncoming ? entry : existing
+            let secondary = preferIncoming ? existing : entry
+
+            var mergedClients = existing.attachedClients
+            for client in entry.attachedClients where !mergedClients.contains(client) {
+                mergedClients.append(client)
+            }
+            let mergedLastCall: UInt64? = switch (existing.lastCallUnixMs, entry.lastCallUnixMs) {
+            case let (lhs?, rhs?): max(lhs, rhs)
+            case let (lhs?, nil): lhs
+            case let (nil, rhs?): rhs
+            case (nil, nil): nil
+            }
+            let mergedIdleRemaining: UInt64? = switch (existing.idleSecondsRemaining, entry.idleSecondsRemaining) {
+            case let (lhs?, rhs?): min(lhs, rhs)
+            case let (lhs?, nil): lhs
+            case let (nil, rhs?): rhs
+            case (nil, nil): nil
+            }
+
+            acc[entry.serverId] = SharedPoolEntryDto(
+                serverId: existing.serverId,
+                serverName: primary.serverName,
+                shareMode: primary.shareMode,
+                state: primary.state,
+                attachedClients: mergedClients,
+                cwd: primary.cwd ?? secondary.cwd,
+                pid: primary.pid ?? secondary.pid,
+                physFootprintMb: existing.physFootprintMb &+ entry.physFootprintMb,
+                savedMb: existing.savedMb &+ entry.savedMb,
+                inFlightCalls: existing.inFlightCalls + entry.inFlightCalls,
+                lastCallUnixMs: mergedLastCall,
+                idleSecondsRemaining: mergedIdleRemaining,
+                manifestCached: existing.manifestCached || entry.manifestCached,
+                toolsCount: primary.toolsCount ?? secondary.toolsCount,
+                unhealthyReason: primary.unhealthyReason ?? secondary.unhealthyReason,
+                safetyClass: primary.safetyClass.isEmpty ? secondary.safetyClass : primary.safetyClass,
+                lockOwner: primary.lockOwner ?? secondary.lockOwner
+            )
+        }
+    }
 }
 
 // MARK: - McpTabView
@@ -328,9 +390,7 @@ struct McpTabView: View {
     }
 
     private var sharedPoolByServerId: [String: SharedPoolEntryDto] {
-        Dictionary(
-            uniqueKeysWithValues: coordinator.sharedPool.map { ($0.serverId, $0) }
-        )
+        McpCardHelper.sharedPoolByServerId(coordinator.sharedPool)
     }
 
     private var filteredMcps: [McpEntryDto] {

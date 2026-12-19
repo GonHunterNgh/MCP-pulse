@@ -52,9 +52,10 @@ public struct SettingsDraft: Equatable, Sendable {
 
     public init(snapshot: FullSnapshotDto) {
         let wrapPolicies = Dictionary(
-            uniqueKeysWithValues: (snapshot.autoWrap?.clients ?? []).map {
+            (snapshot.autoWrap?.clients ?? []).map {
                 ($0.client, $0.enabled)
-            }
+            },
+            uniquingKeysWith: { _, latest in latest }
         )
         self.init(
             lazyIdleMinutes: max(2, min(60, Int(snapshot.lazyIdleMinutes))),
