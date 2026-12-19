@@ -203,6 +203,14 @@ public enum McpCardHelper: Sendable {
         return true
     }
 
+    public static func hasUnhealthyBinary(for entry: McpEntryDto) -> Bool {
+        entry.proxyState != .direct
+            && !entry.isRemote
+            && !entry.binaryHealth.isEmpty
+            && entry.binaryHealth != "ok"
+            && entry.binaryHealth != "healthy"
+    }
+
     public static func canSleepAll(supportsV25: Bool) -> Bool {
         supportsV25
     }
@@ -1469,7 +1477,7 @@ private struct McpCardRow: View {
     private var simpleRowBody: some View {
         let badge = McpCardHelper.simpleStatusBadge(for: entry, poolEntry: poolEntry, l10n: l10n)
         let savedMb = poolEntry?.savedMb ?? 0
-        let isBroken = isWrapped && !entry.isRemote && entry.binaryHealth == "broken"
+        let isBroken = McpCardHelper.hasUnhealthyBinary(for: entry)
         let isBlocked = entry.driftStatus == "blocked"
         let canEnableAutoSleep = entry.configuredEnabled
             && entry.canWrap
@@ -1747,11 +1755,7 @@ private struct McpCardRow: View {
                             StatusPillBadge(text: l10n.mcpSavedBadge(pool.savedMb), color: .green)
                         }
 
-                        if isWrapped && !entry.isRemote
-                            && entry.binaryHealth != "ok"
-                            && entry.binaryHealth != "healthy"
-                            && !entry.binaryHealth.isEmpty
-                        {
+                        if McpCardHelper.hasUnhealthyBinary(for: entry) {
                             StatusPillBadge(
                                 text: l10n.binaryHealthBadge(entry.binaryHealth),
                                 color: .red

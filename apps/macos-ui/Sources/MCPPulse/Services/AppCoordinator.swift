@@ -677,6 +677,7 @@ public final class AppCoordinator {
     public var warningNotice: String?
     public var bannerNotice: String?
     public var isBusyAction: Bool = false
+    public private(set) var isUpdatingProtectedApps: Bool = false
     public private(set) var dashboardViewModel: DashboardViewModel?
     public var settingsEditor = SettingsEditorState()
     public var lastApplyProfileResult: ApplyProfileResult?
@@ -1729,19 +1730,54 @@ public final class AppCoordinator {
     }
 
     public func toggleProtectApp(_ identifier: String) {
+        guard isConnected, !isUpdatingProtectedApps else { return }
         guard let current = snapshot?.autoReapSettings else { return }
         var list = current.protectedApps
+        let added: Bool
         if let idx = list.firstIndex(of: identifier) {
             list.remove(at: idx)
+            added = false
         } else {
             list.append(identifier)
+            added = true
         }
-        updateAutoReap(
-            autoCleanOrphans: current.autoCleanOrphans,
-            autoIdleEnabled: current.autoIdleEnabled,
-            idleMinutes: current.idleMinutes,
-            protectedApps: list
-        )
+
+        isUpdatingProtectedApps = true
+        let actionId = "update_auto_reap"
+        let key = intentTracker.key(forAction: actionId)
+        let token = beginTrackedAction()
+        let sock = self.client
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isUpdatingProtectedApps = false
+                self.endTrackedAction(token)
+            }
+            do {
+                _ = try await sock.updateAutoReap(
+                    autoCleanOrphans: current.autoCleanOrphans,
+                    autoIdleEnabled: current.autoIdleEnabled,
+                    idleMinutes: current.idleMinutes,
+                    protectedApps: list,
+                    idempotencyKey: key
+                )
+                self.intentTracker.settle(actionId: actionId)
+                self.settingsEditor.rebaseProtectedAppToggle(
+                    identifier: identifier,
+                    added: added,
+                    committedList: list
+                )
+                self.lastErrorMessage = nil
+                self.bannerNotice = self.l10n.noticeSettingsSaved
+                if let fresh = try? await sock.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+            } catch {
+                self.handleTrackedActionError(actionId: actionId, keyUsed: key, error: error)
+            }
+        }
     }
 
     public func quitUserApp(_ app: AppGroupDto) {
@@ -2034,10 +2070,17 @@ public final class AppCoordinator {
     }
 
     public func setAutopilotEnabled(_ enabled: Bool, lazyIdleMinutes: Int? = nil) {
-        let base = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
-        let targetIdle = lazyIdleMinutes ?? (enabled ? min(max(2, base.lazyIdleMinutes), 10) : base.lazyIdleMinutes)
-        let target = SettingsDraft.autopilot(preserving: base, enabled: enabled, lazyIdleMinutes: targetIdle)
         guard isConnected, !isBusyAction else { return }
+        let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
+        let targetIdle = SettingsDraft.resolvedAutopilotIdleMinutes(
+            requested: lazyIdleMinutes,
+            current: committedBase.lazyIdleMinutes
+        )
+        let targetCommitted = SettingsDraft.autopilot(
+            preserving: committedBase,
+            enabled: enabled,
+            lazyIdleMinutes: targetIdle
+        )
 
         lastErrorMessage = nil
         warningNotice = nil
@@ -2047,9 +2090,11 @@ public final class AppCoordinator {
             guard let self else { return }
             defer { self.endTrackedAction(token) }
             do {
-                try await self.executeSaveSettingsDraft(target, from: base)
-                self.settingsEditor.draft = target
-                self.settingsEditor.didCommitSave()
+                try await self.executeSaveSettingsDraft(targetCommitted, from: committedBase)
+                self.settingsEditor.didCommitInstantAutopilot(
+                    targetCommitted,
+                    previousCommitted: committedBase
+                )
 
                 if enabled {
                     do {
@@ -2075,7 +2120,6 @@ public final class AppCoordinator {
             } catch {
                 if let fresh = try? await self.client.getSnapshot() {
                     self.applySnapshot(fresh)
-                    self.settingsEditor.forceResetFromSnapshot(fresh)
                 }
                 self.recordError(error)
             }
@@ -2083,10 +2127,35 @@ public final class AppCoordinator {
     }
 
     public func setAutopilotIdlePreset(minutes: Int) {
-        let clamped = max(2, min(60, minutes))
-        let base = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
-        let target = SettingsDraft.autopilot(preserving: base, enabled: true, lazyIdleMinutes: clamped)
-        saveSettingsDraft(target, from: base)
+        guard isConnected, !isBusyAction else { return }
+        let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
+        let targetCommitted = SettingsDraft.autopilotIdlePresetTarget(from: committedBase, minutes: minutes)
+
+        lastErrorMessage = nil
+        warningNotice = nil
+        let token = beginTrackedAction()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.endTrackedAction(token) }
+            do {
+                try await self.executeSaveSettingsDraft(targetCommitted, from: committedBase)
+                self.settingsEditor.didCommitInstantAutopilot(
+                    targetCommitted,
+                    previousCommitted: committedBase
+                )
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+                self.bannerNotice = self.l10n.noticeSettingsSaved
+            } catch {
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.recordError(error)
+            }
+        }
     }
 
     public func optimizeEverythingNow() {

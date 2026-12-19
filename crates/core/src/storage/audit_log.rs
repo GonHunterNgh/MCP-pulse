@@ -30,6 +30,7 @@ pub enum AuditAction {
     CrossAppUnsync,
     ProfileSave,
     ProfileDelete,
+    ToolPinUpdate,
 }
 
 /// Compile-time secret-free audit entry: carries only allowlisted metadata.

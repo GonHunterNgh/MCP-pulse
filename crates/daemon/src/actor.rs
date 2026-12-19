@@ -410,6 +410,11 @@ pub enum InternalMsg {
         kind: GovernanceReloadKind,
         broker_result: Result<Option<u64>, String>,
     },
+    AutoPinReloadFinished {
+        server_id: String,
+        requested_rev: u64,
+        confirmed_version: Option<u64>,
+    },
     PathSnapshotRefreshed {
         dto: PathSnapshotDto,
     },
@@ -833,7 +838,8 @@ struct ManagerState {
     needs_manual_review: Option<(String, String)>,
     pending_committed_journal_reconcile: bool,
     in_flight_tool_pin_reloads: HashSet<String>,
-    pending_startup_healed_pin_reloads: Vec<String>,
+    pending_auto_pin_reloads: HashMap<String, (u64, Option<Instant>)>,
+    auto_pin_reloads_in_flight: HashSet<String>,
     in_flight_tool_policy_reloads: HashSet<String>,
     pending_drift_review_decisions: HashMap<String, PendingDriftReviewDecision>,
     drift_review_recovery_by_key: HashMap<String, PendingDriftReviewDecision>,
@@ -1046,7 +1052,8 @@ pub fn spawn_actor(
         needs_manual_review,
         pending_committed_journal_reconcile: false,
         in_flight_tool_pin_reloads: HashSet::new(),
-        pending_startup_healed_pin_reloads: Vec::new(),
+        pending_auto_pin_reloads: HashMap::new(),
+        auto_pin_reloads_in_flight: HashSet::new(),
         in_flight_tool_policy_reloads: HashSet::new(),
         pending_drift_review_decisions: HashMap::new(),
         drift_review_recovery_by_key: HashMap::new(),
@@ -1154,7 +1161,9 @@ pub fn spawn_actor(
         event_tx: event_tx.clone(),
     };
 
-    state.pending_startup_healed_pin_reloads = state.auto_heal_benign_tool_drift_reviews();
+    for (sid, rev) in state.auto_heal_benign_tool_drift_reviews() {
+        state.queue_auto_pin_reload(sid, rev);
+    }
 
     // Load configured servers first so v1->v2 profile migration can expand wildcards & validate server names.
     state.reload_configured_servers();
@@ -1224,6 +1233,8 @@ pub fn spawn_actor(
         auto_wrap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut kill_switch_retry_tick = tokio::time::interval(KILL_SWITCH_RETRY_INITIAL_BACKOFF);
         kill_switch_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut auto_pin_reload_retry_tick = tokio::time::interval(Duration::from_millis(250));
+        auto_pin_reload_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut activity_flush_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + ACTIVITY_FLUSH_INTERVAL,
             ACTIVITY_FLUSH_INTERVAL,
@@ -1275,6 +1286,9 @@ pub fn spawn_actor(
                 }
                 _ = kill_switch_retry_tick.tick(), if state.kill_switch_retry_at.is_some() => {
                     state.process_due_kill_switch_unwrap_retry();
+                }
+                _ = auto_pin_reload_retry_tick.tick(), if state.broker_alive && state.pending_auto_pin_reloads.values().any(|(_, next)| next.is_some()) => {
+                    state.flush_pending_auto_pin_reloads();
                 }
                 _ = activity_flush_tick.tick(), if !state.pending_activity_flush.is_empty() => {
                     state.flush_pending_activity_from_timer();
@@ -3721,6 +3735,7 @@ impl ManagerState {
                         payload,
                     }));
                 }
+                self.flush_pending_auto_pin_reloads();
             }
             InternalMsg::PathSnapshotRefreshed { dto } => {
                 self.cached_path_snapshot = dto.clone();
@@ -3784,7 +3799,44 @@ impl ManagerState {
             }
             InternalMsg::AttachBrokerSupervisor(handle) => {
                 self.broker_supervisor = Some(handle);
-                self.flush_pending_startup_healed_pin_reloads();
+                self.flush_pending_auto_pin_reloads();
+            }
+            InternalMsg::AutoPinReloadFinished {
+                server_id,
+                requested_rev,
+                confirmed_version,
+            } => {
+                self.auto_pin_reloads_in_flight.remove(&server_id);
+                let mut should_remove = false;
+                let mut retry_now = false;
+                if let Some((current_required_rev, next_retry_after)) =
+                    self.pending_auto_pin_reloads.get_mut(&server_id)
+                {
+                    match confirmed_version {
+                        Some(v) if v >= *current_required_rev => {
+                            should_remove = true;
+                        }
+                        Some(v) if v >= requested_rev && *current_required_rev > v => {
+                            *next_retry_after = None;
+                            retry_now = true;
+                        }
+                        _ => {
+                            tracing::debug!(
+                                server_id = %server_id,
+                                requested_rev,
+                                required_rev = *current_required_rev,
+                                confirmed_version = ?confirmed_version,
+                                "auto-pin ReloadToolPins not yet confirmed; scheduling retry"
+                            );
+                            *next_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                    }
+                }
+                if should_remove {
+                    self.pending_auto_pin_reloads.remove(&server_id);
+                } else if retry_now {
+                    self.flush_pending_auto_pin_reloads();
+                }
             }
             InternalMsg::DisableV2Detected => {
                 self.v2_kill_switch_active = true;
@@ -3803,7 +3855,9 @@ impl ManagerState {
             InternalMsg::BrokerStatsUpdated { alive, pid, stats } => {
                 self.broker_alive = alive;
                 self.broker_pid = pid;
-                self.flush_pending_startup_healed_pin_reloads();
+                if alive {
+                    self.flush_pending_auto_pin_reloads();
+                }
                 if let Some(s) = stats {
                     if self.latest_pool_stats.instances.len() != s.instances.len()
                         || self.latest_pool_stats.active_stub_config_versions
@@ -8978,7 +9032,8 @@ impl ManagerState {
         if !matches!(
             entry.action,
             AuditAction::McpDisable | AuditAction::McpEnable
-        ) {
+        ) || is_auto_pin_audit_outcome(&entry.outcome)
+        {
             if let Some(tx) = ctrl.reply_tx.take() {
                 let _ = tx.send(ActorReply::Immediate(ResponseEnvelope::err(
                     req_id,
@@ -9256,32 +9311,65 @@ impl ManagerState {
         accepted
     }
 
-    fn flush_pending_startup_healed_pin_reloads(&mut self) {
-        if !self.broker_alive || self.pending_startup_healed_pin_reloads.is_empty() {
+    fn queue_auto_pin_reload(&mut self, server_id: String, required_rev: u64) {
+        self.pending_auto_pin_reloads
+            .entry(server_id)
+            .and_modify(|(existing_rev, next_retry_after)| {
+                if required_rev > *existing_rev {
+                    *existing_rev = required_rev;
+                    *next_retry_after = None;
+                }
+            })
+            .or_insert((required_rev, None));
+    }
+
+    fn flush_pending_auto_pin_reloads(&mut self) {
+        if !self.broker_alive || self.pending_auto_pin_reloads.is_empty() {
             return;
         }
         let Some(sup) = self.broker_supervisor.clone() else {
             return;
         };
-        let healed = std::mem::take(&mut self.pending_startup_healed_pin_reloads);
-        for sid in healed {
-            if !self.in_flight_tool_pin_reloads.contains(&sid) {
-                let sup_clone = sup.clone();
-                tokio::spawn(async move {
-                    let _ = sup_clone
-                        .send_control(BrokerControlCommand::ReloadToolPins { server_id: sid })
-                        .await;
+        let now = Instant::now();
+        let due: Vec<(String, u64)> = self
+            .pending_auto_pin_reloads
+            .iter()
+            .filter(|(sid, (_, next_retry_after))| {
+                !self.in_flight_tool_pin_reloads.contains(*sid)
+                    && !self.auto_pin_reloads_in_flight.contains(*sid)
+                    && next_retry_after.is_none_or(|t| now >= t)
+            })
+            .map(|(sid, (rev, _))| (sid.clone(), *rev))
+            .collect();
+        for (sid, target_rev) in due {
+            self.auto_pin_reloads_in_flight.insert(sid.clone());
+            let sup_clone = sup.clone();
+            let internal_tx = self.internal_tx.clone();
+            tokio::spawn(async move {
+                let res = sup_clone
+                    .send_control(BrokerControlCommand::ReloadToolPins {
+                        server_id: sid.clone(),
+                    })
+                    .await;
+                let confirmed_version = match res {
+                    Ok(BrokerControlReply::Ack { config_version }) => config_version,
+                    _ => None,
+                };
+                let _ = internal_tx.send(InternalMsg::AutoPinReloadFinished {
+                    server_id: sid,
+                    requested_rev: target_rev,
+                    confirmed_version,
                 });
-            }
+            });
         }
     }
 
-    fn auto_heal_benign_tool_drift_reviews(&mut self) -> Vec<String> {
+    fn auto_heal_benign_tool_drift_reviews(&mut self) -> Vec<(String, u64)> {
         let items = match self.db.list_review_queue_items_by_kind("tool_drift") {
             Ok(v) if !v.is_empty() => v,
             _ => return Vec::new(),
         };
-        let mut healed_server_ids = Vec::new();
+        let mut healed_revs = Vec::new();
         for item in items {
             let Some(detail) = item
                 .drift_detail_json
@@ -9336,7 +9424,14 @@ impl ManagerState {
                 continue;
             };
             let now_secs = now_epoch_secs();
-            if let Ok(Some(w)) = self.db.get_wrapped_server(&server_id) {
+            let wrapped = match self.db.get_wrapped_server(&server_id) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!(server_id = %server_id, error = %e, "skipping startup auto-heal: wrapped server lookup failed");
+                    continue;
+                }
+            };
+            if let Some(w) = wrapped {
                 let pin_rec = ToolPinRecord {
                     server_id: server_id.clone(),
                     approved_tools_sha256: healed_sha256.clone(),
@@ -9359,7 +9454,7 @@ impl ManagerState {
                     tx_id: format!("tofu-heal-{server_id}-{now_secs}"),
                     timestamp_utc: AuditEntry::format_utc(now_secs),
                     epoch_secs: now_secs,
-                    action: AuditAction::McpEnable,
+                    action: AuditAction::ToolPinUpdate,
                     client: Some(w.client),
                     server_name: Some(w.server_name),
                     caller_exe: "mcp-pulsed".to_string(),
@@ -9370,13 +9465,13 @@ impl ManagerState {
                         "startup auto-healed benign tool_drift sha256={healed_sha256}"
                     )),
                 });
+                healed_revs.push((server_id, pin_rec.updated_at.max(0) as u64));
             }
             let _ = self
                 .db
                 .delete_review_queue_item_by_kind(&item.instance_key, "tool_drift");
-            healed_server_ids.push(server_id);
         }
-        healed_server_ids
+        healed_revs
     }
 
     fn handle_broker_report(&mut self, report: BrokerReport) -> bool {
@@ -9603,7 +9698,7 @@ impl ManagerState {
                                             tx_id: format!("tofu-auto-{server_id}-{now_secs}"),
                                             timestamp_utc: AuditEntry::format_utc(now_secs),
                                             epoch_secs: now_secs,
-                                            action: AuditAction::McpEnable,
+                                            action: AuditAction::ToolPinUpdate,
                                             client: Some(wrapped.client),
                                             server_name: Some(wrapped.server_name.clone()),
                                             caller_exe: "mcp-pulse-broker".to_string(),
@@ -9615,22 +9710,9 @@ impl ManagerState {
                                                 pin.set_sha256
                                             )),
                                         });
-                                        if self.broker_alive
-                                            && !self.in_flight_tool_pin_reloads.contains(&server_id)
-                                        {
-                                            if let Some(sup) = self.broker_supervisor.clone() {
-                                                let sid = server_id.clone();
-                                                tokio::spawn(async move {
-                                                    let _ = sup
-                                                        .send_control(
-                                                            BrokerControlCommand::ReloadToolPins {
-                                                                server_id: sid,
-                                                            },
-                                                        )
-                                                        .await;
-                                                });
-                                            }
-                                        }
+                                        let rev = pin_rec.updated_at.max(0) as u64;
+                                        self.queue_auto_pin_reload(server_id.clone(), rev);
+                                        self.flush_pending_auto_pin_reloads();
                                     }
                                 }
                             }
@@ -9664,12 +9746,12 @@ impl ManagerState {
                 let stats_changed = self.latest_pool_stats != stats
                     || !self.broker_alive
                     || self.broker_pid != Some(stats.broker_pid);
+                self.broker_alive = true;
+                self.broker_pid = Some(stats.broker_pid);
+                self.flush_pending_auto_pin_reloads();
                 if !stats_changed && !self.wrapped_restart_sync_dirty {
                     return false;
                 }
-                self.broker_alive = true;
-                self.broker_pid = Some(stats.broker_pid);
-                self.flush_pending_startup_healed_pin_reloads();
                 let mut restart_cleared = false;
                 let mut sync_failed = false;
                 for (sid, &stub_ver) in &stats.active_stub_config_versions {
@@ -9831,6 +9913,7 @@ impl ManagerState {
                 broker_epoch,
             } => {
                 self.broker_alive = true;
+                self.flush_pending_auto_pin_reloads();
                 self.wrapped_restart_sync_dirty = true;
                 self.manifest_metrics_cache.clear();
                 let prev_ver = self
@@ -9999,105 +10082,150 @@ impl ManagerState {
                 let currently_blocked = existing_pin
                     .as_ref()
                     .is_some_and(|p| p.drift_state == "blocked");
-                if !strict_block && !currently_blocked && risk_flags.is_empty() {
-                    if let Some(per_tool_hashes_json) = load_manifest_matching_tools_sha256(
+                let pin_has_stored_risk = existing_pin
+                    .as_ref()
+                    .and_then(|p| p.observed_risk_flags_json.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty() && s.trim() != "[]");
+                let pending_flagged_review = self
+                    .db
+                    .get_review_queue_item(&format!("drift:{server_id}"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rq| {
+                        let reasons: Vec<String> =
+                            serde_json::from_str(&rq.reason_codes_json).unwrap_or_default();
+                        let detail_flagged = rq
+                            .drift_detail_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<ToolDriftDetailDto>(s).ok())
+                            .is_none_or(|d| !d.risk_flags.is_empty() || d.strict_block);
+                        detail_flagged || reasons.iter().any(|c| c != "tool_drift")
+                    });
+                if !strict_block
+                    && !currently_blocked
+                    && risk_flags.is_empty()
+                    && !pin_has_stored_risk
+                    && !pending_flagged_review
+                {
+                    let approved_clean_sha = existing_pin
+                        .as_ref()
+                        .filter(|p| p.drift_state == "clean" && !p.approved_tools_sha256.is_empty())
+                        .map(|p| p.approved_tools_sha256.as_str());
+                    let manifest_match = load_newest_manifest_matching_tools_sha256(
                         &self.paths,
                         &self.db,
                         &server_id,
                         &observed_sha256,
-                    ) {
-                        if let Some(ref w) = wrapped {
-                            let pin_rec = ToolPinRecord {
-                                server_id: server_id.clone(),
-                                approved_tools_sha256: observed_sha256.clone(),
-                                per_tool_hashes_json,
-                                strict_block: false,
-                                drift_state: "clean".to_string(),
-                                observed_tools_sha256: None,
-                                observed_risk_flags_json: None,
-                                pinned_at: existing_pin
-                                    .as_ref()
-                                    .map(|p| p.pinned_at)
-                                    .unwrap_or(detected_at as i64),
-                                updated_at: next_monotonic_pin_updated_at(
-                                    existing_pin.as_ref(),
-                                    now_secs,
-                                ),
-                            };
-                            if let Err(e) = self.db.upsert_tool_pin(&pin_rec) {
-                                tracing::warn!(server_id = %server_id, error = %e, "failed smart-TOFU auto-pinning tool_pins");
-                            } else {
-                                let _ = self.db.delete_review_queue_item_by_kind(
-                                    &format!("drift:{server_id}"),
-                                    "tool_drift",
-                                );
-                                let _ = self.audit.append_redacted(&AuditEntry {
-                                    tx_id: format!("tofu-auto-{server_id}-{now_secs}"),
-                                    timestamp_utc: AuditEntry::format_utc(now_secs),
-                                    epoch_secs: now_secs,
-                                    action: AuditAction::McpEnable,
-                                    client: Some(w.client),
-                                    server_name: Some(w.server_name.clone()),
-                                    caller_exe: "mcp-pulse-broker".to_string(),
-                                    pid: self.broker_pid,
-                                    freed_bytes: None,
-                                    outcome: "TOOL_PIN_AUTO_UPDATED".to_string(),
-                                    detail: Some(format!(
-                                        "smart_tofu auto-pinned benign tool update sha256={observed_sha256}"
-                                    )),
-                                });
-                                if self.broker_alive
-                                    && !self.in_flight_tool_pin_reloads.contains(&server_id)
-                                {
-                                    if let Some(sup) = self.broker_supervisor.clone() {
-                                        let sid = server_id.clone();
-                                        tokio::spawn(async move {
-                                            let _ = sup
-                                                .send_control(
-                                                    BrokerControlCommand::ReloadToolPins {
-                                                        server_id: sid,
-                                                    },
-                                                )
-                                                .await;
+                        approved_clean_sha,
+                    );
+                    match manifest_match {
+                        NewestManifestMatch::MatchedClean(per_tool_hashes_json) => {
+                            if let Some(ref w) = wrapped {
+                                let pin_rec = ToolPinRecord {
+                                    server_id: server_id.clone(),
+                                    approved_tools_sha256: observed_sha256.clone(),
+                                    per_tool_hashes_json,
+                                    strict_block: false,
+                                    drift_state: "clean".to_string(),
+                                    observed_tools_sha256: None,
+                                    observed_risk_flags_json: None,
+                                    pinned_at: existing_pin
+                                        .as_ref()
+                                        .map(|p| p.pinned_at)
+                                        .unwrap_or(detected_at as i64),
+                                    updated_at: next_monotonic_pin_updated_at(
+                                        existing_pin.as_ref(),
+                                        now_secs,
+                                    ),
+                                };
+                                match self.db.upsert_tool_pin(&pin_rec) {
+                                    Ok(()) => {
+                                        let _ = self.db.delete_review_queue_item_by_kind(
+                                            &format!("drift:{server_id}"),
+                                            "tool_drift",
+                                        );
+                                        let _ = self.audit.append_redacted(&AuditEntry {
+                                            tx_id: format!("tofu-auto-{server_id}-{now_secs}"),
+                                            timestamp_utc: AuditEntry::format_utc(now_secs),
+                                            epoch_secs: now_secs,
+                                            action: AuditAction::ToolPinUpdate,
+                                            client: Some(w.client),
+                                            server_name: Some(w.server_name.clone()),
+                                            caller_exe: "mcp-pulse-broker".to_string(),
+                                            pid: self.broker_pid,
+                                            freed_bytes: None,
+                                            outcome: "TOOL_PIN_AUTO_UPDATED".to_string(),
+                                            detail: Some(format!(
+                                                "smart_tofu auto-pinned benign tool update sha256={observed_sha256}"
+                                            )),
                                         });
+                                        let rev = pin_rec.updated_at.max(0) as u64;
+                                        self.queue_auto_pin_reload(server_id.clone(), rev);
+                                        self.flush_pending_auto_pin_reloads();
+                                        self.seq = self.seq.saturating_add(1);
+                                        self.rebuild_dto_snapshot();
+                                        let _ = self
+                                            .event_tx
+                                            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                                        return true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(server_id = %server_id, error = %e, "failed smart-TOFU auto-pinning tool_pins");
                                     }
                                 }
                             }
                         }
-                    } else if wrapped.is_some() {
-                        let pin_rec = ToolPinRecord {
-                            server_id: server_id.clone(),
-                            approved_tools_sha256: existing_pin
-                                .as_ref()
-                                .map(|p| p.approved_tools_sha256.clone())
-                                .unwrap_or_else(|| prev_sha256.clone()),
-                            per_tool_hashes_json: existing_pin
-                                .as_ref()
-                                .map(|p| p.per_tool_hashes_json.clone())
-                                .unwrap_or_else(|| "{}".to_string()),
-                            strict_block: false,
-                            drift_state: "clean".to_string(),
-                            observed_tools_sha256: Some(observed_sha256.clone()),
-                            observed_risk_flags_json: None,
-                            pinned_at: existing_pin
-                                .as_ref()
-                                .map(|p| p.pinned_at)
-                                .unwrap_or(detected_at as i64),
-                            updated_at: next_monotonic_pin_updated_at(
-                                existing_pin.as_ref(),
-                                now_secs,
-                            ),
-                        };
-                        if let Err(e) = self.db.upsert_tool_pin(&pin_rec) {
-                            tracing::warn!(server_id = %server_id, error = %e, "failed recording pending smart-TOFU tool pin");
+                        NewestManifestMatch::SupersededByApprovedClean { newer_sha256 } => {
+                            tracing::debug!(
+                                server_id = %server_id,
+                                observed_sha256 = %observed_sha256,
+                                newer_sha256 = %newer_sha256,
+                                "ignoring stale out-of-order ToolDriftDetected superseded by newer clean approved pin"
+                            );
+                            return false;
+                        }
+                        NewestManifestMatch::MatchedPoisoned => {}
+                        NewestManifestMatch::Unmatched => {
+                            if wrapped.is_some() {
+                                let pin_rec = ToolPinRecord {
+                                    server_id: server_id.clone(),
+                                    approved_tools_sha256: existing_pin
+                                        .as_ref()
+                                        .map(|p| p.approved_tools_sha256.clone())
+                                        .unwrap_or_else(|| prev_sha256.clone()),
+                                    per_tool_hashes_json: existing_pin
+                                        .as_ref()
+                                        .map(|p| p.per_tool_hashes_json.clone())
+                                        .unwrap_or_else(|| "{}".to_string()),
+                                    strict_block: false,
+                                    drift_state: "clean".to_string(),
+                                    observed_tools_sha256: Some(observed_sha256.clone()),
+                                    observed_risk_flags_json: None,
+                                    pinned_at: existing_pin
+                                        .as_ref()
+                                        .map(|p| p.pinned_at)
+                                        .unwrap_or(detected_at as i64),
+                                    updated_at: next_monotonic_pin_updated_at(
+                                        existing_pin.as_ref(),
+                                        now_secs,
+                                    ),
+                                };
+                                match self.db.upsert_tool_pin(&pin_rec) {
+                                    Ok(()) => {
+                                        self.seq = self.seq.saturating_add(1);
+                                        self.rebuild_dto_snapshot();
+                                        let _ = self
+                                            .event_tx
+                                            .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
+                                        return true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(server_id = %server_id, error = %e, "failed recording pending smart-TOFU tool pin");
+                                    }
+                                }
+                            }
                         }
                     }
-                    self.seq = self.seq.saturating_add(1);
-                    self.rebuild_dto_snapshot();
-                    let _ = self
-                        .event_tx
-                        .send(DaemonEvent::SnapshotUpdated { seq: self.seq });
-                    return true;
                 }
                 let drift_state = if strict_block || currently_blocked {
                     "blocked".to_string()
@@ -11170,7 +11298,8 @@ impl ManagerState {
                 if !matches!(
                     entry.action,
                     AuditAction::McpDisable | AuditAction::McpEnable
-                ) {
+                ) || is_auto_pin_audit_outcome(&entry.outcome)
+                {
                     return ResponsePayload::Error(ApiError::new(
                         ErrorCode::ErrUnsupportedCommand,
                         "only mcp_disable and mcp_enable audit entries support entry-level undo",
@@ -14583,6 +14712,11 @@ impl ManagerState {
             self.foreground_bundle_id.clone()
         };
 
+        let selected_set: HashSet<(u32, u64)> = candidates
+            .iter()
+            .map(|cand| (cand.pid, cand.start_abstime))
+            .collect();
+
         // Revalidate every candidate right before sending any SIGTERM.
         for c in &candidates {
             match verify_pid_identity(c.pid) {
@@ -14635,6 +14769,26 @@ impl ManagerState {
                                 c.pid
                             ),
                         ));
+                    }
+                    if let Some(mcp) = mcp_opt.filter(|m| m.status == McpStatus::Duplicate) {
+                        let has_live_keeper = self.latest_snapshot.mcps.iter().any(|other| {
+                            other.status == McpStatus::Duplicate
+                                && other.fingerprint == mcp.fingerprint
+                                && !selected_set.contains(&(other.root_pid, other.start_abstime))
+                                && matches!(
+                                    verify_pid_identity(other.root_pid),
+                                    Ok(Some(id)) if id.start_abstime == other.start_abstime
+                                )
+                        });
+                        if !has_live_keeper {
+                            return ResponsePayload::Error(ApiError::new(
+                                ErrorCode::ErrPlanMismatch,
+                                format!(
+                                    "candidate PID {} duplicate group no longer has a live keeper instance before apply",
+                                    c.pid
+                                ),
+                            ));
+                        }
                     }
                 }
                 ReapReason::AutoIdle => {
@@ -17604,9 +17758,11 @@ impl ManagerState {
                     AuditAction::CrossAppUnsync => "cross_app_unsync",
                     AuditAction::ProfileSave => "profile_save",
                     AuditAction::ProfileDelete => "profile_delete",
+                    AuditAction::ToolPinUpdate => "tool_pin_update",
                 }
                 .to_string();
                 let undoable = matches!(e.action, AuditAction::McpDisable | AuditAction::McpEnable)
+                    && !is_auto_pin_audit_outcome(&e.outcome)
                     && e.client.is_some()
                     && e.server_name.is_some();
                 let target = match (&e.client, &e.server_name, e.pid) {
@@ -17645,6 +17801,12 @@ impl ManagerState {
                         format!("Saved profile snapshot '{target}'")
                     }
                     (AuditAction::ProfileDelete, _) => format!("Deleted profile '{target}'"),
+                    (AuditAction::ToolPinUpdate, Some(d)) => {
+                        format!("Auto-updated tool pin on {target} ({d})")
+                    }
+                    (AuditAction::ToolPinUpdate, None) => {
+                        format!("Auto-updated tool pin on {target}: {}", e.outcome)
+                    }
                     (_, Some(d)) => d.to_string(),
                     (_, None) => e.outcome.clone(),
                 };
@@ -17923,13 +18085,28 @@ fn load_raw_manifest_parts(paths: &AppPaths, db: &StateDb, sid: &str) -> Option<
     None
 }
 
-fn load_latest_clean_manifest_pin(
+struct ManifestPinCandidate {
+    captured_at: i64,
+    from_sqlite: bool,
+    set_sha256: String,
+    per_tool_hashes_json: String,
+    clean: bool,
+}
+
+enum NewestManifestMatch {
+    MatchedClean(String),
+    MatchedPoisoned,
+    SupersededByApprovedClean { newer_sha256: String },
+    Unmatched,
+}
+
+fn load_manifest_pin_candidates(
     paths: &AppPaths,
     db: &StateDb,
     sid: &str,
-) -> Option<(String, String)> {
-    if let Ok(mut records) = db.list_manifests(sid) {
-        records.sort_by_key(|r| std::cmp::Reverse(r.captured_at));
+) -> Vec<ManifestPinCandidate> {
+    let mut out = Vec::new();
+    if let Ok(records) = db.list_manifests(sid) {
         for rec in records {
             let Some(tools) = serde_json::from_str::<serde_json::Value>(&rec.tools_json)
                 .ok()
@@ -17937,13 +18114,16 @@ fn load_latest_clean_manifest_pin(
             else {
                 continue;
             };
-            let poison_map = scan_tools_poisoning(&tools);
-            if !poison_map.values().all(Vec::is_empty) {
-                continue;
-            }
+            let clean = scan_tools_poisoning(&tools).values().all(Vec::is_empty);
             if let Ok(pin) = compute_tool_set_hashes(&tools) {
                 if let Ok(json) = serde_json::to_string(&pin.per_tool_hashes) {
-                    return Some((pin.set_sha256, json));
+                    out.push(ManifestPinCandidate {
+                        captured_at: rec.captured_at,
+                        from_sqlite: true,
+                        set_sha256: pin.set_sha256,
+                        per_tool_hashes_json: json,
+                        clean,
+                    });
                 }
             }
         }
@@ -17951,18 +18131,73 @@ fn load_latest_clean_manifest_pin(
     if let Ok(cache_path) = paths.manifest_cache_path(sid) {
         if let Ok(Some(disk)) = read_manifest_validated(&cache_path, None, None) {
             if let Some(tools) = disk.tools.as_array().cloned() {
-                let poison_map = scan_tools_poisoning(&tools);
-                if poison_map.values().all(Vec::is_empty) {
-                    if let Ok(pin) = compute_tool_set_hashes(&tools) {
-                        if let Ok(json) = serde_json::to_string(&pin.per_tool_hashes) {
-                            return Some((pin.set_sha256, json));
-                        }
+                let clean = scan_tools_poisoning(&tools).values().all(Vec::is_empty);
+                if let Ok(pin) = compute_tool_set_hashes(&tools) {
+                    if let Ok(json) = serde_json::to_string(&pin.per_tool_hashes) {
+                        out.push(ManifestPinCandidate {
+                            captured_at: disk.captured_at,
+                            from_sqlite: false,
+                            set_sha256: pin.set_sha256,
+                            per_tool_hashes_json: json,
+                            clean,
+                        });
                     }
                 }
             }
         }
     }
-    None
+    out
+}
+
+fn load_latest_clean_manifest_pin(
+    paths: &AppPaths,
+    db: &StateDb,
+    sid: &str,
+) -> Option<(String, String)> {
+    load_manifest_pin_candidates(paths, db, sid)
+        .into_iter()
+        .filter(|c| c.clean)
+        .max_by_key(|c| (c.captured_at, c.from_sqlite))
+        .map(|c| (c.set_sha256, c.per_tool_hashes_json))
+}
+
+fn load_newest_manifest_matching_tools_sha256(
+    paths: &AppPaths,
+    db: &StateDb,
+    sid: &str,
+    observed_sha256: &str,
+    approved_clean_sha256: Option<&str>,
+) -> NewestManifestMatch {
+    let candidates = load_manifest_pin_candidates(paths, db, sid);
+    let Some(max_captured_at) = candidates.iter().map(|c| c.captured_at).max() else {
+        return NewestManifestMatch::Unmatched;
+    };
+    if let Some(newest_match) = candidates
+        .iter()
+        .find(|c| c.captured_at == max_captured_at && c.set_sha256 == observed_sha256 && c.clean)
+    {
+        return NewestManifestMatch::MatchedClean(newest_match.per_tool_hashes_json.clone());
+    }
+    if candidates
+        .iter()
+        .any(|c| c.captured_at == max_captured_at && c.set_sha256 == observed_sha256 && !c.clean)
+    {
+        return NewestManifestMatch::MatchedPoisoned;
+    }
+    if let Some(approved_sha) = approved_clean_sha256 {
+        let observed_is_older = candidates
+            .iter()
+            .any(|c| c.captured_at < max_captured_at && c.set_sha256 == observed_sha256);
+        let newest_matches_approved_clean = candidates
+            .iter()
+            .any(|c| c.captured_at == max_captured_at && c.clean && c.set_sha256 == approved_sha);
+        if observed_is_older && newest_matches_approved_clean {
+            return NewestManifestMatch::SupersededByApprovedClean {
+                newer_sha256: approved_sha.to_string(),
+            };
+        }
+    }
+    NewestManifestMatch::Unmatched
 }
 
 fn load_manifest_matching_tools_sha256(
@@ -18965,7 +19200,8 @@ mod tests {
             needs_manual_review: None,
             pending_committed_journal_reconcile: false,
             in_flight_tool_pin_reloads: HashSet::new(),
-            pending_startup_healed_pin_reloads: Vec::new(),
+            pending_auto_pin_reloads: HashMap::new(),
+            auto_pin_reloads_in_flight: HashSet::new(),
             in_flight_tool_policy_reloads: HashSet::new(),
             pending_drift_review_decisions: HashMap::new(),
             drift_review_recovery_by_key: HashMap::new(),

@@ -367,6 +367,249 @@ final class V2_6Tests: XCTestCase {
         }
     }
 
+    // MARK: - 6. CodeRabbit Round 1 Regressions
+
+    func testAutopilotResumePreservesUserPresetAndIdlePresetTargetPreservesCustomTimers() {
+        XCTAssertEqual(SettingsDraft.resolvedAutopilotIdleMinutes(requested: nil, current: 20), 20)
+        XCTAssertEqual(SettingsDraft.resolvedAutopilotIdleMinutes(requested: nil, current: 1), 2)
+        XCTAssertEqual(SettingsDraft.resolvedAutopilotIdleMinutes(requested: nil, current: 90), 60)
+        XCTAssertEqual(SettingsDraft.resolvedAutopilotIdleMinutes(requested: 5, current: 20), 5)
+        XCTAssertEqual(SettingsDraft.resolvedAutopilotIdleMinutes(requested: 999, current: 20), 60)
+
+        let pausedWithRelaxedPreset = SettingsDraft(
+            lazyIdleMinutes: 20,
+            v2KillSwitchActive: false,
+            autoCleanOrphans: false,
+            autoIdleEnabled: false,
+            autoIdleMinutes: 30,
+            protectedApps: ["com.example.keep"],
+            openCodeAutoSleepEnabled: false,
+            openCodeAutoSleepDryRun: true,
+            openCodeIdleMinutes: 40,
+            autoWrapPolicies: ["cursor": false]
+        )
+        let resumedIdle = SettingsDraft.resolvedAutopilotIdleMinutes(
+            requested: nil,
+            current: pausedWithRelaxedPreset.lazyIdleMinutes
+        )
+        let resumed = SettingsDraft.autopilot(
+            preserving: pausedWithRelaxedPreset,
+            enabled: true,
+            lazyIdleMinutes: resumedIdle
+        )
+        XCTAssertEqual(resumed.lazyIdleMinutes, 20)
+        XCTAssertTrue(resumed.isAutopilotActive)
+
+        let activeWithCustomTimers = SettingsDraft(
+            lazyIdleMinutes: 10,
+            v2KillSwitchActive: false,
+            autoCleanOrphans: true,
+            autoIdleEnabled: true,
+            autoIdleMinutes: 45,
+            protectedApps: ["com.example.keep"],
+            openCodeAutoSleepEnabled: true,
+            openCodeAutoSleepDryRun: false,
+            openCodeIdleMinutes: 60,
+            autoWrapPolicies: ["cursor": true]
+        )
+        let presetChanged = SettingsDraft.autopilotIdlePresetTarget(from: activeWithCustomTimers, minutes: 20)
+        XCTAssertEqual(presetChanged.lazyIdleMinutes, 20)
+        XCTAssertEqual(presetChanged.autoIdleMinutes, 45)
+        XCTAssertEqual(presetChanged.openCodeIdleMinutes, 60)
+        XCTAssertEqual(presetChanged.protectedApps, ["com.example.keep"])
+        XCTAssertTrue(presetChanged.isAutopilotActive)
+
+        let enabledViaPreset = SettingsDraft.autopilotIdlePresetTarget(from: pausedWithRelaxedPreset, minutes: 5)
+        XCTAssertEqual(enabledViaPreset.lazyIdleMinutes, 5)
+        XCTAssertTrue(enabledViaPreset.isAutopilotActive)
+    }
+
+    func testDidCommitInstantAutopilotPreservesUnrelatedDirtyProDraftFields() {
+        let activeCommitted = SettingsDraft(
+            lazyIdleMinutes: 10,
+            v2KillSwitchActive: false,
+            autoCleanOrphans: true,
+            autoIdleEnabled: true,
+            autoIdleMinutes: 30,
+            protectedApps: ["com.example.keep"],
+            openCodeAutoSleepEnabled: true,
+            openCodeAutoSleepDryRun: false,
+            openCodeIdleMinutes: 25,
+            autoWrapPolicies: ["cursor": true, "opencode": true]
+        )
+        var editor = SettingsEditorState(committed: activeCommitted)
+        editor.draft.protectedApps = ["com.example.keep", "com.example.pro-draft"]
+        editor.draft.autoIdleMinutes = 50
+        editor.draft.openCodeIdleMinutes = 40
+        editor.draft.autoWrapPolicies["extra"] = true
+        editor.showRecommendedBanner = true
+
+        // Preset change while Autopilot is already ON only touches lazyIdleMinutes.
+        let presetTarget = SettingsDraft.autopilotIdlePresetTarget(from: activeCommitted, minutes: 20)
+        editor.didCommitInstantAutopilot(presetTarget, previousCommitted: activeCommitted)
+
+        XCTAssertEqual(editor.committed.lazyIdleMinutes, 20)
+        XCTAssertEqual(editor.draft.lazyIdleMinutes, 20)
+        XCTAssertEqual(editor.draft.protectedApps, ["com.example.keep", "com.example.pro-draft"])
+        XCTAssertEqual(editor.draft.autoIdleMinutes, 50)
+        XCTAssertEqual(editor.draft.openCodeIdleMinutes, 40)
+        XCTAssertEqual(editor.draft.autoWrapPolicies["extra"], true)
+        XCTAssertFalse(editor.showRecommendedBanner)
+        XCTAssertTrue(editor.isDirty)
+
+        // Enabling Autopilot from OFF updates only fields that actually changed on committed.
+        let offCommitted = SettingsDraft(
+            lazyIdleMinutes: 20,
+            v2KillSwitchActive: true,
+            autoCleanOrphans: false,
+            autoIdleEnabled: false,
+            autoIdleMinutes: 30,
+            protectedApps: ["com.example.keep"],
+            openCodeAutoSleepEnabled: false,
+            openCodeAutoSleepDryRun: true,
+            openCodeIdleMinutes: 25,
+            autoWrapPolicies: ["cursor": false, "opencode": false]
+        )
+        var enableEditor = SettingsEditorState(committed: offCommitted)
+        enableEditor.draft.protectedApps = ["com.example.keep", "com.example.pro-draft"]
+        enableEditor.draft.autoWrapPolicies["extra"] = true
+        enableEditor.showRecommendedBanner = true
+
+        let onTarget = SettingsDraft.autopilot(preserving: offCommitted, enabled: true, lazyIdleMinutes: 20)
+        enableEditor.didCommitInstantAutopilot(onTarget, previousCommitted: offCommitted)
+
+        XCTAssertEqual(enableEditor.committed, onTarget)
+        XCTAssertFalse(enableEditor.draft.v2KillSwitchActive)
+        XCTAssertTrue(enableEditor.draft.autoCleanOrphans)
+        XCTAssertTrue(enableEditor.draft.autoIdleEnabled)
+        XCTAssertEqual(enableEditor.draft.autoIdleMinutes, 15)
+        XCTAssertTrue(enableEditor.draft.openCodeAutoSleepEnabled)
+        XCTAssertFalse(enableEditor.draft.openCodeAutoSleepDryRun)
+        XCTAssertEqual(enableEditor.draft.openCodeIdleMinutes, 15)
+        XCTAssertEqual(enableEditor.draft.autoWrapPolicies["cursor"], true)
+        XCTAssertEqual(enableEditor.draft.autoWrapPolicies["opencode"], true)
+        XCTAssertEqual(enableEditor.draft.protectedApps, ["com.example.keep", "com.example.pro-draft"])
+        XCTAssertEqual(enableEditor.draft.autoWrapPolicies["extra"], true)
+        XCTAssertFalse(enableEditor.showRecommendedBanner)
+        XCTAssertTrue(enableEditor.isDirty)
+    }
+
+    func testRebaseProtectedAppTogglePreservesDirtyProDraftAndMergesList() {
+        let initial = SettingsDraft(
+            lazyIdleMinutes: 10,
+            protectedApps: ["com.example.initial"]
+        )
+        var editor = SettingsEditorState(committed: initial)
+        editor.draft.lazyIdleMinutes = 25
+        editor.draft.protectedApps = ["com.example.initial", "com.example.pro-pending"]
+
+        editor.rebaseProtectedAppToggle(
+            identifier: "com.example.simple-added",
+            added: true,
+            committedList: ["com.example.initial", "com.example.simple-added"]
+        )
+        XCTAssertEqual(editor.committed.protectedApps, ["com.example.initial", "com.example.simple-added"])
+        XCTAssertEqual(
+            editor.draft.protectedApps,
+            ["com.example.initial", "com.example.pro-pending", "com.example.simple-added"]
+        )
+        XCTAssertEqual(editor.draft.lazyIdleMinutes, 25)
+        XCTAssertTrue(editor.isDirty)
+
+        // Adding the same identifier again must not introduce duplicates.
+        editor.rebaseProtectedAppToggle(
+            identifier: "com.example.simple-added",
+            added: true,
+            committedList: ["com.example.initial", "com.example.simple-added"]
+        )
+        XCTAssertEqual(
+            editor.draft.protectedApps,
+            ["com.example.initial", "com.example.pro-pending", "com.example.simple-added"]
+        )
+
+        // Removing an app from Simple Mode removes it from draft without dropping unrelated pending edits.
+        editor.rebaseProtectedAppToggle(
+            identifier: "com.example.initial",
+            added: false,
+            committedList: ["com.example.simple-added"]
+        )
+        XCTAssertEqual(editor.committed.protectedApps, ["com.example.simple-added"])
+        XCTAssertEqual(
+            editor.draft.protectedApps,
+            ["com.example.pro-pending", "com.example.simple-added"]
+        )
+        XCTAssertEqual(editor.draft.lazyIdleMinutes, 25)
+
+        // Saving the Pro draft retains both the dirty timer edit and the rebased protected-app list.
+        editor.didCommitSave()
+        XCTAssertEqual(editor.committed.lazyIdleMinutes, 25)
+        XCTAssertEqual(
+            editor.committed.protectedApps,
+            ["com.example.pro-pending", "com.example.simple-added"]
+        )
+    }
+
+    func testHasUnhealthyBinaryRecognizesChangedAndMissing() {
+        let changed = makeEntry(
+            name: "gh",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .active,
+            binaryHealth: "changed"
+        )
+        let missing = makeEntry(
+            name: "fs",
+            status: .stopped,
+            configuredEnabled: true,
+            proxyState: .sleeping,
+            binaryHealth: "missing"
+        )
+        let ok = makeEntry(
+            name: "ok-srv",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .active,
+            binaryHealth: "ok"
+        )
+        let healthy = makeEntry(
+            name: "healthy-srv",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .active,
+            binaryHealth: "healthy"
+        )
+        let empty = makeEntry(
+            name: "empty-srv",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .active,
+            binaryHealth: ""
+        )
+        let directChanged = makeEntry(
+            name: "direct-srv",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .direct,
+            binaryHealth: "changed"
+        )
+        let remoteMissing = makeEntry(
+            name: "remote-srv",
+            status: .active,
+            configuredEnabled: true,
+            proxyState: .active,
+            isRemote: true,
+            binaryHealth: "missing"
+        )
+
+        XCTAssertTrue(McpCardHelper.hasUnhealthyBinary(for: changed))
+        XCTAssertTrue(McpCardHelper.hasUnhealthyBinary(for: missing))
+        XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: ok))
+        XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: healthy))
+        XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: empty))
+        XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: directChanged))
+        XCTAssertFalse(McpCardHelper.hasUnhealthyBinary(for: remoteMissing))
+    }
+
     // MARK: - Helpers
 
     private func makeEntry(
@@ -379,7 +622,8 @@ final class V2_6Tests: XCTestCase {
         logicalDuplicateCount: Int = 0,
         proxyState: ProxyInstanceStateDto = .direct,
         serverId: String? = nil,
-        isRemote: Bool = false
+        isRemote: Bool = false,
+        binaryHealth: String = ""
     ) -> McpEntryDto {
         McpEntryDto(
             name: name,
@@ -396,7 +640,8 @@ final class V2_6Tests: XCTestCase {
             logicalDuplicateCount: logicalDuplicateCount,
             proxyState: proxyState,
             serverId: serverId,
-            isRemote: isRemote
+            isRemote: isRemote,
+            binaryHealth: binaryHealth
         )
     }
 

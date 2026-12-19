@@ -379,6 +379,7 @@ struct ProfilesAutoTabView: View {
                     .disabled(
                         !coordinator.isConnected
                             || coordinator.isBusyAction
+                            || coordinator.isUpdatingProtectedApps
                             || newProtectedApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
                 }
@@ -403,7 +404,11 @@ struct ProfilesAutoTabView: View {
                                     .foregroundStyle(.red)
                             }
                             .buttonStyle(.plain)
-                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                            .disabled(
+                                !coordinator.isConnected
+                                    || coordinator.isBusyAction
+                                    || coordinator.isUpdatingProtectedApps
+                            )
                         }
                         .padding(.vertical, 2)
                     }

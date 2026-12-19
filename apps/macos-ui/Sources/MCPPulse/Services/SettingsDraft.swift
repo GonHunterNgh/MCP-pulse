@@ -119,6 +119,23 @@ public struct SettingsDraft: Equatable, Sendable {
         )
     }
 
+    public static func resolvedAutopilotIdleMinutes(requested: Int?, current: Int) -> Int {
+        max(2, min(60, requested ?? current))
+    }
+
+    public static func autopilotIdlePresetTarget(
+        from committedBase: SettingsDraft,
+        minutes: Int
+    ) -> SettingsDraft {
+        let clamped = max(2, min(60, minutes))
+        if committedBase.isAutopilotActive {
+            var next = committedBase
+            next.lazyIdleMinutes = clamped
+            return next
+        }
+        return SettingsDraft.autopilot(preserving: committedBase, enabled: true, lazyIdleMinutes: clamped)
+    }
+
     public var isAutopilotActive: Bool {
         !v2KillSwitchActive
             && autoCleanOrphans
@@ -345,6 +362,59 @@ public struct SettingsEditorState: Equatable, Sendable {
         showRecommendedBanner = false
         showAlreadyRecommendedNotice = false
         showRecommendedSavedNotice = recommendedSaved
+    }
+
+    public mutating func didCommitInstantAutopilot(
+        _ newCommitted: SettingsDraft,
+        previousCommitted: SettingsDraft
+    ) {
+        committed = newCommitted
+        if newCommitted.lazyIdleMinutes != previousCommitted.lazyIdleMinutes {
+            draft.lazyIdleMinutes = newCommitted.lazyIdleMinutes
+        }
+        if newCommitted.v2KillSwitchActive != previousCommitted.v2KillSwitchActive {
+            draft.v2KillSwitchActive = newCommitted.v2KillSwitchActive
+        }
+        if newCommitted.autoCleanOrphans != previousCommitted.autoCleanOrphans {
+            draft.autoCleanOrphans = newCommitted.autoCleanOrphans
+        }
+        if newCommitted.autoIdleEnabled != previousCommitted.autoIdleEnabled {
+            draft.autoIdleEnabled = newCommitted.autoIdleEnabled
+        }
+        if newCommitted.autoIdleMinutes != previousCommitted.autoIdleMinutes {
+            draft.autoIdleMinutes = newCommitted.autoIdleMinutes
+        }
+        if newCommitted.openCodeAutoSleepEnabled != previousCommitted.openCodeAutoSleepEnabled {
+            draft.openCodeAutoSleepEnabled = newCommitted.openCodeAutoSleepEnabled
+        }
+        if newCommitted.openCodeAutoSleepDryRun != previousCommitted.openCodeAutoSleepDryRun {
+            draft.openCodeAutoSleepDryRun = newCommitted.openCodeAutoSleepDryRun
+        }
+        if newCommitted.openCodeIdleMinutes != previousCommitted.openCodeIdleMinutes {
+            draft.openCodeIdleMinutes = newCommitted.openCodeIdleMinutes
+        }
+        let allWrapClients = Set(newCommitted.autoWrapPolicies.keys).union(previousCommitted.autoWrapPolicies.keys)
+        for client in allWrapClients where newCommitted.autoWrapPolicies[client] != previousCommitted.autoWrapPolicies[client] {
+            draft.autoWrapPolicies[client] = newCommitted.autoWrapPolicies[client]
+        }
+        showRecommendedBanner = false
+        showAlreadyRecommendedNotice = false
+        showRecommendedSavedNotice = false
+    }
+
+    public mutating func rebaseProtectedAppToggle(
+        identifier: String,
+        added: Bool,
+        committedList: [String]
+    ) {
+        committed.protectedApps = committedList
+        if added {
+            if !draft.protectedApps.contains(identifier) {
+                draft.protectedApps.append(identifier)
+            }
+        } else {
+            draft.protectedApps.removeAll { $0 == identifier }
+        }
     }
 
     public mutating func dismissRecommendedNotices() {

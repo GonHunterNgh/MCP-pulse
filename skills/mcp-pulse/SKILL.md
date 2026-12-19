@@ -32,7 +32,7 @@ description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP ser
    - `mcp-pulse tools list <server_id> [--compact|--json]` — inspect cached tools, Token Tax, 24h calls, policy mode, and offline poisoning flags (zero wake).
    - `mcp-pulse tools disable|enable <server_id> <tool1> [tool2...]` — filter tools without waking sleeping servers; pushes live `notifications/tools/list_changed`.
    - `mcp-pulse tools mode <server_id> denylist|allowlist` / `mcp-pulse tools reset <server_id>`
-   - `mcp-pulse tools strict-block <server_id> --enabled true|false` — in default Smart TOFU mode (`strict-block=false`), benign zero-risk-flag tool updates auto-advance pins silently; enabling strict mode blocks drifted/added tools (`ERR_TOOL_DRIFT_BLOCKED`) until CAS-approved in `mcp-pulse review list|approve|reject` (poisoning heuristics always enqueue review).
+   - `mcp-pulse tools strict-block <server_id> --enabled true|false` — in default Smart TOFU mode (`strict-block=false`), benign zero-risk-flag tool updates auto-advance pins silently; enabling strict mode blocks drifted/added tools (`ERR_TOOL_DRIFT_BLOCKED`) until CAS-approved in `mcp-pulse review list|approve|reject` (poisoning heuristics enqueue review for flagged, unapproved tool sets; captures matching an already-approved JCS pin hash do not re-emit drift).
    - `mcp-pulse keychain list [--service <svc>] [--json]` — local `Security.framework` FFI listing account names only (zero secrets).
    - `mcp-pulse keychain set <name> (--stdin | --env <VAR>) [--service <svc>]` — store locally (NEVER pass secrets as positional CLI args; raw secrets never cross Unix socket IPC).
    - `mcp-pulse keychain delete <name> --yes [--service <svc>]`
