@@ -1,9 +1,9 @@
 ---
 name: mcp-pulse
-description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP servers, per-tool governance, opt-in Keychain refs, TCP listening dev ports, and toggle 13-client MCP configs safely via mcp-pulse v2.5.1 CLI instead of ps, lsof, or reading raw config files.
+description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP servers, per-tool governance, opt-in Keychain refs, TCP listening dev ports, and toggle 13-client MCP configs safely via mcp-pulse v2.6.0 CLI instead of ps, lsof, or reading raw config files.
 ---
 
-# MCP Pulse Agent Tooling (v2.5.1)
+# MCP Pulse Agent Tooling (v2.6.0)
 
 1. **Always prefer `mcp-pulse` over `ps`, `lsof`, or reading the 13 client config files (`cursor`, `windsurf`, `claude_desktop`, `claude_code`, `vscode`, `vscode_insiders`, `codex`, `opencode`, `antigravity`, `hermes`, `gemini_cli`, `cline`, `roo_code`) directly** (saves ~95% tokens and never exposes env secrets):
    - `mcp-pulse status --compact` — RAM pressure, running/duplicate/orphan counts, reclaimable MB, and Context Token Tax (`tok_total`, `tok_grade`).
@@ -32,7 +32,7 @@ description: Check macOS RAM, Context Token Tax, active/duplicate/orphan MCP ser
    - `mcp-pulse tools list <server_id> [--compact|--json]` — inspect cached tools, Token Tax, 24h calls, policy mode, and offline poisoning flags (zero wake).
    - `mcp-pulse tools disable|enable <server_id> <tool1> [tool2...]` — filter tools without waking sleeping servers; pushes live `notifications/tools/list_changed`.
    - `mcp-pulse tools mode <server_id> denylist|allowlist` / `mcp-pulse tools reset <server_id>`
-   - `mcp-pulse tools strict-block <server_id> --enabled true|false` — block drifted/added tools (`ERR_TOOL_DRIFT_BLOCKED`) until CAS-approved in `mcp-pulse review list|approve|reject`.
+   - `mcp-pulse tools strict-block <server_id> --enabled true|false` — in default Smart TOFU mode (`strict-block=false`), benign zero-risk-flag tool updates auto-advance pins silently; enabling strict mode blocks drifted/added tools (`ERR_TOOL_DRIFT_BLOCKED`) until CAS-approved in `mcp-pulse review list|approve|reject` (poisoning heuristics always enqueue review).
    - `mcp-pulse keychain list [--service <svc>] [--json]` — local `Security.framework` FFI listing account names only (zero secrets).
    - `mcp-pulse keychain set <name> (--stdin | --env <VAR>) [--service <svc>]` — store locally (NEVER pass secrets as positional CLI args; raw secrets never cross Unix socket IPC).
    - `mcp-pulse keychain delete <name> --yes [--service <svc>]`

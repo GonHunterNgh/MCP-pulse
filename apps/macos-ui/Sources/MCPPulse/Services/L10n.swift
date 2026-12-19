@@ -717,6 +717,17 @@ public struct L10n: Sendable {
         }
     }
 
+    public func tabTitle(_ tab: DashboardTab, simpleMode: Bool) -> String {
+        guard simpleMode else { return tabTitle(tab) }
+        switch tab {
+        case .mcp: return t("AI Tools", "Công cụ AI")
+        case .apps: return t("RAM Apps", "Ứng dụng RAM")
+        case .profiles: return t("Autopilot", "Tự động hóa")
+        case .audit: return t("Audit Log", "Nhật ký")
+        case .ports: return t("Ports", "Cổng mạng")
+        }
+    }
+
     public func groupingTitle(_ mode: McpGroupingMode) -> String {
         switch mode {
         case .byRealHost: return t("By Host App", "Theo Host thật")
@@ -2970,4 +2981,264 @@ public struct L10n: Sendable {
     public var settingsDraftSavedBar: String {
         t("All policy settings saved", "Đã lưu toàn bộ cài đặt chính sách")
     }
+
+    // MARK: - v2.6.0 Autopilot & Simple Mode
+
+    public func uiModeLabel(_ mode: UiExperienceMode) -> String {
+        switch mode {
+        case .simple: return t("Simple", "Đơn giản")
+        case .pro: return t("Pro", "Chuyên sâu")
+        }
+    }
+
+    public var uiModePickerHelp: String {
+        t(
+            "Switch between Simple mode (hands-off RAM optimization) and Pro mode (full diagnostics & controls).",
+            "Chuyển giữa chế độ Đơn giản (tối ưu RAM rảnh tay) và Chuyên sâu (đầy đủ thông số & tùy chỉnh)."
+        )
+    }
+
+    public var settingsUiModeTitle: String {
+        t("Interface Mode", "Chế độ giao diện")
+    }
+
+    public var settingsUiModeSubtitle: String {
+        t(
+            "Simple hides technical jargon and keeps everything one click away. Pro unlocks all diagnostics and policies.",
+            "Đơn giản ẩn bớt thuật ngữ kỹ thuật, gói gọn trong một nút bấm. Chuyên sâu mở toàn bộ thông số và chính sách."
+        )
+    }
+
+    public var settingsLanguageLabel: String {
+        t("Language", "Ngôn ngữ")
+    }
+
+    public var autopilotToggleTitle: String {
+        t("Autopilot", "Tự động (Autopilot)")
+    }
+
+    public var autopilotToggleSubtitle: String {
+        t(
+            "Auto-sleep idle tools to 0 MB and clean stray RAM automatically.",
+            "Tự ngủ 0 MB và tự dọn RAM thừa rảnh tay."
+        )
+    }
+
+    public var autopilotOptimizeNowButton: String {
+        t("Optimize RAM Now", "Tối ưu RAM Ngay")
+    }
+
+    public var autopilotEnabledNotice: String {
+        t(
+            "Autopilot is on — tools now sleep at 0 MB when idle and stray RAM is cleaned automatically.",
+            "Đã bật Tự động — công cụ sẽ tự ngủ về 0 MB khi rảnh và RAM thừa được dọn tự động."
+        )
+    }
+
+    public var autopilotDisabledNotice: String {
+        t(
+            "Autopilot is paused — automatic cleanup and auto-sleep are turned off.",
+            "Đã tạm tắt Tự động — ngừng tự ngủ và tự dọn RAM."
+        )
+    }
+
+    public func autopilotOptimizeSummary(
+        freedMb: UInt64,
+        wrappedCount: Int,
+        sleptCount: Int,
+        totalSavedMb: UInt64
+    ) -> String {
+        var parts: [String] = []
+        if freedMb > 0 {
+            parts.append(t("freed \(formatMemoryMB(freedMb))", "giải phóng \(formatMemoryMB(freedMb))"))
+        }
+        if wrappedCount > 0 {
+            parts.append(t("set \(formatInt(wrappedCount)) tool(s) to auto-sleep", "bật tự ngủ cho \(formatInt(wrappedCount)) công cụ"))
+        }
+        if sleptCount > 0 {
+            parts.append(t("put \(formatInt(sleptCount)) idle tool(s) to sleep", "cho ngủ \(formatInt(sleptCount)) công cụ đang rảnh"))
+        }
+        if parts.isEmpty {
+            if totalSavedMb > 0 {
+                return t(
+                    "Everything is already tidy · saving ~\(formatMemoryMB(totalSavedMb)) RAM.",
+                    "Mọi thứ đều gọn gàng · đang tiết kiệm ~\(formatMemoryMB(totalSavedMb)) RAM."
+                )
+            }
+            return t(
+                "Everything is already optimized — no stray RAM found.",
+                "Máy đang tối ưu sẵn — không có RAM thừa cần dọn."
+            )
+        }
+        let summary = parts.joined(separator: " · ")
+        if totalSavedMb > 0 {
+            return t(
+                "Done: \(summary) · saving ~\(formatMemoryMB(totalSavedMb)) total.",
+                "Xong: \(summary) · tổng đang tiết kiệm ~\(formatMemoryMB(totalSavedMb))."
+            )
+        }
+        return t("Done: \(summary).", "Xong: \(summary).")
+    }
+
+    public func autopilotHeroActionNeeded(cleanableMb: UInt64, wrapCount: Int) -> String {
+        if cleanableMb > 0 && wrapCount > 0 {
+            return t(
+                "~\(formatMemoryMB(cleanableMb)) of stray RAM & \(formatInt(wrapCount)) tool(s) ready for 0 MB Auto-Sleep",
+                "Có ~\(formatMemoryMB(cleanableMb)) RAM chạy trùng & \(formatInt(wrapCount)) công cụ có thể chuyển sang Tự ngủ 0 MB"
+            )
+        }
+        if cleanableMb > 0 {
+            return t(
+                "~\(formatMemoryMB(cleanableMb)) of duplicate or leftover RAM ready to clean",
+                "Có ~\(formatMemoryMB(cleanableMb)) RAM chạy trùng hoặc sót lại có thể dọn ngay"
+            )
+        }
+        return t(
+            "\(formatInt(wrapCount)) tool(s) can switch to 0 MB Auto-Sleep",
+            "Có \(formatInt(wrapCount)) công cụ có thể chuyển sang Tự ngủ 0 MB"
+        )
+    }
+
+    public func autopilotHeroActive(savedMb: UInt64, sleepingCount: Int) -> String {
+        if savedMb > 0 || sleepingCount > 0 {
+            return t(
+                "Autopilot is on · Saving ~\(formatMemoryMB(savedMb)) RAM (\(formatInt(sleepingCount)) sleeping at 0 MB)",
+                "Tự động tối ưu đang bật · Đang tiết kiệm ~\(formatMemoryMB(savedMb)) RAM (\(formatInt(sleepingCount)) công cụ đang ngủ 0 MB)"
+            )
+        }
+        return t(
+            "Autopilot is on · Watching idle tools and stray RAM automatically",
+            "Tự động tối ưu đang bật · Ứng dụng đang tự theo dõi và giữ RAM gọn nhẹ"
+        )
+    }
+
+    public var autopilotHeroPaused: String {
+        t(
+            "Turn on Autopilot to auto-sleep idle tools to 0 MB and keep RAM clean hands-free",
+            "Bật Tự động để ứng dụng tự cho công cụ ngủ về 0 MB và tự dọn RAM rảnh tay"
+        )
+    }
+
+    public var autopilotCardTitle: String {
+        t("Automatic RAM Optimization", "Tự động tối ưu RAM")
+    }
+
+    public var autopilotBulletSleep: String {
+        t(
+            "Puts idle AI tools to sleep at 0 MB and wakes them instantly when you need them.",
+            "Tự cho công cụ AI ngủ về 0 MB khi rảnh và thức dậy tức thì khi bạn cần dùng."
+        )
+    }
+
+    public var autopilotBulletClean: String {
+        t(
+            "Automatically cleans duplicate or leftover processes and idle OpenCode helpers.",
+            "Tự dọn tiến trình chạy trùng, sót lại và helper OpenCode khi không còn dùng."
+        )
+    }
+
+    public var autopilotBulletProtect: String {
+        t(
+            "Auto-enables safe Auto-Sleep for newly added tools and alerts you only on suspicious changes.",
+            "Tự bảo vệ và bật Tự ngủ an toàn cho công cụ mới, chỉ cảnh báo khi có thay đổi đáng ngờ."
+        )
+    }
+
+    public var autopilotPresetLabel: String {
+        t("RAM Saving Level", "Mức độ tiết kiệm RAM")
+    }
+
+    public var autopilotPresetHelp: String {
+        t(
+            "Applies immediately — no Save button needed.",
+            "Áp dụng và lưu ngay khi chọn, không cần bấm Lưu."
+        )
+    }
+
+    public func autopilotPresetOption(minutes: Int) -> String {
+        switch minutes {
+        case 5: return t("5 min (Max)", "5 phút (Tối đa)")
+        case 10: return t("10 min (Recommended)", "10 phút (Khuyên dùng)")
+        case 20: return t("20 min (Relaxed)", "20 phút (Thoải mái)")
+        default: return minuteCount(minutes)
+        }
+    }
+
+    public var settingsSimplePreferencesTitle: String {
+        t("Display & Preferences", "Giao diện & Tùy chọn")
+    }
+
+    public var settingsSimpleProtectedSubtitle: String {
+        t(
+            "Apps listed here are never stopped automatically. Changes save right away.",
+            "Các ứng dụng trong danh sách sẽ không bao giờ bị tự dừng. Thay đổi lưu ngay."
+        )
+    }
+
+    // Benign vs Security Drift
+    public var reviewDriftSecurityAlertTitle: String {
+        t("Security Alert: Suspicious Tool Change", "Cảnh báo Bảo mật: Tool có dấu hiệu bất thường")
+    }
+
+    public var reviewDriftBenignUpdateTitle: String {
+        t("Tool Definition Updated", "Công cụ vừa có bản cập nhật mới")
+    }
+
+    public var reviewDriftApproveBenignButton: String {
+        t("Approve Update", "Xác nhận cập nhật")
+    }
+
+    // Simple Mode Filters & Rows
+    public var simpleFilterAll: String { t("All", "Tất cả") }
+    public var simpleFilterRunning: String { t("Running", "Đang chạy") }
+    public var simpleFilterDuplicates: String { t("Duplicates", "Chạy trùng") }
+
+    public var simpleStatusRemote: String { t("Remote (Cloud) · 0 MB", "Từ xa (Cloud) · 0 MB") }
+    public var simpleStatusOff: String { t("Off", "Đang tắt") }
+    public func simpleStatusDuplicate(count: Int, mb: UInt64) -> String {
+        t("Duplicate ×\(count) · \(formatMemoryMB(mb))", "Chạy trùng ×\(count) · \(formatMemoryMB(mb))")
+    }
+    public func simpleStatusOrphan(mb: UInt64) -> String {
+        t("Leftover · \(formatMemoryMB(mb))", "Tiến trình thừa · \(formatMemoryMB(mb))")
+    }
+    public var simpleStatusSleeping: String { t("Sleeping · 0 MB", "Đang ngủ · 0 MB") }
+    public func simpleStatusRunning(mb: UInt64) -> String {
+        t("Running · \(formatMemoryMB(mb))", "Đang chạy · \(formatMemoryMB(mb))")
+    }
+    public var simpleStatusStandby: String { t("Standby · 0 MB", "Sẵn sàng · 0 MB") }
+
+    public func simpleSavedPill(_ mb: UInt64) -> String {
+        t("Saving ~\(formatMemoryMB(mb))", "Tiết kiệm ~\(formatMemoryMB(mb))")
+    }
+
+    public var simpleSubtitleRemote: String {
+        t("Connected via Cloud · Uses no RAM on your Mac", "Kết nối qua Cloud · Không tốn RAM trên máy Mac")
+    }
+    public var simpleSubtitleDisabled: String {
+        t("Turned off in app settings", "Đang tắt trong cấu hình ứng dụng")
+    }
+    public var simpleSubtitleDuplicate: String {
+        t("Extra copy running in the background — safe to clean up", "Có bản chạy trùng hoặc sót lại ở nền — dọn được ngay")
+    }
+    public var simpleSubtitleWrapped: String {
+        t("Wakes up when AI needs it · Sleeps at 0 MB when idle", "Tự thức dậy khi AI cần · Tự ngủ 0 MB tiết kiệm RAM khi rảnh")
+    }
+    public var simpleSubtitleCanWrap: String {
+        t("Running in legacy mode · Turn on Auto-Sleep to free RAM when idle", "Đang chạy kiểu cũ · Bật Tự ngủ để trả về 0 MB khi rảnh")
+    }
+    public var simpleSubtitleDirectToggleOnly: String {
+        t("Managed directly by the app · Toggle on or off anytime", "Do ứng dụng tự quản lý · Có thể bật/tắt bất cứ lúc nào")
+    }
+
+    public var simpleEnableAutoSleepButton: String { t("Enable Auto-Sleep", "Bật Tự ngủ") }
+    public var simpleCleanButton: String { t("Clean", "Dọn") }
+    public var simpleMoreActionsHelp: String { t("More actions", "Thêm tùy chọn") }
+    public var simpleMenuWake: String { t("Wake Now", "Đánh thức ngay") }
+    public var simpleMenuSleep: String { t("Put to Sleep", "Cho ngủ ngay") }
+    public var simpleMenuShare: String { t("Share to Other AI Apps", "Chia sẻ sang app AI khác") }
+    public var simpleMenuTools: String { t("View & Filter Tools", "Xem & lọc công cụ") }
+    public var simpleMenuRevealConfig: String { t("Reveal Config in Finder", "Mở tệp cấu hình trong Finder") }
+    public var simpleMenuUnwrap: String { t("Switch Back to Direct Mode", "Chuyển về chạy trực tiếp") }
+    public var simpleWarningBroken: String { t("Needs Repair", "Cần sửa lỗi") }
+    public var simpleWarningBlocked: String { t("Paused for Review", "Đang tạm khóa") }
 }

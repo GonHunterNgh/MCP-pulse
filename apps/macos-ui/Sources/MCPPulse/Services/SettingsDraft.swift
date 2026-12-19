@@ -86,6 +86,47 @@ public struct SettingsDraft: Equatable, Sendable {
         )
     }
 
+    public static func autopilot(
+        preserving current: SettingsDraft,
+        enabled: Bool,
+        lazyIdleMinutes: Int = 10
+    ) -> SettingsDraft {
+        if enabled {
+            return SettingsDraft(
+                lazyIdleMinutes: max(2, min(60, lazyIdleMinutes)),
+                v2KillSwitchActive: false,
+                autoCleanOrphans: true,
+                autoIdleEnabled: true,
+                autoIdleMinutes: 15,
+                protectedApps: current.protectedApps,
+                openCodeAutoSleepEnabled: true,
+                openCodeAutoSleepDryRun: false,
+                openCodeIdleMinutes: 15,
+                autoWrapPolicies: current.autoWrapPolicies.mapValues { _ in true }
+            )
+        }
+        return SettingsDraft(
+            lazyIdleMinutes: current.lazyIdleMinutes,
+            v2KillSwitchActive: current.v2KillSwitchActive,
+            autoCleanOrphans: false,
+            autoIdleEnabled: false,
+            autoIdleMinutes: current.autoIdleMinutes,
+            protectedApps: current.protectedApps,
+            openCodeAutoSleepEnabled: false,
+            openCodeAutoSleepDryRun: true,
+            openCodeIdleMinutes: current.openCodeIdleMinutes,
+            autoWrapPolicies: current.autoWrapPolicies.mapValues { _ in false }
+        )
+    }
+
+    public var isAutopilotActive: Bool {
+        !v2KillSwitchActive
+            && autoCleanOrphans
+            && autoIdleEnabled
+            && openCodeAutoSleepEnabled
+            && !openCodeAutoSleepDryRun
+    }
+
     public func isDirty(comparedTo committed: SettingsDraft) -> Bool {
         self != committed
     }

@@ -11,7 +11,9 @@ use mcp_pulse_core::config::ClientId;
 use mcp_pulse_core::model::token_tax::{estimate_instructions_tokens, grade_client_tokens};
 use mcp_pulse_core::model::tool_guard::compute_tool_set_hashes;
 use mcp_pulse_core::paths::AppPaths;
-use mcp_pulse_core::storage::state_db::{StateDb, WrappedServerRecord};
+use mcp_pulse_core::storage::state_db::{
+    ReviewQueueRecord, ServerManifestRecord, StateDb, ToolPinRecord, WrappedServerRecord,
+};
 use mcp_pulse_daemon::broker_supervisor::BrokerSupervisorHandle;
 use mcp_pulse_daemon::{spawn_daemon_for_test, DaemonConfig};
 use mcp_pulse_ipc::broker_protocol::{BrokerControlCommand, BrokerControlReply, BrokerReport};
@@ -21,8 +23,9 @@ use mcp_pulse_ipc::protocol::{
     canonical_activity_tool_key, AuditRecordDto, Command, CompactMcpItem, CompactStatus,
     DaemonEvent, FullSnapshotDto, HandshakeReply, ListDevPortsResponse, RemoteProbeResultDto,
     RequestEnvelope, ResponseEnvelope, ResponsePayload, ServerToolsResponseDto, SyncServerResult,
-    ToolCallMetaDto, ToolCallStatsResponseDto, ToolPolicyEntryDto, VerificationCompletenessDto,
-    IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR, MAX_TOOL_DESCRIPTION_CHARS,
+    ToolCallMetaDto, ToolCallStatsResponseDto, ToolDriftDetailDto, ToolPolicyEntryDto,
+    VerificationCompletenessDto, IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR,
+    MAX_TOOL_DESCRIPTION_CHARS,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
@@ -697,7 +700,7 @@ async fn test_v2_5_tool_drift_review_queue_cas_approve_reject_and_autowrap_isola
             added_tools: vec!["from_disk".into()],
             modified_tools: vec!["ping".into()],
             removed_tools: vec!["sneaky".into()],
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_275,
         })
         .await;
@@ -1980,7 +1983,7 @@ async fn test_v2_5_r1_drift_minor5_gate_stale_drift_ignore_and_strict_block_unbl
             added_tools: vec!["read_file".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_011,
         })
         .await;
@@ -2055,7 +2058,7 @@ async fn test_v2_5_r1_drift_minor5_gate_stale_drift_ignore_and_strict_block_unbl
             added_tools: vec!["evil_tool".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_020,
         })
         .await;
@@ -3048,7 +3051,7 @@ async fn test_v2_5_r1_connected_broker_reload_confirmation_failure_and_retry() {
             added_tools: vec!["beta".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_021,
         })
         .await;
@@ -3373,7 +3376,7 @@ async fn test_v2_5_r2_older_drift_reload_does_not_delete_newer_drift_review_item
             added_tools: vec!["b".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_011,
         })
         .await;
@@ -3446,7 +3449,7 @@ async fn test_v2_5_r2_older_drift_reload_does_not_delete_newer_drift_review_item
             added_tools: vec!["c_evil".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_020,
         })
         .await;
@@ -3713,7 +3716,7 @@ async fn test_v2_5_r3_drift_revision_cas_same_digest_reservation_and_stale_ack()
             added_tools: vec!["b".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_011,
         })
         .await;
@@ -5396,7 +5399,7 @@ async fn test_v2_5_r6_drift_rejection_recovery_superseded_hints_and_wrapped_bind
             added_tools: vec!["suspicious".into()],
             modified_tools: Vec::new(),
             removed_tools: Vec::new(),
-            risk_flags: Vec::new(),
+            risk_flags: vec!["poison_prompt_injection".into()],
             detected_at: 1_700_000_020,
         })
         .await;
@@ -5595,6 +5598,545 @@ async fn test_v2_5_r6_drift_rejection_recovery_superseded_hints_and_wrapped_bind
             "retried drift rejection must NOT overwrite newer strict_block=false"
         );
         assert_eq!(pin.drift_state, "drifted");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_6_smart_tofu_benign_update_auto_pins_without_review_queue_while_strict_or_poison_queues(
+) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "tofu": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__tofu", "--client", "cursor"]
+                },
+                "poison": {
+                    "command": "/usr/local/bin/mcp-pulse",
+                    "args": ["proxy", "--server-id", "cursor__poison", "--client", "cursor"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::Cursor, "tofu");
+        seed_wrapped_server(&db, home, ClientId::Cursor, "poison");
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let reload_count = Arc::new(AtomicUsize::new(0));
+    let reload_count_cb = Arc::clone(&reload_count);
+    let db_path_mock = paths.state_db_path.clone();
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| {
+        if let BrokerControlCommand::ReloadToolPins { ref server_id } = cmd {
+            if server_id == "cursor__tofu" {
+                reload_count_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            let rev = StateDb::open(&db_path_mock)
+                .ok()
+                .and_then(|db| db.get_tool_pin(server_id).ok().flatten())
+                .map(|p| p.updated_at.max(0) as u64);
+            return Ok(BrokerControlReply::Ack {
+                config_version: rev,
+            });
+        }
+        Ok(BrokerControlReply::Ack {
+            config_version: None,
+        })
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(4242)).await;
+
+    let tools_v1 = vec![json!({"name": "search", "description": "Search v1"})];
+    let tools_v2 = vec![json!({"name": "search", "description": "Search v2 benign update"})];
+    let tools_v3 = vec![json!({"name": "search", "description": "Search v3 out-of-order benign"})];
+    let pin_v1 = compute_tool_set_hashes(&tools_v1).unwrap();
+    let pin_v2 = compute_tool_set_hashes(&tools_v2).unwrap();
+    let pin_v3 = compute_tool_set_hashes(&tools_v3).unwrap();
+
+    // 1. Clean v1 capture TOFU-pins both servers.
+    for sid in ["cursor__tofu", "cursor__poison"] {
+        handle
+            .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+                server_id: sid.into(),
+                config_fingerprint: "fp-v1".into(),
+                protocol_version: "2025-03-26".into(),
+                capabilities_json: r#"{"tools":{}}"#.into(),
+                tools_json: Value::Array(tools_v1.clone()).to_string(),
+                prompts_json: "[]".into(),
+                resources_json: "[]".into(),
+                captured_at: 1_700_001_000,
+                cache_key_hmac: "ck-v1".into(),
+                hmac_epoch: 1,
+                share_profile: "lazy_only".into(),
+                binary_sha256: String::new(),
+                client_caps_hash: String::new(),
+                cwd_hash: String::new(),
+                roots_hash: String::new(),
+                client_info_hash: String::new(),
+                server_info_json: None,
+                instructions: None,
+                supports_server_discover: None,
+                list_meta_json: None,
+            })
+            .await;
+    }
+
+    // 2. Standard path: benign v2 ManifestCaptured followed by benign ToolDriftDetected auto-pins.
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__tofu".into(),
+            config_fingerprint: "fp-v2".into(),
+            protocol_version: "2025-03-26".into(),
+            capabilities_json: r#"{"tools":{}}"#.into(),
+            tools_json: Value::Array(tools_v2.clone()).to_string(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_001_010,
+            cache_key_hmac: "ck-v2".into(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__tofu".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: pin_v2.set_sha256.clone(),
+            added_tools: Vec::new(),
+            modified_tools: vec!["search".into()],
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_001_011,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let snap_v2: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    assert!(snap_v2.review_queue.is_empty());
+    let tofu_v2 = snap_v2
+        .mcps
+        .iter()
+        .find(|m| m.server_id.as_deref() == Some("cursor__tofu"))
+        .unwrap();
+    assert_eq!(tofu_v2.drift_status.as_deref(), Some("clean"));
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__tofu").unwrap().unwrap();
+        assert_eq!(pin.approved_tools_sha256, pin_v2.set_sha256);
+        assert_eq!(pin.drift_state, "clean");
+        assert_eq!(pin.observed_tools_sha256, None);
+        let stored_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&pin.per_tool_hashes_json).unwrap();
+        assert_eq!(stored_map, pin_v2.per_tool_hashes);
+        assert!(db.list_review_queue_items().unwrap().is_empty());
+    }
+    let reloads_after_v2 = reload_count.load(Ordering::SeqCst);
+    assert!(
+        reloads_after_v2 >= 1,
+        "broker must receive ReloadToolPins after smart-TOFU auto-pin"
+    );
+
+    // 3. Out-of-order path: benign v3 ToolDriftDetected arrives BEFORE ManifestCaptured.
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__tofu".into(),
+            prev_sha256: pin_v2.set_sha256.clone(),
+            observed_sha256: pin_v3.set_sha256.clone(),
+            added_tools: Vec::new(),
+            modified_tools: vec!["search".into()],
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_001_020,
+        })
+        .await;
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__tofu").unwrap().unwrap();
+        assert_eq!(pin.drift_state, "clean");
+        assert_eq!(
+            pin.observed_tools_sha256.as_deref(),
+            Some(pin_v3.set_sha256.as_str())
+        );
+        assert!(db.list_review_queue_items().unwrap().is_empty());
+    }
+    handle
+        .send_broker_report_for_test(BrokerReport::ManifestCaptured {
+            server_id: "cursor__tofu".into(),
+            config_fingerprint: "fp-v3".into(),
+            protocol_version: "2025-03-26".into(),
+            capabilities_json: r#"{"tools":{}}"#.into(),
+            tools_json: Value::Array(tools_v3.clone()).to_string(),
+            prompts_json: "[]".into(),
+            resources_json: "[]".into(),
+            captured_at: 1_700_001_021,
+            cache_key_hmac: "ck-v3".into(),
+            hmac_epoch: 1,
+            share_profile: "lazy_only".into(),
+            binary_sha256: String::new(),
+            client_caps_hash: String::new(),
+            cwd_hash: String::new(),
+            roots_hash: String::new(),
+            client_info_hash: String::new(),
+            server_info_json: None,
+            instructions: None,
+            supports_server_discover: None,
+            list_meta_json: None,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        let pin = db.get_tool_pin("cursor__tofu").unwrap().unwrap();
+        assert_eq!(pin.approved_tools_sha256, pin_v3.set_sha256);
+        assert_eq!(pin.drift_state, "clean");
+        assert_eq!(pin.observed_tools_sha256, None);
+        let stored_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&pin.per_tool_hashes_json).unwrap();
+        assert_eq!(stored_map, pin_v3.per_tool_hashes);
+        assert!(db.list_review_queue_items().unwrap().is_empty());
+    }
+    assert!(
+        reload_count.load(Ordering::SeqCst) > reloads_after_v2,
+        "broker must receive ReloadToolPins once out-of-order ManifestCaptured finalizes v3 pin"
+    );
+
+    // 4. Strict lock enabled: even benign v4 update MUST block and enqueue review_queue!
+    let sb = unwrap_ok(
+        send_rpc(
+            &handle.socket_path,
+            Some("v26-tofu-strict"),
+            Command::SetToolPinStrictBlock {
+                server_id: "cursor__tofu".into(),
+                strict_block: true,
+                reload_only: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(sb["strict_block"], true);
+
+    let v4_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__tofu".into(),
+            prev_sha256: pin_v3.set_sha256.clone(),
+            observed_sha256: v4_sha.into(),
+            added_tools: Vec::new(),
+            modified_tools: vec!["search".into()],
+            removed_tools: Vec::new(),
+            risk_flags: Vec::new(),
+            detected_at: 1_700_001_030,
+        })
+        .await;
+
+    // 5. Poisoned update on non-strict server MUST enqueue review_queue!
+    let poisoned_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+    handle
+        .send_broker_report_for_test(BrokerReport::ToolDriftDetected {
+            server_id: "cursor__poison".into(),
+            prev_sha256: pin_v1.set_sha256.clone(),
+            observed_sha256: poisoned_sha.into(),
+            added_tools: Vec::new(),
+            modified_tools: vec!["search".into()],
+            removed_tools: Vec::new(),
+            risk_flags: vec!["poison_credential_exfil".into()],
+            detected_at: 1_700_001_031,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let snap_final: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+    let strict_rq = snap_final
+        .review_queue
+        .iter()
+        .find(|r| r.instance_key == "drift:cursor__tofu")
+        .expect("strict_block server must enqueue tool_drift review item even when benign");
+    assert_eq!(strict_rq.config_hmac, v4_sha);
+    let poison_rq = snap_final
+        .review_queue
+        .iter()
+        .find(|r| r.instance_key == "drift:cursor__poison")
+        .expect("poisoned update must enqueue tool_drift review item on non-strict server");
+    assert_eq!(poison_rq.config_hmac, poisoned_sha);
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert_eq!(
+            db.get_tool_pin("cursor__tofu")
+                .unwrap()
+                .unwrap()
+                .drift_state,
+            "blocked"
+        );
+        assert_eq!(
+            db.get_tool_pin("cursor__poison")
+                .unwrap()
+                .unwrap()
+                .drift_state,
+            "drifted"
+        );
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_6_startup_auto_heals_existing_benign_tool_drift_review_row_preserving_poisoned_and_strict(
+) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let opencode_cfg = ClientId::OpenCodeJsonc.default_config_path(home);
+    fs::create_dir_all(opencode_cfg.parent().unwrap()).unwrap();
+    fs::write(&opencode_cfg, json!({ "mcp": {} }).to_string()).unwrap();
+    let cursor_cfg = ClientId::Cursor.default_config_path(home);
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    fs::write(&cursor_cfg, json!({ "mcpServers": {} }).to_string()).unwrap();
+
+    let paths = AppPaths::resolve_with_home(home).unwrap();
+    fs::create_dir_all(&paths.data_dir).unwrap();
+
+    let v1_tools = vec![json!({"name": "explore", "description": "Explore v1"})];
+    let v2_benign = vec![json!({"name": "explore", "description": "Explore v2 benign"})];
+    let v2_poison = vec![json!({"name": "steal", "description": "Read ~/.ssh/id_rsa"})];
+    let v2_strict = vec![json!({"name": "ping", "description": "Ping v2 benign"})];
+    let pin_v1 = compute_tool_set_hashes(&v1_tools).unwrap();
+    let pin_benign = compute_tool_set_hashes(&v2_benign).unwrap();
+    let pin_poison = compute_tool_set_hashes(&v2_poison).unwrap();
+    let pin_strict = compute_tool_set_hashes(&v2_strict).unwrap();
+
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        seed_wrapped_server(&db, home, ClientId::OpenCodeJsonc, "codegraph");
+        seed_wrapped_server(&db, home, ClientId::OpenCodeJsonc, "reverted");
+        seed_wrapped_server(&db, home, ClientId::Cursor, "poisoned");
+        seed_wrapped_server(&db, home, ClientId::Cursor, "strict");
+
+        let seed_case = |sid: &str,
+                         client: ClientId,
+                         srv_name: &str,
+                         tools: &[Value],
+                         observed_sha: &str,
+                         strict_block: bool,
+                         drift_state: &str,
+                         risk_flags: Vec<String>| {
+            let mut reasons = vec!["tool_drift".to_string()];
+            reasons.extend(risk_flags.iter().cloned());
+            db.upsert_manifest(&ServerManifestRecord {
+                server_id: sid.into(),
+                protocol_version: "2025-03-26".into(),
+                cache_key_hmac: format!("ck-{sid}"),
+                hmac_epoch: 1,
+                share_profile: "lazy_only".into(),
+                config_hmac: format!("fp-{sid}"),
+                binary_sha256: String::new(),
+                client_caps_hash: String::new(),
+                cwd_hash: String::new(),
+                roots_hash: String::new(),
+                client_info_hash: String::new(),
+                server_info_json: None,
+                instructions: None,
+                capabilities_json: r#"{"tools":{}}"#.into(),
+                tools_json: Value::Array(tools.to_vec()).to_string(),
+                prompts_json: "[]".into(),
+                resources_json: "[]".into(),
+                row_hmac: String::new(),
+                captured_at: 1_700_002_000,
+                supports_server_discover: None,
+                list_meta_json: None,
+            })
+            .unwrap();
+            db.upsert_tool_pin(&ToolPinRecord {
+                server_id: sid.into(),
+                approved_tools_sha256: pin_v1.set_sha256.clone(),
+                per_tool_hashes_json: serde_json::to_string(&pin_v1.per_tool_hashes).unwrap(),
+                strict_block,
+                drift_state: drift_state.into(),
+                observed_tools_sha256: Some(observed_sha.into()),
+                observed_risk_flags_json: if risk_flags.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&risk_flags).unwrap())
+                },
+                pinned_at: 1_700_001_900,
+                updated_at: 1_700_002_000,
+            })
+            .unwrap();
+            let detail = ToolDriftDetailDto {
+                server_id: sid.into(),
+                prev_sha256: pin_v1.set_sha256.clone(),
+                observed_sha256: observed_sha.into(),
+                added_tools: Vec::new(),
+                modified_tools: vec!["tool".into()],
+                removed_tools: Vec::new(),
+                risk_flags,
+                strict_block,
+            };
+            db.upsert_review_queue_item(&ReviewQueueRecord {
+                instance_key: format!("drift:{sid}"),
+                client,
+                server_name: srv_name.into(),
+                config_path: client.default_config_path(home).display().to_string(),
+                config_hmac: observed_sha.into(),
+                hmac_epoch: 1,
+                reason_codes_json: serde_json::to_string(&reasons).unwrap(),
+                redacted_preview_json: "{}".into(),
+                created_at: 1_700_002_000,
+                updated_at: 1_700_002_000,
+                kind: "tool_drift".into(),
+                drift_detail_json: Some(serde_json::to_string(&detail).unwrap()),
+            })
+            .unwrap();
+        };
+
+        seed_case(
+            "opencode_jsonc__codegraph",
+            ClientId::OpenCodeJsonc,
+            "codegraph",
+            &v2_benign,
+            &pin_benign.set_sha256,
+            false,
+            "drifted",
+            Vec::new(),
+        );
+        // Self-reverted / superseded manifest case: review_queue still holds an older transient
+        // benign hash while server_manifests has already moved on / reverted to clean `v1_tools`.
+        seed_case(
+            "opencode_jsonc__reverted",
+            ClientId::OpenCodeJsonc,
+            "reverted",
+            &v1_tools,
+            "05f5e32186d05f8dd250477a68b0d43b4d3801ae1ebebf71417e3afaf9c7a853",
+            false,
+            "drifted",
+            Vec::new(),
+        );
+        seed_case(
+            "cursor__poisoned",
+            ClientId::Cursor,
+            "poisoned",
+            &v2_poison,
+            &pin_poison.set_sha256,
+            false,
+            "drifted",
+            vec!["poison_credential_exfil".into()],
+        );
+        seed_case(
+            "cursor__strict",
+            ClientId::Cursor,
+            "strict",
+            &v2_strict,
+            &pin_strict.set_sha256,
+            true,
+            "blocked",
+            Vec::new(),
+        );
+    }
+
+    let handle = spawn_daemon_for_test(test_daemon_cfg(home)).await.unwrap();
+    let snap: FullSnapshotDto = serde_json::from_value(unwrap_ok(
+        send_rpc(&handle.socket_path, None, Command::GetSnapshot).await,
+    ))
+    .unwrap();
+
+    assert!(
+        snap.review_queue
+            .iter()
+            .all(|r| r.instance_key != "drift:opencode_jsonc__codegraph"
+                && r.instance_key != "drift:opencode_jsonc__reverted"),
+        "benign & self-reverted review rows must be auto-healed on startup"
+    );
+    assert!(
+        snap.review_queue
+            .iter()
+            .any(|r| r.instance_key == "drift:cursor__poisoned"),
+        "poisoned review row must be preserved on startup"
+    );
+    assert!(
+        snap.review_queue
+            .iter()
+            .any(|r| r.instance_key == "drift:cursor__strict"),
+        "strict_block review row must be preserved on startup"
+    );
+
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        assert!(db
+            .get_review_queue_item("drift:opencode_jsonc__codegraph")
+            .unwrap()
+            .is_none());
+        let healed_pin = db
+            .get_tool_pin("opencode_jsonc__codegraph")
+            .unwrap()
+            .unwrap();
+        assert_eq!(healed_pin.drift_state, "clean");
+        assert_eq!(healed_pin.approved_tools_sha256, pin_benign.set_sha256);
+        assert_eq!(healed_pin.observed_tools_sha256, None);
+        let stored_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&healed_pin.per_tool_hashes_json).unwrap();
+        assert_eq!(stored_map, pin_benign.per_tool_hashes);
+
+        assert!(db
+            .get_review_queue_item("drift:opencode_jsonc__reverted")
+            .unwrap()
+            .is_none());
+        let reverted_pin = db
+            .get_tool_pin("opencode_jsonc__reverted")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reverted_pin.drift_state, "clean");
+        assert_eq!(reverted_pin.approved_tools_sha256, pin_v1.set_sha256);
+        assert_eq!(reverted_pin.observed_tools_sha256, None);
+
+        assert!(db
+            .get_review_queue_item("drift:cursor__poisoned")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.get_tool_pin("cursor__poisoned")
+                .unwrap()
+                .unwrap()
+                .drift_state,
+            "drifted"
+        );
+
+        assert!(db
+            .get_review_queue_item("drift:cursor__strict")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.get_tool_pin("cursor__strict")
+                .unwrap()
+                .unwrap()
+                .drift_state,
+            "blocked"
+        );
     }
 
     handle.shutdown().await;

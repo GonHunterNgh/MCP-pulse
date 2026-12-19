@@ -46,27 +46,27 @@ private struct DashboardCommands: Commands {
         }
 
         CommandMenu(l10n.menuNavigateTitle) {
-            Button(l10n.tabTitle(.mcp)) {
+            Button(l10n.tabTitle(.mcp, simpleMode: coordinator.isSimpleMode)) {
                 openTab(.mcp)
             }
             .keyboardShortcut("1", modifiers: .command)
 
-            Button(l10n.tabTitle(.apps)) {
+            Button(l10n.tabTitle(.apps, simpleMode: coordinator.isSimpleMode)) {
                 openTab(.apps)
             }
             .keyboardShortcut("2", modifiers: .command)
 
-            Button(l10n.tabTitle(.profiles)) {
+            Button(l10n.tabTitle(.profiles, simpleMode: coordinator.isSimpleMode)) {
                 openTab(.profiles)
             }
             .keyboardShortcut("3", modifiers: .command)
 
-            Button(l10n.tabTitle(.audit)) {
+            Button(l10n.tabTitle(.audit, simpleMode: false)) {
                 openTab(.audit)
             }
             .keyboardShortcut("4", modifiers: .command)
 
-            Button(l10n.tabTitle(.ports)) {
+            Button(l10n.tabTitle(.ports, simpleMode: coordinator.isSimpleMode)) {
                 openTab(.ports)
             }
             .keyboardShortcut("5", modifiers: .command)
@@ -90,7 +90,8 @@ private struct DashboardCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: .command)
             .disabled(
-                !coordinator.isConnected
+                coordinator.isSimpleMode
+                    || !coordinator.isConnected
                     || coordinator.isBusyAction
                     || !coordinator.settingsEditor.isDirty
                     || coordinator.dashboardViewModel?.selectedTab != .profiles

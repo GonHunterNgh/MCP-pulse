@@ -26,9 +26,11 @@ struct MenuBarPopoverView: View {
 
             mcpSection
 
-            Divider()
+            if !coordinator.isSimpleMode {
+                Divider()
 
-            profileSection
+                profileSection
+            }
 
             Divider()
 
@@ -273,8 +275,8 @@ struct MenuBarPopoverView: View {
                     }
 
                     if reviewCount > 0 {
-                        let hasDrift = coordinator.hasToolDriftInReviewQueue
-                        let pillColor: Color = hasDrift ? .red : .orange
+                        let hasSecurityRisk = coordinator.hasSecurityRiskDriftInReviewQueue
+                        let pillColor: Color = hasSecurityRisk ? .red : .orange
                         Button {
                             coordinator.openMcpTab(scrollToReviewQueue: true)
                             NSApp.activate(ignoringOtherApps: true)
@@ -282,9 +284,9 @@ struct MenuBarPopoverView: View {
                             dismiss()
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: hasDrift ? "exclamationmark.shield.fill" : "checklist.unchecked")
+                                Image(systemName: hasSecurityRisk ? "exclamationmark.shield.fill" : "checklist.unchecked")
                                     .font(.caption2)
-                                Text(l10n.menuBarReviewQueueBadge(count: reviewCount, hasDrift: hasDrift))
+                                Text(l10n.menuBarReviewQueueBadge(count: reviewCount, hasDrift: hasSecurityRisk))
                                     .font(.caption2.weight(.semibold))
                             }
                             .padding(.horizontal, 7)
@@ -298,50 +300,90 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Button {
-                    coordinator.openWrapAllSafePreview()
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "dashboard")
-                    dismiss()
-                } label: {
-                    Label(l10n.menuBarWrapAllSafeButton, systemImage: "moon.zzz.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-
-                let isPaused = coordinator.snapshot?.autoWrap?.isPaused ?? false
-                Button {
-                    coordinator.pauseAutoWrap24h(resume: isPaused)
-                } label: {
-                    Text(isPaused ? l10n.menuBarResumeAutoWrapButton : l10n.menuBarPause24hButton)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
-            }
-
-            Button {
-                coordinator.cleanTrashNow()
-            } label: {
-                HStack {
-                    Image(systemName: "bolt.fill")
-                    Text(l10n.menuCleanNow(mb: coordinator.estimatedCleanableMb))
+            if coordinator.isSimpleMode {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(l10n.autopilotToggleTitle)
+                            .font(.subheadline.weight(.semibold))
+                        Text(l10n.autopilotToggleSubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { coordinator.isAutopilotEnabled },
+                            set: { coordinator.setAutopilotEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
                 }
-                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
+
+                let needsAction = coordinator.estimatedCleanableMb > 0 || coordinator.wrapEligibleUnwrappedCount > 0
+                Button {
+                    coordinator.optimizeEverythingNow()
+                } label: {
+                    HStack {
+                        Image(systemName: "bolt.fill")
+                        Text(l10n.autopilotOptimizeNowButton)
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(needsAction ? .orange : .teal)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        coordinator.openWrapAllSafePreview()
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "dashboard")
+                        dismiss()
+                    } label: {
+                        Label(l10n.menuBarWrapAllSafeButton, systemImage: "moon.zzz.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+
+                    let isPaused = coordinator.snapshot?.autoWrap?.isPaused ?? false
+                    Button {
+                        coordinator.pauseAutoWrap24h(resume: isPaused)
+                    } label: {
+                        Text(isPaused ? l10n.menuBarResumeAutoWrapButton : l10n.menuBarPause24hButton)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                Button {
+                    coordinator.cleanTrashNow()
+                } label: {
+                    HStack {
+                        Image(systemName: "bolt.fill")
+                        Text(l10n.menuCleanNow(mb: coordinator.estimatedCleanableMb))
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(
+                    !coordinator.isConnected
+                        || coordinator.duplicateOrOrphanMcps.isEmpty
+                        || coordinator.isBusyAction
+                )
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .disabled(
-                !coordinator.isConnected
-                    || coordinator.duplicateOrOrphanMcps.isEmpty
-                    || coordinator.isBusyAction
-            )
         }
     }
 
