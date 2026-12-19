@@ -32,59 +32,68 @@ struct ProfilesAutoTabView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    sectionHeader(
-                        title: l10n.settingsInstantSectionHeader,
-                        badge: l10n.settingsInstantSectionBadge,
-                        subtitle: l10n.settingsInstantSectionSubtitle,
-                        icon: "bolt.circle.fill",
-                        color: .teal
-                    )
-
-                    recommendedSetupCard
-                    if coordinator.settingsEditor.showRecommendedSavedNotice {
-                        recommendedNoticeCard(
-                            text: l10n.useRecommendedSavedNotice,
-                            icon: "checkmark.circle.fill",
-                            color: .green
+                    if coordinator.isSimpleMode {
+                        masterAutopilotCard
+                        instantPreferencesCard
+                        simpleProtectedAppsSection
+                        backgroundHelperSection
+                    } else {
+                        sectionHeader(
+                            title: l10n.settingsInstantSectionHeader,
+                            badge: l10n.settingsInstantSectionBadge,
+                            subtitle: l10n.settingsInstantSectionSubtitle,
+                            icon: "bolt.circle.fill",
+                            color: .teal
                         )
-                    } else if coordinator.settingsEditor.showAlreadyRecommendedNotice {
-                        recommendedNoticeCard(
-                            text: l10n.settingsAlreadyRecommendedNote,
-                            icon: "checkmark.circle.fill",
-                            color: .green
+
+                        recommendedSetupCard
+                        if coordinator.settingsEditor.showRecommendedSavedNotice {
+                            recommendedNoticeCard(
+                                text: l10n.useRecommendedSavedNotice,
+                                icon: "checkmark.circle.fill",
+                                color: .green
+                            )
+                        } else if coordinator.settingsEditor.showAlreadyRecommendedNotice {
+                            recommendedNoticeCard(
+                                text: l10n.settingsAlreadyRecommendedNote,
+                                icon: "checkmark.circle.fill",
+                                color: .green
+                            )
+                        }
+                        instantPreferencesCard
+                        profilesSection
+                        autoWrapQuickControlsSection
+                        pathSnapshotSection
+                        backgroundHelperSection
+
+                        Divider()
+                            .padding(.vertical, 4)
+
+                        sectionHeader(
+                            title: l10n.settingsDraftSectionHeader,
+                            badge: l10n.settingsDraftSectionBadge,
+                            subtitle: l10n.settingsDraftSectionSubtitle,
+                            icon: "doc.badge.gearshape.fill",
+                            color: coordinator.settingsEditor.isDirty ? .orange : .accentColor
                         )
+
+                        if coordinator.settingsEditor.isDirty || coordinator.settingsEditor.showRecommendedBanner {
+                            pendingDiffCard
+                        }
+                        autoWrapDraftPoliciesSection
+                        startOnDemandSection
+                        cleanupSection
+                        protectedAppsSection
+                        openCodeAutoSleepSection
                     }
-                    menuBarStyleSection
-                    profilesSection
-                    autoWrapQuickControlsSection
-                    pathSnapshotSection
-                    backgroundHelperSection
-
-                    Divider()
-                        .padding(.vertical, 4)
-
-                    sectionHeader(
-                        title: l10n.settingsDraftSectionHeader,
-                        badge: l10n.settingsDraftSectionBadge,
-                        subtitle: l10n.settingsDraftSectionSubtitle,
-                        icon: "doc.badge.gearshape.fill",
-                        color: coordinator.settingsEditor.isDirty ? .orange : .accentColor
-                    )
-
-                    if coordinator.settingsEditor.isDirty || coordinator.settingsEditor.showRecommendedBanner {
-                        pendingDiffCard
-                    }
-                    autoWrapDraftPoliciesSection
-                    startOnDemandSection
-                    cleanupSection
-                    protectedAppsSection
-                    openCodeAutoSleepSection
                 }
                 .padding(16)
             }
 
-            Divider()
-            stickyBottomBar
+            if !coordinator.isSimpleMode {
+                Divider()
+                stickyBottomBar
+            }
         }
         .onChange(of: coordinator.dashboardViewModel?.saveSettingsNonce) { _, newValue in
             guard let newValue, newValue > 0 else { return }
@@ -167,11 +176,147 @@ struct ProfilesAutoTabView: View {
         }
     }
 
-    private var menuBarStyleSection: some View {
-        GroupBox(l10n.settingsMenuBarStyleTitle) {
-            VStack(alignment: .leading, spacing: 10) {
+    private var masterAutopilotCard: some View {
+        let currentIdle = coordinator.snapshot.map { Int($0.lazyIdleMinutes) } ?? coordinator.settingsEditor.committed.lazyIdleMinutes
+        let presets = [5, 10, 20]
+        let isAutopilotOn = coordinator.isAutopilotEnabled
+        let needsAction = coordinator.estimatedCleanableMb > 0 || coordinator.wrapEligibleUnwrappedCount > 0
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 14) {
+                    Image(systemName: isAutopilotOn ? "moon.stars.fill" : "sparkles")
+                        .font(.title)
+                        .foregroundStyle(isAutopilotOn ? .teal : .secondary)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(l10n.autopilotCardTitle)
+                            .font(.title3.weight(.bold))
+                        Text(l10n.autopilotToggleSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { coordinator.isAutopilotEnabled },
+                            set: { coordinator.setAutopilotEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.large)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(l10n.autopilotBulletSleep, systemImage: "moon.zzz.fill")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                    Label(l10n.autopilotBulletClean, systemImage: "wand.and.stars")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                    Label(l10n.autopilotBulletProtect, systemImage: "checkmark.shield.fill")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(l10n.autopilotPresetLabel)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(l10n.autopilotPresetHelp)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.self) { minutes in
+                            let selected = isAutopilotOn && currentIdle == minutes
+                            Button {
+                                coordinator.setAutopilotIdlePreset(minutes: minutes)
+                            } label: {
+                                Text(l10n.autopilotPresetOption(minutes: minutes))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .teal : .secondary)
+                            .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                        }
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        coordinator.optimizeEverythingNow()
+                    } label: {
+                        Label(l10n.autopilotOptimizeNowButton, systemImage: "bolt.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(needsAction ? .orange : .teal)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    private var instantPreferencesCard: some View {
+        GroupBox(l10n.settingsSimplePreferencesTitle) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.settingsUiModeTitle)
+                            .font(.subheadline.weight(.medium))
+                        Text(l10n.settingsUiModeSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Picker("", selection: $coordinator.uiExperienceMode) {
+                        ForEach(UiExperienceMode.allCases) { mode in
+                            Text(l10n.uiModeLabel(mode)).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .help(l10n.uiModePickerHelp)
+                }
+
+                Divider()
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text(l10n.settingsLanguageLabel)
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Picker("", selection: $coordinator.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+
+                Divider()
+
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
+                        Text(l10n.settingsMenuBarStyleTitle)
+                            .font(.subheadline.weight(.medium))
                         Text(l10n.settingsMenuBarStyleSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -206,6 +351,67 @@ struct ProfilesAutoTabView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .fixedSize()
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private var simpleProtectedAppsSection: some View {
+        let apps = coordinator.snapshot?.autoReapSettings.protectedApps ?? coordinator.settingsEditor.committed.protectedApps
+        return GroupBox(l10n.settingsProtectedAppsTitle) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(l10n.settingsSimpleProtectedSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    TextField(l10n.settingsProtectedAppsPlaceholder, text: $newProtectedApp)
+                        .textFieldStyle(.roundedBorder)
+
+                    Button(l10n.settingsAddButton) {
+                        let trimmed = newProtectedApp.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, !apps.contains(trimmed) else { return }
+                        coordinator.toggleProtectApp(trimmed)
+                        newProtectedApp = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(
+                        !coordinator.isConnected
+                            || coordinator.isBusyAction
+                            || coordinator.isUpdatingProtectedApps
+                            || newProtectedApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+
+                if apps.isEmpty {
+                    Text(l10n.settingsProtectedEmpty)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(apps, id: \.self) { item in
+                        HStack {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.purple)
+                                .font(.caption)
+                            Text(item)
+                                .font(.callout)
+                            Spacer()
+                            Button {
+                                coordinator.toggleProtectApp(item)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(
+                                !coordinator.isConnected
+                                    || coordinator.isBusyAction
+                                    || coordinator.isUpdatingProtectedApps
+                            )
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
             }
             .padding(8)
@@ -698,6 +904,7 @@ struct ProfilesAutoTabView: View {
                     } maximumValueLabel: {
                         Text(l10n.shortMinuteCount(60)).font(.caption2)
                     }
+                    .labelsHidden()
                     .disabled(coordinator.settingsEditor.draft.v2KillSwitchActive)
                 }
 

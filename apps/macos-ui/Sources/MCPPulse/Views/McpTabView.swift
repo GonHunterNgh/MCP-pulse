@@ -203,8 +203,60 @@ public enum McpCardHelper: Sendable {
         return true
     }
 
+    public static func hasUnhealthyBinary(for entry: McpEntryDto) -> Bool {
+        entry.proxyState != .direct
+            && !entry.isRemote
+            && !entry.binaryHealth.isEmpty
+            && entry.binaryHealth != "ok"
+            && entry.binaryHealth != "healthy"
+    }
+
     public static func canSleepAll(supportsV25: Bool) -> Bool {
         supportsV25
+    }
+
+    @MainActor
+    public static func simpleStatusBadge(
+        for entry: McpEntryDto,
+        poolEntry: SharedPoolEntryDto?,
+        l10n: L10n
+    ) -> (label: String, icon: String, colorName: String) {
+        let isWrapped = entry.proxyState != .direct
+        let processCount = (entry.pid != nil ? 1 : 0) + entry.childPids.count
+        if entry.isRemote {
+            return (l10n.simpleStatusRemote, "cloud.fill", "cyan")
+        }
+        if !entry.configuredEnabled && processCount == 0 {
+            return (l10n.simpleStatusOff, "circle", "secondary")
+        }
+        if entry.status == .orphan || entry.status == .suspectedOrphan {
+            return (
+                l10n.simpleStatusOrphan(mb: entry.selfPhysFootprintMb),
+                "exclamationmark.triangle.fill",
+                "orange"
+            )
+        }
+        if entry.status == .duplicate || (!isWrapped && entry.logicalDuplicateCount > 1) {
+            let count = max(entry.logicalDuplicateCount, processCount, 1)
+            return (
+                l10n.simpleStatusDuplicate(count: count, mb: entry.selfPhysFootprintMb),
+                "exclamationmark.triangle.fill",
+                "orange"
+            )
+        }
+        if entry.proxyState == .sleeping
+            || (isWrapped
+                && processCount == 0
+                && poolEntry?.state != .active
+                && entry.proxyState != .active
+                && entry.proxyState != .warming)
+        {
+            return (l10n.simpleStatusSleeping, "moon.zzz.fill", "teal")
+        }
+        if processCount > 0 || entry.proxyState == .active || poolEntry?.state == .active {
+            return (l10n.simpleStatusRunning(mb: entry.selfPhysFootprintMb), "circle.fill", "green")
+        }
+        return (l10n.simpleStatusStandby, "pause.circle", "secondary")
     }
 
     /// Counts distinct active wrapped servers eligible for best-effort `proxy_sleep_all`.
@@ -340,9 +392,18 @@ public enum McpCardHelper: Sendable {
 // MARK: - McpTabView
 
 struct McpTabView: View {
+    private enum SimpleMcpFilter: String, CaseIterable, Identifiable {
+        case all
+        case running
+        case duplicates
+
+        var id: String { rawValue }
+    }
+
     @Bindable var coordinator: AppCoordinator
     @Bindable var vm: DashboardViewModel
 
+    @State private var simpleQuickFilter: SimpleMcpFilter = .all
     @State private var restartBannerExpanded = false
     @State private var sharingEntry: McpEntryDto? = nil
     @State private var toolsEntry: McpEntryDto? = nil
@@ -393,8 +454,35 @@ struct McpTabView: View {
         McpCardHelper.sharedPoolByServerId(coordinator.sharedPool)
     }
 
+    private func matchesSimpleFilter(_ entry: McpEntryDto, filter: SimpleMcpFilter) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .running:
+            return McpFilterState.isRunning(entry)
+        case .duplicates:
+            return entry.status == .duplicate
+                || entry.status == .orphan
+                || entry.status == .suspectedOrphan
+                || (entry.proxyState == .direct && entry.logicalDuplicateCount > 1)
+        }
+    }
+
     private var filteredMcps: [McpEntryDto] {
-        filterState.filterMcps(allMcps) { l10n.clientDisplayName($0) }
+        guard coordinator.isSimpleMode else {
+            return filterState.filterMcps(allMcps) { l10n.clientDisplayName($0) }
+        }
+        let query = vm.mcpSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allMcps.filter { entry in
+            guard matchesSimpleFilter(entry, filter: simpleQuickFilter) else { return false }
+            guard !query.isEmpty else { return true }
+            return entry.name.lowercased().contains(query)
+                || entry.client.lowercased().contains(query)
+                || l10n.clientDisplayName(entry.client).lowercased().contains(query)
+                || entry.realHost.lowercased().contains(query)
+                || entry.descriptionVi.lowercased().contains(query)
+                || entry.descriptionEn.lowercased().contains(query)
+        }
     }
 
     private var groupedByRealHost: [(host: String, items: [McpEntryDto])] {
@@ -443,8 +531,12 @@ struct McpTabView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
-            filterPillsBar
+            if coordinator.isSimpleMode {
+                simpleToolbar
+            } else {
+                toolbar
+                filterPillsBar
+            }
             Divider()
 
             if restartBannerSummary.mode != .hidden {
@@ -463,6 +555,9 @@ struct McpTabView: View {
                 reviewQueueSection(reviewItems)
                 Divider()
             }
+
+            autopilotHeroCard
+            Divider()
 
             if filteredMcps.isEmpty {
                 ContentUnavailableView(
@@ -528,6 +623,125 @@ struct McpTabView: View {
     private func initializeDefaultFilterIfNeeded() {
         guard vm.mcpStatusFilter == nil, let snap = coordinator.snapshot else { return }
         vm.mcpStatusFilter = McpFilterState.defaultStatusFilter(for: snap.mcps)
+    }
+
+    // MARK: - Autopilot Hero Card & Simple Toolbar
+
+    private var autopilotHeroCard: some View {
+        let cleanableMb = coordinator.estimatedCleanableMb
+        let wrapCount = coordinator.wrapEligibleUnwrappedCount
+        let needsAction = cleanableMb > 0 || wrapCount > 0
+        let isAutopilotOn = coordinator.isAutopilotEnabled
+
+        let (iconName, accentColor, headline): (String, Color, String) = {
+            if needsAction {
+                return (
+                    "bolt.circle.fill",
+                    .orange,
+                    l10n.autopilotHeroActionNeeded(cleanableMb: cleanableMb, wrapCount: wrapCount)
+                )
+            }
+            if isAutopilotOn {
+                return (
+                    "moon.stars.fill",
+                    .teal,
+                    l10n.autopilotHeroActive(
+                        savedMb: coordinator.estimatedSavedMb,
+                        sleepingCount: coordinator.sleepingMcpCount
+                    )
+                )
+            }
+            return ("sparkles", .secondary, l10n.autopilotHeroPaused)
+        }()
+
+        return HStack(spacing: 14) {
+            Image(systemName: iconName)
+                .font(.title2)
+                .foregroundStyle(accentColor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headline)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(l10n.autopilotToggleSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text(l10n.autopilotToggleTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { coordinator.isAutopilotEnabled },
+                            set: { coordinator.setAutopilotEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                Button {
+                    coordinator.optimizeEverythingNow()
+                } label: {
+                    Label(l10n.autopilotOptimizeNowButton, systemImage: "bolt.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(needsAction ? .orange : .teal)
+                .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(accentColor.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(accentColor.opacity(0.28), lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var simpleToolbar: some View {
+        HStack(spacing: 10) {
+            TextField(l10n.mcpSearchPlaceholder, text: $vm.mcpSearchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 180, maxWidth: 260)
+                .focused($isSearchFocused)
+
+            HStack(spacing: 6) {
+                ForEach(SimpleMcpFilter.allCases) { filter in
+                    let count = allMcps.filter { matchesSimpleFilter($0, filter: filter) }.count
+                    FilterPillButton(
+                        title: "\(simpleFilterTitle(filter)) (\(count))",
+                        selected: simpleQuickFilter == filter,
+                        tint: filter == .duplicates && count > 0 ? .orange : .accentColor
+                    ) {
+                        simpleQuickFilter = filter
+                    }
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func simpleFilterTitle(_ filter: SimpleMcpFilter) -> String {
+        switch filter {
+        case .all: return l10n.simpleFilterAll
+        case .running: return l10n.simpleFilterRunning
+        case .duplicates: return l10n.simpleFilterDuplicates
+        }
     }
 
     // MARK: - Toolbar & Filter Pills
@@ -766,15 +980,15 @@ struct McpTabView: View {
     }
 
     private func reviewQueueSection(_ items: [ReviewQueueItemDto]) -> some View {
-        let hasDrift = items.contains(where: \.isToolDrift)
-        let accentColor: Color = hasDrift ? .red : .orange
+        let hasSecurityRisk = items.contains(where: \.hasSecurityRiskFlags)
+        let accentColor: Color = hasSecurityRisk ? .red : .orange
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Label(
                         l10n.reviewQueueSectionTitle,
-                        systemImage: hasDrift ? "exclamationmark.shield.fill" : "checklist.unchecked"
+                        systemImage: hasSecurityRisk ? "exclamationmark.shield.fill" : "checklist.unchecked"
                     )
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(accentColor)
@@ -808,21 +1022,32 @@ struct McpTabView: View {
 
     private func toolDriftReviewCard(_ item: ReviewQueueItemDto) -> some View {
         let detail = item.driftDetail
-        let allFlags = Array(NSOrderedSet(array: (detail?.riskFlags ?? []) + item.reasonCodes))
-            .compactMap { $0 as? String }
+        let isSecurityRisk = item.hasSecurityRiskFlags
+        let accentColor: Color = isSecurityRisk ? .red : .orange
+        let iconName = isSecurityRisk ? "exclamationmark.shield.fill" : "arrow.triangle.2.circlepath.circle.fill"
+        let cardTitle = isSecurityRisk ? l10n.reviewDriftSecurityAlertTitle : l10n.reviewDriftBenignUpdateTitle
+        let approveLabel = isSecurityRisk ? l10n.reviewDriftApproveButton : l10n.reviewDriftApproveBenignButton
+        let displayedFlags: [String] = {
+            let merged = Array(NSOrderedSet(array: (detail?.riskFlags ?? []) + item.reasonCodes))
+                .compactMap { $0 as? String }
+            if isSecurityRisk {
+                return merged
+            }
+            return merged.filter { $0 != "tool_drift" }
+        }()
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .foregroundStyle(.red)
+                Image(systemName: iconName)
+                    .foregroundStyle(accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.serverName)
                             .font(.callout.weight(.semibold))
                         StatusPillBadge(text: l10n.clientDisplayName(item.client), color: .blue)
-                        StatusPillBadge(text: l10n.reviewDriftCardTitle, color: .red)
+                        StatusPillBadge(text: cardTitle, color: accentColor)
                         if detail?.strictBlock == true {
-                            StatusPillBadge(text: l10n.reviewDriftStrictBlockedBadge, color: .red)
+                            StatusPillBadge(text: l10n.reviewDriftStrictBlockedBadge, color: accentColor)
                         }
                     }
                 }
@@ -835,11 +1060,11 @@ struct McpTabView: View {
                     )
                 }
                 .buttonStyle(.bordered)
-                .tint(.red)
+                .tint(accentColor)
                 .controlSize(.small)
                 .disabled(!coordinator.isConnected || coordinator.isBusyAction)
 
-                Button(l10n.reviewDriftApproveButton) {
+                Button(approveLabel) {
                     coordinator.resolveReviewItem(
                         instanceKey: item.instanceKey,
                         approve: true,
@@ -852,10 +1077,10 @@ struct McpTabView: View {
                 .disabled(!coordinator.isConnected || coordinator.isBusyAction)
             }
 
-            if !allFlags.isEmpty {
+            if !displayedFlags.isEmpty {
                 BadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
-                    ForEach(allFlags, id: \.self) { code in
-                        StatusPillBadge(text: l10n.reviewReasonLabel(code), color: .red)
+                    ForEach(displayedFlags, id: \.self) { code in
+                        StatusPillBadge(text: l10n.reviewReasonLabel(code), color: accentColor)
                     }
                 }
             }
@@ -870,14 +1095,14 @@ struct McpTabView: View {
                     if !detail.modifiedTools.isEmpty {
                         Text(l10n.reviewDriftModifiedLabel(detail.modifiedTools))
                             .font(.caption2.monospaced())
-                            .foregroundStyle(.red)
+                            .foregroundStyle(accentColor)
                     }
                     if !detail.removedTools.isEmpty {
                         Text(l10n.reviewDriftRemovedLabel(detail.removedTools))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
-                    if !detail.prevSha256.isEmpty || !detail.observedSha256.isEmpty {
+                    if !coordinator.isSimpleMode && (!detail.prevSha256.isEmpty || !detail.observedSha256.isEmpty) {
                         Text(l10n.reviewDriftHashDiff(prev: detail.prevSha256, observed: detail.observedSha256))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -886,11 +1111,11 @@ struct McpTabView: View {
             }
         }
         .padding(8)
-        .background(Color.red.opacity(0.07))
+        .background(accentColor.opacity(0.07))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.red.opacity(0.45), lineWidth: 1)
+                .stroke(accentColor.opacity(0.45), lineWidth: 1)
         )
     }
 
@@ -995,7 +1220,8 @@ struct McpTabView: View {
 
     @ViewBuilder
     private var mcpListSection: some View {
-        switch vm.mcpGroupingMode {
+        let effectiveGrouping: McpGroupingMode = coordinator.isSimpleMode ? .byRealHost : vm.mcpGroupingMode
+        switch effectiveGrouping {
         case .byRealHost:
             ForEach(groupedByRealHost, id: \.host) { group in
                 Section {
@@ -1003,12 +1229,14 @@ struct McpTabView: View {
                         rowView(for: entry)
                     }
                 } header: {
-                    let groupTax = McpCardHelper.clientTokenTaxForGroup(
-                        host: group.host,
-                        items: group.items,
-                        clientTokenTax: coordinator.snapshot?.clientTokenTax ?? [],
-                        clientDisplayName: { l10n.clientDisplayName($0) }
-                    )
+                    let groupTax = coordinator.isSimpleMode
+                        ? nil
+                        : McpCardHelper.clientTokenTaxForGroup(
+                            host: group.host,
+                            items: group.items,
+                            clientTokenTax: coordinator.snapshot?.clientTokenTax ?? [],
+                            clientDisplayName: { l10n.clientDisplayName($0) }
+                        )
                     HStack(spacing: 8) {
                         Text(group.host)
                             .font(.caption.weight(.bold))
@@ -1204,6 +1432,216 @@ private struct McpCardRow: View {
     }
 
     var body: some View {
+        if coordinator.isSimpleMode {
+            simpleRowBody
+        } else {
+            proRowBody
+        }
+    }
+
+    private func colorFromName(_ name: String) -> Color {
+        switch name {
+        case "cyan": return .cyan
+        case "orange": return .orange
+        case "teal": return .teal
+        case "green": return .green
+        case "red": return .red
+        default: return .secondary
+        }
+    }
+
+    private var simpleSubtitle: String {
+        let processCount = (entry.pid != nil ? 1 : 0) + entry.childPids.count
+        if entry.isRemote {
+            return l10n.simpleSubtitleRemote
+        }
+        if !entry.configuredEnabled && processCount == 0 {
+            return l10n.simpleSubtitleDisabled
+        }
+        if entry.status == .duplicate
+            || entry.status == .orphan
+            || entry.status == .suspectedOrphan
+            || (!isWrapped && entry.logicalDuplicateCount > 1)
+        {
+            return l10n.simpleSubtitleDuplicate
+        }
+        if isWrapped {
+            return l10n.simpleSubtitleWrapped
+        }
+        if entry.canWrap {
+            return l10n.simpleSubtitleCanWrap
+        }
+        return l10n.simpleSubtitleDirectToggleOnly
+    }
+
+    private var simpleRowBody: some View {
+        let badge = McpCardHelper.simpleStatusBadge(for: entry, poolEntry: poolEntry, l10n: l10n)
+        let savedMb = poolEntry?.savedMb ?? 0
+        let isBroken = McpCardHelper.hasUnhealthyBinary(for: entry)
+        let isBlocked = entry.driftStatus == "blocked"
+        let canEnableAutoSleep = entry.configuredEnabled
+            && entry.canWrap
+            && entry.proxyState == .direct
+            && !entry.isRemote
+            && !entry.projectScoped
+        let isCleanable = entry.status == .duplicate
+            || entry.status == .orphan
+            || entry.status == .suspectedOrphan
+            || (!isWrapped && entry.logicalDuplicateCount > 1)
+
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                BadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                    Text(entry.name)
+                        .font(.headline)
+
+                    StatusPillBadge(text: realHostLabel, color: .blue)
+
+                    StatusPillBadge(
+                        text: badge.label,
+                        color: colorFromName(badge.colorName),
+                        icon: badge.icon
+                    )
+
+                    if savedMb > 0 {
+                        StatusPillBadge(text: l10n.simpleSavedPill(savedMb), color: .green)
+                    }
+
+                    if isBroken {
+                        StatusPillBadge(
+                            text: l10n.simpleWarningBroken,
+                            color: .red,
+                            icon: "exclamationmark.triangle.fill"
+                        )
+                    } else if isBlocked {
+                        StatusPillBadge(
+                            text: l10n.simpleWarningBlocked,
+                            color: .red,
+                            icon: "exclamationmark.shield.fill"
+                        )
+                    }
+                }
+
+                Text(simpleSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 10)
+
+            HStack(spacing: 8) {
+                if entry.canToggle && !entry.projectScoped && entry.client != "unknown" {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { entry.configuredEnabled },
+                            set: { newValue in
+                                coordinator.toggleMcp(
+                                    client: entry.client,
+                                    server: entry.name,
+                                    enabled: newValue
+                                )
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!coordinator.isConnected)
+                    .help(l10n.mcpToggleConfigHelp(l10n.clientDisplayName(entry.client)))
+                }
+
+                if canEnableAutoSleep {
+                    Button(l10n.simpleEnableAutoSleepButton) {
+                        coordinator.wrapMcp(
+                            client: entry.client,
+                            server: entry.name,
+                            shareMode: entry.shareMode.isEmpty ? nil : entry.shareMode,
+                            dryRun: false
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                    .controlSize(.small)
+                    .disabled(
+                        coordinator.v2KillSwitchActive
+                            || !coordinator.isConnected
+                            || coordinator.isBusyAction
+                    )
+                } else if isCleanable {
+                    Button(l10n.simpleCleanButton) {
+                        coordinator.cleanTrashNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(!coordinator.isConnected || coordinator.isBusyAction)
+                }
+
+                Menu {
+                    if isWrapped, let sid = entry.serverId {
+                        if entry.proxyState == .sleeping || entry.proxyState == .unhealthy {
+                            Button(l10n.simpleMenuWake) {
+                                coordinator.proxyWake(serverId: sid)
+                            }
+                        } else if entry.proxyState == .active || entry.proxyState == .warming {
+                            Button(l10n.simpleMenuSleep) {
+                                coordinator.proxySleep(serverId: sid)
+                            }
+                        }
+                    }
+
+                    if canShareToApps {
+                        Button(l10n.simpleMenuShare) {
+                            onShare()
+                        }
+                    }
+
+                    if McpCardHelper.canInspectTools(entry, supportsV25: coordinator.supportsV25) {
+                        Button(l10n.simpleMenuTools) {
+                            onInspectTools()
+                        }
+                    }
+
+                    if let cfgPath = revealConfigPath {
+                        Button(l10n.simpleMenuRevealConfig) {
+                            coordinator.revealConfigInFinder(path: cfgPath)
+                        }
+                    }
+
+                    if isWrapped {
+                        Divider()
+                        Button(l10n.simpleMenuUnwrap, role: .destructive) {
+                            if !entry.syncedLinks.isEmpty {
+                                onRequestCascadeUnwrap(
+                                    CascadeUnwrapPrompt(
+                                        client: entry.client,
+                                        server: entry.name,
+                                        linkedClients: entry.syncedLinks.map(\.targetClient)
+                                    )
+                                )
+                            } else {
+                                coordinator.unwrapMcp(client: entry.client, server: entry.name, dryRun: false)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(l10n.simpleMoreActionsHelp)
+            }
+        }
+        .padding(12)
+        .background(.background.secondary)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var proRowBody: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1317,11 +1755,7 @@ private struct McpCardRow: View {
                             StatusPillBadge(text: l10n.mcpSavedBadge(pool.savedMb), color: .green)
                         }
 
-                        if isWrapped && !entry.isRemote
-                            && entry.binaryHealth != "ok"
-                            && entry.binaryHealth != "healthy"
-                            && !entry.binaryHealth.isEmpty
-                        {
+                        if McpCardHelper.hasUnhealthyBinary(for: entry) {
                             StatusPillBadge(
                                 text: l10n.binaryHealthBadge(entry.binaryHealth),
                                 color: .red
@@ -2410,14 +2844,21 @@ private struct ShareServerSheet: View {
 private struct StatusPillBadge: View {
     let text: String
     let color: Color
+    var icon: String? = nil
 
     var body: some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.15))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
+        HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.caption2)
+            }
+            Text(text)
+                .font(.caption2.weight(.semibold))
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.15))
+        .foregroundStyle(color)
+        .clipShape(Capsule())
     }
 }

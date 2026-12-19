@@ -649,6 +649,17 @@ public final class AppCoordinator {
             userDefaults.set(language.rawValue, forKey: AppLanguage.userDefaultsKey)
         }
     }
+    public var uiExperienceMode: UiExperienceMode {
+        didSet {
+            userDefaults.set(uiExperienceMode.rawValue, forKey: UiExperienceMode.userDefaultsKey)
+            if uiExperienceMode == .simple && dashboardViewModel?.selectedTab == .audit {
+                selectDashboardTab(.mcp)
+            }
+        }
+    }
+    public var isSimpleMode: Bool {
+        uiExperienceMode == .simple
+    }
     public var menuBarDisplayStyle: MenuBarDisplayStyle {
         didSet {
             guard menuBarDisplayStyle != oldValue else { return }
@@ -666,6 +677,7 @@ public final class AppCoordinator {
     public var warningNotice: String?
     public var bannerNotice: String?
     public var isBusyAction: Bool = false
+    public private(set) var isUpdatingProtectedApps: Bool = false
     public private(set) var dashboardViewModel: DashboardViewModel?
     public var settingsEditor = SettingsEditorState()
     public var lastApplyProfileResult: ApplyProfileResult?
@@ -746,6 +758,18 @@ public final class AppCoordinator {
 
     public var hasToolDriftInReviewQueue: Bool {
         snapshot?.reviewQueue.contains(where: \.isToolDrift) ?? false
+    }
+
+    public var hasSecurityRiskDriftInReviewQueue: Bool {
+        (snapshot?.reviewQueue ?? []).contains(where: \.hasSecurityRiskFlags)
+    }
+
+    public var isAutopilotEnabled: Bool {
+        (snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed).isAutopilotActive
+    }
+
+    public var wrapEligibleUnwrappedCount: Int {
+        WrapAllSafeHelper.dedupedEligibleCount(in: snapshot?.mcps ?? [])
     }
 
     public var portsSearchText: String {
@@ -839,6 +863,7 @@ public final class AppCoordinator {
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
         self.isAppActiveForPortsPolling = isAppActiveForPortsPolling ?? { NSApp?.isActive ?? false }
         self.language = initialLanguage ?? AppLanguage.resolveInitial(defaults: userDefaults)
+        self.uiExperienceMode = UiExperienceMode.resolveInitial(defaults: userDefaults)
         let resolvedMenuStyle = MenuBarDisplayStyle.resolveInitial(defaults: userDefaults)
         self.menuBarDisplayStyle = resolvedMenuStyle
         self.menuBarTitle = Self.formatDisconnectedMenuBarTitle(style: resolvedMenuStyle)
@@ -1020,6 +1045,9 @@ public final class AppCoordinator {
     }
 
     public func selectOrOpenTab(_ tab: DashboardTab) {
+        if tab == .audit && isSimpleMode {
+            uiExperienceMode = .pro
+        }
         if dashboardViewModel != nil {
             selectDashboardTab(tab)
         } else {
@@ -1702,19 +1730,54 @@ public final class AppCoordinator {
     }
 
     public func toggleProtectApp(_ identifier: String) {
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
         guard let current = snapshot?.autoReapSettings else { return }
         var list = current.protectedApps
+        let added: Bool
         if let idx = list.firstIndex(of: identifier) {
             list.remove(at: idx)
+            added = false
         } else {
             list.append(identifier)
+            added = true
         }
-        updateAutoReap(
-            autoCleanOrphans: current.autoCleanOrphans,
-            autoIdleEnabled: current.autoIdleEnabled,
-            idleMinutes: current.idleMinutes,
-            protectedApps: list
-        )
+
+        isUpdatingProtectedApps = true
+        let actionId = "update_auto_reap"
+        let key = intentTracker.key(forAction: actionId)
+        let token = beginTrackedAction()
+        let sock = self.client
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isUpdatingProtectedApps = false
+                self.endTrackedAction(token)
+            }
+            do {
+                _ = try await sock.updateAutoReap(
+                    autoCleanOrphans: current.autoCleanOrphans,
+                    autoIdleEnabled: current.autoIdleEnabled,
+                    idleMinutes: current.idleMinutes,
+                    protectedApps: list,
+                    idempotencyKey: key
+                )
+                self.intentTracker.settle(actionId: actionId)
+                self.settingsEditor.rebaseProtectedAppToggle(
+                    identifier: identifier,
+                    added: added,
+                    committedList: list
+                )
+                self.lastErrorMessage = nil
+                self.bannerNotice = self.l10n.noticeSettingsSaved
+                if let fresh = try? await sock.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+            } catch {
+                self.handleTrackedActionError(actionId: actionId, keyUsed: key, error: error)
+            }
+        }
     }
 
     public func quitUserApp(_ app: AppGroupDto) {
@@ -1969,6 +2032,7 @@ public final class AppCoordinator {
         recommendedSaved: Bool = false,
         onSuccess: @escaping @MainActor () -> Void = {}
     ) {
+        guard !isUpdatingProtectedApps else { return }
         lastErrorMessage = nil
 
         Task { @MainActor [weak self] in
@@ -2004,6 +2068,183 @@ public final class AppCoordinator {
         settingsEditor.showAlreadyRecommendedNotice = false
         settingsEditor.draft = recommended
         saveSettingsDraft(recommended, from: base, recommendedSaved: true)
+    }
+
+    public func setAutopilotEnabled(_ enabled: Bool, lazyIdleMinutes: Int? = nil) {
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
+        let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
+        let targetIdle = SettingsDraft.resolvedAutopilotIdleMinutes(
+            requested: lazyIdleMinutes,
+            current: committedBase.lazyIdleMinutes
+        )
+        let targetCommitted = SettingsDraft.autopilot(
+            preserving: committedBase,
+            enabled: enabled,
+            lazyIdleMinutes: targetIdle
+        )
+
+        lastErrorMessage = nil
+        warningNotice = nil
+        let token = beginTrackedAction()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.endTrackedAction(token) }
+            do {
+                try await self.executeSaveSettingsDraft(targetCommitted, from: committedBase)
+                self.settingsEditor.didCommitInstantAutopilot(
+                    targetCommitted,
+                    previousCommitted: committedBase
+                )
+
+                if enabled {
+                    do {
+                        let wrapResult = try await self.performTrackedAction(actionId: "autopilot:wrap_all_safe") { sock, key in
+                            try await sock.wrapAllSafe(dryRun: false, targets: nil, idempotencyKey: key)
+                        }
+                        if !wrapResult.failed.isEmpty {
+                            self.warningNotice = self.l10n.wrapAllSafePartialFailureSummary(
+                                wrapped: wrapResult.wrapped.count,
+                                failed: wrapResult.failed.count
+                            )
+                        }
+                    } catch let apiErr as ApiError where apiErr.code == .errNotFound || apiErr.code == .errUnsupportedWrap {
+                        // Benign when no eligible direct servers exist for wrapping.
+                    }
+                }
+
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+                self.bannerNotice = enabled ? self.l10n.autopilotEnabledNotice : self.l10n.autopilotDisabledNotice
+            } catch {
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.recordError(error)
+            }
+        }
+    }
+
+    public func setAutopilotIdlePreset(minutes: Int) {
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
+        let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
+        let targetCommitted = SettingsDraft.autopilotIdlePresetTarget(from: committedBase, minutes: minutes)
+
+        lastErrorMessage = nil
+        warningNotice = nil
+        let token = beginTrackedAction()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.endTrackedAction(token) }
+            do {
+                try await self.executeSaveSettingsDraft(targetCommitted, from: committedBase)
+                self.settingsEditor.didCommitInstantAutopilot(
+                    targetCommitted,
+                    previousCommitted: committedBase
+                )
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+                self.bannerNotice = self.l10n.noticeSettingsSaved
+            } catch {
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.recordError(error)
+            }
+        }
+    }
+
+    public func optimizeEverythingNow() {
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
+
+        lastErrorMessage = nil
+        warningNotice = nil
+        let token = beginTrackedAction()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.endTrackedAction(token) }
+            var freedMb: UInt64 = 0
+            var wrappedCount = 0
+            var sleptCount = 0
+
+            do {
+                let preview = try await self.client.clean(
+                    orphans: true,
+                    idle: false,
+                    dryRun: true,
+                    apply: false,
+                    planHash: nil,
+                    idempotencyKey: nil
+                )
+                if !preview.pids.isEmpty || preview.count > 0 {
+                    let applied = try await self.performTrackedAction(actionId: "autopilot:clean") { sock, key in
+                        guard let key else { throw SocketClientError.missingIdempotencyKey }
+                        return try await sock.clean(
+                            orphans: true,
+                            idle: false,
+                            dryRun: false,
+                            apply: true,
+                            planHash: preview.planHash,
+                            idempotencyKey: key
+                        )
+                    }
+                    freedMb = applied.freedMb
+                }
+
+                if !self.v2KillSwitchActive {
+                    do {
+                        let wrapRes = try await self.performTrackedAction(actionId: "autopilot:wrap_all_safe") { sock, key in
+                            try await sock.wrapAllSafe(dryRun: false, targets: nil, idempotencyKey: key)
+                        }
+                        wrappedCount = wrapRes.wrapped.count
+                        if !wrapRes.failed.isEmpty {
+                            self.warningNotice = self.l10n.wrapAllSafePartialFailureSummary(
+                                wrapped: wrapRes.wrapped.count,
+                                failed: wrapRes.failed.count
+                            )
+                        }
+                    } catch let apiErr as ApiError where apiErr.code == .errNotFound || apiErr.code == .errUnsupportedWrap {
+                        // Benign when no eligible direct servers exist for wrapping.
+                    }
+                }
+
+                if self.brokerAlive && !self.v2KillSwitchActive && self.supportsV25 {
+                    let sleepRes = try await self.performTrackedAction(actionId: "autopilot:sleep_all") { sock, key in
+                        guard let key else { throw SocketClientError.missingIdempotencyKey }
+                        return try await sock.proxySleepAll(idempotencyKey: key)
+                    }
+                    sleptCount = Int(
+                        sleepRes["slept_count"]?.uint64Value
+                            ?? sleepRes["slept"]?.uint64Value
+                            ?? sleepRes["count"]?.uint64Value
+                            ?? 0
+                    )
+                }
+
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.refreshAudit()
+                self.lastErrorMessage = nil
+                self.bannerNotice = self.l10n.autopilotOptimizeSummary(
+                    freedMb: freedMb,
+                    wrappedCount: wrappedCount,
+                    sleptCount: sleptCount,
+                    totalSavedMb: self.estimatedSavedMb
+                )
+            } catch {
+                if let fresh = try? await self.client.getSnapshot() {
+                    self.applySnapshot(fresh)
+                }
+                self.recordError(error)
+            }
+        }
     }
 
     @discardableResult

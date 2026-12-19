@@ -1208,11 +1208,16 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, ApiError> {
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
+pub fn is_auto_pin_audit_outcome(outcome: &str) -> bool {
+    matches!(outcome, "TOOL_PIN_AUTO_UPDATED" | "TOOL_PIN_AUTO_HEALED")
+}
+
 pub fn check_audit_entry_can_undo(home: &Path, entry: &AuditEntry) -> (bool, Option<String>) {
     if !matches!(
         entry.action,
         AuditAction::McpDisable | AuditAction::McpEnable
-    ) {
+    ) || is_auto_pin_audit_outcome(&entry.outcome)
+    {
         return (false, None);
     }
     let (Some(client), Some(_server)) = (entry.client, entry.server_name.as_deref()) else {

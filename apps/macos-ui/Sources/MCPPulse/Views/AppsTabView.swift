@@ -186,7 +186,7 @@ private struct AppGroupRow: View {
                     }
                     .buttonStyle(.bordered)
                     .help(app.protected ? l10n.appsProtectHelpRemove : l10n.appsProtectHelpAdd)
-                    .disabled(!coordinator.isConnected || !app.canLock)
+                    .disabled(!coordinator.isConnected || !app.canLock || coordinator.isBusyAction || coordinator.isUpdatingProtectedApps)
 
                     Button(l10n.appsQuitButton) {
                         coordinator.quitUserApp(app)

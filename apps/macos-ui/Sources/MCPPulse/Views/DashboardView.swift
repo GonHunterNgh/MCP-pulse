@@ -52,6 +52,10 @@ struct DashboardView: View {
 
     private var l10n: L10n { coordinator.l10n }
 
+    private var visibleTabs: [DashboardTab] {
+        coordinator.isSimpleMode ? [.mcp, .apps, .profiles, .ports] : DashboardTab.allCases
+    }
+
     var body: some View {
         Group {
             if let vm = coordinator.dashboardViewModel {
@@ -187,8 +191,8 @@ struct DashboardView: View {
         HStack(spacing: 10) {
             if let vm = coordinator.dashboardViewModel {
                 Picker("", selection: Bindable(vm).selectedTab) {
-                    ForEach(DashboardTab.allCases) { tab in
-                        Text(l10n.tabTitle(tab)).tag(tab)
+                    ForEach(visibleTabs) { tab in
+                        Text(l10n.tabTitle(tab, simpleMode: coordinator.isSimpleMode)).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -199,6 +203,16 @@ struct DashboardView: View {
             Spacer()
 
             HStack(spacing: 8) {
+                Picker("", selection: $coordinator.uiExperienceMode) {
+                    ForEach(UiExperienceMode.allCases) { mode in
+                        Text(l10n.uiModeLabel(mode)).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help(l10n.uiModePickerHelp)
+
                 Picker("", selection: $coordinator.language) {
                     ForEach(AppLanguage.allCases) { lang in
                         Text(lang.shortLabel).tag(lang)

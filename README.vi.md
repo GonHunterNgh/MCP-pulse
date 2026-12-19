@@ -3,7 +3,7 @@
 
 [English (README.md)](README.md) · [Chính sách Bảo mật](SECURITY.md) · [Đóng góp](CONTRIBUTING.md) · [Giấy phép MIT](LICENSE)
 
-[![Release v2.5.1](https://img.shields.io/badge/release-v2.5.1-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.5.1)
+[![Release v2.6.0](https://img.shields.io/badge/release-v2.6.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.6.0)
 [![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#hỗ-trợ-nền-tảng)
 [![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#tổng-quan-kiến-trúc)
 [![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -46,7 +46,10 @@ Khi chạy đồng thời nhiều IDE/agent AI (`Cursor`, `Windsurf`, `Claude De
 ---
 
 <!-- section:features -->
-## Tính năng (`v2.3.0` + `v2.4.0` + `v2.5.0`)
+## Tính năng (`v2.3.0` → `v2.6.0`)
+
+- **Tự động Tối ưu RAM (Autopilot), Tối ưu 1 chạm & Chế độ Đơn giản / Chuyên sâu (`v2.6.0`):** `MCPPulse.app` mặc định ở **Chế độ Đơn giản** thân thiện cho mọi người dùng — gom toàn bộ thành **1 công tắc Tự động tối ưu (Autopilot)** tự lưu tức thì (tự ngủ 0 MB sau 10 phút rảnh, tự thu hồi tiến trình mồ côi đã xác minh `VerifiedOrphan` và tiến trình rảnh `IdleReady`, tự ngủ `OpenCode Sidecar` thật sự an toàn đủ 5 tín hiệu không kẹt `Dry-Run`, không cần bấm các nút `"Lưu cấu hình..."`), **1 nút `Tối ưu RAM Ngay`** ngay trên thanh Menu lẫn Dashboard (dọn luôn cả các tiến trình chạy trùng theo yêu cầu, bọc server hợp lệ và cho proxy đang rảnh đi ngủ), và 1 huy hiệu trạng thái dễ hiểu trên mỗi dòng — trong khi **Chế độ Chuyên sâu** vẫn giữ đủ 100% thông số kỹ thuật, hạng Token Tax, tab `Audit` và bộ chỉnh chính sách chi tiết.
+- **Smart TOFU Tự ghim Cập nhật Lành tính & Tự chữa Cảnh báo Giả (`v2.6.0`):** Các bản cập nhật mô tả tool thông thường trên server không khóa chặt (`strict_block = false`) và không dính bất kỳ luật nhiễm độc nào (`0` cờ `poison_*`) sẽ tự động cập nhật `tool_pins` ngầm (có ghi nhật ký kiểm toán sạch secret và tải lại pin trực tiếp trên broker), đồng thời tự dọn các cảnh báo drift lành tính tồn đọng từ bản `v2.5.x` ngay khi khởi động — chỉ hiển thị cảnh báo đỏ khi phát hiện dấu hiệu nhiễm độc thật sự hoặc người dùng bật khóa chặt.
 
 - **Sẵn sàng MCP `2026-07-28` Stateless Stdio (`v2.5.0`):** Xử lý `server/discover` không đánh thức server (0 wake) từ cache `server_manifests` đã ký HMAC (gồm cả phản hồi `-32601` cho server v1 không cần wake), truyền `protocolVersion` đàm phán động tới upstream, và bảo toàn nguyên vẹn `_meta` cấp cao nhất lẫn từng mục (gồm `io.modelcontextprotocol/ui` `_meta.ui.resourceUri`) và `capabilities.extensions`.
 - **Thước đo Context Token Tax (`v2.5.0`):** Bộ ước lượng số nguyên xác định không phụ thuộc thư viện ngoài, tính số token ngữ cảnh và xếp hạng (`A–F`) cho từng server lẫn tổng từng AI client trên các tool đang bật, `instructions`, `prompts` và `resources` — kèm `saved_tokens` tiết kiệm được khi lọc tool — hiển thị trong `status --compact` (`tok_total`, `tok_grade`), `list --compact --sort tokens|mb|calls` và giao diện macOS.
@@ -124,12 +127,12 @@ Binary tự biên dịch trên máy không bị gắn cờ `com.apple.quarantine
 
 ### Cách 2: Tải gói `.zip` dựng sẵn (macOS 15+ Gatekeeper)
 
-1. Tải `MCPPulse-v2.5.1-macos-arm64.zip` và `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Tải `MCPPulse-v2.6.0-macos-arm64.zip` và `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Kiểm tra checksum (**lưu ý trung thực:** `SHA256SUMS.txt` chỉ kiểm tra toàn vẹn tệp, **không** phải chữ ký mật mã hay Apple Notarization):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Giải nén (`ditto -x -k MCPPulse-v2.5.1-macos-arm64.zip .` hoặc nhấp đúp trong Finder) rồi kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`). **Không** chạy trực tiếp từ `~/Downloads` vì macOS App Translocation đẩy app vào đường dẫn ngẫu nhiên chỉ-đọc khiến `HelperInstaller` từ chối cài đặt.
+3. Giải nén (`ditto -x -k MCPPulse-v2.6.0-macos-arm64.zip .` hoặc nhấp đúp trong Finder) rồi kéo `MCPPulse.app` vào `/Applications` (hoặc `~/Applications`). **Không** chạy trực tiếp từ `~/Downloads` vì macOS App Translocation đẩy app vào đường dẫn ngẫu nhiên chỉ-đọc khiến `HelperInstaller` từ chối cài đặt.
 4. **TRƯỚC KHI mở lần đầu**, gỡ cờ quarantine trong Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app

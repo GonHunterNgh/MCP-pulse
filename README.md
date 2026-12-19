@@ -3,7 +3,7 @@
 
 [Tiếng Việt (README.vi.md)](README.vi.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
 
-[![Release v2.5.1](https://img.shields.io/badge/release-v2.5.1-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.5.1)
+[![Release v2.6.0](https://img.shields.io/badge/release-v2.6.0-blue.svg)](https://github.com/GonHunterNgh/MCP-pulse/releases/tag/v2.6.0)
 [![Platform macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-000000.svg)](#platform-support)
 [![Stack Rust + Swift 6](https://img.shields.io/badge/stack-Rust%20%2B%20Swift%206-orange.svg)](#architecture-overview)
 [![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -46,7 +46,10 @@ Running multiple AI coding apps (`Cursor`, `Windsurf`, `Claude Desktop`, `Claude
 ---
 
 <!-- section:features -->
-## Features (`v2.3.0` + `v2.4.0` + `v2.5.0`)
+## Features (`v2.3.0` → `v2.6.0`)
+
+- **Hands-Off RAM Autopilot, 1-Click Optimize & Simple / Pro Modes (`v2.6.0`):** `MCPPulse.app` now defaults to **Simple Mode** for effortless everyday use — featuring a single instant-save **RAM Autopilot** switch (0-MB lazy sleep after 10 min, automatic verified orphan and idle reaping via `VerifiedOrphan` / `IdleReady`, live 5-signal-safe `OpenCode Sidecar` auto-sleep, and safe auto-wrap with zero `"Save..."` button friction), a 1-click **`Optimize RAM Now`** full sweep in both the Menu Bar and Dashboard Hero Card (which also cleans active duplicate instances on demand, wraps eligible direct servers, and sleeps idle proxies), and one unified human status badge per tool — while **Pro Mode** retains 100% of engineer telemetry, Token Tax grades, `Audit` JSONL inspection, and draft policy controls.
+- **Smart TOFU Benign Update Auto-Pin & Startup Auto-Heal (`v2.6.0`):** Routine tool-definition updates on non-strict servers that trigger `0` offline poisoning heuristics automatically advance `tool_pins` in the background (with redacted audit logging and live broker pin reload) and auto-heal legacy `v2.5.x` benign drift rows on daemon startup — reserving red security alerts strictly for suspicious poisoning heuristics (`poison_*`) or explicit strict-pin blocks.
 
 - **MCP `2026-07-28` Stateless Stdio Readiness (`v2.5.0`):** Zero-wake `server/discover` handling from HMAC-verified `server_manifests` cache (including cached `-32601` fallback with 0 wake for v1 servers), dynamic upstream `protocolVersion` propagation, and full preservation of top-level + per-item `_meta` (including `io.modelcontextprotocol/ui` `_meta.ui.resourceUri`) and `capabilities.extensions`.
 - **Context Token Tax Meter (`v2.5.0`):** Deterministic zero-dependency integer estimator computing per-server (`A–F`) and per-client aggregate (`A–F`) context token footprint across enabled tools, instructions, prompts, and resources — plus `saved_tokens` reclaimed by tool filtering — surfaced in `status --compact` (`tok_total`, `tok_grade`), `list --compact --sort tokens|mb|calls`, and the macOS UI.
@@ -124,12 +127,12 @@ Locally compiled binaries do not receive `com.apple.quarantine`, so macOS Gateke
 
 ### Path 2: Prebuilt `.zip` (macOS 15+ Gatekeeper Steps)
 
-1. Download `MCPPulse-v2.5.1-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
+1. Download `MCPPulse-v2.6.0-macos-arm64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/GonHunterNgh/MCP-pulse/releases).
 2. Verify download integrity (**note:** `SHA256SUMS.txt` is an integrity checksum only, **not** an Apple Notarization or cryptographic signature):
    ```bash
    shasum -a 256 -c SHA256SUMS.txt
    ```
-3. Unzip (`ditto -x -k MCPPulse-v2.5.1-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
+3. Unzip (`ditto -x -k MCPPulse-v2.6.0-macos-arm64.zip .` or double-click in Finder) and drag `MCPPulse.app` to `/Applications` (or `~/Applications`). Do **not** launch directly from `~/Downloads` (macOS App Translocation runs the app from a randomized read-only path and `HelperInstaller` will refuse installation).
 4. **Before opening `MCPPulse.app` for the first time**, strip the quarantine attribute in Terminal:
    ```bash
    xattr -dr com.apple.quarantine /Applications/MCPPulse.app

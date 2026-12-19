@@ -2414,6 +2414,24 @@ public struct HandshakeReply: Sendable, Codable, Equatable {
     }
 }
 
+public enum UiExperienceMode: String, CaseIterable, Identifiable, Sendable {
+    case simple = "simple"
+    case pro = "pro"
+
+    public static let userDefaultsKey = "MCPPulse.uiExperienceMode"
+
+    public var id: String { rawValue }
+
+    public static func resolveInitial(defaults: UserDefaults = .standard) -> UiExperienceMode {
+        if let raw = defaults.string(forKey: userDefaultsKey),
+           let parsed = UiExperienceMode(rawValue: raw)
+        {
+            return parsed
+        }
+        return .simple
+    }
+}
+
 public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
     public let instanceKey: String
     public let client: String
@@ -2431,6 +2449,12 @@ public struct ReviewQueueItemDto: Sendable, Codable, Equatable, Identifiable {
 
     public var id: String { instanceKey }
     public var isToolDrift: Bool { kind == "tool_drift" }
+    public var hasSecurityRiskFlags: Bool {
+        guard isToolDrift else { return false }
+        let hasRiskFlags = !(driftDetail?.riskFlags ?? []).isEmpty
+        let hasExtraReason = reasonCodes.contains(where: { $0 != "tool_drift" })
+        return hasRiskFlags || hasExtraReason
+    }
 
     public enum CodingKeys: String, CodingKey {
         case instanceKey = "instance_key"
