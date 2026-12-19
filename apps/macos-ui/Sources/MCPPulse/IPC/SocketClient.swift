@@ -816,7 +816,7 @@ public enum SocketConnectionState: Sendable, Equatable {
 public actor SocketClient {
     public static let supportedClientMajor: UInt16 = 2
     public static let supportedClientMinor: UInt16 = 5
-    public static let supportedClientVersion = "2.6.0"
+    public static let supportedClientVersion = "2.6.1"
     public static let processUiSessionId = UUID()
 
     public let socketPath: String

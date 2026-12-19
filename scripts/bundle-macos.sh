@@ -8,7 +8,7 @@ APP_BUNDLE="$DIST_DIR/MCPPulse.app"
 HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 RUST_RELEASE_DIR="$REPO_ROOT/target/release"
 CARGO_VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' "$REPO_ROOT/Cargo.toml" 2>/dev/null || true)"
-APP_VERSION="${APP_VERSION:-${MCP_PULSE_VERSION:-${CARGO_VERSION:-2.6.0}}}"
+APP_VERSION="${APP_VERSION:-${MCP_PULSE_VERSION:-${CARGO_VERSION:-2.6.1}}}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 TEAM_ID="${MCPPULSE_APPLE_TEAM_ID:-}"
 SKIP_RUST_BUILD=0
