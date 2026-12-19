@@ -49,6 +49,9 @@ extension ProxyInstanceStateDto {
 
 struct DashboardView: View {
     @Bindable var coordinator: AppCoordinator
+    @State private var contentMinSizeCap: CGSize = DashboardWindowFrameHelper.effectiveContentMinSize(
+        visibleFrame: NSScreen.main?.visibleFrame
+    )
 
     private var l10n: L10n { coordinator.l10n }
 
@@ -77,10 +80,10 @@ struct DashboardView: View {
             }
         }
         .frame(
-            minWidth: DashboardWindowFrameHelper.minWindowSize.width,
+            minWidth: contentMinSizeCap.width,
             idealWidth: DashboardWindowFrameHelper.defaultWindowSize.width,
             maxWidth: .infinity,
-            minHeight: DashboardWindowFrameHelper.minWindowSize.height,
+            minHeight: contentMinSizeCap.height,
             idealHeight: DashboardWindowFrameHelper.defaultWindowSize.height,
             maxHeight: .infinity
         )
@@ -91,6 +94,11 @@ struct DashboardView: View {
                 },
                 onWindowClose: {
                     coordinator.closeDashboard()
+                },
+                onContentMinSizeCapChange: { newCap in
+                    if contentMinSizeCap != newCap {
+                        contentMinSizeCap = newCap
+                    }
                 }
             )
         )

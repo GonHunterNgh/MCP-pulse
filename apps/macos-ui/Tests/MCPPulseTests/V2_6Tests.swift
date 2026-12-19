@@ -729,6 +729,36 @@ final class V2_6Tests: XCTestCase {
 
         // Native macOS green-button Zoom (`windowFrame == visibleFrame`) must NOT be treated as broken.
         XCTAssertFalse(DashboardWindowFrameHelper.needsClamp(windowFrame: visible, visibleFrame: visible))
+
+        // Valid cross-display window placement across two adjacent 1920x1055 monitors MUST be preserved.
+        let leftScreen = CGRect(x: 0, y: 0, width: 1920, height: 1055)
+        let rightScreen = CGRect(x: 1920, y: 0, width: 1920, height: 1055)
+        let spanningWindow = CGRect(x: 1500, y: 120, width: 980, height: 680)
+        XCTAssertFalse(
+            DashboardWindowFrameHelper.needsClamp(
+                windowFrame: spanningWindow,
+                visibleFrame: rightScreen,
+                allVisibleFrames: [leftScreen, rightScreen]
+            )
+        )
+        // Whereas hanging below both displays (`y = -80`) MUST still be clamped.
+        let offscreenBottomAcrossSeam = CGRect(x: 1500, y: -80, width: 980, height: 680)
+        XCTAssertTrue(
+            DashboardWindowFrameHelper.needsClamp(
+                windowFrame: offscreenBottomAcrossSeam,
+                visibleFrame: rightScreen,
+                allVisibleFrames: [leftScreen, rightScreen]
+            )
+        )
+
+        // Effective content min size preserves 820x500 on standard displays and caps to available bounds on compact displays.
+        let standardMin = DashboardWindowFrameHelper.effectiveContentMinSize(visibleFrame: visible, decorationHeight: 28)
+        XCTAssertEqual(standardMin, CGSize(width: 820, height: 500))
+        let compactMin = DashboardWindowFrameHelper.effectiveContentMinSize(
+            visibleFrame: CGRect(x: 0, y: 0, width: 760, height: 480),
+            decorationHeight: 28
+        )
+        XCTAssertEqual(compactMin, CGSize(width: 760, height: 452))
     }
 
     // MARK: - Helpers
