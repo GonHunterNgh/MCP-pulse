@@ -413,6 +413,7 @@ pub enum InternalMsg {
     AutoPinReloadFinished {
         server_id: String,
         requested_rev: u64,
+        broker_acked: bool,
         confirmed_version: Option<u64>,
     },
     PathSnapshotRefreshed {
@@ -747,6 +748,15 @@ struct ActiveTx {
     coalesce_tx: Option<broadcast::Sender<ResponsePayload>>,
 }
 
+const MAX_AUTO_PIN_RELOAD_ATTEMPTS: u8 = 8;
+
+#[derive(Debug, Clone)]
+struct PendingAutoPinReload {
+    required_rev: u64,
+    next_retry_after: Option<Instant>,
+    attempts: u8,
+}
+
 struct PendingAutoWrapBatch {
     due_at: Instant,
     parse_retries: u8,
@@ -838,7 +848,7 @@ struct ManagerState {
     needs_manual_review: Option<(String, String)>,
     pending_committed_journal_reconcile: bool,
     in_flight_tool_pin_reloads: HashSet<String>,
-    pending_auto_pin_reloads: HashMap<String, (u64, Option<Instant>)>,
+    pending_auto_pin_reloads: HashMap<String, PendingAutoPinReload>,
     auto_pin_reloads_in_flight: HashSet<String>,
     in_flight_tool_policy_reloads: HashSet<String>,
     pending_drift_review_decisions: HashMap<String, PendingDriftReviewDecision>,
@@ -1287,7 +1297,7 @@ pub fn spawn_actor(
                 _ = kill_switch_retry_tick.tick(), if state.kill_switch_retry_at.is_some() => {
                     state.process_due_kill_switch_unwrap_retry();
                 }
-                _ = auto_pin_reload_retry_tick.tick(), if state.broker_alive && state.pending_auto_pin_reloads.values().any(|(_, next)| next.is_some()) => {
+                _ = auto_pin_reload_retry_tick.tick(), if state.broker_alive && state.pending_auto_pin_reloads.values().any(|e| e.next_retry_after.is_some()) => {
                     state.flush_pending_auto_pin_reloads();
                 }
                 _ = activity_flush_tick.tick(), if !state.pending_activity_flush.is_empty() => {
@@ -3804,31 +3814,65 @@ impl ManagerState {
             InternalMsg::AutoPinReloadFinished {
                 server_id,
                 requested_rev,
+                broker_acked,
                 confirmed_version,
             } => {
                 self.auto_pin_reloads_in_flight.remove(&server_id);
+                let pin_terminal = match self.db.get_tool_pin(&server_id) {
+                    Ok(None) => {
+                        broker_acked
+                            || self
+                                .db
+                                .get_wrapped_server(&server_id)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                    }
+                    Ok(Some(pin)) => pin.drift_state != "clean",
+                    Err(_) => false,
+                };
+                if pin_terminal {
+                    self.pending_auto_pin_reloads.remove(&server_id);
+                    return;
+                }
                 let mut should_remove = false;
                 let mut retry_now = false;
-                if let Some((current_required_rev, next_retry_after)) =
-                    self.pending_auto_pin_reloads.get_mut(&server_id)
-                {
+                if let Some(entry) = self.pending_auto_pin_reloads.get_mut(&server_id) {
                     match confirmed_version {
-                        Some(v) if v >= *current_required_rev => {
+                        Some(v) if v >= entry.required_rev => {
                             should_remove = true;
                         }
-                        Some(v) if v >= requested_rev && *current_required_rev > v => {
-                            *next_retry_after = None;
+                        Some(v) if v >= requested_rev && entry.required_rev > v => {
+                            entry.next_retry_after = None;
+                            entry.attempts = 0;
                             retry_now = true;
                         }
                         _ => {
-                            tracing::debug!(
-                                server_id = %server_id,
-                                requested_rev,
-                                required_rev = *current_required_rev,
-                                confirmed_version = ?confirmed_version,
-                                "auto-pin ReloadToolPins not yet confirmed; scheduling retry"
-                            );
-                            *next_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                            entry.attempts = entry.attempts.saturating_add(1);
+                            if entry.attempts >= MAX_AUTO_PIN_RELOAD_ATTEMPTS {
+                                tracing::warn!(
+                                    server_id = %server_id,
+                                    requested_rev,
+                                    required_rev = entry.required_rev,
+                                    attempts = entry.attempts,
+                                    "dropping unconfirmed auto-pin ReloadToolPins after max retries"
+                                );
+                                should_remove = true;
+                            } else {
+                                let shift = u32::from(entry.attempts.saturating_sub(1).min(6));
+                                let backoff =
+                                    Duration::from_millis(500u64.saturating_mul(1u64 << shift))
+                                        .min(Duration::from_secs(30));
+                                tracing::debug!(
+                                    server_id = %server_id,
+                                    requested_rev,
+                                    required_rev = entry.required_rev,
+                                    attempts = entry.attempts,
+                                    confirmed_version = ?confirmed_version,
+                                    "auto-pin ReloadToolPins not yet confirmed; scheduling retry"
+                                );
+                                entry.next_retry_after = Some(Instant::now() + backoff);
+                            }
                         }
                     }
                 }
@@ -9314,13 +9358,18 @@ impl ManagerState {
     fn queue_auto_pin_reload(&mut self, server_id: String, required_rev: u64) {
         self.pending_auto_pin_reloads
             .entry(server_id)
-            .and_modify(|(existing_rev, next_retry_after)| {
-                if required_rev > *existing_rev {
-                    *existing_rev = required_rev;
-                    *next_retry_after = None;
+            .and_modify(|entry| {
+                if required_rev > entry.required_rev {
+                    entry.required_rev = required_rev;
+                    entry.next_retry_after = None;
+                    entry.attempts = 0;
                 }
             })
-            .or_insert((required_rev, None));
+            .or_insert(PendingAutoPinReload {
+                required_rev,
+                next_retry_after: None,
+                attempts: 0,
+            });
     }
 
     fn flush_pending_auto_pin_reloads(&mut self) {
@@ -9330,16 +9379,25 @@ impl ManagerState {
         let Some(sup) = self.broker_supervisor.clone() else {
             return;
         };
+        self.pending_auto_pin_reloads
+            .retain(|sid, _| match self.db.get_tool_pin(sid) {
+                Ok(Some(pin)) => pin.drift_state == "clean",
+                Ok(None) => self.db.get_wrapped_server(sid).ok().flatten().is_some(),
+                Err(_) => true,
+            });
+        if self.pending_auto_pin_reloads.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let due: Vec<(String, u64)> = self
             .pending_auto_pin_reloads
             .iter()
-            .filter(|(sid, (_, next_retry_after))| {
+            .filter(|(sid, entry)| {
                 !self.in_flight_tool_pin_reloads.contains(*sid)
                     && !self.auto_pin_reloads_in_flight.contains(*sid)
-                    && next_retry_after.is_none_or(|t| now >= t)
+                    && entry.next_retry_after.is_none_or(|t| now >= t)
             })
-            .map(|(sid, (rev, _))| (sid.clone(), *rev))
+            .map(|(sid, entry)| (sid.clone(), entry.required_rev))
             .collect();
         for (sid, target_rev) in due {
             self.auto_pin_reloads_in_flight.insert(sid.clone());
@@ -9351,13 +9409,14 @@ impl ManagerState {
                         server_id: sid.clone(),
                     })
                     .await;
-                let confirmed_version = match res {
-                    Ok(BrokerControlReply::Ack { config_version }) => config_version,
-                    _ => None,
+                let (broker_acked, confirmed_version) = match res {
+                    Ok(BrokerControlReply::Ack { config_version }) => (true, config_version),
+                    _ => (false, None),
                 };
                 let _ = internal_tx.send(InternalMsg::AutoPinReloadFinished {
                     server_id: sid,
                     requested_rev: target_rev,
+                    broker_acked,
                     confirmed_version,
                 });
             });

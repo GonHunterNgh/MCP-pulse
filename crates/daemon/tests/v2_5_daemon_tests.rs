@@ -6398,5 +6398,32 @@ async fn test_v2_6_legacy_auto_pin_audit_not_undoable_and_newer_disk_manifest_wi
         other => panic!("expected ErrUnsupportedCommand for legacy auto-pin undo, got {other:?}"),
     }
 
+    // Verify unwrapped server / deleted tool_pin receiving `Ack { config_version: None }` terminates
+    // pending auto-pin reload cleanly instead of retrying indefinitely.
+    {
+        let db = StateDb::open(&paths.state_db_path).unwrap();
+        db.delete_wrapped_server("cursor__disk_newer").unwrap();
+    }
+    let reload_calls = Arc::new(AtomicUsize::new(0));
+    let reload_calls_c = Arc::clone(&reload_calls);
+    let mock_sup = BrokerSupervisorHandle::mock_for_test(move |cmd| match cmd {
+        BrokerControlCommand::ReloadToolPins { .. } => {
+            reload_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(BrokerControlReply::Ack {
+                config_version: None,
+            })
+        }
+        _ => Ok(BrokerControlReply::Ack {
+            config_version: None,
+        }),
+    });
+    handle.attach_broker_supervisor_for_test(mock_sup).await;
+    handle.send_broker_status_for_test(true, Some(4242)).await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        reload_calls.load(Ordering::SeqCst) <= 1,
+        "deleted/unwrapped pin must NOT enter infinite 500ms retry loop"
+    );
+
     handle.shutdown().await;
 }

@@ -1730,7 +1730,7 @@ public final class AppCoordinator {
     }
 
     public func toggleProtectApp(_ identifier: String) {
-        guard isConnected, !isUpdatingProtectedApps else { return }
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
         guard let current = snapshot?.autoReapSettings else { return }
         var list = current.protectedApps
         let added: Bool
@@ -2032,6 +2032,7 @@ public final class AppCoordinator {
         recommendedSaved: Bool = false,
         onSuccess: @escaping @MainActor () -> Void = {}
     ) {
+        guard !isUpdatingProtectedApps else { return }
         lastErrorMessage = nil
 
         Task { @MainActor [weak self] in
@@ -2070,7 +2071,7 @@ public final class AppCoordinator {
     }
 
     public func setAutopilotEnabled(_ enabled: Bool, lazyIdleMinutes: Int? = nil) {
-        guard isConnected, !isBusyAction else { return }
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
         let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
         let targetIdle = SettingsDraft.resolvedAutopilotIdleMinutes(
             requested: lazyIdleMinutes,
@@ -2127,7 +2128,7 @@ public final class AppCoordinator {
     }
 
     public func setAutopilotIdlePreset(minutes: Int) {
-        guard isConnected, !isBusyAction else { return }
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
         let committedBase = snapshot.map(SettingsDraft.init(snapshot:)) ?? settingsEditor.committed
         let targetCommitted = SettingsDraft.autopilotIdlePresetTarget(from: committedBase, minutes: minutes)
 
@@ -2159,7 +2160,7 @@ public final class AppCoordinator {
     }
 
     public func optimizeEverythingNow() {
-        guard isConnected, !isBusyAction else { return }
+        guard isConnected, !isBusyAction, !isUpdatingProtectedApps else { return }
 
         lastErrorMessage = nil
         warningNotice = nil
